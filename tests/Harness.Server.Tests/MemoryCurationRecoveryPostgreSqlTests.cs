@@ -150,6 +150,67 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
         Assert.Equal("pending", (await f.Row(later.Id)).Status);
     }
 
+    // One request whose curation is always invalid shares only the first failed attempt with its batch: afterwards
+    // every request that has failed is claimed alone, still in queue order, so only the rejected one ends failed.
+    [PostgreSqlFact]
+    public async Task ARequestTheCuratorKeepsRejectingFailsAloneAndInQueueOrder()
+    {
+        await using var f = await Fixture.Create();
+        var ids = new List<Guid>();
+        foreach (var content in new[] { "The first fact.", "The second fact.", "POISON makes every decision invalid.", "The fourth fact." })
+            ids.Add((await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Remember, content, f.Token)).Id);
+        var provider = new FixtureProvider { Poison = "POISON" };
+        var worker = f.Worker(provider);
+
+        // The untried requests form one batch; its invalid decision is one failed attempt for each of them.
+        Assert.Equal(4, await worker.ProcessAvailableAsync(f.Token));
+        foreach (var id in ids)
+        {
+            var row = await f.Row(id);
+            Assert.Equal(("pending", 1), (row.Status, row.Attempts));
+            Assert.StartsWith("invalid_provider_response", row.LastError);
+        }
+
+        // A request that has failed is claimed alone, and while it is owned nothing later may start.
+        await f.MakeAllDue();
+        var head = Assert.Single(await f.Queue.ClaimBatchAsync(MemoryCuratorWorker.BatchSize, f.Token));
+        Assert.Equal(ids[0], head.Id);
+        Assert.Empty(await f.Queue.ClaimBatchAsync(MemoryCuratorWorker.BatchSize, f.Token));
+        Assert.True(await f.Queue.ReleaseBatchAsync([head], f.Token));
+
+        // The finite policy still ends the rejected request, and the queue behind it moves on.
+        for (var sweep = 0; sweep < MemoryCuratorWorker.MaxAttempts * 2 && await f.Active() > 0; sweep++)
+        {
+            await f.MakeAllDue();
+            await worker.ProcessAvailableAsync(f.Token);
+        }
+        var rows = new List<CandidateRow>();
+        foreach (var id in ids) rows.Add(await f.Row(id));
+        Assert.Equal(["curated", "curated", "failed", "curated"], rows.Select(row => row.Status));
+        Assert.Equal(MemoryCuratorWorker.MaxAttempts, rows[2].Attempts);
+        Assert.StartsWith("invalid_provider_response", rows[2].LastError);
+
+        // Requests an earlier version failed together keep their last error through a requeue, so they are not
+        // put back into one batch with the request that failed them.
+        await f.Sql("""
+            UPDATE memory_write_candidates SET status='failed',attempts=@attempts,
+                last_error='invalid_provider_response: fixture',curation_outcome=NULL
+            WHERE owner_user_id=@owner AND agent_id=@agent;
+            """, ("attempts", MemoryCuratorWorker.MaxAttempts));
+        Assert.Equal(4, (await f.Queue.RequeueFailedAsync(f.Owner.Id, f.Agent, f.Token)).Requeued);
+        var requeued = Assert.Single(await f.Queue.ClaimBatchAsync(MemoryCuratorWorker.BatchSize, f.Token));
+        Assert.Equal((ids[0], 0), (requeued.Id, requeued.Attempts));
+        Assert.True(await f.Queue.ReleaseBatchAsync([requeued], f.Token));
+        for (var sweep = 0; sweep < MemoryCuratorWorker.MaxAttempts * 2 && await f.Active() > 0; sweep++)
+        {
+            await f.MakeAllDue();
+            await worker.ProcessAvailableAsync(f.Token);
+        }
+        rows.Clear();
+        foreach (var id in ids) rows.Add(await f.Row(id));
+        Assert.Equal(["curated", "curated", "failed", "curated"], rows.Select(row => row.Status));
+    }
+
     [PostgreSqlFact]
     public async Task ExplicitRequeueSchedulesEligibleFailuresAndLeavesSupersededWorkFailed()
     {
@@ -269,10 +330,12 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
     internal enum Failure { None, Refused, Http400, Http429, Http500, Http503, Timeout }
 
     // A vLLM-shaped provider whose metadata, exact measurement and generation
-    // stages can each fail independently; generation returns a valid no-op.
+    // stages can each fail independently; generation returns a valid no-op, or an
+    // invalid decision whenever the prompt contains the Poison text.
     private sealed class FixtureProvider : HttpMessageHandler
     {
         private int _completions;
+        internal string? Poison { get; init; }
         internal Failure Metadata { get; set; }
         internal Failure Measurement { get; init; }
         internal Failure Generation { get; init; }
@@ -287,7 +350,9 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
                 return Fail(Measurement) ?? Json("{\"count\":100}");
             Interlocked.Increment(ref _completions);
             if (Fail(Generation) is { } failed) return failed;
-            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var text = await request.Content!.ReadAsStringAsync(token);
+            using var body = JsonDocument.Parse(text);
+            var poisoned = Poison is not null && text.Contains(Poison, StringComparison.Ordinal);
             using var source = JsonDocument.Parse(body.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
             var decision = JsonSerializer.Serialize(new
             {
@@ -297,7 +362,7 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
                 outcomes = source.RootElement.GetProperty("editRequests").EnumerateArray().Select(edit => new
                 {
                     requestId = edit.GetProperty("id").GetString(),
-                    status = "not_retained",
+                    status = poisoned ? "no_such_status" : "not_retained",
                     reason = "The fixture deliberately retains no new page.",
                     pagePaths = Array.Empty<string>()
                 }).ToArray()
@@ -367,6 +432,16 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
 
         internal Task MakeDue(Guid id) =>
             Sql("UPDATE memory_write_candidates SET available_at=clock_timestamp()-interval '1 second' WHERE id=@id", ("id", id));
+
+        internal Task MakeAllDue() => Sql("""
+            UPDATE memory_write_candidates SET available_at=clock_timestamp()-interval '1 second'
+            WHERE owner_user_id=@owner AND agent_id=@agent AND status='pending';
+            """);
+
+        internal async Task<long> Active() => (long)(await Value("""
+            SELECT count(*) FROM memory_write_candidates
+            WHERE owner_user_id=@owner AND agent_id=@agent AND status IN ('pending','processing');
+            """))!;
 
         internal async Task<CandidateRow> Row(Guid id)
         {

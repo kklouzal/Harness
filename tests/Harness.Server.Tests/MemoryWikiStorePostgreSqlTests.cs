@@ -797,12 +797,14 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 owner.Id, agent, MemoryEditAction.Remember, "first survivor");
             var invalidated = await queue.EnqueueAsync(
                 owner.Id, agent, MemoryEditAction.Remember, "invalidated member");
-            await SetAttempts(
-                connectionString, [invalidated.Id], MemoryCuratorWorker.MaxAttempts - 1);
             var claims = await queue.ClaimBatchAsync(10);
             Assert.Equal(2, claims.Count);
             Assert.Contains(claims, item => item.Id == first.Id);
             Assert.Contains(claims, item => item.Id == invalidated.Id);
+            // A claim puts only untried requests into one lease, so a member near the limit is set up on the
+            // owned lease: the transition must still decide from the rows that survive.
+            await SetAttempts(
+                connectionString, [invalidated.Id], MemoryCuratorWorker.MaxAttempts - 1);
 
             await using (var connection = new NpgsqlConnection(connectionString))
             {
@@ -1001,16 +1003,19 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.False(await queue.RetryOrFailBatchAsync(claims, "replay", MemoryCuratorWorker.MaxAttempts));
             await MakeAvailable(connectionString, claims.Select(item => item.Id).ToArray());
 
+            // A request that has failed is claimed alone, as the ordered head; the one behind it waits its turn.
             var retryClaims = await queue.ClaimBatchAsync(10);
-            Assert.Equal(2, retryClaims.Count);
+            Assert.Equal(new[] { earlyOne.Id }, retryClaims.Select(item => item.Id));
             Assert.False(await queue.ReleaseBatchAsync(
                 retryClaims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray()));
             Assert.True(await queue.ReleaseBatchAsync(retryClaims));
             var failClaims = await queue.ClaimBatchAsync(10);
+            Assert.Equal(new[] { earlyOne.Id }, failClaims.Select(item => item.Id));
             Assert.True(await queue.FailBatchAsync(failClaims, "terminal"));
             Assert.False(await queue.FailBatchAsync(failClaims, "replay"));
-            Assert.Equal(2L, await CandidateCount(connectionString,
-                failClaims.Select(item => item.Id).ToArray(), "failed"));
+            Assert.Equal(1L, await CandidateCount(connectionString, [earlyOne.Id], "failed"));
+            Assert.Equal(1L, await CandidateCount(connectionString, [earlyTwo.Id], "pending"));
+            Assert.Equal(new[] { earlyTwo.Id }, (await queue.ClaimBatchAsync(10)).Select(item => item.Id));
         }
         finally
         {
