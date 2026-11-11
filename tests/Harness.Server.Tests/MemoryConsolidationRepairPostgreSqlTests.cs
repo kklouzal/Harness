@@ -56,7 +56,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             try
             {
                 var agent = Guid.NewGuid(); await InsertAgent(cs, owner.Id, agent);
-                var wiki = new MemoryWikiStore(cs); var store = new MemoryMaintenanceStore(cs);
+                var wiki = new MemoryWikiStore(cs); var store = new MemoryMaintenanceStore(cs, MaintenanceTestClock.Shared);
                 var target = await wiki.UpsertAsync(owner.Id, agent, "a/target", "Target subject", "Target authoritative facts and qualifications.", token);
                 var candidate = await wiki.UpsertAsync(owner.Id, agent, "b/candidate", "Candidate subject", "Independent candidate facts; do not infer deletion.", token);
                 var registry = new ProviderRegistryStore(config);

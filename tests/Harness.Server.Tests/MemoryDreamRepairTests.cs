@@ -140,7 +140,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var source = await CreateDreamRepairSourceAsync();
             try
             {
-                var store = new MemoryMaintenanceStore(InstanceScope.ConnectionString!);
+                var store = new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
                 await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString!))
                 {

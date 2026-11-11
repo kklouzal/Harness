@@ -39,7 +39,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     seed.Parameters.AddWithValue("rewound", rewound);
                     await seed.ExecuteNonQueryAsync();
                 }
-                var status = await new MemoryMaintenanceStore(connectionString).GetStatusAsync(owner.Id, agent);
+                var status = await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).GetStatusAsync(owner.Id, agent);
                 Assert.Equal(1, status.DreamBacklog);
                 var transcript = Assert.Single(status.Transcripts);
                 Assert.Equal((kept, 1L), (transcript.ConversationId, transcript.BacklogMessages));

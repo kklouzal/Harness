@@ -60,7 +60,7 @@ const maintenance = {
   curation: { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 0, oldestReadyAt: null, nextRetryAt: null,
     state: 'idle', completed: 1, applied: 1, alreadyRepresented: 0, notRetained: 0, headLastError: null, failedErrors: [] },
   pageCount: 1, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0,
-  stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, stageDelayHours: 12, consolidationAssuranceDays: 30,
+  stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, maintenanceTimeZone: 'America/Phoenix', consolidationAssuranceDays: 30,
   consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64, consolidationProgress: null, transcripts: [],
   dream: { status: 'succeeded', cutoffAt: stamp, conversationId: null, providerCalls: 1, callLimit: null, processedCount: 0,
     skippedCount: 0, targetRevision: null, targetPageCount: 0, databasePages: 0, databasePageLimit: null, candidateCount: 0,

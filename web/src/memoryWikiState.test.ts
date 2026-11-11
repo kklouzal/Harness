@@ -59,7 +59,7 @@ const routine = { status: 'failed', cutoffAt: '2026-10-01T00:00:00Z', conversati
 const maintenance = { curation: { readyExplicit: 0, readyDream: 1, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null,
   nextRetryAt: null, state: 'idle', completed: 3, applied: 2, alreadyRepresented: 1, notRetained: 0, headLastError: null,
   failedErrors: [{ error: null, count: 2 }] }, pageCount: 4, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0,
-  stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, stageDelayHours: 12,
+  stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, maintenanceTimeZone: 'America/Phoenix',
   consolidationAssuranceDays: 30, consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64,
   consolidationProgress: { currentRevision: 9, lastConsolidatedRevision: 8, lastFullSweepAt: null, dirtyIndexPages: 1,
     pendingReviewPages: 2, embeddedPages: 3, activeChunkPages: 0, oldestUnreviewedAt: null, wikiChangesLastSevenDays: 4,
@@ -70,11 +70,11 @@ const maintenance = { curation: { readyExplicit: 0, readyDream: 1, delayed: 0, p
 
 test('memory maintenance status decodes the server DTO and rejects malformed parts', () => {
   assert.equal(decodeMemoryMaintenanceStatus(maintenance), maintenance)
-  const { curation: _curation, ...olderServer } = maintenance
+  const { curation: _curation, maintenanceTimeZone: _zone, ...olderServer } = maintenance
   assert.equal(decodeMemoryMaintenanceStatus(olderServer).pageCount, 4)
   for (const invalid of [{ pageCount: -1 }, { transcripts: null }, { dream: { ...routine, status: 'cancelled' } },
     { consolidation: { ...routine, nextDueAt: 'soon' } }, { consolidationProgress: { ...maintenance.consolidationProgress, throughputWarning: 1 } },
-    { curation: { ...maintenance.curation, failedErrors: [{ error: null, count: -2 }] } },
+    { curation: { ...maintenance.curation, failedErrors: [{ error: null, count: -2 }] } }, { maintenanceTimeZone: '' },
     { transcripts: [{ ...maintenance.transcripts[0], activeStatus: 'done' }] }])
     assert.throws(() => decodeMemoryMaintenanceStatus({ ...maintenance, ...invalid }), /Memory maintenance status is invalid/, JSON.stringify(invalid))
 })

@@ -192,7 +192,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(["Durable: First durable fact.", "Durable: Fourth durable fact.", "Durable: Third durable fact."],
                     candidates.Select(candidate => candidate.Content).Order(StringComparer.Ordinal));
                 Assert.DoesNotContain(candidates, candidate => candidate.Evidence.Contains(source.Messages[1]));
-                var status = await new MemoryMaintenanceStore(InstanceScope.ConnectionString!)
+                var status = await new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared)
                     .GetStatusAsync(source.Owner, source.Agent, TestContext.Current.CancellationToken);
                 Assert.Equal(1L, status.UnprocessableDreamMessages);
             }
@@ -234,7 +234,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(4, (await DreamRunCountersAsync(source.Owner)).Skipped);
                 Assert.Empty(await DreamCandidatesAsync(source.Owner));
 
-                var store = new MemoryMaintenanceStore(InstanceScope.ConnectionString!);
+                var store = new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared);
                 Assert.Equal(4L, (await store.GetStatusAsync(source.Owner, source.Agent,
                     TestContext.Current.CancellationToken)).UnprocessableDreamMessages);
                 await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
@@ -244,7 +244,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task CompletedStageIsDueExactlyOneStageDelayAfterTheRunCutoffForTheNextDailyRun()
+        public async Task CompletedStageIsDueAtTheNextLocalDayStartForTheNextDailyRun()
         {
             var source = await CreateAgedDreamConversationAsync("A durable preference for UTC.");
             var connectionString = InstanceScope.ConnectionString!;
@@ -261,7 +261,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using (var cadence = new NpgsqlCommand("""
-                    SELECT page.current_stage, page.available_at = run.cutoff_at + @stage_delay
+                    SELECT page.current_stage, page.available_at = @next_day_start AND run.cutoff_at = @day_start
                     FROM memory_dream_pages page
                     JOIN memory_maintenance_runs run
                       ON run.conversation_id=page.conversation_id AND run.kind='dream'
@@ -269,7 +269,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     """, connection))
                 {
                     cadence.Parameters.AddWithValue("owner", source.Owner);
-                    cadence.Parameters.AddWithValue("stage_delay", MemoryMaintenanceStore.DreamStageDelay);
+                    // The run's cutoff is its local day's start; the stage is due at the next one.
+                    cadence.Parameters.AddWithValue("day_start", MaintenanceTestClock.Shared.DayStart);
+                    cadence.Parameters.AddWithValue("next_day_start", MaintenanceTestClock.Shared.DayStart.AddDays(1));
                     await using var reader = await cadence.ExecuteReaderAsync(TestContext.Current.CancellationToken);
                     Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
                     Assert.Equal(2, reader.GetInt16(0));
@@ -277,7 +279,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.False(await reader.ReadAsync(TestContext.Current.CancellationToken));
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, source.Conversation));
 
@@ -337,7 +339,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     closed.Parameters.AddWithValue("target", page.Revision - 1);
                     await closed.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
                 }
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 async Task<long> PendingConsolidationsAsync()
                 {
                     await using var count = new NpgsqlCommand("""

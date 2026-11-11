@@ -43,12 +43,10 @@ internal sealed record CloakVoiceUtterance(
             && occurred.ValueKind != JsonValueKind.Null)
         {
             if (occurred.ValueKind != JsonValueKind.String
-                || !DateTime.TryParse(occurred.GetString(), null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
-                || parsed.Kind == DateTimeKind.Unspecified)
+                || !ChannelTimestamps.TryParseUtc(occurred.GetString(), out var parsed))
                 throw new ChannelProtocolException(
                     "Cloak returned an invalid voice occurredAt field.");
-            occurredAt = parsed.ToUniversalTime();
+            occurredAt = parsed;
         }
         string? OptionalName(string name)
         {
@@ -77,10 +75,9 @@ internal sealed record CloakVoiceUtterance(
         DateTime? ReadTime(string name)
         {
             if (!value.TryGetProperty(name, out var property)) return null;
-            if (property.ValueKind != JsonValueKind.String || !DateTime.TryParse(property.GetString(), null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed) || parsed.Kind == DateTimeKind.Unspecified)
+            if (property.ValueKind != JsonValueKind.String || !ChannelTimestamps.TryParseUtc(property.GetString(), out var parsed))
                 throw new ChannelProtocolException($"Cloak returned an invalid voice {name} field.");
-            return parsed.ToUniversalTime();
+            return parsed;
         }
         var startedAt = ReadTime("startedAt");
         var endedAt = ReadTime("endedAt");

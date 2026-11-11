@@ -197,7 +197,8 @@ export type MemoryMaintenanceStatus = {
   activeDreamTranscripts: number
   unprocessableDreamMessages: number
   messageAgeHours: number
-  stageDelayHours: number
+  /** The server's local time zone: Dreaming and consolidation start after its midnight. Absent from older servers. */
+  maintenanceTimeZone?: string
   consolidationAssuranceDays: number
   consolidationTargetCatchUpDays: number
   consolidationHardCallLimit: number

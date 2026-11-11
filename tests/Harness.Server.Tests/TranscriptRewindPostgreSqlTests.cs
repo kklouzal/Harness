@@ -420,7 +420,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.NotNull(await memory.GetAsync(f.Owner, f.Agent, visibleMemory, f.Token));
 
                 // Memory dreaming batches, read by a run one message age later so these turns are eligible.
-                var dream = await new MemoryMaintenanceStore(f.ConnectionString).LoadDreamMessageBatchAsync(
+                var dream = await new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared).LoadDreamMessageBatchAsync(
                     new MemoryMaintenanceStore.MaintenanceRun(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation,
                         MemoryMaintenanceStore.MaintenanceKind.Dream,
                         DateTime.UtcNow + MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(1),

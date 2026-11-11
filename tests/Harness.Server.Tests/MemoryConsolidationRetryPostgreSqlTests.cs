@@ -52,7 +52,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Null(await f.Store.LoadConsolidationNeighborhoodAsync(finishing, f.Token));
             Assert.True(await f.Store.CompleteAsync(finishing, f.Token));
             if (change == "daily")
-                await f.Sql("UPDATE memory_maintenance_runs SET completed_at=clock_timestamp()-interval '25 hours' WHERE id=@run");
+                await f.Sql("UPDATE memory_maintenance_runs SET created_at=clock_timestamp()-interval '25 hours',completed_at=clock_timestamp()-interval '25 hours' WHERE id=@run");
             else if (change == "provider")
                 await f.Sql("UPDATE providers SET model=model||'-changed' WHERE id=@provider");
             else if (change == "source")
@@ -133,7 +133,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 return (long)(await command.ExecuteScalarAsync(f.Token))!;
             }
             Assert.Equal(1L, await Count());
-            await f.Sql("UPDATE memory_maintenance_runs SET completed_at=clock_timestamp()-interval '25 hours' WHERE id=@run");
+            await f.Sql("UPDATE memory_maintenance_runs SET created_at=clock_timestamp()-interval '25 hours',completed_at=clock_timestamp()-interval '25 hours' WHERE id=@run");
             await f.Store.EnsureDueRunsAsync(f.Token);
             var catchUp = await ClaimRetryFixture(f);
             Assert.Equal(f.Run.TargetRevision, catchUp.TargetRevision);
