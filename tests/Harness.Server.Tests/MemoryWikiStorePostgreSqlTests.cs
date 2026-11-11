@@ -45,6 +45,22 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 Assert.Equal("curated", completed.CurationStatus);
                 Assert.Null(completed.Content);
                 Assert.Empty(await queue.SearchAsync(owner.Id, agent, "receipt-only-content", 4));
+                // The receipt carries what curation did and the pages it touched, and a failure's category.
+                Assert.Null(completed.Outcome);
+                Assert.Empty(completed.Pages!);
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using (var outcome = new NpgsqlCommand("""
+                    UPDATE memory_write_candidates SET curation_outcome='{"status":"applied","pagePaths":["people/neo.md"]}'::jsonb WHERE id=@id
+                    """, connection))
+                {
+                    outcome.Parameters.AddWithValue("id", saved.Id);
+                    Assert.Equal(1, await outcome.ExecuteNonQueryAsync());
+                }
+                var applied = (await queue.GetReceiptAsync(owner.Id, agent, saved.Id))!;
+                Assert.Equal("applied", applied.Outcome);
+                Assert.Equal(["people/neo.md"], applied.Pages);
+                Assert.Null(applied.ErrorCategory);
             }
         }
         finally

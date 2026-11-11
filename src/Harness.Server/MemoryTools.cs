@@ -16,6 +16,27 @@ internal static class MemoryTools
     internal const int MaxQueryLength = 2_000;
     internal const int MaxContentLength = 32_768;
     internal const int MaxSnippetLength = 500;
+
+    /// <summary>
+    /// What memory_edit queued. remember is saved and searchable at once; revise and forget change nothing until
+    /// curation applies them, so they say applied false and how to check (memory_get with the id).
+    /// </summary>
+    internal static string EditReceipt(MemoryEditAction edit, string curationStatus, Guid id)
+    {
+        var action = edit.ToContractValue();
+        return edit == MemoryEditAction.Remember
+        ? JsonSerializer.Serialize(new { queued = true, action, saved = true, searchable_now = true, curation_status = curationStatus, id = StableId(id) })
+        : JsonSerializer.Serialize(new
+        {
+            queued = true,
+            action,
+            applied = false,
+            searchable_now = false,
+            curation_status = curationStatus,
+            id = StableId(id),
+            note = $"Nothing has changed yet: the {action} request is applied by curation. Check it with memory_get and this id."
+        });
+    }
     internal const int MaxProviderResponseBytes = 1_048_576;
     // memory_search waits this long for its query embedding: a hung embedding server then costs the call this much, not the
     // provider timeout, and the Wiki is searched lexically with a coverage note (review/active-memory/implementation.md, R9).

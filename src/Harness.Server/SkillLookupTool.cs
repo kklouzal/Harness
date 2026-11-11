@@ -3,6 +3,9 @@ using System.Text.Json;
 
 internal static class SkillLookupTool
 {
+    internal const string EmptyQueryNote = "Searched for the current task because query was empty; send {} for that.";
+    internal const string EmptyQueryNoSearchNote = "The empty query was ignored; send {} to ask for the current task.";
+
     internal const string Name = "skill_lookup";
     internal const int MaximumResponseBytes = 32 * 1024;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
@@ -41,7 +44,7 @@ internal static class SkillLookupTool
                 if (property.Value.ValueKind == JsonValueKind.Null
                     || property.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(property.Value.GetString()))
                 {
-                    note = "Searched for the current task because query was empty; send {} for that.";
+                    note = EmptyQueryNote;
                     continue;
                 }
                 if (property.Value.ValueKind != JsonValueKind.String)

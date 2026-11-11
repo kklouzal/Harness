@@ -139,16 +139,28 @@ internal sealed class AssistantAttachmentService(
     internal const string SubagentDeliveryNote = "A subagent's messages are not delivered to the user's chat or channel, so this " +
         "file is only in your own transcript. Give workspace_path to your parent in your report; your parent sends files to the user.";
 
+    // An isolated member's worktree is not its parent's, and the outbox under .harness/ is excluded from git, so the
+    // receipt's path never reaches the parent. A committed file does, when the parent merges the member's branch.
+    internal const string IsolatedDeliveryNote = "A subagent's messages are not delivered to the user's chat or channel, so this " +
+        "file is only in your own transcript, and workspace_path is in your own worktree, which your parent cannot read. Save the " +
+        "file at a path in this worktree outside .harness/ and name that path in your report: it reaches your parent when it " +
+        "merges your branch, and your parent sends files to the user.";
+
     /// <summary>
     /// A subagent member keeps the attachment tools (the catalogue is not restricted by role), but its assistant
     /// message is not the user's chat: the receipt says where the file went and how it reaches the user.
     /// </summary>
-    internal static void DescribeDelivery(Dictionary<string, object?> payload, bool subagent)
+    internal static void DescribeDelivery(Dictionary<string, object?> payload, bool subagent, bool isolated = false)
     {
         if (!subagent) return;
         payload["delivery"] = "subagent_message_only";
-        payload["note"] = ToolResultNote.Join(payload.GetValueOrDefault("note") as string, SubagentDeliveryNote);
+        payload["note"] = ToolResultNote.Join(payload.GetValueOrDefault("note") as string, isolated ? IsolatedDeliveryNote : SubagentDeliveryNote);
     }
+
+    /// <summary>A member whose workspace is a worktree of its own: the worktree directory is named by its conversation.</summary>
+    internal static bool OwnsWorktree(string workspace, Guid conversationId) =>
+        ExecutionRootLayout.ManagedAreaDirectory(workspace, "outbox").StartsWith(".harness/", StringComparison.Ordinal)
+        && Guid.TryParseExact(Path.GetFileName(Path.TrimEndingDirectorySeparator(workspace)), "D", out var owner) && owner == conversationId;
 
     internal async Task<string> AttachFileAsync(
         RunWorker.RunClaim claim,
@@ -320,7 +332,7 @@ internal sealed class AssistantAttachmentService(
         if (note is not null) payload["note"] = note;
         if (extra is not null)
             foreach (var (key, value) in extra) payload[key] = value;
-        DescribeDelivery(payload, claim.IsSubagent);
+        DescribeDelivery(payload, claim.IsSubagent, claim.IsSubagent && OwnsWorktree(workspace, claim.ConversationId));
         var providerContent = ModelInputJson.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
