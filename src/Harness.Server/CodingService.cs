@@ -1750,7 +1750,7 @@ internal sealed partial class CodingService(
         }
         if (tree.OmittedFiles.Count > 0)
             await DiagnoseAsync(branch, runId, "large_files_omitted", "untracked_over_limit",
-                $"{tree.OmittedFiles.Count} untracked file(s) above 5 MiB are left out of checkpoints and commits: " +
+                $"{tree.OmittedFiles.Count} untracked {(tree.OmittedFiles.Count == 1 ? "file above 5 MiB is" : "files above 5 MiB are")} left out of checkpoints and commits: " +
                 string.Join(", ", tree.OmittedFiles.Take(10)) + (tree.OmittedFiles.Count > 10 ? ", ..." : "") +
                 ". Add them to .gitignore, or commit them deliberately with git.");
         if (tree.ListingTruncated)

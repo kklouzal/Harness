@@ -22,6 +22,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
     // Managed exec (no sidecar) in an owned workspace root, the fixture policy and a
     // model catalog of test-model and alternate-model.
+    private static volatile ConversationCompactionOutcome CompactionOutcome = new("not_needed", "Nothing to do.");
+
     private static DatabaseApplicationFactory CommandFactory(string connectionString, CurrentUser owner, string root) =>
         new(connectionString, owner, root, services =>
         {
@@ -29,6 +31,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 .ConfigurePrimaryHttpMessageHandler(() => new ModelCatalogHandler());
             services.RemoveAll<ICommandInterpolationPolicy>();
             services.AddSingleton<ICommandInterpolationPolicy, FixturePolicy>();
+            // A manual compaction that ends as the test says (not started, as in every other test, until a test starts it).
+            services.RemoveAll<ManualConversationCompactionService>();
+            services.AddSingleton(new ManualConversationCompactionService(
+                (_, _, _, _) => Task.FromResult(CompactionOutcome), NullLogger.Instance));
             services.RemoveAll<CommandInterpolationRunner>();
             services.AddSingleton(sp => new CommandInterpolationRunner(
                 new TestOwnerRuntimes(new InProcessExecRuntime(root => sp.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(root.OwnerUserId, root.AgentId))),
@@ -505,6 +511,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // A subagent template runs in a separate conversation, which a binding refuses: channel help leaves it out.
                 Assert.DoesNotContain("/aside", helpText, StringComparison.Ordinal);
 
+                // What the adapter refused is answered after authorization, with nothing of the message stored.
+                var manyFiles = await ProcessAsync(Command("rejected-files", ChannelRejections.CommandName, "too_many_files"));
+                Assert.Equal("attachment_limit", await Disposition(manyFiles.Id));
+                Assert.Equal($"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.", await Response(manyFiles.Id));
+                var longArgument = await ProcessAsync(Command("rejected-argument", ChannelRejections.CommandName, "argument_too_long:btw"));
+                Assert.Equal("command_argument_too_long", await Disposition(longArgument.Id));
+                Assert.Equal("The text after /btw is too long for a channel command (at most 500 characters). Shorten it, or send it as an ordinary message.",
+                    await Response(longArgument.Id));
+                await inbox.ReceiveAsync(account, Envelope("rejected-stranger", "stranger", "too_many_files") with
+                { Kind = "command", CommandName = ChannelRejections.CommandName }, CancellationToken.None);
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_outbox o JOIN channel_inbound_events e ON e.id=o.source_event_id WHERE e.owner_user_id=@id AND e.native_user_id='stranger'", owner.Id));
+
                 // A background command that outlives its run: /new waits for it, and both replies say what is going on.
                 await using (var seed = new NpgsqlConnection(connectionString))
                 {
@@ -540,6 +559,33 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     settle.Parameters.AddWithValue("conversation", conversation.Id);
                     await settle.ExecuteNonQueryAsync();
                 }
+
+                // A run paused for its provider: /status says since when, and that it continues by itself.
+                var paused = Guid.NewGuid();
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, provider_id, provider_name, provider_type, provider_model,
+                                provider_request_timeout_seconds, execution_scope_id, started_at, provider_wait_since, provider_wait_state)
+                            SELECT @run, c.owner_user_id, c.id, 'running', p.id, p.name, p.type, p.model, 60,
+                                (SELECT id FROM execution_scopes WHERE conversation_id=c.id AND kind='ordinary'), clock_timestamp(),
+                                '2026-11-08T14:03:00Z', '{}'::jsonb
+                            FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation;
+                        """, seed);
+                    insert.Parameters.AddWithValue("run", paused);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                Assert.Matches(@"\nRun: running \(paused: .+ has not responded since 14:03 UTC; it continues by itself\)$",
+                    await Response((await ProcessAsync(Command("status-paused", "status"))).Id));
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var remove = new NpgsqlCommand("DELETE FROM runs WHERE id=@run", seed);
+                    remove.Parameters.AddWithValue("run", paused);
+                    await remove.ExecuteNonQueryAsync();
+                }
                 // Arguments for a command without one, unknown names and turn commands sent as
                 // controls are answered with help, as native argument errors are.
                 foreach (var (id, name, argument) in new[] { ("status-args", "status", "extra"), ("unknown", "nonexistent", null),
@@ -551,6 +597,31 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 var compact = await ProcessAsync(Command("compact", "compact"));
                 Assert.Equal("command_compaction_unavailable", await Disposition(compact.Id));
+                // A channel has only the reply: /compact waits for the compaction it started and says how it ended.
+                var compaction = factory.Services.GetRequiredService<ManualConversationCompactionService>();
+                await compaction.StartAsync(CancellationToken.None);
+                try
+                {
+                    foreach (var (id, outcome, disposition, reply) in new[]
+                    {
+                        ("compact-done", new ConversationCompactionOutcome("compacted", "Committed.", UsageBefore: 9000, UsageAfter: 3000, UsageUnit: "tokens"),
+                            "command_compaction_finished", "Compacted older conversation history: context use went from 9,000 to 3,000 tokens."),
+                        ("compact-none", new ConversationCompactionOutcome("not_needed", "Usage is below the automatic maintenance threshold."),
+                            "command_compaction_not_needed", "Nothing was compacted. Usage is below the automatic maintenance threshold."),
+                        ("compact-failed", new ConversationCompactionOutcome("failed", "The summarizer did not answer."),
+                            "command_compaction_failed", "Compaction failed; the conversation is unchanged. The summarizer did not answer."),
+                    })
+                    {
+                        CompactionOutcome = outcome;
+                        var finished = await ProcessAsync(Command(id, "compact"));
+                        Assert.Equal(disposition, await Disposition(finished.Id));
+                        Assert.Equal(reply, await Response(finished.Id));
+                        // The supervisor frees the conversation's admission after observing the result.
+                        for (var attempt = 0; attempt < 500 && compaction.Operation(owner.Id, conversation.Id) is not null; attempt++)
+                            await Task.Delay(10);
+                    }
+                }
+                finally { await compaction.StopAsync(CancellationToken.None); }
                 await inbox.ReceiveAsync(account, Envelope("denied-stop", "stranger", null) with { Kind = "command", CommandName = "stop" }, CancellationToken.None);
                 await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-stop");
                 Assert.Null(await inbox.ClaimAsync(CancellationToken.None));

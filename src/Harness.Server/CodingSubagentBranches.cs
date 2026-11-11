@@ -11,7 +11,7 @@ internal sealed record CodingParkedMerge(string Status, string? Commit, GitDiffS
 
 /// <summary>A merge whose conflicts the user cannot resolve here; nothing was changed.</summary>
 internal sealed class CodingMergeConflictException(IReadOnlyList<string> conflicts, string handle) : CodingConflictException(
-    $"Merging {handle} conflicts with this conversation's branch in {conflicts.Count} file(s); nothing was changed. " +
+    $"Merging {handle} conflicts with this conversation's branch in {conflicts.Count} {(conflicts.Count == 1 ? "file" : "files")}; nothing was changed. " +
     $"Ask the agent to merge it (git_sync start source: {handle}) and resolve the conflicts.")
 {
     internal IReadOnlyList<string> Conflicts { get; } = conflicts;

@@ -278,6 +278,10 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         var plan = await ProcessAsync(fixture, worker, Command("post-b-plan", "allowed", "plan", new("server", "forum", "post-b")));
         Assert.Equal("coding_mode_set", await ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@id", plan.Id));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));
+        // /status in a coding conversation names its branch and mode: a channel has no other place to see them.
+        var status = await CommandReplyAsync((await ProcessAsync(fixture, worker, Command("post-b-status", "allowed", "status", new("server", "forum", "post-b")))).Id);
+        Assert.EndsWith($"\nBranch: {await ScalarAsync<string>("SELECT branch_name FROM project_branches WHERE conversation_id=@id", postB.Conversation)}\nMode: plan",
+            status, StringComparison.Ordinal);
         await fixture.Inbox.ReceiveAsync(fixture.Account, Command("post-b-build", "stranger", "build", new("server", "forum", "post-b")), Token);
         Assert.Null(await fixture.Inbox.ClaimAsync(Token));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));

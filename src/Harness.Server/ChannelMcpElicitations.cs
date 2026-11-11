@@ -566,7 +566,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
     }
 
     /// <summary>What the retired card says about its request.</summary>
-    internal static string Outcome(string? status, string? resolution)
+    internal static string Outcome(string? status, string? resolution, bool deviceConfirmation = false)
     {
         var detail = resolution is null or "Answered by the owner." ? null : TextBounds.Ellipsize(resolution, 200);
         var label = status switch
@@ -575,7 +575,8 @@ internal sealed class ChannelMcpElicitationCardWorker(
             "approved_once" => "Approved once",
             "approved_conversation" => "Approved for this conversation",
             "approved_folder" => "Approved, and the folder added",
-            "declined" => "Request declined",
+            // A confirmation's control reads Deny, and its reply "Denied": the retired card says the same.
+            "declined" => deviceConfirmation ? "Denied" : "Request declined",
             "cancelled" => "Request cancelled",
             "expired" or "pending" => "Request expired",
             _ => "Request closed"
@@ -592,7 +593,8 @@ internal sealed class ChannelMcpElicitationCardWorker(
             SELECT o.id, a.id, a.state_namespace, a.type, a.configuration::text,
                    o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
                    o.native_target_user_id, o.native_group_id, o.external_message_id, o.source_elicitation_id,
-                   COALESCE(e.status, d.status, 'closed'), COALESCE(e.resolution, d.resolution), o.dispatched_at
+                   COALESCE(e.status, d.status, 'closed'), COALESCE(e.resolution, d.resolution), o.dispatched_at,
+                   d.id IS NOT NULL
             FROM channel_outbox o
             INNER JOIN channel_accounts a ON a.id=o.account_id
             LEFT JOIN mcp_elicitations e ON e.id=o.source_elicitation_id AND e.owner_user_id=o.owner_user_id
@@ -624,7 +626,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
                 cards.Add(new(reader.GetGuid(0), owner, account, Text(11) is { } messageId
                     ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
                         reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
-                        Outcome(reader.GetString(13), Text(14)))
+                        Outcome(reader.GetString(13), Text(14), reader.GetBoolean(16)))
                     : null));
             }
         }

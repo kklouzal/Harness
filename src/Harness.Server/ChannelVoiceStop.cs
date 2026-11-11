@@ -144,7 +144,7 @@ internal static class ChannelVoiceStopWord
 
     internal static string AgentNameError(int number) => $"Stop word {number} must not contain the agent’s name.";
 
-    private static int IndexOf(List<string> tokens, List<string> name)
+    internal static int IndexOf(List<string> tokens, List<string> name)
     {
         for (var index = 0; index + name.Count <= tokens.Count; index++)
             if (tokens.Skip(index).Take(name.Count).SequenceEqual(name, StringComparer.Ordinal)) return index;
