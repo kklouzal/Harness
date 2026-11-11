@@ -99,7 +99,8 @@ internal static class OwnerPodTemplate
     [
         .. identityEnvironment,
         new { name = "TMPDIR", value = $"{OwnerRuntimeSettings.ExecutionControlInPod}/tmp" },
-        .. instanceTimeZoneId is null or ExecTool.DefaultTimeZone ? (object[])[]
+        // Only a zone name the admission policy admits (InstanceTimeZone.IsZoneName: no path, no "." or ".." segment).
+        .. instanceTimeZoneId is null or ExecTool.DefaultTimeZone || !InstanceTimeZone.IsZoneName(instanceTimeZoneId) ? (object[])[]
             : [new { name = ExecTool.TimeZoneEnvironmentVariable, value = instanceTimeZoneId }]
     ];
 

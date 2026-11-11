@@ -144,7 +144,12 @@ expect denied "an owner Pod without the network-policy label" "$(variant owner-p
 # The instance's time zone, named on the execution container only when it is not the image's default (OwnerPodTemplate).
 zone() { variant owner-pod.json "(.spec.containers[] | select(.name==\"$1\") .env) += [{\"name\":\"HARNESS_EXEC_TIME_ZONE\",\"value\":\"$2\"}]"; }
 expect admitted "the instance time zone on the execution container" "$(zone exec Europe/Berlin)"
+expect admitted "a three-part zone name" "$(zone exec America/Argentina/Buenos_Aires)"
 expect denied "a time zone that is a path" "$(zone exec /etc/localtime)"
+expect denied "a time zone with a parent segment" "$(zone exec Europe/../../etc/passwd)"
+expect denied "a time zone that is the parent directory" "$(zone exec ..)"
+expect denied "a time zone with a current-directory segment" "$(zone exec ./Europe/Berlin)"
+expect denied "a time zone with a trailing dot segment" "$(zone exec Europe/.)"
 expect denied "a time zone on the native worker" "$(zone native Europe/Berlin)"
 expect denied "any other variable on the execution container" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .env) += [{"name":"LD_PRELOAD","value":"x"}]')"
 expect denied "another node" "$(variant owner-pod.json '.spec.nodeSelector["kubernetes.io/hostname"] = "elsewhere"')"

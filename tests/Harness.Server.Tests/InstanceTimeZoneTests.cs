@@ -84,6 +84,11 @@ public sealed class InstanceTimeZoneTests
         Assert.Empty(Zones(null, "exec"));
         Assert.Equal(["Europe/Berlin"], Zones("Europe/Berlin", "exec"));
         Assert.Empty(Zones("Europe/Berlin", "native"));
+        // A value the admission policy would refuse is never put on a Pod (the policy denies the whole Pod).
+        foreach (var refused in new[] { "..", "Europe/..", "./Europe/Berlin", "/etc/localtime", "Europe//Berlin", "Europe/Ber lin" })
+            Assert.Empty(Zones(refused, "exec"));
+        Assert.Contains("!e.value.split('/').exists(s, s == '.' || s == '..')",
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml")), StringComparison.Ordinal);
 
         var root = Path.Combine(AppContext.BaseDirectory, "../../../../../");
         Assert.Contains("e.name == 'HARNESS_EXEC_TIME_ZONE'", File.ReadAllText(Path.Combine(root, "deploy/kubernetes/execution.yaml")), StringComparison.Ordinal);

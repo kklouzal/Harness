@@ -94,3 +94,23 @@ test('status delay is fast while active and otherwise waits for the next due tim
   assert.equal(statusPollDelay({ active: false, nextDueAt: now + 3_600_000, now, activeMs: 10_000, idleMs: 60_000 }), 60_000)
   assert.equal(statusPollDelay({ active: false, nextDueAt: Number.NaN, now, activeMs: 10_000, idleMs: 60_000 }), 60_000)
 })
+
+test('reschedule rearms the waiting timer with the delay wanted now, and does nothing while hidden, reading or stopped', async () => {
+  const fake = fakeEnvironment()
+  const controller = new AbortController()
+  let refreshes = 0, delay = 60_000
+  const poll = pollWhileVisible(async () => { refreshes++ }, () => delay, controller.signal, fake.environment)
+  await settle()
+  assert.deepEqual([...fake.timers.values()].map((timer) => timer.milliseconds), [60_000])
+  // The caller's own action made the next read urgent: the idle timer is replaced, with no extra read.
+  delay = 10_000
+  poll.reschedule()
+  assert.deepEqual([...fake.timers.values()].map((timer) => timer.milliseconds), [10_000])
+  assert.equal(refreshes, 1)
+  fake.fire()
+  await settle()
+  assert.equal(refreshes, 2)
+  controller.abort()
+  poll.reschedule()
+  assert.equal(fake.timers.size, 0)
+})
