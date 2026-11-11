@@ -1009,7 +1009,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
-                return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+                return Results.Conflict(new { error = ProviderUsage.NotForConversations });
             providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
@@ -1066,7 +1066,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, discoveredProvider.UseFor))
-            return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            return Results.Conflict(new { error = ProviderUsage.NotForConversations });
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
@@ -2664,7 +2664,7 @@ internal static class FeatureEndpoints
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
             cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
-        if (AdmissionFailure(outcome.Status) is { } failure) return failure;
+        if (AdmissionFailure(outcome) is { } failure) return failure;
         return Results.Json(
             await ReadAdmittedTurnAsync(configuration, currentIdentity.User.Id, outcome, cancellationToken),
             statusCode: StatusCodes.Status202Accepted);
@@ -2684,7 +2684,7 @@ internal static class FeatureEndpoints
     }
 
     // The HTTP form of a refused turn admission, shared by turns, command turns and edited turns.
-    internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
+    internal static IResult? AdmissionFailure(ConversationTurnAdmissionOutcome outcome) => outcome.Status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
         ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
@@ -2696,10 +2696,10 @@ internal static class FeatureEndpoints
         {
             error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
         }),
-        ConversationTurnAdmissionStatus.ProviderDisabled => Results.Conflict(new { error = "The selected provider is disabled." }),
-        ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
+        // Names the provider, the cause and the fix (a disabled personal default keeps applying to new conversations).
+        ConversationTurnAdmissionStatus.ProviderDisabled or ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
         {
-            error = "The selected provider does not support Harness chat orchestration."
+            error = outcome.RefusedProvider!.OwnerMessage(outcome.Status)
         }),
         ConversationTurnAdmissionStatus.Busy => Results.Conflict(new
         {

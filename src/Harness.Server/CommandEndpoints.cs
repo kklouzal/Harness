@@ -89,7 +89,7 @@ internal static class CommandEndpoints
         var definition = execution.Definition!;
         var result = execution.Result!;
         if (result.Status == CommandStatus.Denied) return Results.NotFound();
-        if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(contention)!;
+        if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(new(contention))!;
         if (result.Turn is { } turn)
             return await AdmitAsync(configuration, turnAdmission, staging, loggerFactory, owner, conversationId,
                 definition.Name, turn, request.RequestId, cancellationToken);
@@ -165,7 +165,7 @@ internal static class CommandEndpoints
                 await staging.RetireAfterFailureAsync(owner, conversationId, staged, failure);
                 throw;
             }
-            if (FeatureEndpoints.AdmissionFailure(outcome.Status) is { } refused)
+            if (FeatureEndpoints.AdmissionFailure(outcome) is { } refused)
             {
                 await staging.RetireAfterFailureAsync(owner, conversationId, staged, null);
                 return refused;
@@ -218,7 +218,7 @@ internal static class CommandEndpoints
             }
             admitted = await turnAdmission.AdmitInTransactionAsync(connection, transaction, owner, created,
                 turn.Content, requestId, [], cancellationToken);
-            if (FeatureEndpoints.AdmissionFailure(admitted.Status) is { } failure) return failure;
+            if (FeatureEndpoints.AdmissionFailure(admitted) is { } failure) return failure;
             await transaction.CommitAsync(cancellationToken);
         }
         turnAdmission.NotifyAdmitted(owner, created);

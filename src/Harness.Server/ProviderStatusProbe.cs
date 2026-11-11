@@ -34,19 +34,11 @@ internal sealed class ProviderStatusProbe
         // The stored credential cannot be read (no credential key, or another key): nothing was sent, and the message names the fix.
         catch (ProviderCredentialUnavailableException unusable)
         {
-            return new(ProviderHealthState.Unavailable, Bounded($"{unusable.Message} Nothing was sent to the server."));
+            return CredentialUnreadable(unusable);
         }
         catch (HttpRequestException unreached)
         {
-            var reason = unreached.HttpRequestError switch
-            {
-                HttpRequestError.NameResolutionError => "its host name did not resolve",
-                HttpRequestError.SecureConnectionError => "the TLS connection failed; check the https address and the server's certificate",
-                HttpRequestError.ConnectionError => "the connection was refused or timed out",
-                _ => "the request failed before an answer arrived"
-            };
-            return new(ProviderHealthState.Unavailable,
-                $"The server could not be reached: {reason}. Check that it is running and the Base URL in {GenerationProviderFailures.Settings}.");
+            return Unreached(unreached);
         }
         catch (Exception exception) when (
             exception is TimeoutException
@@ -55,6 +47,23 @@ internal sealed class ProviderStatusProbe
             return new(ProviderHealthState.Unavailable,
                 $"The server did not answer its health check within {limit.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} s. It may be starting, overloaded or unreachable at this address.");
         }
+    }
+
+    // Shared with the other adapters whose health check is one request (OpenAiSpeechTransport).
+    internal static ProviderHealthStatus CredentialUnreadable(ProviderCredentialUnavailableException unusable) =>
+        new(ProviderHealthState.Unavailable, Bounded($"{unusable.Message} Nothing was sent to the server."));
+
+    internal static ProviderHealthStatus Unreached(HttpRequestException unreached)
+    {
+        var reason = unreached.HttpRequestError switch
+        {
+            HttpRequestError.NameResolutionError => "its host name did not resolve",
+            HttpRequestError.SecureConnectionError => "the TLS connection failed; check the https address and the server's certificate",
+            HttpRequestError.ConnectionError => "the connection was refused or timed out",
+            _ => "the request failed before an answer arrived"
+        };
+        return new(ProviderHealthState.Unavailable,
+            $"The server could not be reached: {reason}. Check that it is running and the Base URL in {GenerationProviderFailures.Settings}.");
     }
 
     private static string Refused(System.Net.HttpStatusCode status) => $"The server answered its health check (GET /health) with HTTP {(int)status}. " + status switch

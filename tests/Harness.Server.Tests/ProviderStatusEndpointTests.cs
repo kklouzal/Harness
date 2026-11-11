@@ -472,6 +472,45 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal(JsonValueKind.Null, ok.RootElement.GetProperty("detail").ValueKind);
     }
 
+    // The speech types have a health check of their own (GET v1/models): no /health request, no prompt metadata.
+    [Theory]
+    [InlineData(ProviderTypes.OpenAiSpeechToText)]
+    [InlineData(ProviderTypes.OpenAiTextToSpeech)]
+    public async Task ProviderStatus_OfASpeechProviderAsksForItsModelListAndSaysWhyItIsUnavailable(string type)
+    {
+        var id = Guid.NewGuid();
+        var provider = new ProviderConfig(id, null, "Speech", type, new Uri("http://provider.invalid/prefix/"), "speech-model",
+            TimeSpan.FromSeconds(120), true, 0, ConfigurationJson: """{"baseUrl":"http://provider.invalid/prefix/","defaultVoice":"voice"}""");
+        var answer = HttpStatusCode.NotFound;
+        var handler = new StubHandler(_ => new HttpResponseMessage(answer) { Content = new StringContent("sensitive body") });
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using (var reachable = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{id}/status", TestContext.Current.CancellationToken)))
+        {
+            Assert.Equal(["detail", "metadata", "providerId", "status"], reachable.RootElement.EnumerateObject().Select(x => x.Name).Order());
+            Assert.Equal("reachable", reachable.RootElement.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("detail").ValueKind);
+            Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("metadata").ValueKind);
+        }
+        Assert.Equal([(HttpMethod.Get, new Uri("http://provider.invalid/prefix/v1/models"))], handler.Requests);
+
+        answer = HttpStatusCode.Unauthorized;
+        var text = await client.GetStringAsync($"/api/providers/{id}/status", TestContext.Current.CancellationToken);
+        using var refused = JsonDocument.Parse(text);
+        Assert.Equal("unavailable", refused.RootElement.GetProperty("status").GetString());
+        Assert.Equal("The server answered GET /v1/models with HTTP 401. It requires authentication: check the provider's credential in Settings → Providers.",
+            refused.RootElement.GetProperty("detail").GetString());
+        Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+
+        // The capability summary agrees.
+        answer = HttpStatusCode.OK;
+        using var capabilities = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{id}/capabilities", TestContext.Current.CancellationToken));
+        Assert.Contains("health", capabilities.RootElement.GetProperty("declaredCapabilityNames").EnumerateArray().Select(name => name.GetString()));
+        Assert.Contains("health", capabilities.RootElement.GetProperty("verifiedCapabilityNames").EnumerateArray().Select(name => name.GetString()));
+    }
+
     [Fact]
     public async Task StatusProbe_PropagatesCallerCancellation()
     {
@@ -566,6 +605,8 @@ public sealed class ProviderStatusEndpointTests
                 // The static registry above has no credential columns behind it.
                 if (connectionString is null) services.AddSingleton<IProviderCredentialSource>(NoProviderCredentials.Instance);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddHttpClient(OpenAiSpeechTransport.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }

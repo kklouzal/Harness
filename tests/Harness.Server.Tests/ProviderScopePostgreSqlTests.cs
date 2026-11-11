@@ -484,6 +484,45 @@ public sealed class ProviderScopePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ASharedRemovalWhoseProviderVanishesBeforeItsFenceAnswersNotFound()
+    {
+        var (admin, _, _, _) = await AccountsAsync();
+        await using var factory = new DatabaseApplicationFactory(Cs, admin);
+        using var client = ClientFor(factory);
+        var extra = await CreateProviderAsync(client, ProviderBody("Raced", "llama.cpp", "http://raced.invalid/"));
+
+        // The barrier is the instance lock the fence takes: the request has read the row and its preview, and waits.
+        await using var winner = new NpgsqlConnection(Cs);
+        await winner.OpenAsync(Token);
+        await using var transaction = await winner.BeginTransactionAsync(Token);
+        await using (var hold = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", winner, transaction))
+            await hold.ExecuteScalarAsync(Token);
+        var losing = client.DeleteAsync($"/api/providers/{extra}", Token);
+        await using (var blocked = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", winner, transaction))
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (await blocked.ExecuteScalarAsync(Token) is not true)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The removal never waited on the instance lock.");
+                Assert.False(losing.IsCompleted);
+                await Task.Delay(20, Token);
+            }
+        }
+        // The other removal finishes first, as ProviderRetirementProcessor.TryFinishAsync does under the same lock.
+        await using (var finish = new NpgsqlCommand("DELETE FROM providers WHERE id=@id", winner, transaction))
+        {
+            finish.Parameters.AddWithValue("id", extra);
+            Assert.Equal(1, await finish.ExecuteNonQueryAsync(Token));
+        }
+        await transaction.CommitAsync(Token);
+
+        using var response = await losing;
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_retirements WHERE provider_id=@id", ("id", extra)));
+    }
+
+    [PostgreSqlFact]
     public async Task AGlobalProviderChangeRetriesEachAffectedOwnersGoalsThroughDurableMaintenance()
     {
         var (admin, _, user, otherUser) = await AccountsAsync();

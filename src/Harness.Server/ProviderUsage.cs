@@ -26,6 +26,9 @@ internal enum ProviderUseFor
 internal static class ProviderUsage
 {
     internal const string ConfigurationKey = "useFor";
+    /// <summary>The refusal a person gets on choosing, for a conversation, a provider that takes none.</summary>
+    internal const string NotForConversations =
+        "This provider is not used for conversations (its type, or its Use for setting in Settings → Providers). Choose another provider.";
     private const string ConversationsValue = "conversations";
     private const string EmbeddingsValue = "embeddings";
     private const string BothValue = "both";

@@ -413,6 +413,7 @@ builder.Services.AddSingleton<McpOAuthSettings>();
 builder.Services.AddSingleton<McpOAuthRefreshGates>();
 builder.Services.AddSingleton<McpConnectionManager>();
 builder.Services.AddSingleton<McpOAuthService>();
+builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationMiddlewareResultHandler, McpOAuthCallbackRefusal>();
 builder.Services.AddSingleton<McpServerViews>();
 builder.Services.AddSingleton<McpElicitationService>();
 builder.Services.AddSingleton<McpToolExecutor>();

@@ -1323,7 +1323,7 @@ public sealed class ProviderRegistryTests
             using (var refusedProject = await client.PostAsJsonAsync("/api/projects", new { name = "Use for project", defaultProviderId = embeddings.Id }))
             {
                 Assert.Equal(HttpStatusCode.Conflict, refusedProject.StatusCode);
-                Assert.Contains("does not support Harness chat orchestration", await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                Assert.Contains(ProviderUsage.NotForConversations, await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             }
             var project = Guid.NewGuid();
             await using (var connection = await OpenAsync(connectionString))
@@ -1394,7 +1394,9 @@ public sealed class ProviderRegistryTests
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "embeddings" })));
             using var turn = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "hello" });
             Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
-            Assert.Contains("does not support Harness chat orchestration", await turn.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            Assert.Equal("This conversation's provider Embeddings is no longer used for conversations. Choose another provider for this conversation, "
+                + "or ask an Administrator to change its Use for in Settings → Providers.",
+                (await turn.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
             var stored = (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id);
             Assert.Equal("embeddings", stored.UseFor);
             Assert.True(stored.IsDefaultEmbedding);
@@ -1435,13 +1437,29 @@ public sealed class ProviderRegistryTests
 
             // An Administrator may disable a shared service that is only somebody's preference. New conversations still
             // take it, so the page is told which provider that is: it is no longer an option the select could show.
-            foreach (var change in new object[]
+            async Task<string?> TurnRefusalAsync(Guid conversation)
+            {
+                using var turn = await client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = "hello" });
+                Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
+                return (await turn.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString();
+            }
+            var agent = (await PostgresTestSupport.CreateConversation(client)).AgentId;
+            var started = Guid.Empty;
+            foreach (var (change, cause) in new (object, string)[]
                      {
-                         Configured(preferred with { Enabled = false }, new { baseUrl = "https://preferred.invalid", useFor = "conversations" }),
-                         Configured(preferred, new { baseUrl = "https://preferred.invalid", useFor = "embeddings" })
+                         (Configured(preferred with { Enabled = false }, new { baseUrl = "https://preferred.invalid", useFor = "conversations" }), "is disabled"),
+                         (Configured(preferred, new { baseUrl = "https://preferred.invalid", useFor = "embeddings" }), "is no longer used for conversations")
                      })
             {
                 await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{preferred.Id}", change));
+                // A new conversation still lands on it, and its first turn says which provider, why and where to change it.
+                using (var created = await client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title = "Stale default" }))
+                {
+                    Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                    started = (await created.Content.ReadFromJsonAsync<ConversationResponse>())!.Id;
+                }
+                Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers, "
+                    + "then choose a provider for this conversation or start a new one.", await TurnRefusalAsync(started));
                 var stale = await DefaultChatAsync();
                 Assert.Equal(preferred.Id, stale.GetProperty("personalProviderId").GetGuid());
                 Assert.DoesNotContain(stale.GetProperty("options").EnumerateArray(), option => option.GetProperty("id").GetGuid() == preferred.Id);
@@ -1457,6 +1475,20 @@ public sealed class ProviderRegistryTests
             var cleared = await DefaultChatAsync();
             Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalProviderId").ValueKind);
             Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalUnavailable").ValueKind);
+            // The conversation started on it keeps it, now as its own selection only.
+            Assert.Equal("This conversation's provider Preferred is no longer used for conversations. Choose another provider for this conversation, "
+                + "or ask an Administrator to change its Use for in Settings → Providers.", await TurnRefusalAsync(started));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{preferred.Id}",
+                Configured(preferred with { Enabled = false }, new { baseUrl = "https://preferred.invalid", useFor = "conversations" })));
+            Assert.Equal("This conversation's provider Preferred is disabled. Choose another provider for this conversation.", await TurnRefusalAsync(started));
+
+            // A bound channel's readers need not be the owner: the same cause, and what the binding's owner can do.
+            Assert.Equal("Harness could not accept that message because this conversation's chat provider Preferred is disabled. "
+                + "The binding's owner can choose another provider for the binding under Channels, and another default under Account → Providers.",
+                new RefusedConversationProvider("Preferred", PersonalDefault: true).ChannelMessage(ConversationTurnAdmissionStatus.ProviderDisabled));
+            Assert.Equal("Harness could not accept that message because this conversation's chat provider Preferred is no longer used for conversations. "
+                + "The binding's owner can choose another provider for the binding under Channels.",
+                new RefusedConversationProvider("Preferred", PersonalDefault: false).ChannelMessage(ConversationTurnAdmissionStatus.ProviderUnsupported));
         }
         finally
         {

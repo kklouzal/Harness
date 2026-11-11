@@ -218,7 +218,7 @@ internal static class CronJobEndpoints
             return Invalid("A disabled provider cannot be selected for a scheduled job.", conflict: true);
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
-            return Invalid("This provider does not support Harness chat orchestration.", conflict: true);
+            return Invalid(ProviderUsage.NotForConversations, conflict: true);
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support thinking-level selection.");

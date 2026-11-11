@@ -201,7 +201,7 @@ internal static class ConversationTurnEditEndpoints
             case ConversationTurnEditStatus.NotEditable:
                 return Results.Conflict(new { error = outcome.Message, code = "turn_not_editable" });
             case ConversationTurnEditStatus.AdmissionRefused:
-                return FeatureEndpoints.AdmissionFailure(outcome.Admission!.Status)
+                return FeatureEndpoints.AdmissionFailure(outcome.Admission!)
                        ?? throw new InvalidOperationException("A refused edit admission has no HTTP form.");
         }
         var turn = await FeatureEndpoints.ReadAdmittedTurnAsync(configuration, identity.User.Id, outcome.Admission!,

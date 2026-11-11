@@ -551,6 +551,73 @@ public sealed class OpenAiSpeechProviderAdapterTests
     }
 
     [Fact]
+    public async Task HealthAsksForTheModelListAndCountsAnyAnswerButARefusedCredentialAsReachable()
+    {
+        foreach (var descriptor in new[] { OpenAiSpeechToTextProviderAdapter.PluginDescriptor, OpenAiTextToSpeechProviderAdapter.PluginDescriptor })
+        {
+            Assert.True(descriptor.Supports(ProviderCapabilities.Health));
+            Assert.Contains("health", descriptor.CapabilityNames);
+        }
+        var stt = SpeechProvider(ProviderTypes.OpenAiSpeechToText);
+        var tts = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice");
+        var token = TestContext.Current.CancellationToken;
+
+        // Many speech servers have no model list: 404, like any other answer, shows a server at this address.
+        foreach (var status in new[] { HttpStatusCode.OK, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed, HttpStatusCode.InternalServerError })
+        {
+            var requests = new List<(HttpMethod Method, string Uri)>();
+            var handler = new StubHandler(request =>
+            {
+                requests.Add((request.Method, request.RequestUri!.AbsoluteUri));
+                return Task.FromResult(Json(status, "sensitive body"));
+            });
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable), await SpeechToText(handler).GetHealthAsync(stt, token));
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable), await TextToSpeech(handler).GetHealthAsync(tts, token));
+            Assert.Equal([(HttpMethod.Get, "https://speech.invalid/root/v1/models"), (HttpMethod.Get, "https://speech.invalid/root/v1/models")], requests);
+        }
+
+        foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
+        {
+            var refused = await TextToSpeech(new StubHandler(_ => Task.FromResult(Json(status, "sensitive body")))).GetHealthAsync(tts, token);
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                $"The server answered GET /v1/models with HTTP {(int)status}. It requires authentication: check the provider's credential in Settings → Providers."), refused);
+        }
+
+        var failures = new (HttpRequestError Error, string Reason)[]
+        {
+            (HttpRequestError.NameResolutionError, "its host name did not resolve"),
+            (HttpRequestError.ConnectionError, "the connection was refused or timed out"),
+            (HttpRequestError.SecureConnectionError, "the TLS connection failed; check the https address and the server's certificate"),
+        };
+        foreach (var (error, reason) in failures)
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                    $"The server could not be reached: {reason}. Check that it is running and the Base URL in Settings → Providers."),
+                await SpeechToText(new StubHandler(_ => throw new HttpRequestException(error, "sensitive speech.invalid text"))).GetHealthAsync(stt, token));
+
+        Assert.Equal("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server.",
+            (await SpeechToText(new StubHandler(_ => throw new ProviderCredentialUnavailableException(
+                "The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers."))).GetHealthAsync(stt, token)).Detail);
+
+        // The deadline is the provider's own timeout when that is shorter than the 3 s bound; the caller's cancellation is not a health answer.
+        Assert.Equal(TimeSpan.FromSeconds(3), OpenAiSpeechTransport.HealthTimeout);
+        var slow = await SpeechToText(new HangingHandler()).GetHealthAsync(stt with { RequestTimeout = TimeSpan.FromMilliseconds(50) }, token);
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+            "The server did not answer GET /v1/models within 0.05 s. It may be starting, overloaded or unreachable at this address."), slow);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SpeechToText(new HangingHandler()).GetHealthAsync(stt, cancelled.Token));
+    }
+
+    private sealed class HangingHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
     public void TheBaseUrlHelpSaysToLeaveOutV1()
     {
         foreach (var descriptor in new[] { OpenAiSpeechToTextProviderAdapter.PluginDescriptor, OpenAiTextToSpeechProviderAdapter.PluginDescriptor })

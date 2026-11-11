@@ -735,7 +735,7 @@ internal static partial class ChannelManagementEndpoints
             if (!inserted)
                 return providerValidation.Selection is not null ? ProviderSelectionConflict()
                     : project?.DefaultProviderId is not null ? ProjectProviderUnavailable()
-                    : ProviderUnavailable();
+                    : DefaultProviderUnavailable();
             await MakeCanonicalCodingConversationAsync(connection, transaction, identity.User.Id,
                 request.AgentId, input, conversationId, cancellationToken);
             await InsertBindingAsync(
@@ -1805,7 +1805,7 @@ internal static partial class ChannelManagementEndpoints
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
             return SelectionInvalid(
-                "This provider does not support Harness chat orchestration.",
+                ProviderUsage.NotForConversations,
                 conflict: true);
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
@@ -2484,8 +2484,14 @@ internal static partial class ChannelManagementEndpoints
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult Conflict(string error) =>
         Results.Conflict(new { error });
+    // A new binding without a provider of its own takes the owner's default (their Chat preference, else the instance
+    // default), which is returned even when disabled.
+    private static IResult DefaultProviderUnavailable() => Results.Json(
+        new { error = "Your default chat provider is disabled or not set. Choose a provider for this binding, or another default under Account → Providers." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+    // A fresh conversation for an existing binding keeps the current conversation's provider.
     private static IResult ProviderUnavailable() => Results.Json(
-        new { error = "The default chat provider is unavailable." },
+        new { error = "This binding's chat provider is disabled. Choose another provider for the binding." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
     private static IResult ProjectProviderUnavailable() => Conflict(
         "The project's pinned chat provider is disabled. Choose a provider for the binding or change the project's default.");
