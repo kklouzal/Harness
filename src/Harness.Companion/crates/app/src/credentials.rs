@@ -126,7 +126,7 @@ pub fn identity_of(credential: &Credential, key: Arc<dyn DeviceKey>) -> Result<C
 /// expired is rejected here, and only here (spec 6.1).
 pub fn begin_enrollment(store: &ConfigStore, registration: &Registration, key_backend: &str, now: i64) -> Result<(), Failure> {
     if registration.expired(now) {
-        return Err(Failure::new(codes::SETUP_EXPIRED, "This registration file has expired. Generate a new one from the Devices page."));
+        return Err(Failure::new(codes::SETUP_EXPIRED, "This registration file has expired. Download a new one from the Add device page."));
     }
     let fingerprints = registration.roots()?.into_iter().map(|r| r.fingerprint).collect();
     store.update(|config| {
@@ -217,7 +217,7 @@ pub async fn run_enrollment(http: &HttpClient, store: &ConfigStore, keys: &dyn K
         _ => {
             // An unbound credential past its deadline cannot start anything new (spec 7.3).
             if crate::registration::parse_time(&pending.expires_at).map(|t| t <= now).unwrap_or(true) {
-                return Err(Failure::new(codes::SETUP_EXPIRED, "The setup credential expired before enrollment started. Generate a new setup from the Devices page."));
+                return Err(Failure::new(codes::SETUP_EXPIRED, "This setup expired before the computer was registered. Generate a new one from the Add device page."));
             }
             let csr = crate::csr::build_csr(&config.device_id, key.as_ref())?;
             let operation = uuid::Uuid::new_v4().to_string();

@@ -14,6 +14,18 @@ pub enum RegistrationState {
     Removed,
 }
 
+impl RegistrationState {
+    /// What Settings shows, in the words of the Devices page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "Not registered",
+            Self::EnrollmentPending => "Registering",
+            Self::Active => "Registered",
+            Self::Removed => "Removed",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PendingEnrollment {
     pub secret: String,
