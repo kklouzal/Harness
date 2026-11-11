@@ -45,7 +45,9 @@ public sealed class SchemaVersionTwentyOnePostgreSqlTests
             + " + (SELECT count(*) FROM pg_attribute WHERE attrelid='run_steering_requests'::regclass AND attname='attachment_ids' AND NOT attisdropped)"
             + " + (SELECT count(*) FROM pg_class WHERE relname='run_steering_requests_pending_queue_idx' AND relkind='i' AND relnamespace=current_schema()::regnamespace)"
             + " + (SELECT count(*) FROM pg_constraint WHERE conrelid='run_steering_requests'::regclass AND conname='run_steering_requests_disposition_check' AND pg_get_constraintdef(oid) LIKE '%queued%')"
-            + " + (SELECT count(*) FROM pg_proc WHERE proname='promote_pending_run_steering' AND pronamespace=current_schema()::regnamespace AND prosrc LIKE '%attachment_ids%')";
+            + " + (SELECT count(*) FROM pg_proc WHERE proname='promote_pending_run_steering' AND pronamespace=current_schema()::regnamespace AND prosrc LIKE '%attachment_ids%')"
+            // And the trigger that sends a held queue on when its question is removed.
+            + " + (SELECT count(*) FROM pg_trigger WHERE tgrelid='pending_user_questions'::regclass AND tgname='pending_user_questions_release_turn_queue')";
 
         // Schema 21: an insert that names no time is dated by the column default.
         var (agent, dated, legacy, later) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
@@ -54,8 +56,8 @@ public sealed class SchemaVersionTwentyOnePostgreSqlTests
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@dated,@owner,@agent,'Dated');
             """, ("owner", owner), ("agent", agent), ("dated", dated));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT created_at BETWEEN clock_timestamp() - interval '1 minute' AND clock_timestamp() FROM conversations WHERE id=@id", ("id", dated)));
-        // The column, two triggers, their function and the message text index; and the queue's four.
-        Assert.Equal(9L, await ScalarAsync<long>(cs, catalogSql));
+        // The column, two triggers, their function and the message text index; and the queue's five.
+        Assert.Equal(10L, await ScalarAsync<long>(cs, catalogSql));
 
         // A run with steering that waits for its next tool step and a queued message with a file, as schema 21 holds them.
         var (run, file) = (Guid.NewGuid(), Guid.NewGuid());
@@ -99,7 +101,7 @@ public sealed class SchemaVersionTwentyOnePostgreSqlTests
         await ExecuteAsync(cs, "INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@later,@owner,@agent,'Later')",
             ("owner", owner), ("agent", agent), ("later", later));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT created_at IS NOT NULL FROM conversations WHERE id=@id", ("id", later)));
-        Assert.Equal(9L, await ScalarAsync<long>(cs, catalogSql));
+        Assert.Equal(10L, await ScalarAsync<long>(cs, catalogSql));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
         // Schema 21 again: a message queued behind the turn that steering formed is sent when that turn ends.
         var steered = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@dated AND status='queued'", ("dated", dated));

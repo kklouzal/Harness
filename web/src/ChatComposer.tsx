@@ -4,7 +4,7 @@ import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, sh
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { QUEUE_EXPLANATION, STEER_EXPLANATION } from './serverQueue.ts'
+import { QUEUE_EXPLANATION, STEER_EXPLANATION, queueHoldExplanation, type QueueHold } from './serverQueue.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
@@ -34,6 +34,8 @@ type ChatComposerProps = {
   sendingTurnEdit: boolean
   cancelTurnEdit: () => void
   queuedTurns: QueuedTurn[]
+  /** The server's queue is held with nothing working: for an open question, or behind a stopped run. */
+  queueHold: QueueHold | null
   failedQueuedTurn: QueuedTurn | null
   steeringQueuedTurnId: string | null
   /** The active run's provider takes no message mid-run (native Claude Code): steering stops the run and sends the
@@ -81,7 +83,7 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -290,8 +292,11 @@ export const ChatComposer = memo(function ChatComposer({
           {QUEUE_EXPLANATION}{activeRun.status === 'running' && !steerInterrupts ? ` ${STEER_EXPLANATION}` : ''}
         </p>
       )}
+      {queuedTurns.length > 0 && !activeRun && queueHold && (
+        <p className="queue-explanation" id="queue-explanation" role="status">{queueHoldExplanation(queueHold)}</p>
+      )}
       {queuedTurns.length > 0 && (
-        <ol aria-describedby={activeRun ? 'queue-explanation' : undefined} aria-label="Queued turns" className="queued-turn-list">
+        <ol aria-describedby={activeRun || queueHold ? 'queue-explanation' : undefined} aria-label="Queued turns" className="queued-turn-list">
           {queuedTurns.map((turn, index) => (
             <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.id}>
               <span className="queued-turn-preview">
@@ -368,7 +373,9 @@ export const ChatComposer = memo(function ChatComposer({
         <button className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
           : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting, queuedTurns.length)}
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
+            // Behind a stopped run the next message is sent at once (and the held queue follows it).
+            queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}
         </button>
       </div>
     </form>

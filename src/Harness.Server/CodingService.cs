@@ -1065,6 +1065,32 @@ internal sealed partial class CodingService(
         }
     }
 
+    /// <summary>
+    /// The user's own sync (<see cref="SyncWithBaseAsync"/>) rebases the branch: every commit made before it is
+    /// replaced by one with the same message on the new base, while the checkpoints recorded before it still name the
+    /// replaced commits. Restoring files and branch to such a commit would drop the base branch's changes from the
+    /// files and leave the branch at its first start, discarding the sync. So a whole restore to a checkpoint the sync
+    /// rebased goes to the commit that replaced it (found by the <c>Harness-Checkpoint</c> line every turn and
+    /// milestone commit carries), and one to the branch start goes to the commit the sync put the branch on: the same
+    /// turn, with the sync kept, files and branch in agreement. Null when no sync of the user's followed the checkpoint
+    /// or its commit is still on the branch. A checkpoint with no commit of its own on the synced branch (a mid-turn
+    /// snapshot, or a change the base branch already contained) is refused rather than restored over the sync.
+    /// </summary>
+    private async Task<string?> SyncedCounterpartAsync(CodingBranch branch, ExecRootDescriptor root, CodingCheckpoint checkpoint, string tip,
+        CancellationToken cancellationToken)
+    {
+        if (!await Store.UserSyncFollowsAsync(branch.OwnerUserId, branch.ConversationId, checkpoint.Sequence, cancellationToken)) return null;
+        if (checkpoint.Kind == CodingCheckpointKind.Base)
+            return await engine.MergeBaseAsync(root, $"refs/heads/{branch.BaseBranch}", tip, cancellationToken) is { } start
+                   && start != checkpoint.CommitSha ? start : null;
+        if (await engine.IsAncestorAsync(root, checkpoint.CommitSha, tip, cancellationToken)) return null;
+        var replaced = checkpoint.Kind == CodingCheckpointKind.Snapshot ? null
+            : await engine.FindCommitByMessageAsync(root, tip, $"Harness-Checkpoint: {checkpoint.Id:D}", cancellationToken);
+        return replaced ?? throw new CodingConflictException(
+            $"Checkpoint {checkpoint.Sequence} was recorded before you synced this branch with {branch.BaseBranch}, and the synced branch has no commit of its own for it, " +
+            "so restoring it would discard the sync. Restore the checkpoint of a finished turn instead, or ask the agent to revert the change in a turn.");
+    }
+
     private sealed record MovedFiles(CodingBranch Branch, CodingCheckpoint Source, string SafetyBase, string SafetyCommit, string PreviousTip,
         string? ResetTo, int Changed);
 
@@ -1085,6 +1111,11 @@ internal sealed partial class CodingService(
         var sourceCommit = checkpoint?.CommitSha ?? tip;
         if (await engine.ResolveAsync(root, sourceCommit + "^{commit}", cancellationToken) is null)
             throw new CodingConflictException("That checkpoint's commit is no longer available (retention removed it).");
+        // A whole restore to a checkpoint the user's own sync rebased goes to that state as it is on the synced branch.
+        var synced = checkpoint is not null && paths is null
+            ? await SyncedCounterpartAsync(branch, root, checkpoint, tip, cancellationToken)
+            : null;
+        if (synced is not null) sourceCommit = synced;
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
         var rewindId = Guid.NewGuid();
         var safetyBase = GitEngine.SafetyRef(branch.ConversationId, rewindId);
@@ -1096,7 +1127,8 @@ internal sealed partial class CodingService(
         var relative = paths?.Select(path => GitTools.RelativePath(path, worktree.ServerPath)
                                              ?? throw new ArgumentException($"Path '{TextBounds.BoundDiagnostic(path, 200)}' is outside the worktree."))
             .Distinct(StringComparer.Ordinal).ToArray();
-        var sourceTree = checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
+        var sourceTree = synced is not null ? await engine.TreeOfAsync(root, synced, cancellationToken)
+            : checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, sourceTree, current.TreeSha,
             relative?.Where(path => path != ".").ToArray() is { Length: > 0 } filtered ? filtered : null, cancellationToken);
         var mutation = CancellationToken.None;
@@ -1105,7 +1137,16 @@ internal sealed partial class CodingService(
         try
         {
             await engine.RestorePathsAsync(root, sourceCommit, changed, mutation);
-            if (checkpoint is not null && relative is null)
+            if (synced is not null)
+            {
+                if (synced != tip)
+                {
+                    await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", synced, tip, mutation);
+                    resetTo = synced;
+                    await engine.ResetIndexAsync(root, mutation);
+                }
+            }
+            else if (checkpoint is not null && relative is null)
             {
                 foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.OwnerUserId, branch.ConversationId, checkpoint.Sequence, 50,
                              mutation))

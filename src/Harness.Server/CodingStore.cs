@@ -1335,6 +1335,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
     }
 
+    /// <summary>Whether the user synced the branch with its base (a <c>sync</c> checkpoint without a run: a rebase)
+    /// after the checkpoint with <paramref name="sequence"/> was recorded.</summary>
+    internal async Task<bool> UserSyncFollowsAsync(Guid ownerUserId, Guid conversationId, int sequence, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM coding_checkpoints
+                WHERE conversation_id = @conversation AND run_id IS NULL AND kind = 'sync' AND sequence > @sequence);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("sequence", sequence);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     internal async Task<CodingCheckpoint?> LatestCheckpointAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         var page = await ListCheckpointsAsync(ownerUserId, conversationId, 1, null, cancellationToken);

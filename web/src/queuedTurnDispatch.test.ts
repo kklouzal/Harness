@@ -65,6 +65,26 @@ test('a plain message sent during a run is posted to the server queue at once an
   assert.deepEqual(listed, [[conversationId, 'entry-1']])
 })
 
+test('while the server holds the queue for an open question, a plain message joins it and an answer is sent as a turn', async () => {
+  // Nothing is working: without the hold this message would be a turn, and that turn would remove the question.
+  const plain = environment([{ id: 'queued-held', content: 'typed before the question', phase: 'pending' }],
+    async () => ({ disposition: 'queued', entry: entry('entry-held', 'queued-held', 'typed before the question') }),
+    { queueHeldForQuestion: true })
+  dispatchQueuedHead(plain.value)
+  await settled()
+  assert.deepEqual(plain.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
+  assert.deepEqual(plain.queue(), [])
+  const answered: string[] = []
+  const answer = environment([{ id: 'queued-answer', content: 'Option A', answerToQuestionId: 'question-1', phase: 'pending' }],
+    async () => ({ message: { id: 'message-1' }, run: { id: 'run-1' } }),
+    { queueHeldForQuestion: true, onQuestionAnswered: (question) => answered.push(question) })
+  dispatchQueuedHead(answer.value)
+  await settled()
+  assert.deepEqual(answer.requests, [{ path: `/api/conversations/${conversationId}/turns`,
+    body: { content: 'Option A', requestId: 'queued-answer', answerToQuestionId: 'question-1' } }])
+  assert.deepEqual(answered, ['question-1'])
+})
+
 const runRow = (status: string) => ({ id: 'run-active', conversationId, ownerUserId: 'user', status, createdAt: '2026-11-11T10:00:00.000Z',
   startedAt: '2026-11-11T10:00:00.000Z', completedAt: status === 'running' ? null : '2026-11-11T10:01:00.000Z', error: null, promptTokens: null,
   completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-1',

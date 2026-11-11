@@ -273,6 +273,13 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         return Encoding.UTF8.GetString(result.Stdout).Trim();
     }
 
+    /// <summary>The newest commit reachable from <paramref name="tip"/> whose message contains <paramref name="line"/> literally, or null.</summary>
+    internal async Task<string?> FindCommitByMessageAsync(ExecRootDescriptor root, string tip, string line, CancellationToken token)
+    {
+        var commit = await TextAsync(root, ["log", "-1", "--format=%H", "--fixed-strings", "--grep=" + line, tip], token: token);
+        return commit.Length == 0 ? null : commit;
+    }
+
     internal async Task<bool> IsAncestorAsync(ExecRootDescriptor root, string ancestor, string descendant, CancellationToken token)
     {
         var result = await RunAsync(root, ["merge-base", "--is-ancestor", ancestor, descendant], token: token);

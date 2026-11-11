@@ -676,6 +676,8 @@ export type ConversationState = {
   pendingSteering?: PendingSteering
   /** Messages waiting in the conversation's server-side queue, in the order they will be sent; absent when none waits. */
   queuedTurns?: import('./serverQueue.ts').ServerQueuedTurn[]
+  /** Present while that queue is held with no run working: for an open question, or behind a stopped run. */
+  queueHold?: import('./serverQueue.ts').QueueHold
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null

@@ -480,10 +480,10 @@ public sealed class ConversationTurnQueuePostgreSqlTests
     }
 
     // Stop alone cannot make a conversation with queued messages idle (the next one follows the stopped run), so its
-    // deletion takes the queue along: DELETE …?discardQueue=true stops the run and discards what waits behind it in one
-    // commit, then deletes as usual.
+    // deletion takes the queue along: DELETE …?discardQueue=true stops the run, keeps what waits behind it unsent, and
+    // the deletion's own commit discards it. A deletion that is refused loses nothing.
     [PostgreSqlFact]
-    public async Task DeletingAConversationWithQueuedMessagesStopsItsRunAndDiscardsTheQueueInOneCommit()
+    public async Task DeletingAConversationWithQueuedMessagesStopsItsRunAndDiscardsTheQueueOnlyByDeleting()
     {
         await using var fixture = await Fixture.CreateAsync("queue-delete-discard");
         var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
@@ -507,12 +507,11 @@ public sealed class ConversationTurnQueuePostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
         Assert.Equal("queued", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", only));
 
-        // When the deletion itself is then refused (here a background job of the conversation is still running), the
-        // stop and the discard stand: the run is stopped, nothing follows it (not the queue, not undelivered
-        // steering), and the conversation is kept for the next Delete.
+        // When the deletion is refused (here a background job of the conversation is still running), nothing was
+        // changed for it: the run keeps working and everything behind it still waits (the queue and undelivered steering).
         var kept = await PostgresTestSupport.CreateConversation(client);
-        var stopped = (await EnqueueAsync(client, kept.Id, "Work", "kept-1")).GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
-        await EnqueueAsync(client, kept.Id, "Discarded", "kept-2");
+        var working2 = (await EnqueueAsync(client, kept.Id, "Work", "kept-1")).GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+        await EnqueueAsync(client, kept.Id, "Still waiting", "kept-2");
         await ExecuteAsync(cs, """
             INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
             SELECT gen_random_uuid(),owner_user_id,conversation_id,id,'kept-steer','Steering not delivered','boundary','pending' FROM runs WHERE id=@run;
@@ -525,13 +524,150 @@ public sealed class ConversationTurnQueuePostgreSqlTests
                 RETURNING id, owner_user_id, agent_id, conversation_id, run_id)
             INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,steer_on_complete,status,started_at)
             SELECT gen_random_uuid(),owner_user_id,agent_id,conversation_id,run_id,id,'sleep 600',FALSE,'running',clock_timestamp() FROM call;
-            """, ("run", stopped));
+            """, ("run", working2));
         using (var refused = await client.DeleteAsync($"/api/conversations/{kept.Id}?discardQueue=true"))
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-        Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", stopped));
+        Assert.Equal("queued", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", working2));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", kept.Id));
-        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id AND delivery_status='pending'", kept.Id));
-        Assert.False((await fixture.LiveStateAsync(kept.Id)).TryGetProperty("queuedTurns", out _));
+        Assert.Equal("boundary:Steering not delivered,queued:Still waiting", await ScalarAsync<string>(cs, """
+            SELECT string_agg(disposition || ':' || content, ',' ORDER BY disposition) FROM run_steering_requests
+            WHERE conversation_id=@id AND delivery_status='pending';
+            """, kept.Id));
+        Assert.Equal(["Still waiting"], (await fixture.LiveStateAsync(kept.Id)).GetProperty("queuedTurns").EnumerateArray()
+            .Select(entry => entry.GetProperty("content").GetString()!));
+
+        // The stop itself (what the deletion does once nothing else refuses it) keeps the queue: the run is stopped,
+        // nothing follows it, and what waited is listed as held, undelivered steering included.
+        var queue = fixture.Factory.Services.GetRequiredService<ConversationTurnQueueService>();
+        var cancellation = fixture.Factory.Services.GetRequiredService<RunCancellationCoordinator>();
+        Assert.True(await queue.StopAndHoldAsync(fixture.Owner, kept.Id, cancellation, TestContext.Current.CancellationToken));
+        Assert.False(await queue.StopAndHoldAsync(fixture.Owner, kept.Id, cancellation, TestContext.Current.CancellationToken));
+        Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", working2));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", kept.Id));
+        var held = await fixture.LiveStateAsync(kept.Id);
+        Assert.Equal("stopped", held.GetProperty("queueHold").GetString());
+        Assert.Equal(["Steering not delivered", "Still waiting"], held.GetProperty("queuedTurns").EnumerateArray()
+            .Select(entry => entry.GetProperty("content").GetString()!).Order());
+        // The deletion is still refused (the job), and without the choice a held queue refuses it by itself.
+        using (var refused = await client.DeleteAsync($"/api/conversations/{kept.Id}?discardQueue=true"))
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        await ExecuteAsync(cs, "UPDATE exec_jobs SET status='cancelled', completed_at=clock_timestamp(), process_settled_at=clock_timestamp() WHERE conversation_id=@id", ("id", kept.Id));
+        await ConflictAsync(client.DeleteAsync($"/api/conversations/{kept.Id}"), "queue_not_empty");
+        Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id AND delivery_status='pending'", kept.Id));
+
+        // Kept after all: the person's next message is a turn, and the held queue follows it in order.
+        Guid next;
+        using (var turn = await client.PostAsJsonAsync($"/api/conversations/{kept.Id}/turns", new { content = "Go on", requestId = "kept-3" }))
+        {
+            Assert.True(turn.StatusCode == HttpStatusCode.Accepted, await turn.Content.ReadAsStringAsync());
+            next = (await turn.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run").GetProperty("id").GetGuid();
+        }
+        await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", next));
+        var followed = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", kept.Id);
+        Assert.Equal("Still waiting", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user' AND run_sequence=0", followed));
+        var following = await fixture.LiveStateAsync(kept.Id);
+        Assert.False(following.TryGetProperty("queueHold", out _));
+        Assert.Equal(["Steering not delivered"], following.GetProperty("queuedTurns").EnumerateArray().Select(entry => entry.GetProperty("content").GetString()!));
+
+        // Or deleted after all: the same request stops what works now and takes the rest of the queue with the conversation.
+        using (var deleted = await client.DeleteAsync($"/api/conversations/{kept.Id}?discardQueue=true"))
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM conversations WHERE id=@id", kept.Id));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id", kept.Id));
+    }
+
+    // R4: a message queued before the run asked its question was typed without knowing the question. It does not
+    // answer or remove the question: the queue waits until the question is answered or dismissed, then goes on in order.
+    [PostgreSqlFact]
+    public async Task AnOpenQuestionHoldsTheQueueUntilItIsAnsweredOrDismissedAndThenTheQueueIsSentInOrder()
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-question");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var asking = await fixture.StartRunAsync("Work");
+        var first = (await EnqueueAsync(client, conversation.Id, "First", "held-1")).GetProperty("entry").GetProperty("id").GetGuid();
+        await EnqueueAsync(client, conversation.Id, "Second", "held-2");
+        var third = (await EnqueueAsync(client, conversation.Id, "Third", "held-3")).GetProperty("entry").GetProperty("id").GetGuid();
+
+        // The run ends with a question: nothing is sent, the question stays, and the queue is listed as held for it.
+        var question = await AskAndEndAsync(cs, asking, 1);
+        async Task AssertHeldAsync(Guid holder, Guid execution, params string[] contents)
+        {
+            Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id));
+            Assert.Equal(execution, await ScalarAsync<Guid>(cs, "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id", conversation.Id));
+            var state = await fixture.LiveStateAsync();
+            Assert.Equal("question", state.GetProperty("queueHold").GetString());
+            var listed = state.GetProperty("queuedTurns").EnumerateArray().ToArray();
+            Assert.Equal(contents, listed.Select(entry => entry.GetProperty("content").GetString()!));
+            Assert.All(listed, entry => Assert.Equal(holder, entry.GetProperty("runId").GetGuid()));
+        }
+        await AssertHeldAsync(asking, question, "First", "Second", "Third");
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+
+        // A held entry is still the user's to change or remove, and a message sent to the queue now (typed before the
+        // question was seen) waits behind the others instead of becoming a turn that would remove the question.
+        using (var edited = await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/queue/{first}", new { content = "First, edited" }))
+            Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
+        using (var deleted = await client.DeleteAsync($"/api/conversations/{conversation.Id}/queue/{third}"))
+            Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        Assert.Equal("queued", (await EnqueueAsync(client, conversation.Id, "Late", "held-4")).GetProperty("disposition").GetString());
+        Assert.Equal("queued", (await EnqueueAsync(client, conversation.Id, "Late", "held-4")).GetProperty("disposition").GetString());
+        await AssertHeldAsync(asking, question, "First, edited", "Second", "Late");
+
+        // Dismissed: the queue goes on, one turn per entry.
+        using (var dismissed = await client.DeleteAsync($"/api/conversations/{conversation.Id}/pending-question/{question}"))
+            Assert.Equal(HttpStatusCode.NoContent, dismissed.StatusCode);
+        var second = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id);
+        Assert.Equal(("First, edited", "held-1"), (await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user' AND run_sequence=0", second),
+            await ScalarAsync<string>(cs, "SELECT request_id FROM runs WHERE id=@id", second)));
+        var running = await fixture.LiveStateAsync();
+        Assert.False(running.TryGetProperty("queueHold", out _));
+        Assert.Equal(["Second", "Late"], running.GetProperty("queuedTurns").EnumerateArray().Select(entry => entry.GetProperty("content").GetString()!));
+        Assert.All(running.GetProperty("queuedTurns").EnumerateArray(), entry => Assert.Equal(second, entry.GetProperty("runId").GetGuid()));
+
+        // That turn asks again: held again. This time the question is answered: the answer is the next turn, the queue
+        // waits behind it, and the answer's end sends the next entry.
+        await fixture.SetRunningAsync(second, ProviderTypes.LlamaCpp);
+        var again = await AskAndEndAsync(cs, second, 2);
+        await AssertHeldAsync(second, again, "Second", "Late");
+        Guid answer;
+        using (var answered = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                   new { content = "The second one", requestId = "answer-1", answerToQuestionId = again }))
+        {
+            Assert.True(answered.StatusCode == HttpStatusCode.Accepted, await answered.Content.ReadAsStringAsync());
+            answer = (await answered.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("run").GetProperty("id").GetGuid();
+        }
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pending_user_questions WHERE conversation_id=@id", conversation.Id));
+        Assert.Equal(answer, await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id));
+        var answering = await fixture.LiveStateAsync();
+        Assert.False(answering.TryGetProperty("queueHold", out _));
+        Assert.All(answering.GetProperty("queuedTurns").EnumerateArray(), entry => Assert.Equal(answer, entry.GetProperty("runId").GetGuid()));
+        await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", answer));
+        var fourth = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id);
+        Assert.Equal("Second", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user' AND run_sequence=0", fourth));
+        await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", fourth));
+        var fifth = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id);
+        Assert.Equal("Late", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user' AND run_sequence=0", fifth));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id AND delivery_status='pending'", conversation.Id));
+        Assert.Equal(5L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+    }
+
+    /// <summary>The run's last act is an ask_user question, saved with its end as the run worker saves it.</summary>
+    private static async Task<Guid> AskAndEndAsync(string connectionString, Guid run, int sequence)
+    {
+        var execution = Guid.NewGuid();
+        await ExecuteAsync(connectionString, """
+            WITH call AS (
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,
+                    provider_turn_id,provider_tool_name,provider_arguments_json,provider_result_content,command,status,exit_code,requested_at,completed_at)
+                SELECT @execution,r.owner_user_id,c.agent_id,r.conversation_id,r.id,@sequence,1,'ask-' || @sequence,
+                    gen_random_uuid(),'ask_user','{"question":"Which one?"}','{"status":"awaiting_user"}','ask_user','succeeded',0,clock_timestamp(),clock_timestamp()
+                FROM runs r JOIN conversations c ON c.id=r.conversation_id WHERE r.id=@run
+                RETURNING conversation_id, owner_user_id, run_id, id)
+            INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
+            SELECT conversation_id, owner_user_id, run_id, id FROM call;
+            UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+            """, ("execution", execution), ("run", run), ("sequence", sequence));
+        return execution;
     }
 
     private static async Task<JsonElement> EnqueueAsync(HttpClient client, Guid conversationId, string content, string requestId, params Guid[] attachmentIds)

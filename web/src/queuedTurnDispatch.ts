@@ -32,6 +32,9 @@ export type QueuedTurnDispatchEnvironment = {
   latestRun: Run | null
   runs: Run[]
   queuedTurns: QueuedTurn[]
+  /** The server holds the conversation's queue for an open question (serverQueue.ts): a plain message joins that
+   * queue instead of becoming a turn, which would remove the question it was not written to answer. */
+  queueHeldForQuestion?: boolean
   /** A compaction of the conversation is pending: admission refuses turns until it ends. */
   pendingCompaction?: boolean
   /** The server queue accepted a message behind the active run: it is listed from the server from now on. */
@@ -95,8 +98,8 @@ export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversa
  *
  * With no run active the head is sent as a turn (POST /turns). While one is active, a plain message goes to the
  * server queue at once (POST /queue): the server keeps it and sends it when that run ends (or, if the run ended
- * meanwhile, admits it there and then). A message bound to a question or to a chosen context waits here for the run
- * to end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the
+ * meanwhile, admits it there and then); so does a plain message while the server holds the queue for an open
+ * question. A message bound to a question or to a chosen context waits here for the run to end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the
  * entry or turn the first one made.
  */
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
@@ -219,7 +222,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     }
     return undefined
   })
-  void send(queueable && Boolean(activeRun)).finally(() => {
+  void send(queueable && (Boolean(activeRun) || Boolean(environment.queueHeldForQuestion))).finally(() => {
     if (!dispatchingConversationIdsRef.current.has(conversationId)) return
     dispatchingConversationIdsRef.current.delete(conversationId)
   })

@@ -37,7 +37,9 @@ It ends the account's sessions, revokes its old password and outstanding links, 
 The account's state, the end of its sessions and a row in `account_lifecycle_settlements` commit together, so the account is denied from
 that moment whatever happens next. Settlement then runs in this order, and repeats until everything has ended:
 
-1. **Server**: runs (a subagent's child run is a run), background jobs, terminals, project analyses.
+1. **Server**: runs (a subagent's child run is a run), background jobs, terminals, project analyses. Messages that were waiting to be sent
+   (the [message queue](api.md#the-message-queue), and steering not yet delivered) are discarded with the runs they waited behind: none
+   becomes a turn, and a reactivated account sends nothing it queued before. Their staged files stay staged.
 2. **Device**: new work is fenced and work connections close. A disabled device keeps its maintenance connection; a deleted account's
    registrations are revoked. `DeviceJobSupervisor` ends the account's device jobs from their rows.
 3. **Provider**: background model calls, compaction and media compression in this process, which settlement then waits for (each such piece of work enters its fence and then rechecks the account before any provider or data work, so one chosen just before the disablement is refused); that account's live MCP sessions (a demotion leaves them, since a User still consumes shared servers; no new one opens for an account that is not active); pending elicitations. A pending native sign-in has already ended with its session.

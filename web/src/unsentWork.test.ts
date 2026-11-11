@@ -148,6 +148,10 @@ test('conversation deletion allows queued local work but retains server and muta
   assert.equal(conversationQueueDeletionNote(0), '')
   assert.equal(conversationQueueDeletionNote(1), ' The work in progress will be stopped and its 1 queued message discarded without being sent.')
   assert.equal(conversationQueueDeletionNote(3), ' The work in progress will be stopped and its 3 queued messages discarded without being sent.')
+  // A held queue (an open question, or a run already stopped): nothing is working.
+  assert.equal(conversationQueueDeletionNote(1, false), ' Its 1 queued message will be discarded without being sent.')
+  assert.equal(conversationQueueDeletionNote(2, false), ' Its 2 queued messages will be discarded without being sent.')
+  assert.equal(conversationQueueDeletionNote(0, false), '')
   assert.equal(canDeleteConversation({ ...deletionPolicy, conversationMutationInFlight: true }), false)
   assert.equal(canDeleteConversation({ ...deletionPolicy, agentMutationInFlight: true }), false)
   assert.equal(canDeleteConversation({ ...deletionPolicy, deletionInProgress: true }), false)

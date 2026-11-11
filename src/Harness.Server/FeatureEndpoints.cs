@@ -2446,17 +2446,24 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken, bool discardQueue = false)
     {
         // Stop alone cannot make a conversation with queued messages idle (the next one follows the stopped run), so
-        // its deletion stops the run and discards the queue first, in one commit. The deletion itself then runs as
-        // for any idle conversation; when it is refused (the stopped run's cleanup is not confirmed yet), the stop
-        // and the discard stand and the same request finishes it.
+        // its deletion stops the run itself. All or nothing for the person: every refusal that stopping the run cannot
+        // lift is found first, with nothing changed; then the run is stopped and its queue kept, unsent; and only the
+        // deletion's own commit discards the queue, with the conversation. When the deletion is refused after the stop
+        // (the stopped run's cleanup is not confirmed yet), the queue is still there, held, and the same request
+        // finishes the deletion.
         if (discardQueue)
-            await turnQueue.StopAndDiscardAsync(currentIdentity.User.Id, conversationId, cancellationCoordinator, cancellationToken);
+        {
+            if (await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity, deletion, null,
+                    DeletionPhase.BeforeStop, cancellationToken) is { } early)
+                return early;
+            await turnQueue.StopAndHoldAsync(currentIdentity.User.Id, conversationId, cancellationCoordinator, cancellationToken);
+        }
         IResult? refusal = null;
         var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
             async (lease, commit, token) =>
             {
                 refusal = await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity,
-                    deletion, lease.AgentId, commit, token);
+                    deletion, lease.AgentId, commit ? DeletionPhase.Commit : DeletionPhase.Check, token, discardQueue);
                 // Project terminals close once the deletion is otherwise admitted; the commit
                 // phase refuses a terminal opened meanwhile.
                 if (refusal is null && !commit && !await terminals.CloseConversationAsync(currentIdentity.User.Id, conversationId))
@@ -2469,13 +2476,18 @@ internal static class FeatureEndpoints
         return Results.NoContent();
     }
 
+    // BeforeStop: the checks of a deletion that will first stop the conversation's run (discardQueue), made before
+    // anything changes. The run itself and the subagent work it started are not refusals there: stopping the run ends
+    // them, and the check after the stop decides.
+    private enum DeletionPhase { BeforeStop, Check, Commit }
+
     private static async Task<IResult?> DeleteConversationPhaseAsync(
         Guid conversationId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion,
-        Guid expectedAgent, bool commitDeletion,
-        CancellationToken cancellationToken)
+        Guid? expectedAgent, DeletionPhase phase,
+        CancellationToken cancellationToken, bool discardQueue = true)
     {
         const string boundSql = """
             SELECT 1
@@ -2491,7 +2503,7 @@ internal static class FeatureEndpoints
         const string activeSql = """
             SELECT EXISTS (
                 SELECT 1 FROM runs
-                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')
+                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running') AND NOT @stopping
                 UNION ALL
                 SELECT 1 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND (status IN ('queued', 'running')
@@ -2501,7 +2513,9 @@ internal static class FeatureEndpoints
                     AND (child.status IN ('queued','running') OR t.settled_at IS NULL OR t.reported_at IS NULL
                         OR EXISTS(SELECT 1 FROM exec_jobs job WHERE job.conversation_id=t.child_conversation_id
                             AND (job.status IN ('queued','running')
-                                OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL))))));
+                                OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL)))))),
+                EXISTS (SELECT 1 FROM run_steering_requests
+                WHERE conversation_id=@conversation_id AND disposition='queued' AND delivery_status='pending');
             """;
         await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
@@ -2525,19 +2539,27 @@ internal static class FeatureEndpoints
         var admission = await deletion.LockRootAsync(
             connection, transaction, currentIdentity.User.Id, conversationId, cancellationToken);
         if (admission.Status == ConversationDeletionStatus.NotFound) return ApiErrors.NotFound("conversation");
-        if (admission.Status != ConversationDeletionStatus.Confirmed || admission.AgentId != expectedAgent)
+        if (admission.Status != ConversationDeletionStatus.Confirmed || (expectedAgent is { } agent && admission.AgentId != agent))
             return Results.Conflict(new { error = "The conversation's agent changed before deletion was admitted. Reload before deleting again." });
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("stopping", phase == DeletionPhase.BeforeStop);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             if (reader.GetBoolean(0))
                 return Results.Conflict(new { error = "Cannot delete a conversation while it has an active run or queued, running, or process-unsettled background exec job." });
-            if (reader.GetBoolean(1))
+            if (reader.GetBoolean(1) && phase != DeletionPhase.BeforeStop)
                 return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
+            // Messages that wait unsent (a queue held for a question or behind a stopped run) go only by choice.
+            if (reader.GetBoolean(2) && !discardQueue)
+                return Results.Conflict(new
+                {
+                    error = "This conversation has queued messages that were not sent. Delete it with discardQueue=true to discard them, or delete them first.",
+                    code = "queue_not_empty"
+                });
         }
-        if (!commitDeletion)
+        if (phase != DeletionPhase.Commit)
         {
             await transaction.CommitAsync(cancellationToken);
             return null;

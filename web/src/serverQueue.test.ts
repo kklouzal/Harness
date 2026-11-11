@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { QueuedTurn } from './composerQueue.ts'
 import { decodeQueueDeletion, decodeQueueResponse, decodeServerQueuedTurn, isConversationState } from './appState.ts'
-import { composeQueueList, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { composeQueueList, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 
 const file = (id: string) => ({ id, fileName: `${id}.txt`, kind: 'file', mediaType: 'text/plain', previewable: false, byteLength: 5,
   sha256: 'a'.repeat(64), workspacePath: `inbox/${id}/${id}.txt`, createdAt: '2026-11-11T10:00:00.000Z' })
@@ -63,6 +63,11 @@ test('the live state\'s queue and the queue routes\' answers are validated', () 
   for (const invalid of [[], [waiting, waiting], [{ ...waiting, content: '' }], [{ ...waiting, attachments: Array.from({ length: 7 }, (_, n) => file(`f${n}`)) }],
     [{ ...waiting, runId: undefined }], [{ ...waiting, createdAt: 'yesterday' }]])
     assert.equal(isConversationState(state(invalid), 'conversation-1'), false, JSON.stringify(invalid).slice(0, 80))
+  // A held queue names why it is held, and only a queue can be held.
+  assert.equal(isConversationState({ ...state([waiting]), queueHold: 'question' }, 'conversation-1'), true)
+  assert.equal(isConversationState({ ...state([waiting]), queueHold: 'stopped' }, 'conversation-1'), true)
+  assert.equal(isConversationState({ ...state([waiting]), queueHold: 'paused' }, 'conversation-1'), false)
+  assert.equal(isConversationState({ ...without, queueHold: 'question' }, 'conversation-1'), false)
 
   assert.deepEqual(decodeQueueResponse({ disposition: 'queued', entry: waiting }), { disposition: 'queued', entry: waiting })
   assert.deepEqual(decodeQueueResponse({ disposition: 'turn', turn: { message: {}, run: {} } }), { disposition: 'turn', turn: { message: {}, run: {} } })
@@ -72,4 +77,11 @@ test('the live state\'s queue and the queue routes\' answers are validated', () 
   assert.throws(() => decodeServerQueuedTurn({ ...waiting, id: '' }))
   assert.deepEqual(decodeQueueDeletion({ attachmentIds: ['file-1'] }), ['file-1'])
   assert.deepEqual(decodeQueueDeletion({}), [])
+})
+
+test('a held queue says what it waits for and what sends it', () => {
+  assert.match(queueHoldExplanation('question'), /^Queued messages wait for your answer/)
+  assert.match(queueHoldExplanation('question'), /Answer or dismiss the question, and they are sent in order/)
+  assert.match(queueHoldExplanation('stopped'), /the work before them was stopped/)
+  assert.match(queueHoldExplanation('stopped'), /sent in order after the next message you send/)
 })

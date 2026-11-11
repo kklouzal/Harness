@@ -6,7 +6,7 @@ internal sealed record QueuedTurnView(
 
 internal enum TurnQueueStatus
 {
-    // Held behind the conversation's active run (Entry).
+    // Held behind the conversation's active run, or in the queue an open question holds (Entry).
     Queued,
     // No run was active (or the request already is a turn): admitted like POST /turns (Admission).
     Turn,
@@ -37,9 +37,12 @@ internal sealed record TurnQueueOutcome(
 /// The conversation's server-side message queue: a message sent while a run is active is kept (a pending
 /// <c>queued</c> row of <see cref="RunSteeringStore"/>, attached to that run) and becomes a turn of its own when the
 /// run ends, in the commit of that transition (<c>promote_pending_run_steering()</c>), whether or not any client is
-/// connected. Pending queued rows exist only attached to an active run: with none active the message is admitted at
-/// once. The run row lock orders every change here with that transition, so an entry is either changed before it is
-/// sent or found gone, never both.
+/// connected. With no run active and nothing waiting the message is admitted at once. The queue is held, on the run
+/// that ended, while the conversation waits for the person: nothing is sent while it has an open question (the queued
+/// messages were written before it and do not answer it), and the removal of the question sends the queue on, in
+/// order (<see cref="RunSteeringStore.QueueSchemaSql"/>). The row lock of the run an entry is attached to orders
+/// every change here with the transaction that sends it, so an entry is either changed before it is sent or found
+/// gone, never both.
 /// </summary>
 internal sealed class ConversationTurnQueueService(
     IConfiguration configuration,
@@ -97,9 +100,16 @@ internal sealed class ConversationTurnQueueService(
                         delegated = reader.GetBoolean(2);
                     }
                 }
+                if (activeRun is null && await LockHolderAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) is { } holder)
+                {
+                    // A run began, or the held queue was sent, while the holder's lock was awaited: look again.
+                    if (holder.Stale) continue;
+                    (activeRun, ordinary) = (holder.RunId, true);
+                }
                 if (activeRun is { } runId)
                 {
                     if (delegated) return new(TurnQueueStatus.AdmissionRefused, Admission: new(ConversationTurnAdmissionStatus.SubagentReadOnly));
+                    if (ordinary) await AdoptWaitingAsync(connection, transaction, conversationId, runId, cancellationToken);
                     var outcome = await EnqueueBehindAsync(connection, transaction, ownerUserId, conversationId, runId, ordinary,
                         content, requestId, attachments, cancellationToken);
                     if (outcome.Status == TurnQueueStatus.Queued)
@@ -119,9 +129,77 @@ internal sealed class ConversationTurnQueueService(
             // A run began between the two transactions: queue behind it.
             if (admission.Status != ConversationTurnAdmissionStatus.Busy) break;
         }
-        return admission!.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
+        // Every attempt found the held queue being sent (or a run beginning) under it.
+        if (admission is null) return new(TurnQueueStatus.Busy);
+        return admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
             ? new(TurnQueueStatus.Turn, Admission: admission)
             : new(TurnQueueStatus.AdmissionRefused, Admission: admission);
+    }
+
+    /// <summary>
+    /// With no run active: the ended run a message joins instead of becoming a turn, locked. That is the run whose
+    /// queue is held (the newest waiting entry's), or, with nothing waiting yet, the run whose question is open: a
+    /// message sent to the queue was written before that question was seen, so it waits for the answer like the rest.
+    /// The question's row lock comes first, as in the transactions that remove it and then send the queue on, so the
+    /// message is in the queue before that happens or finds the question gone. Null: nothing holds a queue here, and
+    /// the message is admitted as a turn.
+    /// </summary>
+    private static async Task<(Guid RunId, bool Stale)?> LockHolderAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        Guid holder;
+        await using (var find = new NpgsqlCommand("""
+            WITH question AS (
+                SELECT q.run_id FROM pending_user_questions q
+                WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation FOR UPDATE)
+            SELECT COALESCE(
+                (SELECT s.run_id FROM run_steering_requests s
+                 WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
+                   AND s.disposition='queued' AND s.delivery_status='pending'
+                 ORDER BY s.created_at DESC, s.id DESC LIMIT 1),
+                (SELECT r.id FROM question JOIN runs r ON r.id=question.run_id
+                 JOIN execution_scopes scope ON scope.id=r.execution_scope_id AND scope.kind='ordinary'
+                 WHERE NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+                   AND NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)));
+            """, connection, transaction))
+        {
+            find.Parameters.AddWithValue("owner", ownerUserId);
+            find.Parameters.AddWithValue("conversation", conversationId);
+            if (await find.ExecuteScalarAsync(cancellationToken) is not Guid run) return null;
+            holder = run;
+        }
+        await using var hold = new NpgsqlCommand("""
+            SELECT NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation_id=@conversation AND active.status IN ('queued','running'))
+               AND (EXISTS (SELECT 1 FROM run_steering_requests s
+                        WHERE s.run_id=r.id AND s.disposition='queued' AND s.delivery_status='pending')
+                    OR EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.conversation_id=@conversation))
+            FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation
+            FOR UPDATE OF r;
+            """, connection, transaction);
+        hold.Parameters.AddWithValue("run", holder);
+        hold.Parameters.AddWithValue("owner", ownerUserId);
+        hold.Parameters.AddWithValue("conversation", conversationId);
+        return (holder, await hold.ExecuteScalarAsync(cancellationToken) is not true);
+    }
+
+    /// <summary>
+    /// Under the active run's row lock: entries that still wait on an ended run (a queue that was held when this run
+    /// began outside the transactions that move it) join this run, so the conversation's queue is one list, in order,
+    /// that this run's end sends and that steering finds. Only for a run an ordinary turn can follow.
+    /// </summary>
+    internal static async Task AdoptWaitingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversationId,
+        Guid runId, CancellationToken cancellationToken)
+    {
+        await using var adopt = new NpgsqlCommand("""
+            UPDATE run_steering_requests waiting SET run_id=@run
+            WHERE waiting.conversation_id=@conversation AND waiting.disposition='queued' AND waiting.delivery_status='pending'
+              AND waiting.run_id<>@run
+              AND NOT EXISTS (SELECT 1 FROM run_steering_requests taken
+                  WHERE taken.run_id=@run AND taken.request_id=waiting.request_id);
+            """, connection, transaction);
+        adopt.Parameters.AddWithValue("conversation", conversationId);
+        adopt.Parameters.AddWithValue("run", runId);
+        await adopt.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<TurnQueueOutcome> EnqueueBehindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -192,10 +270,10 @@ internal sealed class ConversationTurnQueueService(
         if (!ordinary) return new(TurnQueueStatus.NotQueueable);
         await using (var count = new NpgsqlCommand("""
             SELECT count(*) FROM run_steering_requests
-            WHERE run_id=@run AND disposition='queued' AND delivery_status='pending';
+            WHERE conversation_id=@conversation AND disposition='queued' AND delivery_status='pending';
             """, connection, transaction))
         {
-            count.Parameters.AddWithValue("run", runId);
+            count.Parameters.AddWithValue("conversation", conversationId);
             if ((long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaxEntries) return new(TurnQueueStatus.Full);
         }
         if (!await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId, attachments, null, cancellationToken))
@@ -275,12 +353,14 @@ internal sealed class ConversationTurnQueueService(
 
     /// <summary>
     /// For the deletion of a conversation that has messages waiting (DELETE /api/conversations/{id}?discardQueue=true):
-    /// stops its active run and discards everything pending behind it (the queued messages, and steering not yet
-    /// delivered) in one commit under the run's row lock, so that run's end sends nothing and the conversation is idle.
-    /// False, with nothing changed, when no message is queued: an active run alone refuses deletion as before. The
-    /// files the discarded messages held are staged files of the conversation again until it is deleted.
+    /// stops its active run and keeps everything pending behind it unsent, in one commit under the run's row lock
+    /// (<see cref="RunSteeringStore.HoldSetting"/>), so that run's end sends nothing and the conversation is idle.
+    /// Nothing is discarded here: the deletion's own commit takes the queue with the conversation, and a deletion that
+    /// is then refused leaves every message waiting (listed as held, <see cref="ReadHoldAsync"/>), for the retry or for
+    /// the person. Steering not yet delivered joins the queue, so it is listed and removable like the rest. False,
+    /// with nothing changed, when no run is active or no message is queued: an active run alone refuses deletion.
     /// </summary>
-    internal async Task<bool> StopAndDiscardAsync(Guid ownerUserId, Guid conversationId,
+    internal async Task<bool> StopAndHoldAsync(Guid ownerUserId, Guid conversationId,
         RunCancellationCoordinator cancellationCoordinator, CancellationToken cancellationToken)
     {
         Guid runId;
@@ -301,18 +381,23 @@ internal sealed class ConversationTurnQueueService(
                 runId = active;
             }
             // Under the lock: rows still pending on this run are exactly what its end would send.
-            await using (var discard = new NpgsqlCommand("""
-                WITH discarded AS (
-                    DELETE FROM run_steering_requests
-                    WHERE run_id=@run AND delivery_status='pending' AND disposition IN ('queued','boundary')
+            await using (var keep = new NpgsqlCommand($"""
+                WITH held AS (
+                    UPDATE run_steering_requests SET disposition='queued'
+                    WHERE run_id=@run AND delivery_status='pending' AND disposition='boundary'
                       AND EXISTS (SELECT 1 FROM run_steering_requests waiting
-                          WHERE waiting.run_id=@run AND waiting.disposition='queued' AND waiting.delivery_status='pending')
+                          WHERE waiting.conversation_id=@conversation AND waiting.disposition='queued'
+                            AND waiting.delivery_status='pending')
                     RETURNING 1)
-                SELECT count(*) FROM discarded;
+                SELECT EXISTS (SELECT 1 FROM run_steering_requests waiting
+                        WHERE waiting.conversation_id=@conversation AND waiting.disposition='queued'
+                          AND waiting.delivery_status='pending'),
+                    (SELECT count(*) FROM held), set_config('{RunSteeringStore.HoldSetting}', 'on', true);
                 """, connection, transaction))
             {
-                discard.Parameters.AddWithValue("run", runId);
-                if ((long)(await discard.ExecuteScalarAsync(cancellationToken))! == 0) return false;
+                keep.Parameters.AddWithValue("run", runId);
+                keep.Parameters.AddWithValue("conversation", conversationId);
+                if (await keep.ExecuteScalarAsync(cancellationToken) is not true) return false;
             }
             // The user's Stop, as POST /api/runs/{id}/cancel records it.
             if (await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, ownerUserId, runId,
@@ -328,8 +413,9 @@ internal sealed class ConversationTurnQueueService(
         return true;
     }
 
-    // Runs a change of one waiting entry under its run's row lock. The terminal transition holds that lock until its
-    // commit, which sends the entry or moves it to the next run: the change then finds it gone or looks again.
+    // Runs a change of one waiting entry under its run's row lock, whether that run is working or ended with its queue
+    // held. The transaction that sends the entry or moves it to another run holds that lock (and the entry's) until
+    // its commit: the change then finds it gone or looks again.
     private async Task<TurnQueueOutcome> ChangeAsync(Guid ownerUserId, Guid conversationId, Guid entryId,
         Func<NpgsqlConnection, NpgsqlTransaction, Guid, Task<TurnQueueOutcome>> change, CancellationToken cancellationToken)
     {
@@ -351,14 +437,13 @@ internal sealed class ConversationTurnQueueService(
                 if (await find.ExecuteScalarAsync(cancellationToken) is not Guid run) return new(TurnQueueStatus.Gone);
                 runId = run;
             }
-            await using (var hold = new NpgsqlCommand(
-                "SELECT 1 FROM runs WHERE id=@run AND status IN ('queued','running') FOR UPDATE", connection, transaction))
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run FOR UPDATE", connection, transaction))
             {
                 hold.Parameters.AddWithValue("run", runId);
                 if (await hold.ExecuteScalarAsync(cancellationToken) is null) continue;
             }
-            // The entry may have left this run while the lock was awaited (steered, deleted, or moved by an earlier
-            // transition): only a row still waiting on the locked run is changed.
+            // The entry may have left this run while the lock was awaited (sent, steered, deleted, or moved to
+            // another run): only a row still waiting on the locked run is changed.
             await using (var waiting = new NpgsqlCommand("""
                 SELECT 1 FROM run_steering_requests
                 WHERE id=@id AND run_id=@run AND disposition='queued' AND delivery_status='pending' FOR UPDATE;
@@ -445,12 +530,13 @@ internal sealed class ConversationTurnQueueService(
         (await ReadAsync(connection, transaction, ownerUserId, conversationId, entryId, cancellationToken)).Single();
 
     /// <summary>The conversation's waiting messages in the order they will be sent; empty when none waits. An entry
-    /// whose run has ended is no longer here: that transition's commit sent it or moved it to the next run.</summary>
+    /// whose run has ended is here only while the queue is held (<see cref="ReadHoldAsync"/>): otherwise that
+    /// transition's commit sent it or moved it to the next run.</summary>
     internal static async Task<IReadOnlyList<QueuedTurnView>> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, Guid? entryId, CancellationToken cancellationToken)
     {
         // The second statement lists the staged files each entry still holds, in the entry's order.
-        const string from = "FROM run_steering_requests s JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')";
+        const string from = "FROM run_steering_requests s";
         const string where = """
             WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
               AND s.disposition='queued' AND s.delivery_status='pending' AND (@entry IS NULL OR s.id=@entry)
@@ -478,6 +564,28 @@ internal sealed class ConversationTurnQueueService(
         var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
         return rows.Select(row => new QueuedTurnView(row.Id, row.RequestId, row.RunId, row.Content,
             attachments.GetValueOrDefault(row.Id) ?? [], row.CreatedAt)).ToArray();
+    }
+
+    /// <summary>
+    /// Why a conversation with waiting messages is not sending them although no run is working, for the live state:
+    /// <c>question</c> (it has an open question: they are sent once it is answered or dismissed) or <c>stopped</c>
+    /// (the run before them was stopped for a deletion that was then refused: they follow the next turn). Null while a
+    /// run is working.
+    /// </summary>
+    internal static async Task<string?> ReadHoldAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
+                    AND status IN ('queued','running')) THEN NULL
+                WHEN EXISTS (SELECT 1 FROM pending_user_questions WHERE conversation_id=@conversation AND owner_user_id=@owner)
+                    THEN 'question'
+                ELSE 'stopped' END;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 }
 
