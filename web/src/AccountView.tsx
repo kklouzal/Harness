@@ -1,11 +1,11 @@
 // Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
 // Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
-import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
+import { accountPaths, decodeOwnProfile, decodeOwnSessions, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
-import { PASSWORD_HINT } from './AuthScreens.tsx'
+import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
@@ -17,6 +17,7 @@ import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
@@ -96,7 +97,7 @@ function ProfilePanel() {
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     <DisplayNameForm current={session.user.displayName} username={session.user.username} role={session.user.role} />
     <ChangePasswordForm username={session.user.username} />
-    {session.emailRecovery && <RecoveryEmailForm confirmed={profile?.recoveryEmailConfirmed ?? false} />}
+    {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} />}
     <section className="danger-zone">
       <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
@@ -112,6 +113,7 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -122,6 +124,7 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
       setStatus({ text: failureText(failure, 'Your display name could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-profile-title" className={workspaceClasses.surface}>
@@ -147,6 +150,13 @@ function ChangePasswordForm({ username }: { username: string }) {
       setError('The two new passwords differ.')
       return
     }
+    // Before the request: a new password the rule refuses would otherwise cost a round trip that also checks the current one.
+    const problem = passwordLengthProblem(next)
+    if (problem) {
+      setError(problem)
+      return
+    }
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -156,6 +166,7 @@ function ChangePasswordForm({ username }: { username: string }) {
     } catch (failure) {
       setBusy(false)
       setError(failureText(failure, 'Your password could not be changed.'))
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-password-title" className={workspaceClasses.surface}>
@@ -172,27 +183,35 @@ function ChangePasswordForm({ username }: { username: string }) {
   </section>
 }
 
-function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
+/** `current` is the confirmed address. A new one replaces it only once its own confirmation link is opened. */
+function RecoveryEmailForm({ current }: { current: string | null }) {
   const [email, setEmail] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
       await api<void>('/api/account/recovery-email', jsonRequest({ email }, 'PUT'))
-      setStatus({ text: 'Check that address for a confirmation link. The change applies once you open it.', failed: false })
+      setStatus({ text: `A confirmation link is on its way to ${email}. It is valid for 24 hours, and ${current ? 'your current address stays until you open it' : 'the address applies once you open it'}.`, failed: false })
+      setEmail('')
     } catch (failure) {
       setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-recovery-title" className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader description={confirmed ? 'A confirmed address can reset your password.' : 'No address is confirmed yet, so a forgotten password needs an Administrator.'} title="Recovery email" titleId="account-recovery-title" />
+    <WorkspaceSurfaceHeader description={current
+      ? 'A reset link for a forgotten password is sent here, from Forgot password? on the sign-in page.'
+      : 'No address is confirmed yet. Until one is, a forgotten password needs the person who operates this Harness: an Administrator cannot reset it.'}
+      title="Recovery email" titleId="account-recovery-title" />
+    {current && <p className="muted">Confirmed address: <strong>{current}</strong></p>}
     <form onSubmit={(event) => void submit(event)}>
-      <label>Address<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
+      <label>{current ? 'New address' : 'Address'}<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || email.length === 0} type="submit">{busy ? 'Saving…' : 'Send confirmation'}</button></div>
     </form>
@@ -217,7 +236,10 @@ function SessionsPanel() {
     void load(abort.signal)
     return () => abort.abort()
   }, [load])
+  const sessionsPanel = useRef<HTMLElement>(null)
   async function act(work: () => Promise<unknown>, fallback: string) {
+    // A signed-out session's row goes with its button: focus then stays in the panel.
+    const restoreFocus = rememberFocus(() => sessionsPanel.current)
     setBusy(true)
     setError(null)
     try {
@@ -227,12 +249,13 @@ function SessionsPanel() {
       setError(failureText(failure, fallback))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   const others = sessions?.filter((session) => !session.current).length ?? 0
-  return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface}>
+  return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface} ref={sessionsPanel} tabIndex={-1}>
     <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
-      description="Ending a session signs out that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
+      description="Signing a session out ends it in that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
     {sessions?.length === 0 && <p className="muted">No active sessions are recorded.</p>}
@@ -240,21 +263,21 @@ function SessionsPanel() {
       <caption className="visually-hidden">Your active sessions</caption>
       <thead><tr><th scope="col">Session</th><th scope="col">Started</th><th scope="col">Last active</th><th scope="col">Ends by</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
       <tbody>{sessions.map((session) => <tr key={session.id}>
-        <td data-label="Session">{session.clientLabel ?? 'Browser session'}{session.current && <span className="status-chip reachable"> This browser</span>}</td>
+        <td data-label="Session"><span title={session.clientLabel ?? undefined}>{sessionClientName(session.clientLabel) ?? 'Browser session'}</span>{session.current && <span className="status-chip reachable"> This browser</span>}</td>
         <td data-label="Started">{formatLocalDateTime(session.createdAt)}</td>
         <td data-label="Last active">{formatLocalDateTime(session.lastInteractiveAt)}</td>
         <td data-label="Ends by">{formatLocalDateTime(session.absoluteExpiresAt)}</td>
         <td data-label="Actions" className="devices-actions">
           {session.current
             ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
-            : <ConfirmButton className="danger-button" confirmLabel="Confirm end session" disabled={busy} label={`End session from ${formatLocalDateTime(session.createdAt)}`} message="End this session? That browser is signed out at its next request."
-              onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be ended.')}>End</ConfirmButton>}
+            : <ConfirmButton className="danger-button" confirmLabel="Confirm sign out" disabled={busy} label={`Sign out the session from ${formatLocalDateTime(session.createdAt)}`} message="Sign this session out? That browser is signed out at its next request."
+              onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be signed out.')}>Sign out</ConfirmButton>}
         </td>
       </tr>)}</tbody>
     </table>}
     {others > 0 && <div className="form-actions">
       <ConfirmButton className="danger-button" confirmLabel="Confirm sign out others" disabled={busy} message="Sign out every other browser? This one stays signed in."
-        onConfirm={() => void act(() => api<unknown>('/api/account/sessions/revoke-others', { method: 'POST' }), 'The other sessions could not be ended.')}>Sign out other sessions</ConfirmButton>
+        onConfirm={() => void act(() => api<unknown>('/api/account/sessions/revoke-others', { method: 'POST' }), 'The other sessions could not be signed out.')}>Sign out other sessions</ConfirmButton>
     </div>}
   </section>
 }

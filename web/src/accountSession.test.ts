@@ -461,3 +461,21 @@ test('navigation follows the role: Users never list administrative views, and ev
   }
   assert.deepEqual(administrator, workspaceViewIds)
 })
+
+test('a redeemed link suggests its username to the next sign-in form, and a new session clears it', async () => {
+  const { controller, state } = fixture(signedOut())
+  await controller.start()
+  assert.equal(controller.getSnapshot().suggestedUsername, null)
+  controller.openCapability({ kind: 'activate', capability: 'good' })
+  controller.dismissCapability('carol')
+  assert.equal(controller.getSnapshot().capability, null)
+  assert.equal(controller.getSnapshot().suggestedUsername, 'carol')
+  // A link that names nobody (a reset, a confirmed address) suggests nothing.
+  controller.dismissCapability()
+  assert.equal(controller.getSnapshot().suggestedUsername, null)
+  controller.dismissCapability('carol')
+  state.current = signedIn('carol', 'c9')
+  await controller.completeLogin()
+  assert.equal(view(controller).phase, 'signed-in')
+  assert.equal(controller.getSnapshot().suggestedUsername, null, 'the form after a later sign-out starts empty')
+})

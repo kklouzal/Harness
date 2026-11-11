@@ -87,7 +87,7 @@ impl Connection {
         match self {
             Self::Unconfigured => "Not set up",
             Self::TrustPending => "Waiting for trust approval",
-            Self::EnrollmentPending => "Enrollment pending",
+            Self::EnrollmentPending => "Registering with Harness",
             Self::Connecting => "Connecting",
             Self::Connected => "Connected",
             Self::Reconnecting => "Reconnecting",
@@ -438,7 +438,7 @@ impl App {
         let _ = tokio::time::timeout(Duration::from_secs(10), self.refresh_trust()).await;
 
         // Step 5: renew or recover before control.
-        let key = self.options.keys.open()?.ok_or_else(|| Failure::new(codes::KEY_UNAVAILABLE, "The device key is missing. Remove this device and enroll it again."))?;
+        let key = self.options.keys.open()?.ok_or_else(|| Failure::new(codes::KEY_UNAVAILABLE, "The device key is missing. Remove this device on the Devices page, then add it again by running a fresh setup file with --replace."))?;
         let config = self.config.get();
         let forced = config.renew_for_device_ca.is_some();
         if forced || credentials::renewal_due(config.credential.as_ref(), now()) {
@@ -1289,7 +1289,7 @@ impl App {
             computer_name: self.hostname.lock().expect("hostname lock").0.clone(),
             harness_url: config.harness_url.clone(),
             instance_id: config.instance_id.clone(),
-            registration: format!("{:?}; device key in {}", config.state, self.options.keys.backend()),
+            registration: format!("{}; device key in {}", config.state.label(), self.options.keys.backend()),
             connection,
             last_error,
             certificate_expiry: config.credential.as_ref().map(|c| format_time(c.not_after)),
@@ -1419,9 +1419,9 @@ impl App {
             _ if config.state == RegistrationState::Unconfigured || (config.enrollment_unbound() && config.instance_id == registration.instance_id) => {
                 credentials::begin_enrollment(&self.config, &registration, self.options.keys.backend(), now()).map_err(|f| f.message)?;
                 self.wake.notify_one();
-                Ok("Registration accepted. The companion is enrolling.".to_string())
+                Ok("Registration accepted. The companion is registering this computer.".to_string())
             }
-            RegistrationState::Removed => Err("This computer's registration was removed. Enroll it as a new device with a fresh setup file.".to_string()),
+            RegistrationState::Removed => Err("This computer's registration was removed. Add it as a new device by running a fresh setup file with --replace.".to_string()),
             _ if config.instance_id != registration.instance_id => Err("This file belongs to another Harness. To replace this computer's registration, run that Harness's setup file with --replace.".to_string()),
             _ => {
                 self.prove_repair_origin(&registration)?;

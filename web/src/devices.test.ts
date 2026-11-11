@@ -121,3 +121,24 @@ test('platform labels are readable, and an unknown platform is shown as reported
   assert.equal(platformLabel('plan9', 'mips'), 'plan9 mips')
   assert.equal(platformLabel(null), 'Not reported')
 })
+
+test('device usage decodes whole counts with named items, and summarizes what a removal leaves behind', async () => {
+  const { decodeDeviceUsage, deviceUsageSummary, deviceUsageTotal } = await import('./devices.ts')
+  const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`
+  const usage = decodeDeviceUsage({
+    conversations: { count: 3, items: [{ id: id(1), agentId: id(2), title: 'Backups' }] },
+    bindings: { count: 1, items: [{ id: id(3), name: 'Ops channel' }] },
+    cronJobs: { count: 0, items: [] },
+  })
+  assert.equal(deviceUsageTotal(usage), 4)
+  assert.equal(deviceUsageSummary(usage), '3 conversations and 1 channel binding')
+  const empty = decodeDeviceUsage({ conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } })
+  assert.equal(deviceUsageSummary(empty), null)
+  assert.equal(deviceUsageSummary({ ...empty, cronJobs: { count: 1, items: [] } }), '1 cron job')
+  assert.equal(deviceUsageSummary({ conversations: { count: 2, items: [] }, bindings: { count: 2, items: [] }, cronJobs: { count: 5, items: [] } }),
+    '2 conversations, 2 channel bindings and 5 cron jobs')
+  // More names than the count, a missing section and a malformed item are refused, never shown partially.
+  assert.throws(() => decodeDeviceUsage({ ...usage, bindings: { count: 0, items: [{ id: id(3), name: 'x' }] } }), /invalid/)
+  assert.throws(() => decodeDeviceUsage({ conversations: usage.conversations, bindings: usage.bindings }), /invalid/)
+  assert.throws(() => decodeDeviceUsage({ ...usage, conversations: { count: 1, items: [{ id: 'no', agentId: id(2), title: 'x' }] } }), /invalid/)
+})

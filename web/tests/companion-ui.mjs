@@ -180,6 +180,9 @@ async function open(browser, origin, width, height, s) {
       return json({ status: ok ? 'ok' : 'auth_refused', hostKey: presented, pinned: true, matches: true, auth: ok ? 'ok' : 'refused',
         error: ok ? null : 'The host refused key homelab. Install its public key for admin.', host: sshHostView(s, sshHost) })
     }
+    // Devices → device → Used by.
+    if (/^\/api\/devices\/[^/]+\/usage$/.test(pathname) && method === 'GET') return json(s.usage ?? {
+      conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } })
     // Device protections: the details pane reads the device's approved folders (scripts/test-device-confirmations.mjs edits them).
     if (/^\/api\/devices\/[^/]+\/approved-folders$/.test(pathname) && method === 'GET') return json({ deviceId: pathname.split('/')[3], os: 'linux', home: '/home/me',
       folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64 })
@@ -326,6 +329,33 @@ try {
       await page.getByRole('heading', { name: 'Diagnostics' }).waitFor()
       for (const text of [deviceId, '0a1b2c', 'Linux x64', 'Ubuntu 26.04.1']) assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
       await shot(page, `${label}-devices-details`)
+      // Nothing is set to the device yet, and the page says how something comes to be.
+      const usedBy = page.getByRole('region', { name: 'Used by' })
+      await usedBy.getByText('Nothing is set to this device.').waitFor()
+      await context.close()
+    })
+
+    await check(`${label}: Used by lists what is set to the device, and removing it says what is left behind`, async () => {
+      const s = state()
+      s.usage = {
+        conversations: { count: 22, items: [{ id: conversationId, agentId, title: 'Nightly backups' }] },
+        bindings: { count: 1, items: [{ id: '77777777-7777-4777-8777-777777777777', name: 'Ops room' }] },
+        cronJobs: { count: 2, items: [{ id: '88888888-8888-4888-8888-888888888881', conversationTitle: 'Disk report', prompt: 'Report free space' },
+          { id: '88888888-8888-4888-8888-888888888882', conversationTitle: 'Updates', prompt: 'List pending updates' }] },
+      }
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('button', { name: 'dev-01', exact: true }).first().click()
+      const usedBy = page.getByRole('region', { name: 'Used by' })
+      await usedBy.getByRole('button', { name: 'Nightly backups' }).waitFor()
+      await usedBy.getByText('and 21 more').waitFor()
+      await usedBy.getByText('Ops room').waitFor()
+      await usedBy.getByText('Report free space').waitFor()
+      assert.equal(await usedBy.getByRole('link', { name: 'Open Channel Bindings' }).getAttribute('href'), '#/channel-bindings')
+      assert.equal(await usedBy.getByRole('link', { name: 'Open Cron' }).getAttribute('href'), '#/cron')
+      await page.getByText('Still set to it: 22 conversations, 1 channel binding and 2 cron jobs (listed under Used by); they fail until changed.').waitFor()
+      await usedBy.scrollIntoViewIfNeeded()
+      await shot(page, `${label}-devices-used-by`)
       await context.close()
     })
 
@@ -490,6 +520,12 @@ try {
       assert.equal(await importing.getByLabel(/Passphrase/).inputValue(), '')
 
       await page.getByRole('button', { name: 'Rename laptop', exact: true }).click()
+      // The inline form opens with the cursor in it, and Escape closes it back to its button.
+      await page.waitForFunction(() => document.activeElement?.tagName === 'INPUT' && document.activeElement.value === 'laptop')
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Rename laptop')
+      assert.equal(await page.getByLabel('New name').count(), 0)
+      await page.keyboard.press('Enter')
       await page.getByLabel('New name').fill('laptop-2')
       await page.getByRole('button', { name: 'Save name' }).click()
       await page.getByRole('button', { name: 'Rename laptop-2', exact: true }).waitFor()
@@ -530,6 +566,9 @@ try {
       await form.getByRole('button', { name: 'Add host' }).click()
       await form.locator('.field-error', { hasText: /lowercase letters/ }).waitFor()
       assert.equal(withKey.writes.length, 0, 'nothing is sent before the form is valid')
+      // The first field with an error takes focus.
+      await second.page.waitForFunction(() => document.activeElement?.getAttribute('aria-invalid') === 'true')
+      assert.equal(await second.page.evaluate(() => document.activeElement === document.querySelector('.ssh-host-form [aria-invalid="true"]')), true)
       assert.match(await form.innerText(), /The agent sees these notes/)
       await form.getByLabel('Name', { exact: true }).fill('taken')
       await form.getByLabel('Address').fill('172.16.8.1')
@@ -570,10 +609,29 @@ try {
       assert.deepEqual(s.writes.at(-1).body, { acceptFingerprint: hostPrint })
       assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`)
       await page.locator('.https-certificate-details').getByText(hostPrint).waitFor()
+      // Pinned, but the key was refused: neither the status nor the rail calls the host Ready.
+      const sshStatus = page.getByRole('region', { name: 'Status' }).locator('.status-chip')
+      assert.equal(await sshStatus.innerText(), 'Key refused')
+      const sshRailRow = page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ })
+      assert.match(await sshRailRow.evaluate((row) => row.textContent), /Key refused/)
       s.sshAuth = 'ok'
       await page.getByRole('button', { name: 'Test connection' }).click()
       await page.getByText('Connected and authenticated as admin@172.16.8.1:22.').waitFor()
+      await sshStatus.filter({ hasText: 'Ready' }).waitFor()
       assert.deepEqual(s.sshTests, [null, hostPrint, null])
+      // Unsaved edits to the host are asked about before another pane replaces them; Keep editing leaves both as they were.
+      await page.locator('.ssh-host-form').getByLabel('Notes').fill('Half-written note')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      await discard.getByRole('button', { name: 'Discard' }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      // A clean form asks nothing.
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.getByRole('button', { name: 'Test connection' }).waitFor()
+      assert.equal(await discard.count(), 0)
       // A pinned host presenting another key: the old pin is named beside the new one.
       s.sshPresented = otherPrint
       await page.getByRole('button', { name: 'Test connection' }).click()

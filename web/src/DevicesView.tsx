@@ -17,9 +17,12 @@ import {
   decodeCreatedSetup,
   decodeDeviceList,
   decodeDeviceSupport,
+  decodeDeviceUsage,
   deviceDisplayName,
   deviceProblems,
   deviceStatus,
+  deviceUsageSummary,
+  deviceUsageTotal,
   lastSeenLabel,
   platformLabel,
   setupDownloadPath,
@@ -33,6 +36,7 @@ import {
   type CreatedSetup,
   type DeviceList,
   type DeviceSupport,
+  type DeviceUsage,
   type PendingSetup,
 } from './devices.ts'
 import {
@@ -50,8 +54,10 @@ import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 import { formatDateTime } from './dateTime.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
 
@@ -66,14 +72,23 @@ const when = (value: string | null, none = 'Not reported'): string => value ? fo
 const removalMessage = (name: string) =>
   `Remove ${name}? It can no longer connect or renew, and any work on it is cancelled. Conversations, bindings and cron jobs set to it keep pointing at it and fail until changed. This does not uninstall the companion or remove trust from that computer; adding it again makes a new device.`
 
-/** `openHttpsSettings` is null for a User, who has no Settings to be sent to. */
-export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSettings: (() => void) | null; request?: typeof api }) {
+/** `openHttpsSettings` is null for a User, who has no Settings to be sent to. `openConversation` shows a conversation in Chat. */
+export function DevicesView({ openHttpsSettings, openConversation, request = api }: {
+  openHttpsSettings: (() => void) | null
+  openConversation?: (agentId: string, conversationId: string) => void
+  request?: typeof api
+}) {
   const [list, setList] = useState<DeviceList | null>(null)
   const [support, setSupport] = useState<DeviceSupport | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [supportError, setSupportError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [pane, setPane] = useState<Pane>({ kind: 'list' })
+  const [pane, setPaneNow] = useState<Pane>({ kind: 'list' })
+  // A half-written SSH host is asked about before another pane replaces it, as Agents and Channel Bindings ask.
+  const sshDirty = useRef(false)
+  const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  const setPane = (next: Pane) => confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
   const [removing, setRemoving] = useState<string | null>(null)
   const paneRef = useRef(pane)
   paneRef.current = pane
@@ -113,16 +128,19 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
   }, [loadList, loadSupport])
 
   async function remove(id: string) {
+    // The removed device's controls go with it: focus then goes to the rail's All devices row.
+    const restoreFocus = rememberFocus(() => document.querySelector<HTMLElement>('[data-devices-all]'))
     setRemoving(id)
     setActionError(null)
     try {
       await request<void>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
-      setPane((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
+      setPaneNow((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
     } catch (failure) {
       setActionError(failureText(failure, 'This could not be removed.'))
     } finally {
       setRemoving(null)
       await loadList()
+      restoreFocus()
     }
   }
 
@@ -142,7 +160,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
         <span aria-hidden="true" className="row-arrow">›</span>
       </button>
       <div className={workspaceClasses.list}>
-        <button aria-current={pane.kind === 'list' ? 'true' : undefined} className={workspaceClasses.row} onClick={() => setPane({ kind: 'list' })} type="button">
+        <button aria-current={pane.kind === 'list' ? 'true' : undefined} className={workspaceClasses.row} data-devices-all onClick={() => setPane({ kind: 'list' })} type="button">
           <span><strong>All devices</strong><small>Status and versions</small></span>
         </button>
         {devices.map((device) => <button aria-current={pane.kind === 'device' && pane.id === device.id ? 'true' : undefined} className={workspaceClasses.row} key={device.id} onClick={() => setPane({ kind: 'device', id: device.id })} type="button">
@@ -160,7 +178,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
         meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
-        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} state={ssh} />}
+        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setSshDirty} state={ssh} />}
         {/* Device read failures belong to the device panes; SshContent reports its own. */}
         {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
         {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
@@ -170,7 +188,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
           <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />
         </>}
         {pane.kind === 'device' && (shownDevice
-          ? <DeviceDetails device={shownDevice} now={now} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
+          ? <DeviceDetails device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
         {pane.kind === 'add' && <AddDevice
           now={now}
@@ -184,6 +202,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
         />}
       </WorkspaceBody>
     </WorkspaceContent>
+    {discardDialog}
   </WorkspaceFrame>
 }
 
@@ -241,15 +260,35 @@ function DeviceTable({ devices, loaded, now, support, openDevice, remove, removi
   </table>
 }
 
-function DeviceDetails({ device, now, support, remove, removing, request }: {
+function DeviceDetails({ device, now, support, remove, removing, request, openConversation }: {
   device: CompanionDevice
   now: number
   support: DeviceSupport | null
   remove: (id: string) => void
   removing: string | null
   request: typeof api
+  openConversation: ((agentId: string, conversationId: string) => void) | undefined
 }) {
   const name = deviceDisplayName(device)
+  // Read with the details, and again when the device changes: the removal confirmation names what would be left behind.
+  const [usage, setUsage] = useState<DeviceUsage | null>(null)
+  const [usageError, setUsageError] = useState<string | null>(null)
+  const loadUsage = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const loaded = decodeDeviceUsage(await request<unknown>(`/api/devices/${encodeURIComponent(device.id)}/usage`, signal ? { signal } : {}))
+      if (!signal?.aborted) { setUsage(loaded); setUsageError(null) }
+    } catch (failure) {
+      if (!signal?.aborted) setUsageError(failureText(failure, 'What uses this device could not be read.'))
+    }
+  }, [device.id, request])
+  useEffect(() => {
+    setUsage(null)
+    const controller = new AbortController()
+    void loadUsage(controller.signal)
+    return () => controller.abort()
+  }, [loadUsage])
+  const left = usage ? deviceUsageSummary(usage) : null
+  const removal = left ? `${removalMessage(name)} Now set to it: ${left}.` : removalMessage(name)
   const status = deviceStatus(device, support)
   const problems = deviceProblems(device, now)
   return <>
@@ -266,6 +305,30 @@ function DeviceDetails({ device, now, support, remove, removing, request }: {
         <div><dt>Capabilities</dt><dd>{device.capabilities.length > 0 ? device.capabilities.join(', ') : 'Reported while online'}</dd></div>
       </dl>
     </section>
+    <section aria-labelledby="device-usage-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader description="What is set to run its tools on this device. Removing the device changes none of them: their tool calls fail until each is set to another node."
+        title="Used by" titleId="device-usage-title" />
+      {usageError && <div className="error" role="alert"><span>{usageError}</span><button onClick={() => void loadUsage()} type="button">Retry</button></div>}
+      {!usage && !usageError && <p className="muted" role="status">Loading…</p>}
+      {usage && deviceUsageTotal(usage) === 0 && <p className="muted">Nothing is set to this device. A conversation, channel binding or cron job uses it once its node is set to {device.nodeLabel}.</p>}
+      {usage && deviceUsageTotal(usage) > 0 && <dl className="https-certificate-details device-usage">
+        {usage.conversations.count > 0 && <div><dt>Conversations ({usage.conversations.count})</dt><dd><ul>
+          {usage.conversations.items.map((item) => <li key={item.id}>{openConversation
+            ? <button className="devices-name" onClick={() => openConversation(item.agentId, item.id)} type="button">{item.title}</button> : item.title}</li>)}
+          {usage.conversations.count > usage.conversations.items.length && <li className="muted">and {usage.conversations.count - usage.conversations.items.length} more</li>}
+        </ul></dd></div>}
+        {usage.bindings.count > 0 && <div><dt>Channel bindings ({usage.bindings.count})</dt><dd><ul>
+          {usage.bindings.items.map((item) => <li key={item.id}>{item.name}</li>)}
+          {usage.bindings.count > usage.bindings.items.length && <li className="muted">and {usage.bindings.count - usage.bindings.items.length} more</li>}
+          <li><a href="#/channel-bindings">Open Channel Bindings</a></li>
+        </ul></dd></div>}
+        {usage.cronJobs.count > 0 && <div><dt>Cron jobs ({usage.cronJobs.count})</dt><dd><ul>
+          {usage.cronJobs.items.map((item) => <li key={item.id}>{item.conversationTitle}<small className="muted"> · {item.prompt}</small></li>)}
+          {usage.cronJobs.count > usage.cronJobs.items.length && <li className="muted">and {usage.cronJobs.count - usage.cronJobs.items.length} more</li>}
+          <li><a href="#/cron">Open Cron</a></li>
+        </ul></dd></div>}
+      </dl>}
+    </section>
     {device.state === 'active' && <ApprovedFolders device={device} key={device.id} request={request} />}
     <section aria-labelledby="device-diagnostics-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader description="Renewal, trust and address evidence this device has reported." title="Diagnostics" titleId="device-diagnostics-title" />
@@ -280,8 +343,8 @@ function DeviceDetails({ device, now, support, remove, removing, request }: {
       </dl>
     </section>
     <section className="danger-zone">
-      <div><strong>Remove registration</strong><p>Revokes this device’s identity. The companion stays installed on that computer, with its trust, and shows that it was removed.</p></div>
-      <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removalMessage(name)} onConfirm={() => remove(device.id)}>Remove registration</ConfirmButton>
+      <div><strong>Remove registration</strong><p>Revokes this device’s identity. The companion stays installed on that computer, with its trust, and shows that it was removed.{left && <> Still set to it: {left} (listed under Used by); they fail until changed.</>}</p></div>
+      <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removal} onConfirm={() => remove(device.id)}>Remove registration</ConfirmButton>
     </section>
   </>
 }
@@ -368,7 +431,11 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
   async function remove(path: string) {
     if (!state || saving) return
     // The button goes with its row: focus stays in the section.
-    if (await save(state, state.folders.map(folder => folder.path).filter(item => item !== path), `Removed ${path}.`)) field.current?.focus()
+    if (await save(state, state.folders.map(folder => folder.path).filter(item => item !== path), `Removed ${path}.`)) {
+      // What the field said about the list as it was (the limit, a duplicate) no longer holds.
+      setFieldError(null)
+      field.current?.focus()
+    }
   }
 
   const os = state?.os ?? null
@@ -441,6 +508,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
 
   async function create(delivery: 'installer' | 'registration') {
     if (!target) return
+    const restoreFocus = rememberFocus()
     setCreating(delivery)
     setCreateError(null)
     try {
@@ -451,6 +519,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
     } finally {
       setCreating(null)
       refresh()
+      restoreFocus()
     }
   }
 

@@ -117,16 +117,6 @@ internal sealed class AccountMailService(
 
     private async Task SendAsync(AccountMailMessage message, CancellationToken cancellationToken)
     {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT host, port, username, protected_password, from_address FROM account_mail_settings", connection);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return;
-        var host = reader.GetString(0);
-        var port = reader.GetInt32(1);
-        var username = reader.IsDBNull(2) ? null : reader.GetString(2);
-        var password = reader.IsDBNull(3) ? null : System.Text.Encoding.UTF8.GetString(protector.Unprotect(reader.GetFieldValue<byte[]>(3), PasswordContext, MaximumPasswordBytes));
-        var from = reader.GetString(4);
-
         var (subject, body) = message switch
         {
             PasswordResetMail => ("Reset your Harness password",
@@ -134,9 +124,76 @@ internal sealed class AccountMailService(
             _ => ("Confirm your Harness recovery address",
                 $"Use this link within 24 hours to confirm this address for account recovery:\n\n{await links.EmailVerificationAsync(message.Capability, cancellationToken)}")
         };
+        await DeliverAsync(message.To, subject, body, cancellationToken);
+    }
+
+    /// <summary>
+    /// Sends one message that carries no link, through the saved settings, and waits for the server's answer: the only way an
+    /// Administrator learns whether recovery mail can be delivered, since real recovery mail is sent after its response and a
+    /// failure is only logged. Returns null when the server accepted it, else why not, for an Administrator to read.
+    /// </summary>
+    internal async Task<string?> SendTestAsync(string to, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TestDeadline);
+        try
+        {
+            await DeliverAsync(to, "Harness test message",
+                "This Harness can send account recovery mail through the SMTP settings an Administrator saved.\n\nNothing needs to be done with this message.",
+                deadline.Token);
+            return null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return $"The mail server did not finish within {TestDeadline.TotalSeconds:0} seconds.";
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return DescribeFailure(exception);
+        }
+    }
+
+    private static readonly TimeSpan TestDeadline = TimeSpan.FromSeconds(30);
+
+    /// <summary>What went wrong, by stage, with the server's own bounded answer where it gave one. Never a credential.</summary>
+    internal static string DescribeFailure(Exception exception)
+    {
+        var stage = exception switch
+        {
+            AuthenticationException => "The mail server refused the username and password",
+            SslHandshakeException => "A secure connection could not be established (the server's certificate must be trusted, and the port must offer TLS on 465 or STARTTLS otherwise)",
+            SmtpCommandException => "The mail server refused the message",
+            SmtpProtocolException or MailKit.ProtocolException => "The mail server did not answer as an SMTP server",
+            System.Net.Sockets.SocketException or IOException => "The mail server could not be reached",
+            NotSupportedException => "The mail server does not offer what these settings need (STARTTLS or sign-in)",
+            CredentialProtectionException => "The saved SMTP password could not be read",
+            MimeKit.ParseException or FormatException => "An address is not valid",
+            _ => "The message could not be sent"
+        };
+        var detail = new string(exception.Message.Where(character => !char.IsControl(character)).Take(200).ToArray()).Trim();
+        return detail.Length == 0 ? $"{stage}." : $"{stage}: {detail.TrimEnd('.')}.";
+    }
+
+    private async Task DeliverAsync(string to, string subject, string body, CancellationToken cancellationToken)
+    {
+        string host, from;
+        int port;
+        string? username, password;
+        await using (var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand("SELECT host, port, username, protected_password, from_address FROM account_mail_settings", connection);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("Mail settings were removed.");
+            host = reader.GetString(0);
+            port = reader.GetInt32(1);
+            username = reader.IsDBNull(2) ? null : reader.GetString(2);
+            password = reader.IsDBNull(3) ? null : System.Text.Encoding.UTF8.GetString(protector.Unprotect(reader.GetFieldValue<byte[]>(3), PasswordContext, MaximumPasswordBytes));
+            from = reader.GetString(4);
+        }
+
         var mime = new MimeMessage();
         mime.From.Add(MailboxAddress.Parse(from));
-        mime.To.Add(MailboxAddress.Parse(message.To));
+        mime.To.Add(MailboxAddress.Parse(to));
         mime.Subject = subject;
         mime.Body = new TextPart("plain") { Text = body };
         using var client = new SmtpClient();

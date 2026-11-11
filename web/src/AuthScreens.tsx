@@ -1,10 +1,19 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountSessionController } from './accountSession.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
 import { BrandMark } from './icons.tsx'
+import { isRecord } from './jsonValues.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 export const PASSWORD_HINT = 'Use at least 15 characters. A long phrase works well.'
+
+/**
+ * The one part of the server's password rule a page can check by itself (HarnessPasswordValidator counts Unicode scalar
+ * values, as this does): the message the server would give, or null. The common-password list stays the server's.
+ */
+export const passwordLengthProblem = (password: string): string | null =>
+  [...password].length < 15 ? 'Use at least 15 characters.' : [...password].length > 128 ? 'Use at most 128 characters.' : null
 
 export function AuthScreenFrame({ title, children }: { title: string; children: ReactNode }) {
   return <main className="auth-screen">
@@ -16,20 +25,25 @@ export function AuthScreenFrame({ title, children }: { title: string; children: 
   </main>
 }
 
-export function LoginScreen({ controller, emailRecovery, notice }: { controller: AccountSessionController; emailRecovery: boolean; notice: string | null }) {
+/** `username` starts the form with the account a just-redeemed link named. */
+export function LoginScreen({ controller, emailRecovery, notice, username = null }: { controller: AccountSessionController; emailRecovery: boolean; notice: string | null; username?: string | null }) {
   const [mode, setMode] = useState<'login' | 'forgot'>('login')
+  // What was typed survives a look at Forgot password? and goes with it, so nobody types the name twice.
+  const [typed, setTyped] = useState(username ?? '')
   return mode === 'login'
-    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} />
-    : <ForgotPasswordForm back={() => setMode('login')} />
+    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} username={typed} />
+    : <ForgotPasswordForm back={() => setMode('login')} setUsername={setTyped} username={typed} />
 }
 
-function LoginForm({ controller, forgot, notice }: { controller: AccountSessionController; forgot: (() => void) | null; notice: string | null }) {
-  const [username, setUsername] = useState('')
+function LoginForm({ controller, forgot, notice, username, setUsername }: {
+  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void
+}) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -38,30 +52,35 @@ function LoginForm({ controller, forgot, notice }: { controller: AccountSessionC
       await controller.completeLogin()
     } catch (failure) {
       setBusy(false)
+      restoreFocus()
       setError(failureText(failure, 'Harness could not be reached. Try again.'))
     }
   }
   return <AuthScreenFrame title="Sign in">
     {notice && <p className="storage-warning" role="status">{notice}</p>}
     <form onSubmit={(event) => void submit(event)}>
-      <label>Username<input autoComplete="username" autoFocus disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
-      <label>Password<input autoComplete="current-password" disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
+      <label>Username<input autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
+      <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions auth-actions">
-        <button disabled={busy || username.length === 0 || password.length === 0} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
+        <button disabled={busy} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
         {forgot && <button className="secondary-button" disabled={busy} onClick={forgot} type="button">Forgot password?</button>}
       </div>
     </form>
+    {/* Without email recovery there is no self-service way back, and an Administrator cannot reset a password either. */}
+    {!forgot && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
   </AuthScreenFrame>
 }
 
-function ForgotPasswordForm({ back }: { back: () => void }) {
-  const [username, setUsername] = useState('')
+function ForgotPasswordForm({ back, username, setUsername }: { back: () => void; username: string; setUsername: (value: string) => void }) {
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const backButton = useRef<HTMLButtonElement>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    // The form goes once the request was accepted: Back to sign in is what remains.
+    const restoreFocus = rememberFocus(() => backButton.current)
     setBusy(true)
     setError(null)
     try {
@@ -71,22 +90,23 @@ function ForgotPasswordForm({ back }: { back: () => void }) {
       setError(failureText(failure, 'Harness could not be reached. Try again.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <AuthScreenFrame title="Reset your password">
     {sent
-      ? <p className="workspace-success" role="status">If that account has a verified recovery address, a reset link is on its way.</p>
+      ? <p className="workspace-success" role="status">If that account has a confirmed recovery address, a reset link is on its way. It is valid for 30 minutes. Without one, ask the person who operates this Harness for a recovery link.</p>
       : <form onSubmit={(event) => void submit(event)}>
         <label>Username<input autoComplete="username" autoFocus disabled={busy} maxLength={64} onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
         {error && <p className="error" role="alert">{error}</p>}
         <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Sending…' : 'Send reset link'}</button></div>
       </form>}
-    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} type="button">Back to sign in</button></div>
+    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} ref={backButton} type="button">Back to sign in</button></div>
   </AuthScreenFrame>
 }
 
 const capabilityScreens = {
-  activate: { title: 'Activate your account', action: 'Activate account', path: '/api/auth/activate', done: 'Your account is ready. Sign in with your new password.' },
+  activate: { title: 'Activate your account', action: 'Activate account', path: '/api/auth/activate', done: 'Your password is set. Sign in with it.' },
   reset: { title: 'Choose a new password', action: 'Set password', path: '/api/auth/password-reset/complete', done: 'Your password changed and every earlier session ended. Sign in with the new one.' },
   'verify-email': { title: 'Confirm your recovery address', action: 'Confirm address', path: '/api/auth/recovery-email/verify', done: 'Your recovery address is confirmed.' },
 } as const
@@ -99,6 +119,10 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   const [confirmation, setConfirmation] = useState('')
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
+  // An activation answers with the account's username, which the person may never have been told.
+  const [redeemedUsername, setRedeemedUsername] = useState<string | null>(null)
+  // An operator's recovery link also works for a disabled account, which still cannot sign in.
+  const [redeemedDisabled, setRedeemedDisabled] = useState(false)
   const [error, setError] = useState<string | null>(link.capability === null ? 'This link is invalid or has expired.' : null)
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -106,10 +130,19 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       setError('The two passwords differ.')
       return
     }
+    const problem = needsPassword ? passwordLengthProblem(password) : null
+    if (problem) {
+      setError(problem)
+      return
+    }
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
-      await api<void>(screen.path, jsonRequest(needsPassword ? { capability: link.capability, password } : { capability: link.capability }))
+      const answer = await api<unknown>(screen.path, jsonRequest(needsPassword ? { capability: link.capability, password } : { capability: link.capability }))
+      const named = isRecord(answer) && typeof answer.username === 'string' && answer.username.length > 0 ? answer.username : null
+      setRedeemedUsername(named)
+      setRedeemedDisabled(isRecord(answer) && answer.disabled === true)
       setPassword('')
       setConfirmation('')
       setDone(true)
@@ -119,10 +152,15 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
         : failureText(failure, 'Harness could not be reached. Try again.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
-  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability()} type="button">Continue to Harness</button></div>
-  if (done) return <AuthScreenFrame title={screen.title}><p className="workspace-success" role="status">{screen.done}</p>{leave}</AuthScreenFrame>
+  const leave = <div className="form-actions auth-actions"><button autoFocus={done} className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} type="button">Continue to Harness</button></div>
+  if (done) return <AuthScreenFrame title={screen.title}>
+    {redeemedDisabled
+      ? <p className="storage-warning" role="status">Your password is set{redeemedUsername && <> for <strong>{redeemedUsername}</strong></>}, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.</p>
+      : <p className="workspace-success" role="status">{screen.done}{redeemedUsername && <> Your username is <strong>{redeemedUsername}</strong>.</>}</p>}{leave}
+  </AuthScreenFrame>
   if (link.capability === null) return <AuthScreenFrame title={screen.title}><p className="error" role="alert">{error}</p>{leave}</AuthScreenFrame>
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>

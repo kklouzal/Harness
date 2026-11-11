@@ -128,3 +128,28 @@ test('responses are decoded strictly', () => {
   assert.equal(feedbackPaths.all({ category: null, state: 'awaiting_review' }, null), '/api/admin/feedback?state=awaiting_review')
   assert.equal(feedbackPaths.all({ category: null, state: null }, null), '/api/admin/feedback')
 })
+
+test('sizes read against the megabyte limits, and a small image never reads as 0.00 MB', async () => {
+  const { formatMegabytes } = await import('./feedback.ts')
+  assert.equal(formatMegabytes(0), '0.00 MB')
+  assert.equal(formatMegabytes(180), '1 kB')
+  assert.equal(formatMegabytes(4096), '4 kB')
+  assert.equal(formatMegabytes(10_485), '10 kB')
+  assert.equal(formatMegabytes(10_486), '0.01 MB')
+  assert.equal(formatMegabytes(178_257), '0.17 MB')
+  assert.equal(formatMegabytes(3 * 1_048_576), '3.0 MB')
+})
+
+test('stored diagnostic details read with the labels the dialog showed, in its order', async () => {
+  const { feedbackContextRows } = await import('./feedback.ts')
+  const rows = feedbackContextRows({ route: '#/settings', view: 'settings', userAgent: 'Fixture/1.0', viewport: { width: 1440, height: 900 },
+    devicePixelRatio: 2, timestamp: '2026-11-08T12:00:00.000Z', theme: 'dark', harnessVersion: '8d1812414d6d', later: { a: 1 } })
+  assert.deepEqual(rows.map(([term]) => term), ['Harness version', 'Page', 'Browser', 'Window', 'Time', 'Theme', 'later'])
+  const value = Object.fromEntries(rows)
+  assert.equal(value['Window'], '1440 × 900 at 2× pixel ratio')
+  assert.equal(value['Page'], '#/settings')
+  assert.equal(value['Time'], new Date('2026-11-08T12:00:00.000Z').toLocaleString())
+  assert.equal(value['later'], '{"a":1}')
+  // Without the window, the pixel ratio keeps its own row instead of vanishing.
+  assert.deepEqual(feedbackContextRows({ devicePixelRatio: 1.5 }), [['devicePixelRatio', '1.5']])
+})

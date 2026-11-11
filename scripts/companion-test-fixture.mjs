@@ -36,6 +36,8 @@ export function companionFixtureBody(pathname, method = 'GET') {
   // Settings marks providers that are down (GET /api/provider-outages) whenever it lists providers: none here.
   if (pathname === '/api/provider-outages') return []
   if (pathname === '/api/channel-bindings/tools') return bindingToolCatalog
+  // Devices → device → Used by: nothing is set to the device.
+  if (/^\/api\/devices\/[^/]+\/usage$/.test(pathname)) return { conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } }
   if (/^\/api\/agents\/[^/]+\/active-memory$/.test(pathname)) return defaultActiveMemoryView
   const selection = /^\/api\/conversations\/([^/]+)\/node-selection$/.exec(pathname)
   return selection && {

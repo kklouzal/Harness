@@ -272,3 +272,40 @@ export function setupRunInstructions(platform: string, fileName: string | null):
 }
 
 export const targetSizeLabel = (target: DeviceTarget): string => compactByteCount(target.size)
+
+/** What is set to run its tools on a device (GET /api/devices/{id}/usage): whole counts, and up to 20 of each by name. */
+export type DeviceUsage = {
+  conversations: { count: number; items: Array<{ id: string; agentId: string; title: string }> }
+  bindings: { count: number; items: Array<{ id: string; name: string }> }
+  cronJobs: { count: number; items: Array<{ id: string; conversationTitle: string; prompt: string }> }
+}
+
+export function decodeDeviceUsage(value: unknown): DeviceUsage {
+  const invalid = (): never => { throw new Error('Device usage data is invalid.') }
+  const section = <T>(part: unknown, item: (row: Record<string, unknown>) => T | null): { count: number; items: T[] } => {
+    if (!isRecord(part) || !Number.isSafeInteger(part.count) || (part.count as number) < 0 || !Array.isArray(part.items)) return invalid()
+    const items = part.items.map((row) => (isRecord(row) ? item(row) : null) ?? invalid())
+    if (items.length > (part.count as number)) return invalid()
+    return { count: part.count as number, items }
+  }
+  if (!isRecord(value)) return invalid()
+  return {
+    conversations: section(value.conversations, (row) => isUuid(row.id) && isUuid(row.agentId) && text(row.title) ? { id: row.id, agentId: row.agentId, title: row.title } : null),
+    bindings: section(value.bindings, (row) => isUuid(row.id) && text(row.name) ? { id: row.id, name: row.name } : null),
+    cronJobs: section(value.cronJobs, (row) => isUuid(row.id) && text(row.conversationTitle) && text(row.prompt)
+      ? { id: row.id, conversationTitle: row.conversationTitle, prompt: row.prompt } : null),
+  }
+}
+
+export const deviceUsageTotal = (usage: DeviceUsage): number => usage.conversations.count + usage.bindings.count + usage.cronJobs.count
+
+/** One line for the removal confirmation: what will be left pointing at the device. Null when nothing is. */
+export function deviceUsageSummary(usage: DeviceUsage): string | null {
+  const parts = [
+    [usage.conversations.count, 'conversation', 'conversations'],
+    [usage.bindings.count, 'channel binding', 'channel bindings'],
+    [usage.cronJobs.count, 'cron job', 'cron jobs'],
+  ].filter(([count]) => (count as number) > 0).map(([count, one, many]) => `${count} ${count === 1 ? one : many}`)
+  if (parts.length === 0) return null
+  return parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
+}

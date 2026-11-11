@@ -14,7 +14,73 @@ internal static class CompanionOwnerEndpoints
         app.MapGet("/api/devices/enrollments/{id:guid}/setup", DownloadSetupAsync);
         app.MapGet("/api/devices/enrollments/{id:guid}/registration", DownloadRegistrationAsync);
         app.MapGet("/api/devices/installers/{platform}/{architecture}", DownloadGenericInstallerAsync);
+        app.MapGet("/api/devices/{id:guid}/usage", UsageAsync);
         app.MapDelete("/api/devices/{id:guid}", RemoveAsync);
+    }
+
+    /// <summary>How many of each kind a usage answer lists by name; the counts are always whole.</summary>
+    internal const int UsageListLimit = 20;
+
+    // What is set to run its tools on this device: the owner's conversations, channel bindings and cron jobs. Removing the
+    // device changes none of them, and their tool calls fail until each is pointed elsewhere, so the page lists them first.
+    // Coding projects never appear: their conversations run on Harness (specification 17.2).
+    private static async Task<IResult> UsageAsync(Guid id, CurrentIdentity identity, IConfiguration configuration, CancellationToken cancellationToken)
+    {
+        var owner = identity.User.Id;
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using (var exists = new NpgsqlCommand("SELECT 1 FROM companion_devices WHERE id=@device AND owner_user_id=@owner AND state<>'pending'", scope.Connection))
+        {
+            exists.Parameters.AddWithValue("device", id);
+            exists.Parameters.AddWithValue("owner", owner);
+            if (await exists.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound(new { error = "This device does not exist." });
+        }
+        async Task<(long Count, List<object> Items)> ReadAsync(string countSql, string listSql, Func<NpgsqlDataReader, object> read)
+        {
+            long count;
+            await using (var counting = new NpgsqlCommand(countSql, scope.Connection))
+            {
+                counting.Parameters.AddWithValue("device", id);
+                counting.Parameters.AddWithValue("owner", owner);
+                count = (long)(await counting.ExecuteScalarAsync(cancellationToken))!;
+            }
+            var items = new List<object>();
+            if (count == 0) return (count, items);
+            await using var listing = new NpgsqlCommand(listSql, scope.Connection);
+            listing.Parameters.AddWithValue("device", id);
+            listing.Parameters.AddWithValue("owner", owner);
+            listing.Parameters.AddWithValue("limit", UsageListLimit);
+            await using var reader = await listing.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) items.Add(read(reader));
+            return (count, items);
+        }
+        // A conversation a binding or a cron job owns takes its node from that binding or job, which the other lists show.
+        const string webConversations = """
+            FROM conversations c
+            WHERE c.owner_user_id=@owner AND c.default_node_id=@device
+              AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=@owner)
+            """;
+        var conversations = await ReadAsync($"SELECT count(*) {webConversations}",
+            $"SELECT c.id, c.agent_id, c.title {webConversations} ORDER BY lower(c.title), c.id LIMIT @limit",
+            reader => new { id = reader.GetGuid(0), agentId = reader.GetGuid(1), title = reader.GetString(2) });
+        var bindings = await ReadAsync(
+            "SELECT count(*) FROM channel_bindings WHERE owner_user_id=@owner AND node_id=@device",
+            "SELECT id, display_name FROM channel_bindings WHERE owner_user_id=@owner AND node_id=@device ORDER BY lower(display_name), id LIMIT @limit",
+            reader => new { id = reader.GetGuid(0), name = reader.GetString(1) });
+        var cronJobs = await ReadAsync(
+            "SELECT count(*) FROM cron_jobs WHERE owner_user_id=@owner AND node_id=@device",
+            """
+            SELECT j.id, c.title, left(j.prompt, 120) FROM cron_jobs j
+            JOIN conversations c ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
+            WHERE j.owner_user_id=@owner AND j.node_id=@device ORDER BY lower(c.title), j.id LIMIT @limit
+            """,
+            reader => new { id = reader.GetGuid(0), conversationTitle = reader.GetString(1), prompt = reader.GetString(2) });
+        return Results.Ok(new
+        {
+            conversations = new { count = conversations.Count, items = conversations.Items },
+            bindings = new { count = bindings.Count, items = bindings.Items },
+            cronJobs = new { count = cronJobs.Count, items = cronJobs.Items }
+        });
     }
 
     internal sealed record CreateEnrollmentRequest(string Platform, string Architecture, string Delivery);

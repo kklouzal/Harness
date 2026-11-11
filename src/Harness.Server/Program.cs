@@ -362,7 +362,9 @@ builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
-builder.Services.AddHostedService<UserNotificationWorker>();
+// One instance, hosted and resolvable: the test-notification route sends through the worker that owns the push transport.
+builder.Services.AddSingleton<UserNotificationWorker>();
+builder.Services.AddHostedService(services => services.GetRequiredService<UserNotificationWorker>());
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 var execScheduling = ExecJobSchedulingPolicy.Read(builder.Configuration);
 builder.Services.AddSingleton(execScheduling);

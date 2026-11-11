@@ -2,7 +2,8 @@ import { isRecord } from './jsonValues.ts'
 
 // Account routes (AccountEndpoints.cs). Everything here is metadata: no route exposes an account's private content.
 
-export type OwnProfile = { id: string; username: string; displayName: string; role: string; recoveryEmailConfirmed: boolean }
+/** `recoveryEmail` is the confirmed address, or null while none is confirmed. */
+export type OwnProfile = { id: string; username: string; displayName: string; role: string; recoveryEmailConfirmed: boolean; recoveryEmail: string | null }
 export type OwnSession = { id: string; createdAt: string; lastInteractiveAt: string; absoluteExpiresAt: string; clientLabel: string | null; current: boolean }
 export type ManagedAccount = {
   id: string
@@ -16,6 +17,8 @@ export type ManagedAccount = {
   activatedAt: string | null
   recoveryEmailConfirmed: boolean
   networkAllowlist: string[]
+  /** The newest sign-in the audit recorded, or null when it holds none. */
+  lastSignInAt: string | null
 }
 /** A deletion still finishing after its account row went (the purge removes it before the files): no name, only what it owes. */
 export type RemovedAccount = { id: string; removed: true; settlement: { phase: string, blocker: string | null } }
@@ -36,9 +39,10 @@ function decodeRows<T>(value: unknown, decode: (row: unknown) => T, label: strin
 
 export function decodeOwnProfile(value: unknown): OwnProfile {
   if (!isRecord(value) || !text(value.id) || !text(value.username) || !text(value.displayName) || !text(value.role)
-      || typeof value.recoveryEmailConfirmed !== 'boolean')
+      || typeof value.recoveryEmailConfirmed !== 'boolean' || !nullableText(value.recoveryEmail ?? null))
     throw new Error('Your account returned an invalid response.')
-  return { id: value.id, username: value.username, displayName: value.displayName, role: value.role, recoveryEmailConfirmed: value.recoveryEmailConfirmed }
+  return { id: value.id, username: value.username, displayName: value.displayName, role: value.role, recoveryEmailConfirmed: value.recoveryEmailConfirmed,
+    recoveryEmail: (value.recoveryEmail ?? null) as string | null }
 }
 
 export const decodeOwnSessions = (value: unknown): OwnSession[] => decodeRows(value, (row) => {
@@ -62,12 +66,13 @@ export const decodeManagedAccounts = (value: unknown): AccountListEntry[] => dec
       || (row.role !== 'User' && row.role !== 'Administrator')
       || !['pending', 'active', 'disabled', 'deleting'].includes(row.state as string)
       || !date(row.createdAt) || !nullableDate(row.activatedAt) || typeof row.recoveryEmailConfirmed !== 'boolean'
-      || !Array.isArray(row.networkAllowlist) || !row.networkAllowlist.every(text))
+      || !Array.isArray(row.networkAllowlist) || !row.networkAllowlist.every(text) || !nullableDate(row.lastSignInAt ?? null))
     throw new Error('The account list returned an invalid response.')
   return {
     id: row.id, username: row.username, displayName: row.displayName, role: row.role, state: row.state as ManagedAccount['state'],
     settlement: decodeSettlement(row.settlement),
     createdAt: row.createdAt, activatedAt: row.activatedAt, recoveryEmailConfirmed: row.recoveryEmailConfirmed, networkAllowlist: row.networkAllowlist as string[],
+    lastSignInAt: (row.lastSignInAt ?? null) as string | null,
   }
 }, 'The account list')
 
@@ -175,4 +180,78 @@ export function decodeAccountProviders(value: unknown): AccountProviders {
         ? null : decodeChatOption(value.defaultChat.personalUnavailable),
     },
   }
+}
+
+/**
+ * A session's browser and operating system, from the user agent the server recorded at sign-in ("Firefox on Windows").
+ * Null when the text names neither: the caller then shows a generic label. Order matters: Edge and Opera also say Chrome,
+ * Chrome also says Safari, and Android also says Linux.
+ */
+export function sessionClientName(userAgent: string | null): string | null {
+  if (!userAgent) return null
+  const browser = /\bEdg(?:e|A|iOS)?\//.test(userAgent) ? 'Edge'
+    : /\bOPR\//.test(userAgent) ? 'Opera'
+    : /\bFirefox\/|\bFxiOS\//.test(userAgent) ? 'Firefox'
+    : /\bChrome\/|\bCriOS\//.test(userAgent) ? 'Chrome'
+    : /\bSafari\//.test(userAgent) ? 'Safari'
+    : null
+  const system = /\bAndroid\b/.test(userAgent) ? 'Android'
+    : /\b(?:iPhone|iPad|iPod)\b/.test(userAgent) ? 'iOS'
+    : /\bWindows\b/.test(userAgent) ? 'Windows'
+    : /\bCrOS\b/.test(userAgent) ? 'ChromeOS'
+    : /\bMac OS X\b|\bMacintosh\b/.test(userAgent) ? 'macOS'
+    : /\bLinux\b|\bX11\b/.test(userAgent) ? 'Linux'
+    : null
+  if (browser && system) return `${browser} on ${system}`
+  return browser ?? system
+}
+
+/**
+ * What an account's unfinished disablement or deletion waits for, in words (docs/accounts.md "Settlement" has the full table and
+ * what to do). An unknown code is shown as it is, so a newer server's blocker still reads as something.
+ */
+const settlementBlockers: Record<string, string> = {
+  runtime_quarantined: 'its execution Pod has not been proved stopped',
+  runtime_unavailable: 'its execution Pod has not been proved stopped',
+  runtime_draining: 'its execution Pod is stopping',
+  runs_active: 'its runs are ending',
+  jobs_active: 'its background jobs are ending',
+  job_process_unsettled: 'a background job\u2019s process has not ended',
+  subagents_unsettled: 'its subagents are ending',
+  device_calls_active: 'a call on one of its devices is still open',
+  background_work_live: 'background model work has not ended',
+  terminals_unsettled: 'a project terminal is closing',
+  mcp_closing: 'an MCP session is closing',
+  channel_sending: 'a channel message is being sent',
+  voice_playing: 'voice audio is playing',
+  run_still_finishing: 'a run is finishing',
+  browser_cleanup_unconfirmed: 'a browser is closing',
+  project_share_unavailable: 'a project share cannot be unmounted',
+  share_still_mounted: 'a project share is still mounted',
+  storage_unavailable: 'storage is unavailable',
+  database_unavailable: 'the database was unavailable; retrying',
+  kubernetes_unavailable: 'Kubernetes was unavailable; retrying',
+  settlement_timed_out: 'the last attempt timed out; retrying',
+  settlement_failed: 'the last attempt failed; retrying (see the server log)',
+}
+
+export const settlementBlockerText = (blocker: string): string => settlementBlockers[blocker] ?? blocker
+
+/** The audit's areas: the first part of an action (`account.disable` is in `account`), as `GET /api/admin/audit?area=` takes it. */
+export const auditAreas = [
+  { value: 'account', label: 'Accounts' },
+  { value: 'session', label: 'Sign-ins' },
+  { value: 'mail', label: 'Mail settings' },
+  { value: 'feedback', label: 'Feedback' },
+  { value: 'ssh', label: 'SSH hosts and keys' },
+  { value: 'mcp', label: 'MCP servers' },
+] as const
+
+/** The audit list's query: a page of `limit` before an event ID, optionally one area and one account (as actor or target). */
+export function auditQuery(limit: number, before: number | null, area: string, account: string): string {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (before !== null) query.set('before', String(before))
+  if (area) query.set('area', area)
+  if (account) query.set('account', account)
+  return `/api/admin/audit?${query}`
 }

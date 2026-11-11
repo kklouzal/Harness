@@ -864,6 +864,95 @@ public sealed class UserNotificationsPostgreSqlTests
             TestContext.Current.CancellationToken))!;
     }
 
+    private sealed class PushService(HttpStatusCode status) : HttpMessageHandler
+    {
+        internal int Requests;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Requests);
+            return Task.FromResult(new HttpResponseMessage(status));
+        }
+    }
+
+    // Account → Notifications → Send test notification: one push to one of the owner's own subscriptions through the worker
+    // that owns the push transport, with the push service's answer as the result. A subscription the push service has
+    // forgotten is removed; another account's subscription does not exist; once the worker stopped, nothing is sent.
+    [PostgreSqlFact]
+    public async Task ATestPushReportsThePushServicesAnswerAndCreatesNoNotification()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"push-test-{Guid.NewGuid():N}", "Push Tester"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"push-test-other-{Guid.NewGuid():N}", "Push Other"));
+        var keys = P256Keys();
+        var settings = new WebPushSettings(true, keys.Public, keys.Private, "mailto:operator@example.test");
+        // What a browser gives for a subscription: an uncompressed P-256 point and a 16-byte secret.
+        var browser = P256Keys();
+        var auth = Encode(RandomNumberGenerator.GetBytes(16));
+        async Task<Guid> SubscriptionAsync(Guid account)
+        {
+            var id = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var insert = new NpgsqlCommand(
+                "INSERT INTO web_push_subscriptions (id, owner_user_id, endpoint, p256dh, auth) VALUES (@id, @owner, @endpoint, @p256dh, @auth)", connection);
+            insert.Parameters.AddWithValue("id", id);
+            insert.Parameters.AddWithValue("owner", account);
+            insert.Parameters.AddWithValue("endpoint", $"https://fcm.googleapis.com/fcm/send/test-{id:N}");
+            insert.Parameters.AddWithValue("p256dh", browser.Public);
+            insert.Parameters.AddWithValue("auth", auth);
+            await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            return id;
+        }
+        UserNotificationWorker Worker(HttpMessageHandler handler, WebPushSettings? with = null)
+        {
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            return new UserNotificationWorker(PostgresTestSupport.Configuration(connectionString, "push-test-worker", "Push Test Worker"),
+                readiness, new UserNotificationBroadcaster(), with ?? settings, NullLogger<UserNotificationWorker>.Instance, handler);
+        }
+        try
+        {
+            var mine = await SubscriptionAsync(owner.Id);
+            var theirs = await SubscriptionAsync(other.Id);
+            var token = TestContext.Current.CancellationToken;
+
+            var accepting = new PushService(HttpStatusCode.Created);
+            using (var worker = Worker(accepting))
+            {
+                Assert.Equal(PushTestOutcome.Sent, await worker.SendTestAsync(owner.Id, mine, token));
+                Assert.Equal(1, accepting.Requests);
+                Assert.Equal(PushTestOutcome.NotFound, await worker.SendTestAsync(owner.Id, theirs, token));
+                Assert.Equal(PushTestOutcome.NotFound, await worker.SendTestAsync(owner.Id, Guid.NewGuid(), token));
+                Assert.Equal(1, accepting.Requests);
+            }
+            Assert.False(await ExistsAsync(connectionString, "SELECT EXISTS (SELECT 1 FROM user_notification_events WHERE owner_user_id=@id);", owner.Id));
+
+            using (var worker = Worker(new PushService(HttpStatusCode.Forbidden)))
+                Assert.Equal(PushTestOutcome.Rejected, await worker.SendTestAsync(owner.Id, mine, token));
+            using (var worker = Worker(new PushService(HttpStatusCode.ServiceUnavailable)))
+                Assert.Equal(PushTestOutcome.Failed, await worker.SendTestAsync(owner.Id, mine, token));
+            Assert.True(await ExistsAsync(connectionString, "SELECT EXISTS (SELECT 1 FROM web_push_subscriptions WHERE owner_user_id=@id);", owner.Id));
+
+            // Released: a worker that was disposed sends nothing more.
+            var afterStop = new PushService(HttpStatusCode.Created);
+            var stopped = Worker(afterStop);
+            stopped.Dispose();
+            Assert.Equal(PushTestOutcome.Unavailable, await stopped.SendTestAsync(owner.Id, mine, token));
+            Assert.Equal(0, afterStop.Requests);
+            using (var unconfigured = Worker(afterStop, new WebPushSettings(false, null, null, null)))
+                Assert.Equal(PushTestOutcome.Unavailable, await unconfigured.SendTestAsync(owner.Id, mine, token));
+
+            using (var worker = Worker(new PushService(HttpStatusCode.Gone)))
+                Assert.Equal(PushTestOutcome.Expired, await worker.SendTestAsync(owner.Id, mine, token));
+            Assert.False(await ExistsAsync(connectionString, "SELECT EXISTS (SELECT 1 FROM web_push_subscriptions WHERE owner_user_id=@id);", owner.Id));
+            Assert.True(await ExistsAsync(connectionString, "SELECT EXISTS (SELECT 1 FROM web_push_subscriptions WHERE owner_user_id=@id);", other.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     private static DatabaseApplicationFactory PushFactory(
         string connectionString, CurrentUser owner, WebPushSettings settings) =>
         new(connectionString, owner, configureServices: services =>

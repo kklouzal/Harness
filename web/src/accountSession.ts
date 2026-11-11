@@ -33,6 +33,8 @@ export type SessionSnapshot = Readonly<{
   capability: CapabilityLink | null
   /** A sensitive route refused for lack of a recent password check. */
   reauthentication: boolean
+  /** The username a redeemed activation link named, for the sign-in form that follows it. */
+  suggestedUsername: string | null
 }>
 
 type AuthState = {
@@ -116,7 +118,7 @@ export class AccountSessionController {
 
   constructor(environment: SessionControllerEnvironment, capability: CapabilityLink | null) {
     this.environment = environment
-    this.snapshot = { view: { phase: 'loading' }, capability, reauthentication: false }
+    this.snapshot = { view: { phase: 'loading' }, capability, reauthentication: false, suggestedUsername: null }
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -144,8 +146,9 @@ export class AccountSessionController {
     this.publish({ capability })
   }
 
-  dismissCapability(): void {
-    this.publish({ capability: null })
+  /** `username` is the account a redeemed link named, which the sign-in form that follows starts with. */
+  dismissCapability(username: string | null = null): void {
+    this.publish({ capability: null, suggestedUsername: username })
   }
 
   dismissReauthentication(): void {
@@ -252,7 +255,8 @@ export class AccountSessionController {
     const scope = { instanceId: bootstrap.instanceId, userId: state.user.id }
     try { removeOtherAccountsSessionState(this.environment.privateStorage(), scope) } catch { /* Blocked storage holds nothing to remove. */ }
     this.session = { user: state.user, sessionContext: state.sessionContext!, bootstrap, emailRecovery: state.emailRecovery, scope }
-    this.publish({ view: { phase: 'signed-in', session: this.session, suspended: false } })
+    // A new session: the name a redeemed link suggested has served, and the next sign-in form starts empty.
+    this.publish({ view: { phase: 'signed-in', session: this.session, suspended: false }, suggestedUsername: null })
   }
 
   /** Everything of the bound session ends here: requests, streams, rendered state, then its persisted drafts. */

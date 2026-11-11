@@ -6,13 +6,14 @@ import { sessionKey, type AccountSession, type AccountSessionController } from '
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import { AuthScreenFrame, CapabilityScreen, LoginScreen } from './AuthScreens.tsx'
+import { rememberFocus } from './focusRestore.ts'
 
 /**
  * Owns everything private on the page. It renders no application until the server names a session, and keys the
  * application by that session's identity, so a different user or context is a new mount rather than a cleanup.
  */
 export function AccountSessionBoundary({ controller }: { controller: AccountSessionController }) {
-  const { view, capability, reauthentication } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  const { view, capability, reauthentication, suggestedUsername } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   if (view.phase === 'loading') {
     return <AuthScreenFrame title="Harness"><p className="muted" role="status">Checking your session…</p></AuthScreenFrame>
   }
@@ -23,7 +24,7 @@ export function AccountSessionBoundary({ controller }: { controller: AccountSess
     </AuthScreenFrame>
   }
   if (capability) return <CapabilityScreen controller={controller} link={capability} />
-  if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} />
+  if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} username={suggestedUsername} />
   return <div className="account-session" hidden={view.suspended}>
     <SignedInApplication controller={controller} key={sessionKey(view.session)} session={view.session} suspended={view.suspended} />
     {reauthentication && !view.suspended && <ReauthenticationDialog cancel={() => controller.dismissReauthentication()} confirmed={() => controller.completeReauthentication()} username={view.session.user.username} />}
@@ -46,6 +47,8 @@ function ReauthenticationDialog({ cancel, confirmed, username }: { cancel: () =>
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    // A refused password leaves the dialog open: the cursor goes back into the field instead of nowhere.
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -55,6 +58,7 @@ function ReauthenticationDialog({ cancel, confirmed, username }: { cancel: () =>
     } catch (failure) {
       setError(failureText(failure, 'Your password could not be confirmed.'))
       setBusy(false)
+      restoreFocus()
     }
   }
   return <Dialog busy={busy} onClose={cancel} size="small" title="Confirm your password"

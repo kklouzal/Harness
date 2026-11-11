@@ -865,6 +865,8 @@ export function App({ session }: { session: AccountSession }) {
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableOpenProjectRules = useStableCallback(openProjectRules)
   const stableOpenHttpsSettings = useStableCallback(openHttpsSettings)
+  // Devices → Used by: a conversation set to a device opens in Chat, as a notification's does.
+  const stableOpenDeviceConversation = useStableCallback(openChannelConversation)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
@@ -1003,7 +1005,7 @@ export function App({ session }: { session: AccountSession }) {
           </LazyView>
         ),
         help: () => <LazyView label="Help"><HelpView /></LazyView>,
-        devices: () => <LazyView label="Devices"><DevicesView openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
+        devices: () => <LazyView label="Devices"><DevicesView openConversation={stableOpenDeviceConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,
         account: () => null,

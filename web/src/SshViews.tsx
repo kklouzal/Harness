@@ -37,6 +37,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 export type SshPane = { kind: 'ssh-keys' } | { kind: 'ssh-add' } | { kind: 'ssh-host'; id: string }
 type Request = typeof api
@@ -115,8 +116,13 @@ export function SshRail({ inventory, pane, select }: { inventory: SshInventory |
 export const sshPaneTitle = (pane: SshPane, inventory: SshInventory | null): string =>
   pane.kind === 'ssh-keys' ? 'SSH keys' : pane.kind === 'ssh-add' ? 'Add SSH host' : inventory?.hosts.find((host) => host.id === pane.id)?.name ?? 'SSH host'
 
-/** The content for an SSH pane. */
-export function SshContent({ pane, state, request, select }: { pane: SshPane; state: SshInventoryState; request: Request; select: (pane: SshPane) => void }) {
+/**
+ * The content for an SSH pane. `setDirty` tells the owner whether a host form holds unsaved edits, so it can ask before
+ * a change of pane discards them; `select` is the owner's guarded change of pane.
+ */
+export function SshContent({ pane, state, request, select, setDirty }: {
+  pane: SshPane; state: SshInventoryState; request: Request; select: (pane: SshPane) => void; setDirty: (dirty: boolean) => void
+}) {
   const { inventory, error, reload } = state
   const loadError = error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void reload()} type="button">Retry</button></div>
   if (!inventory) return <>{loadError}{!error && <p className="muted" role="status">Loading SSH hosts…</p>}</>
@@ -125,10 +131,10 @@ export function SshContent({ pane, state, request, select }: { pane: SshPane; st
     <p className="muted">Keys and hosts can still be listed and edited, but keys cannot be created and hosts cannot be tested.</p>
   </section>
   if (pane.kind === 'ssh-keys') return <>{loadError}{notice}<SshKeys inventory={inventory} reload={reload} request={request} select={select} /></>
-  if (pane.kind === 'ssh-add') return <>{loadError}{notice}<SshAddHost inventory={inventory} request={request} select={select} state={state} /></>
+  if (pane.kind === 'ssh-add') return <>{loadError}{notice}<SshAddHost inventory={inventory} request={request} select={select} setDirty={setDirty} state={state} /></>
   const host = inventory.hosts.find((item) => item.id === pane.id)
   if (!host) return <>{loadError}<WorkspaceEmptyState description="It was deleted. Choose another from the list." title="SSH host not found" /></>
-  return <>{loadError}{notice}<SshHostDetails available={inventory.available} host={host} key={host.id} keys={inventory.keys} request={request} select={select} state={state} /></>
+  return <>{loadError}{notice}<SshHostDetails available={inventory.available} host={host} key={host.id} keys={inventory.keys} request={request} select={select} setDirty={setDirty} state={state} /></>
 }
 
 function CopyField({ label, value }: { label: string; value: string }) {
@@ -171,7 +177,10 @@ function SshKeys({ inventory, request, reload, select }: { inventory: SshInvento
   const [busy, setBusy] = useState(false)
   const hostIds = new Map(inventory.hosts.map((host) => [host.name, host.id]))
 
+  const keysSection = useRef<HTMLElement>(null)
   async function remove(key: SshKey) {
+    // A deleted key's row goes with its button: focus then stays with the list.
+    const restoreFocus = rememberFocus(() => keysSection.current)
     setBusy(true)
     setActionError(null)
     setNotice(null)
@@ -186,13 +195,14 @@ function SshKeys({ inventory, request, reload, select }: { inventory: SshInvento
     } finally {
       setBusy(false)
       await reload()
+      restoreFocus()
     }
   }
 
   return <>
     {actionError && <p className="error" role="alert">{actionError}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}
-    <section aria-labelledby="ssh-keys-title" className={workspaceClasses.surface}>
+    <section aria-labelledby="ssh-keys-title" className={workspaceClasses.surface} ref={keysSection} tabIndex={-1}>
       <WorkspaceSurfaceHeader description="Harness keeps each private key encrypted and uses it only to connect to your hosts. Install the public key on every host that uses it." title="Your SSH keys" titleId="ssh-keys-title" />
       {inventory.keys.length === 0
         ? <WorkspaceEmptyState description="Generate one below, or import a key you already use." headingLevel="h3" title="No SSH keys yet" />
@@ -219,17 +229,24 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
   const [saving, setSaving] = useState(false)
   const renameId = useId()
 
+  // The inline form opens under the cursor and closes back to the button that opened it.
+  const renameButton = useRef<HTMLButtonElement>(null)
+  const backToRename = () => requestAnimationFrame(() => setTimeout(() => renameButton.current?.focus(), 0))
+  const cancelRename = () => { setRenaming(null); backToRename() }
   async function rename(event: FormEvent) {
     event.preventDefault()
     if (renaming === null) return
+    const restoreFocus = rememberFocus()
     setSaving(true)
     setRenameError(null)
     try {
       decodeSshKey(await request<unknown>(`/api/devices/ssh/keys/${encodeURIComponent(key.id)}`, jsonRequest({ name: renaming }, 'PATCH')))
       setRenaming(null)
       await reload()
+      backToRename()
     } catch (failure) {
       setRenameError(sshRefusal(failure, 'The key could not be renamed.').message)
+      restoreFocus()
     } finally {
       setSaving(false)
     }
@@ -239,7 +256,7 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
     <div className="ssh-key-heading">
       <span><strong>{key.name}</strong><small className="muted">{sshAlgorithmLabel(key.algorithm)} · {key.origin === 'generated' ? 'generated by Harness' : 'imported'} · created {when(key.createdAt)}</small></span>
       <span className="devices-pending-actions">
-        <button aria-label={`Rename ${key.name}`} disabled={busy || renaming !== null} onClick={() => { setRenaming(key.name); setRenameError(null) }} type="button">Rename</button>
+        <button aria-label={`Rename ${key.name}`} disabled={busy || renaming !== null} onClick={() => { setRenaming(key.name); setRenameError(null) }} ref={renameButton} type="button">Rename</button>
         <ConfirmButton className="danger-button" confirmLabel={`Confirm delete ${key.name}`} disabled={busy} label={`Delete ${key.name}`}
           message={`Delete the key ${key.name}? Harness forgets its private key; hosts where its public key is installed keep that line until you remove it there.`}
           onConfirm={remove}>Delete</ConfirmButton>
@@ -247,9 +264,10 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
     </div>
     {renaming !== null && <form className="ssh-inline-form" onSubmit={(event) => void rename(event)}>
       <label htmlFor={renameId}>New name</label>
-      <input aria-describedby={renameError ? `${renameId}-error` : undefined} aria-invalid={renameError ? true : undefined} id={renameId} maxLength={64} onChange={(event) => setRenaming(event.target.value)} required value={renaming} />
+      <input aria-describedby={renameError ? `${renameId}-error` : undefined} aria-invalid={renameError ? true : undefined} autoFocus id={renameId} maxLength={64} onChange={(event) => setRenaming(event.target.value)}
+        onKeyDown={(event) => { if (event.key === 'Escape' && !saving) { event.preventDefault(); cancelRename() } }} required value={renaming} />
       {renameError && <span className="field-error" id={`${renameId}-error`}>{renameError}</span>}
-      <div className="form-actions"><button disabled={saving} type="submit">{saving ? 'Saving…' : 'Save name'}</button><button className="secondary-button" disabled={saving} onClick={() => setRenaming(null)} type="button">Cancel</button></div>
+      <div className="form-actions"><button disabled={saving} type="submit">{saving ? 'Saving…' : 'Save name'}</button><button className="secondary-button" disabled={saving} onClick={cancelRename} type="button">Cancel</button></div>
     </form>}
     <dl className="https-certificate-details">
       <div><dt>Fingerprint</dt><dd><code>{key.fingerprint}</code></dd></div>
@@ -383,12 +401,13 @@ const editableEqual = (a: SshHost, b: SshHost, keys: SshKey[]) => JSON.stringify
  * becomes the base without touching the draft; one that changed the settings replaces an untouched draft and
  * otherwise leaves the old revision, so the save reports the conflict instead of overwriting.
  */
-function SshHostForm({ host, keys, submitLabel, submit, select }: {
+function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
   host: SshHost | null
   keys: SshKey[]
   submitLabel: string
   submit: (draft: SshHostDraft, expectedRevision: number | undefined) => Promise<FieldErrors | null>
   select: (pane: SshPane) => void
+  setDirty: (dirty: boolean) => void
 }) {
   const [base, setBase] = useState(host)
   const [draft, setDraft] = useState(() => sshHostDraft(host, keys))
@@ -397,6 +416,11 @@ function SshHostForm({ host, keys, submitLabel, submit, select }: {
   const [serverErrors, setServerErrors] = useState<FieldErrors>({})
   const [saving, setSaving] = useState(false)
   const id = useId()
+  // Unsaved edits are the owner's to protect when the pane changes; a form that is gone holds none.
+  useEffect(() => {
+    setDirty(edited)
+    return () => setDirty(false)
+  }, [edited, setDirty])
   if (host && base && host !== base && host.revision > base.revision) {
     if (editableEqual(host, base, keys)) setBase(host)
     else if (!edited) { setBase(host); setDraft(sshHostDraft(host, keys)) }
@@ -417,14 +441,19 @@ function SshHostForm({ host, keys, submitLabel, submit, select }: {
   async function onSubmit(event: FormEvent) {
     event.preventDefault()
     setAttempted(true)
-    if (Object.keys(localErrors).length > 0) return
+    const form = event.currentTarget as HTMLFormElement
+    // Once the errors are rendered: the first field that carries one.
+    const focusFirstInvalid = () => requestAnimationFrame(() => setTimeout(() => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0))
+    if (Object.keys(localErrors).length > 0) { focusFirstInvalid(); return }
+    const restoreFocus = rememberFocus()
     setSaving(true)
     try {
       const refused = await submit(draft, base?.revision)
-      if (refused) setServerErrors(refused)
+      if (refused) { setServerErrors(refused); if (Object.keys(refused).length > 0) focusFirstInvalid() }
       else { setEdited(false); setAttempted(false) }
     } finally {
       setSaving(false)
+      restoreFocus()
     }
   }
 
@@ -475,13 +504,15 @@ function hostRefusalErrors(failure: unknown, fallback: string): FieldErrors {
     : refusal.message, { cause: failure })
 }
 
-function SshAddHost({ inventory, request, state, select }: { inventory: SshInventory; request: Request; state: SshInventoryState; select: (pane: SshPane) => void }) {
+function SshAddHost({ inventory, request, state, select, setDirty }: { inventory: SshInventory; request: Request; state: SshInventoryState; select: (pane: SshPane) => void; setDirty: (dirty: boolean) => void }) {
   const [error, setError] = useState<string | null>(null)
   async function submit(draft: SshHostDraft): Promise<FieldErrors | null> {
     setError(null)
     try {
       const host = decodeSshHost(await request<unknown>('/api/devices/ssh/hosts', jsonRequest(sshHostBody(draft))))
       state.applyHost(host)
+      // Saved: nothing is left to discard when the page moves to the new host.
+      setDirty(false)
       select({ kind: 'ssh-host', id: host.id })
       void state.reload()
       return null
@@ -501,18 +532,19 @@ function SshAddHost({ inventory, request, state, select }: { inventory: SshInven
     {error && <p className="error" role="alert">{error}</p>}
     <section aria-labelledby="ssh-add-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader title="Host" titleId="ssh-add-title" />
-      <SshHostForm host={null} keys={inventory.keys} select={select} submit={submit} submitLabel="Add host" />
+      <SshHostForm host={null} keys={inventory.keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Add host" />
     </section>
   </>
 }
 
-function SshHostDetails({ host, keys, available, request, state, select }: {
+function SshHostDetails({ host, keys, available, request, state, select, setDirty }: {
   host: SshHost
   keys: SshKey[]
   available: boolean
   request: Request
   state: SshInventoryState
   select: (pane: SshPane) => void
+  setDirty: (dirty: boolean) => void
 }) {
   const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null)
   const [saved, setSaved] = useState<string | null>(null)
@@ -549,6 +581,8 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
     setError(null)
     try {
       await request<void>(`/api/devices/ssh/hosts/${encodeURIComponent(host.id)}`, { method: 'DELETE' })
+      // The host is gone, and edits to it with it.
+      setDirty(false)
       select({ kind: 'ssh-keys' })
     } catch (failure) {
       setError({ message: sshRefusal(failure, 'The host could not be deleted.').message, conflict: false })
@@ -578,7 +612,7 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
     {saved && <p className="workspace-success" role="status">{saved}</p>}
     <section aria-labelledby="ssh-host-edit-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader title="Settings" titleId="ssh-host-edit-title" />
-      <SshHostForm host={host} key={formKey} keys={keys} select={select} submit={submit} submitLabel="Save host" />
+      <SshHostForm host={host} key={formKey} keys={keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Save host" />
     </section>
     <section className="danger-zone">
       <div><strong>Delete host</strong><p>Agents can no longer reach it. The key stays, and so does its public key on the host.</p></div>
@@ -600,7 +634,10 @@ function SshTest({ host, sshKey, available, request, state, select }: {
   const [result, setResult] = useState<SshTestResult | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
 
+  const testButton = useRef<HTMLButtonElement>(null)
   async function run(acceptFingerprint?: string) {
+    // Trust this key goes once the key is pinned: focus then returns to Test connection.
+    const restoreFocus = rememberFocus(() => testButton.current)
     setPhase(acceptFingerprint ? 'trusting' : 'testing')
     setFailure(null)
     try {
@@ -613,12 +650,13 @@ function SshTest({ host, sshKey, available, request, state, select }: {
       setFailure(sshRefusal(caught, 'The test could not be run.').message)
     } finally {
       setPhase('idle')
+      restoreFocus()
     }
   }
 
   return <section aria-labelledby="ssh-host-test-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader
-      actions={<button disabled={!available || phase !== 'idle'} onClick={() => void run()} type="button">{phase === 'testing' ? 'Testing…' : 'Test connection'}</button>}
+      actions={<button disabled={!available || phase !== 'idle'} onClick={() => void run()} ref={testButton} type="button">{phase === 'testing' ? 'Testing…' : 'Test connection'}</button>}
       description="Connects from your execution environment, checks the host key and signs in. It runs no command."
       title="Test" titleId="ssh-host-test-title"
     />
