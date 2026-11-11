@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 18;
+    internal const int SchemaVersion = 19;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3825,6 +3825,9 @@ internal sealed class DatabaseInitializer(
         // (CronJobFeaturesSchema.SchemaSql), after schema 17's step.
         await using (var cronFeatures = new NpgsqlCommand(CronJobFeaturesSchema.SchemaSql, connection, transaction))
             await cronFeatures.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 19: a requested active memory calibration (ActiveMemoryCalibrationRequestSchema.Sql), after schema 18's step.
+        await using (var calibrationRequest = new NpgsqlCommand(ActiveMemoryCalibrationRequestSchema.Sql, connection, transaction))
+            await calibrationRequest.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

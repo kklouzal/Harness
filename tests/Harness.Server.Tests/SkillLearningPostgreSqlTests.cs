@@ -89,6 +89,94 @@ public sealed class SkillLearningPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A window in progress when the owner changes the skill mode restarts from discovery under the new mode (its
+    // cursor is already past it, so ending it as stale would lose it for good); Disabled keeps it waiting under its
+    // old stamp. A context reset (an advanced evidence epoch) is real staleness and stays terminal.
+    [PostgreSqlFact]
+    public async Task AModeChangeRestartsTheWindowInProgressAndAnAdvancedEpochEndsIt()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-mode-change-{Guid.NewGuid():N}", "Skill mode change tests");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill learner','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Mode change');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Original independently verified archive method');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs);
+            var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
+            var job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal(("discovery", "shadow"), (job.Stage, job.Mode));
+            var routines = job.State with { Routines = [new("Inspect archive", "Unsafe paths", [message.ToString("D")], "")] };
+            await store.SaveAsync(job, "distill", routines, ct);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal("distill", job.Stage);
+
+            // Disabled while the window is in progress: its next save restarts it, still stamped Shadow, and
+            // nothing selects it until learning is on again.
+            await catalog.SetModeAsync(owner.Id, SkillMode.Disabled, ct);
+            await store.SaveAsync(job, "review", routines with { Candidate = SkillContractTests.Example }, ct);
+            Assert.Null(await store.NextAsync(ct));
+            Assert.Equal((1L, 0L), await CountsAsync());
+
+            // Back on as Active: the worker's evidence read refuses the Shadow stamp, and the save that used to end
+            // the job restarts it under Active with its frozen sources and nothing of the earlier stages.
+            await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal(("discovery", "shadow"), (job.Stage, job.Mode));
+            Assert.Empty(job.State.Routines);
+            Assert.Null(await store.LoadEvidenceAsync(job, ct));
+            await store.SaveAsync(job, "stale", job.State, ct);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal(("discovery", "active", 0), (job.Stage, job.Mode, job.Attempts));
+            Assert.Equal(message, Assert.Single(job.State.Sources).Id);
+            Assert.Single((await store.LoadEvidenceAsync(job, ct))!);
+            Assert.Equal((1L, 0L), await CountsAsync());
+
+            // A candidate ready to publish under Active when the owner returns to Shadow is not published at all.
+            await store.SaveAsync(job, "distill", routines, ct);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            await store.SaveAsync(job, "publish", routines with { Candidate = SkillContractTests.Example, CandidateEvidence = [message.ToString("D")] }, ct);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal("publish", job.Stage);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            await store.PublishAsync(job, ct);
+            Assert.Empty(await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct));
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal(("discovery", "shadow"), (job.Stage, job.Mode));
+            Assert.Null(job.State.Candidate);
+
+            await using (var reset = new NpgsqlCommand("UPDATE execution_scopes SET evidence_epoch=evidence_epoch+1 WHERE conversation_id=@conversation", connection))
+            {
+                reset.Parameters.AddWithValue("conversation", conversation);
+                Assert.Equal(1, await reset.ExecuteNonQueryAsync(ct));
+            }
+            Assert.Null(await store.LoadEvidenceAsync(job, ct));
+            await store.SaveAsync(job, "stale", job.State, ct);
+            Assert.Equal((0L, 1L), await CountsAsync());
+
+            async Task<(long Pending, long Stale)> CountsAsync()
+            {
+                var status = await store.GetStatusAsync(owner.Id, agent, ct);
+                return (status.Pending, status.Stale);
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task NoCandidateCoverageSurvivesRestartAndHistoricalOptInDoesNotReplayUnchangedWork()
     {

@@ -125,6 +125,21 @@ export function skillStatusMeaning(skillStatus: SkillStatus, mode: SkillMode | n
     : 'Active, but no agent receives skills while skill use is not set to Active.'
 }
 
+/** A skill that another tab, the retention sweep or a source correction's cleanup already removed (the server's 404). */
+export function skillIsGone(failure: unknown): boolean {
+  return typeof failure === 'object' && failure !== null && (failure as { status?: unknown }).status === 404
+}
+export const SKILL_GONE_NOTICE = 'That skill is no longer in the library; the list has been read again.'
+
+/** The row the keyboard focus goes to when `id`'s row leaves the page: the next one, else the one before. */
+export function skillNeighbour(skills: readonly { id: string }[], id: string): string | null {
+  const index = skills.findIndex(skill => skill.id === id)
+  return index < 0 ? null : skills[index + 1]?.id ?? skills[index - 1]?.id ?? null
+}
+
+/** Why a window of a conversation counts as out of date. A mode change is not among the reasons: it restarts the window. */
+export const MINING_STALE_MEANING = 'The conversation changed, was reset or was removed before learning finished. A changed conversation is read again by itself.'
+
 // An empty later page says nothing about the preceding shared library. This is
 // also used after a confirmed delete when the attempted refresh fails.
 export function emptySkillPageMessage(after: string | null, refreshNeeded = false, filtered = false): string {

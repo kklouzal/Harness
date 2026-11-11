@@ -15,7 +15,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionEighteenPostgreSqlTests
 {
-    internal const string RestoreSchemaSeventeenSql = """
+    // Schema 19's down-SQL runs first, so this is the whole way down from the current schema.
+    internal const string RestoreSchemaSeventeenSql = SchemaVersionNineteenPostgreSqlTests.RestoreSchemaEighteenSql + """
         UPDATE harness_schema_version SET version = 17;
         DELETE FROM channel_outbox WHERE source_event_id IS NULL;
         CREATE OR REPLACE FUNCTION harness_copy_channel_lineage() RETURNS trigger LANGUAGE plpgsql AS $lineage$

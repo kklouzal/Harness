@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { decodeSkillMode } from './skillLibrary.ts'
 
@@ -11,9 +11,22 @@ export function SkillModeControl({ mode, disabled, onChange }: {
   onChange: (mode: SkillMode) => void
 }) {
   const id = useId()
+  const select = useRef<HTMLSelectElement>(null)
+  const restoreFocus = useRef(false)
+  const unavailable = disabled || mode === null
+  // The field is disabled while its own change is saved, which drops the keyboard focus it had. It gets the focus
+  // back when it is enabled again, unless the person has moved on meanwhile.
+  useLayoutEffect(() => {
+    if (unavailable || !restoreFocus.current) return
+    restoreFocus.current = false
+    if (document.activeElement === document.body) select.current?.focus()
+  }, [unavailable])
   return <>
     <label htmlFor={id}>Skill use across all agents</label>
-    <select id={id} aria-describedby={`${id}-help`} disabled={disabled || mode === null} value={mode ?? 'disabled'} onChange={event => onChange(event.target.value as SkillMode)}>
+    <select id={id} ref={select} aria-describedby={`${id}-help`} disabled={unavailable} value={mode ?? 'disabled'} onChange={event => {
+      restoreFocus.current = document.activeElement === event.target
+      onChange(event.target.value as SkillMode)
+    }}>
       <option value="disabled">Disabled</option>
       <option value="shadow">Shadow — learn only</option>
       <option value="active">Active — learn and use</option>

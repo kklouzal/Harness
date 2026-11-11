@@ -122,7 +122,8 @@ internal static class RunCancellationPersistence
         Guid ownerUserId,
         Guid runId,
         CancellationToken cancellationToken,
-        bool suppressAutonomousWakes = false)
+        bool suppressAutonomousWakes = false,
+        string? reason = null)
     {
         const string cancelRunSql = """
             WITH cancelled AS (
@@ -130,7 +131,7 @@ internal static class RunCancellationPersistence
                 SET status = 'cancelled',
                     completed_at = GREATEST(
                         clock_timestamp(), COALESCE(started_at, created_at)),
-                    error = NULL
+                    error = @reason
                 WHERE id = @id AND owner_user_id = @owner_user_id
                   AND status IN ('queued', 'running')
                 RETURNING id, owner_user_id, conversation_id, started_at, execution_scope_id
@@ -171,6 +172,8 @@ internal static class RunCancellationPersistence
         {
             cancelRun.Parameters.AddWithValue("id", runId);
             cancelRun.Parameters.AddWithValue("suppress_wakes", suppressAutonomousWakes);
+            // Why the run stopped, when nobody asked for that run to stop (a deleted skill); shown with the run.
+            cancelRun.Parameters.AddWithValue("reason", NpgsqlTypes.NpgsqlDbType.Text, (object?)reason ?? DBNull.Value);
             cancelRun.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))

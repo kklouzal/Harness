@@ -112,6 +112,9 @@ internal static class ActiveMemoryCalibration
             .Select(change => new { mode = change.Item1, field = change.Item2, from = change.Item3, to = change.Item4 }).ToArray();
 }
 
+/// <summary>Wakes the calibration worker when an owner asks for a calibration now.</summary>
+internal sealed class ActiveMemoryCalibrationWakeSignal : CoalescingWakeSignal { }
+
 /// <summary>
 /// Weekly calibration (design section 10): per agent with active memory on, about 100 recent real user messages are
 /// retrieved for as at runtime, the compaction provider judges each one's top candidates, and each gate is refitted to its
@@ -127,8 +130,11 @@ internal sealed class ActiveMemoryCalibrationWorker(
     BackgroundProviderLoadGate loadGate,
     DatabaseInitializationReadiness readiness,
     ILogger<ActiveMemoryCalibrationWorker> logger,
-    TimeProvider? timeProvider = null) : BackgroundService
+    TimeProvider? timeProvider = null,
+    ActiveMemoryCalibrationWakeSignal? wake = null) : BackgroundService
 {
+    // A requested calibration that could not start (the judge was busy) is tried again this soon.
+    internal static readonly TimeSpan RequestedRetry = TimeSpan.FromMinutes(1);
     internal static readonly TimeSpan Interval = TimeSpan.FromDays(7);
     internal static readonly TimeSpan FailedRetry = TimeSpan.FromDays(1);
     internal static readonly TimeSpan Pass = TimeSpan.FromHours(1);
@@ -150,9 +156,10 @@ internal sealed class ActiveMemoryCalibrationWorker(
         await readiness.WaitAsync(stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
+            var requestWaiting = false;
             try
             {
-                await RunDueAsync(stoppingToken);
+                requestWaiting = await RunDueAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -162,47 +169,67 @@ internal sealed class ActiveMemoryCalibrationWorker(
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Active memory calibration pass failed; it will be retried");
             }
-            await Task.Delay(Pass, clock, stoppingToken);
+            // A "Calibrate now" request wakes the pass; one still waiting for an idle judge shortens the wait.
+            var delay = requestWaiting ? RequestedRetry : Pass;
+            if (wake is null) await Task.Delay(delay, clock, stoppingToken);
+            else await wake.WaitAsync(delay, clock, stoppingToken);
         }
     }
 
-    internal async Task RunDueAsync(CancellationToken cancellationToken)
+    /// <summary>Calibrates every due agent; true when a requested calibration is still waiting to start.</summary>
+    internal async Task<bool> RunDueAsync(CancellationToken cancellationToken)
     {
+        var requestWaiting = false;
         foreach (var owner in await AccountDirectory.OwnersWithActiveMemoryAsync(connectionString, cancellationToken))
-            foreach (var agent in await DueAgentsAsync(owner, cancellationToken))
-                await CalibrateAsync(owner, agent, cancellationToken);
+            foreach (var (agent, requested) in await DueAgentsAsync(owner, cancellationToken))
+                requestWaiting |= await CalibrateAsync(owner, agent, cancellationToken, requested) is "deferred" or "running" && requested;
+        return requestWaiting;
     }
 
-    private async Task<IReadOnlyList<Guid>> DueAgentsAsync(Guid owner, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<(Guid Agent, bool Requested)>> DueAgentsAsync(Guid owner, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             -- A run whose lease lapsed (a crash) ends as failed, so the agent becomes due again.
             UPDATE active_memory_calibrations SET status='failed', completed_at=clock_timestamp(), error='The calibration lease expired.'
             WHERE owner_user_id=@owner AND status='running' AND lease_until<clock_timestamp();
-            SELECT a.id FROM agents a
+            -- Due: requested by the owner (whatever the schedule, and whether or not active memory is on yet), or on
+            -- somewhere and not calibrated within the interval. Never while a run of the agent is in progress.
+            SELECT a.id, a.active_memory_calibration_requested_at IS NOT NULL FROM agents a
             WHERE a.owner_user_id=@owner
-              AND (a.active_memory OR EXISTS (SELECT 1 FROM channel_bindings b WHERE b.owner_user_id=a.owner_user_id
-                  AND b.agent_id=a.id AND b.active_memory AND b.enabled))
               AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=a.owner_user_id AND c.agent_id=a.id
-                  AND (c.status='running' OR c.started_at > clock_timestamp() - CASE WHEN c.status='failed' THEN @failed ELSE @interval END))
+                  AND c.status='running')
+              AND (a.active_memory_calibration_requested_at IS NOT NULL
+                OR ((a.active_memory OR EXISTS (SELECT 1 FROM channel_bindings b WHERE b.owner_user_id=a.owner_user_id
+                      AND b.agent_id=a.id AND b.active_memory AND b.enabled))
+                  AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=a.owner_user_id AND c.agent_id=a.id
+                      AND c.started_at > clock_timestamp() - CASE WHEN c.status='failed' THEN @failed ELSE @interval END)))
             ORDER BY a.id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("interval", Interval);
         command.Parameters.AddWithValue("failed", FailedRetry);
-        var agents = new List<Guid>();
+        var agents = new List<(Guid, bool)>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) agents.Add(reader.GetGuid(0));
+        while (await reader.ReadAsync(cancellationToken)) agents.Add((reader.GetGuid(0), reader.GetBoolean(1)));
         return agents;
     }
 
-    internal async Task<string> CalibrateAsync(Guid owner, Guid agent, CancellationToken cancellationToken)
+    /// <summary>
+    /// One calibration of an agent. <paramref name="requested"/>: the owner asked for it ("Calibrate now"); the request
+    /// is cleared when the run starts, and a request that cannot run for want of a provider is answered with a failed
+    /// run that says so, where a scheduled one silently waits for the next pass.
+    /// </summary>
+    internal async Task<string> CalibrateAsync(Guid owner, Guid agent, CancellationToken cancellationToken, bool requested = false)
     {
         var judge = await providerRegistry.GetDefaultCompactionAsync(owner, cancellationToken);
         var embedding = await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken);
         if (judge is null || !judge.Enabled || !judge.VisibleTo(owner) || embedding is not { Enabled: true }
-            || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(judge.Type, out var completion)) return "unavailable";
+            || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(judge.Type, out var completion))
+        {
+            if (requested) await RefuseRequestAsync(owner, agent, cancellationToken);
+            return "unavailable";
+        }
         // Idle-time only: a busy or down judge defers the whole run to a later pass.
         if (!await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken)) return "deferred";
         var reranker = await activeMemory.ResolveRerankerAsync(owner, cancellationToken);
@@ -210,17 +237,23 @@ internal sealed class ActiveMemoryCalibrationWorker(
         var id = Guid.NewGuid();
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
         {
+            // The run that starts is the answer to a pending request, whoever asked for the run.
             await using var start = new NpgsqlCommand("""
-                INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, lease_until)
-                VALUES (@id, @owner, @agent, @profile, 'running', clock_timestamp() + @lease)
-                ON CONFLICT DO NOTHING;
+                WITH started AS (
+                    INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, lease_until)
+                    VALUES (@id, @owner, @agent, @profile, 'running', clock_timestamp() + @lease)
+                    ON CONFLICT DO NOTHING RETURNING agent_id)
+                UPDATE agents SET active_memory_calibration_requested_at=NULL
+                FROM started WHERE agents.id=started.agent_id AND agents.owner_user_id=@owner
+                  AND agents.active_memory_calibration_requested_at IS NOT NULL;
+                SELECT EXISTS (SELECT 1 FROM active_memory_calibrations WHERE id=@id);
                 """, ownerDb.Connection);
             start.Parameters.AddWithValue("id", id);
             start.Parameters.AddWithValue("owner", owner);
             start.Parameters.AddWithValue("agent", agent);
             start.Parameters.AddWithValue("profile", profile);
             start.Parameters.AddWithValue("lease", Lease);
-            if (await start.ExecuteNonQueryAsync(cancellationToken) != 1) return "running";
+            if (await start.ExecuteScalarAsync(cancellationToken) is not true) return "running";
         }
         try
         {
@@ -394,6 +427,25 @@ internal sealed class ActiveMemoryCalibrationWorker(
             logger.LogInformation("Active memory calibration for agent {AgentId}: {Status}, {Samples} messages, {Judged} judged, precision strict {Strict:F3} summarize {Summarize:F3}",
                 agent, changed ? "applied" : "unchanged", samples.Count, judged, strict.Evaluation.Precision, summarize.Evaluation.Precision);
         return changed ? "applied" : "unchanged";
+    }
+
+    // A requested calibration without a usable compaction or embedding provider: a failed run that says so, and the
+    // request is cleared so it is not retried every minute.
+    private async Task RefuseRequestAsync(Guid owner, Guid agent, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            WITH cleared AS (
+                UPDATE agents SET active_memory_calibration_requested_at=NULL
+                WHERE id=@agent AND owner_user_id=@owner AND active_memory_calibration_requested_at IS NOT NULL RETURNING id)
+            INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, completed_at, report, error)
+            SELECT gen_random_uuid(), @owner, id, 'none', 'failed', clock_timestamp(), '{"reason":"unavailable"}'::jsonb,
+                   'No usable compaction or embedding provider.'
+            FROM cleared;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("agent", agent);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task FinishAsync(Guid id, Guid owner, string status, object report, string? error, CancellationToken cancellationToken,

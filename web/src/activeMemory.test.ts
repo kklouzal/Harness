@@ -5,6 +5,8 @@ import {
   bindingActiveMemoryFields,
   bindingActiveMemorySummary,
   calibrationChangeText,
+  calibrationInProgress,
+  canRequestCalibration,
   calibrationReasonText,
   decodeActiveMemoryPreview,
   decodeActiveMemoryView,
@@ -130,7 +132,7 @@ test('a calibration change and the next calibration read in the page\'s words', 
   assert.match(nextCalibrationText(decoded, now)!, /^Next calibration: .+, when the compaction model is idle\.$/)
   assert.match(nextCalibrationText({ ...decoded, nextCalibrationAt: '2026-11-10T00:30:00Z' }, now)!, /starts within the hour/)
   assert.match(nextCalibrationText({ ...decoded, nextCalibrationAt: null }, now)!, /off everywhere, so none is scheduled/)
-  assert.equal(nextCalibrationText({ ...decoded, calibrations: [{ ...decoded.calibrations[0]!, status: 'running' }] }, now), 'A calibration is running now.')
+  assert.equal(nextCalibrationText({ ...decoded, calibrations: [{ ...decoded.calibrations[0]!, status: 'running' }] }, now), 'A calibration is running now. Its result appears below when it finishes.')
   // An older server does not say: the section shows nothing rather than a guess.
   assert.equal(nextCalibrationText(decodeActiveMemoryView(view), now), null)
   for (const broken of [{ ...view, bindingsEnabled: -1 }, { ...view, nextCalibrationAt: 'soon' }])
@@ -157,4 +159,23 @@ test('a tried message explains its outcome with the numbers that decided it', ()
   for (const broken of [{ ...preview, mode: 'fast' }, { ...preview, candidates: [{ ...preview.candidates[0], score: 'high' }] },
     { ...preview, milliseconds: -1 }, { ...preview, thresholds: { minScore: 1 } }])
     assert.throws(() => decodeActiveMemoryPreview(broken), /active memory response is invalid/)
+})
+
+test('Calibrate now: offered when nothing is requested or running, and the wait is said in words', () => {
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const idle = decodeActiveMemoryView({ ...view, bindingsEnabled: 0, nextCalibrationAt: '2026-11-15T00:00:00Z', calibrationRequestedAt: null })
+  assert.equal(canRequestCalibration(idle), true)
+  assert.equal(calibrationInProgress(idle), false)
+  const requested = decodeActiveMemoryView({ ...view, bindingsEnabled: 0, nextCalibrationAt: '2026-11-15T00:00:00Z', calibrationRequestedAt: '2026-11-10T00:00:00Z' })
+  assert.equal(canRequestCalibration(requested), false)
+  assert.equal(calibrationInProgress(requested), true)
+  assert.match(nextCalibrationText(requested, now)!, /^Calibration requested\. It starts as soon as the compaction model is idle/)
+  const running = { ...idle, calibrations: [{ ...idle.calibrations[0]!, status: 'running' as const }] }
+  assert.equal(canRequestCalibration(running), false)
+  assert.equal(calibrationInProgress(running), true)
+  // Without an embedding profile there is nothing to calibrate; an older server (no field) offers no button at all.
+  assert.equal(canRequestCalibration({ ...idle, profile: null }), false)
+  assert.equal(canRequestCalibration(decodeActiveMemoryView(view)), false)
+  assert.match(calibrationReasonText('unavailable')!, /^No usable compaction or embedding provider/)
+  assert.throws(() => decodeActiveMemoryView({ ...view, calibrationRequestedAt: 'soon' }), /active memory response is invalid/)
 })

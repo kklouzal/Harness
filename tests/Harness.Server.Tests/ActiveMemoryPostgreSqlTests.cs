@@ -684,6 +684,80 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(judged + 1, scene.Services.Summarizer.Calls.Count);
     }
 
+    // "Calibrate now": a request makes the agent due at once, also while active memory is off; the run that starts
+    // clears it; without a usable provider the request is answered with a failed run instead of waiting for ever.
+    [PostgreSqlFact]
+    public async Task ARequestedCalibrationRunsOutsideTheScheduleAndIsAnsweredEvenWithoutAProvider()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
+            new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No statistics are read.")),
+            NullLogger<TensorFoldServerStatsReader>.Instance, new TensorFoldServerStatsTests.ManualClock()), NullLogger<BackgroundProviderLoadGate>.Instance);
+        ActiveMemoryCalibrationWorker Worker(params IProviderPlugin[] plugins) => new(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"),
+            scene.Services.ActiveMemory, scene.Services.Registry, new ProviderAdapterCatalog(plugins), gate, new DatabaseInitializationReadiness(),
+            NullLogger<ActiveMemoryCalibrationWorker>.Instance);
+        var worker = Worker(scene.Services.Embedding, scene.Services.Reranker, scene.Services.Summarizer);
+        Task<long> RunsAsync() => Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations");
+        Task<bool> RequestedAsync() => Scalar<bool>(scene.Cs, "SELECT active_memory_calibration_requested_at IS NOT NULL FROM agents WHERE id=@agent", ("agent", scene.Agent));
+
+        // Off everywhere and not requested: the weekly schedule does not apply and nothing runs.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory=FALSE WHERE id=@agent", ("agent", scene.Agent));
+        Assert.False(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal(0L, await RunsAsync());
+
+        // Requested: it runs now (too few messages here, which is itself the answer) and the request is cleared.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory_calibration_requested_at=clock_timestamp() WHERE id=@agent", ("agent", scene.Agent));
+        Assert.False(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal("insufficient", await Scalar<string>(scene.Cs, "SELECT status FROM active_memory_calibrations"));
+        Assert.False(await RequestedAsync());
+        Assert.False(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal(1L, await RunsAsync());
+
+        // A request inside the weekly interval still runs: the schedule only limits unrequested runs.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory=TRUE, active_memory_calibration_requested_at=clock_timestamp() WHERE id=@agent", ("agent", scene.Agent));
+        Assert.False(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal(2L, await RunsAsync());
+        Assert.False(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal(2L, await RunsAsync());
+
+        // No usable compaction provider: the request gets a failed run that says so and is not left pending.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory_calibration_requested_at=clock_timestamp() WHERE id=@agent", ("agent", scene.Agent));
+        Assert.False(await Worker(scene.Services.Embedding, scene.Services.Reranker).RunDueAsync(CancellationToken.None));
+        Assert.Equal(("failed", "unavailable"), (
+            await Scalar<string>(scene.Cs, "SELECT status FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"),
+            await Scalar<string>(scene.Cs, "SELECT report->>'reason' FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1")));
+        Assert.False(await RequestedAsync());
+        // An unrequested run without a provider leaves no row, as before.
+        await Execute(scene.Cs, "DELETE FROM active_memory_calibrations");
+        Assert.Equal("unavailable", await Worker(scene.Services.Embedding, scene.Services.Reranker).CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(0L, await RunsAsync());
+
+        // Over HTTP: the route marks the agent, wakes the worker, and the view shows the request until its run starts.
+        await using var factory = new DatabaseApplicationFactory(scene.Cs, new CurrentUser(scene.Owner, "Owner", AccountRoles.Administrator));
+        using var client = factory.CreateClient();
+        using var accepted = await client.PostAsync($"/api/agents/{scene.Agent}/active-memory/calibrate", null);
+        Assert.Equal(System.Net.HttpStatusCode.Accepted, accepted.StatusCode);
+        // The test host runs no background workers: the request is visible until a worker pass answers it.
+        Task<System.Text.Json.JsonElement> ViewAsync() =>
+            System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<System.Text.Json.JsonElement>(client, $"/api/agents/{scene.Agent}/active-memory");
+        Assert.Equal(System.Text.Json.JsonValueKind.String, (await ViewAsync()).GetProperty("calibrationRequestedAt").ValueKind);
+        Assert.False(await Worker(scene.Services.Embedding, scene.Services.Reranker).RunDueAsync(CancellationToken.None));
+        var view = await ViewAsync();
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, view.GetProperty("calibrationRequestedAt").ValueKind);
+        Assert.Equal("failed", view.GetProperty("calibrations")[0].GetProperty("status").GetString());
+        Assert.Equal("unavailable", view.GetProperty("calibrations")[0].GetProperty("report").GetProperty("reason").GetString());
+        using var missing = await client.PostAsync($"/api/agents/{Guid.NewGuid()}/active-memory/calibrate", null);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+        // While a run is in progress another request is refused.
+        await Execute(scene.Cs, """
+            INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, lease_until)
+            VALUES (gen_random_uuid(), @owner, @agent, 'p', 'running', clock_timestamp() + interval '1 hour')
+            """, ("owner", scene.Owner), ("agent", scene.Agent));
+        using var busy = await client.PostAsync($"/api/agents/{scene.Agent}/active-memory/calibrate", null);
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, busy.StatusCode);
+        Assert.False(await RequestedAsync());
+    }
+
     // ---- helpers ----
 
     private static async Task Execute(string cs, string sql, params (string Name, object Value)[] parameters)

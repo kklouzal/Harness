@@ -314,5 +314,8 @@ function UsagePanel() {
       <div><dt>Unsent files</dt><dd>{usage.stagedFileCount.toLocaleString()} · {compactByteCount(usage.stagedFileBytes)}</dd></div>
       <div><dt>Wiki pages</dt><dd>{usage.wikiPageCount.toLocaleString()} · {compactByteCount(usage.wikiBytes)}</dd></div>
     </dl>}
+    {/* The one automatic removal that touches what an account sees as its own (Settings → Storage has the rest, for an Administrator). */}
+    {usage && <p className="muted">Messages, attached files and wiki pages stay until you delete them. An unsent file is removed by itself once it is older than {usage.minimumAgeDays} days{usage.eligibleStagedFileCount > 0
+      ? `; ${usage.eligibleStagedFileCount.toLocaleString()} (${compactByteCount(usage.eligibleStagedFileBytes)}) ${usage.eligibleStagedFileCount === 1 ? 'is' : 'are'} due now` : ''}.</p>}
   </section>
 }

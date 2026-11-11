@@ -7,7 +7,7 @@ import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { cronResultJobId, harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
+import { cronResultJobId, harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun, terminalRunErrorTitle } from './transcript.ts'
 import { openCronHistory } from './cronHistoryLink.ts'
 import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
@@ -140,7 +140,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       <article className="run-failure">
         {hasTerminalRunError(run) && <>
         <div className="message-header">
-          <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
+          <strong>{terminalRunErrorTitle(run.status)}</strong>
           {run.completedAt && <time dateTime={run.completedAt}>{formatDateTime(run.completedAt)}</time>}
         </div>
         <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>

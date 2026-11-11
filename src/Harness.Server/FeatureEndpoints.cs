@@ -16,6 +16,7 @@ internal static class FeatureEndpoints
     {
         app.MapGet("/api/agents", ListAgentsAsync);
         app.MapMemoryIndex();
+        app.MapAgentInstructionFiles();
         app.MapPost("/api/agents", CreateAgentAsync);
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapDelete("/api/agents/{agentId:guid}", DeleteAgentAsync);

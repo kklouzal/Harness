@@ -114,6 +114,7 @@ builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(
     sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
+builder.Services.AddSingleton<ActiveMemoryCalibrationWakeSignal>();
 builder.Services.AddHostedService<ActiveMemoryCalibrationWorker>();
 builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();

@@ -195,6 +195,16 @@ async function handle(server, route, labels) {
   ])
   if (pathname === '/api/devices/support') return reply({ available: false, code: 'hostname_missing', reason: 'Save a hostname in Settings > HTTPS first.', https: true, httpsUrl: null, companionUrl: null, payloadProblem: null, version: null, unsigned: true, targets: [], roots: [{ generation: 1, sha256: 'a'.repeat(64) }] })
   if (pathname === '/api/devices') return reply({ devices: [], pending: [] })
+  // The account's own figures; the instance-wide two are an Administrator's only (StorageGovernanceStatus.VisibleTo).
+  if (pathname === '/api/storage') {
+    const administrator = server.account.role === 'Administrator'
+    return reply({ minimumAgeDays: 120, eligibleBefore: stamp, messageCount: 12, messageBytes: 2048, attachedFileCount: 3, attachedFileBytes: 4096,
+      stagedFileCount: 2, stagedFileBytes: 1024, eligibleStagedFileCount: 1, eligibleStagedFileBytes: 512, semanticIndexCount: 0, semanticIndexBytes: 0,
+      eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0, wikiPageCount: 5, wikiBytes: 8192, dreamBacklog: 0, channelPayloadCount: 0,
+      channelPayloadBytes: 0, eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false,
+      databaseBytes: administrator ? 1048576 : null,
+      housekeeping: administrator ? { intervalHours: 6, lastCompletedAt: stamp, lastRemoved: 0, lastFailedSteps: [], nextRunAt: stamp } : null })
+  }
   if (pathname === '/api/devices/ssh') return reply({ available: true, unavailableReason: null, keys: [], hosts: [] })
   // Administrator routes below.
   if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
@@ -421,6 +431,19 @@ try {
     assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')
     const reached = server.log.filter((entry) => entry.account === 'bob' && administrative.test(entry.pathname))
     assert.deepEqual(reached.map((entry) => entry.pathname), [], 'No administrative request from any tab of this User')
+  })
+
+  await check('a User reads their own storage in Account, from a reply without the server-wide figures', async () => {
+    await nav(first, 'Account').click()
+    await first.getByRole('button', { name: /^Usage/ }).click()
+    const usage = first.locator('section[aria-labelledby="account-usage-title"]')
+    await usage.getByText('12 · 2.0 KiB', { exact: true }).waitFor()
+    const text = (await usage.innerText()).replace(/\s+/g, ' ')
+    assert.match(text, /Messages 12 · 2\.0 KiB Attached files 3 · 4\.0 KiB Unsent files 2 · 1\.0 KiB Wiki pages 5 · 8\.0 KiB/)
+    // The one automatic removal that touches the account's own files, with what is due now.
+    assert.match(text, /An unsent file is removed by itself once it is older than 120 days; 1 \(512 B\) is due now\./)
+    assert.doesNotMatch(text, /Database|Housekeeping|every account|could not be read/i)
+    assert.equal(server.log.filter((entry) => entry.account === 'bob' && entry.pathname === '/api/storage').length > 0, true)
   })
 
   await check('Devices has no Settings action for a User, and root notices use only the safe projection', async () => {

@@ -73,6 +73,9 @@ public sealed partial class SkillEvidenceRegressionTests
                 await writer.CommitAsync(f.Token);
             }
             Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
+            // The run's owner did nothing to stop it, so the run says what did.
+            Assert.Equal("Stopped because the learned skill \"Validate a zebra archive\" this run was using was withdrawn: a conversation it was learned from was changed. Send a message to continue without it.",
+                await f.Scalar("SELECT error FROM runs WHERE id=@run"));
             var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using (registration.Token.Register(() => stopped.TrySetResult()))
                 await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), f.Token);

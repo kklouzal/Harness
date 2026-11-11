@@ -58,6 +58,8 @@ export type ActiveMemoryView = ActiveMemorySettingsValues & {
   bindingsEnabled?: number
   /** When the weekly calibration is next due; null while it runs or while active memory is on nowhere for the agent. */
   nextCalibrationAt?: string | null
+  /** When the owner asked for a calibration that has not started yet ("Calibrate now"), else null. Absent from older servers. */
+  calibrationRequestedAt?: string | null
 }
 
 const invalid = () => new Error('The active memory response is invalid.')
@@ -136,11 +138,13 @@ export function decodeActiveMemoryView(value: unknown): ActiveMemoryView {
       report: decodeCalibrationReport(run.report) }
   })
   if (!(value.bindingsEnabled === undefined || count(value.bindingsEnabled))
-    || !(value.nextCalibrationAt === undefined || value.nextCalibrationAt === null || timestamp(value.nextCalibrationAt))) throw invalid()
+    || !(value.nextCalibrationAt === undefined || value.nextCalibrationAt === null || timestamp(value.nextCalibrationAt))
+    || !(value.calibrationRequestedAt === undefined || value.calibrationRequestedAt === null || timestamp(value.calibrationRequestedAt))) throw invalid()
   return { enabled: value.enabled, summarize: value.summarize, pastConversations: value.pastConversations, profile,
     usage: { since: usage.since, evaluated: usage.evaluated, injected: usage.injected, outcomes }, calibrations,
     ...(value.bindingsEnabled === undefined ? {} : { bindingsEnabled: value.bindingsEnabled }),
-    ...(value.nextCalibrationAt === undefined ? {} : { nextCalibrationAt: value.nextCalibrationAt as string | null }) }
+    ...(value.nextCalibrationAt === undefined ? {} : { nextCalibrationAt: value.nextCalibrationAt as string | null }),
+    ...(value.calibrationRequestedAt === undefined ? {} : { calibrationRequestedAt: value.calibrationRequestedAt as string | null }) }
 }
 
 /** One threshold change of a calibration in the page's own words ("Without summary: minimum score 0.85 → 0.90"). */
@@ -151,9 +155,20 @@ export function calibrationChangeText(change: { mode: string; field: string; fro
 }
 
 /** When the weekly calibration runs next, in words; null when the server does not say. */
-export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations'>, now: number): string | null {
+/** Whether "Calibrate now" can be pressed: the server supports it, the models have a profile, and nothing is requested or running. */
+export function canRequestCalibration(view: Pick<ActiveMemoryView, 'profile' | 'calibrations' | 'calibrationRequestedAt'>): boolean {
+  return view.calibrationRequestedAt === null && view.profile !== null && view.calibrations[0]?.status !== 'running'
+}
+
+/** Whether a calibration is on its way (requested or running), so the section re-reads itself until the result is there. */
+export function calibrationInProgress(view: Pick<ActiveMemoryView, 'calibrations' | 'calibrationRequestedAt'>): boolean {
+  return Boolean(view.calibrationRequestedAt) || view.calibrations[0]?.status === 'running'
+}
+
+export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations' | 'calibrationRequestedAt'>, now: number): string | null {
   if (view.nextCalibrationAt === undefined) return null
-  if (view.calibrations[0]?.status === 'running') return 'A calibration is running now.'
+  if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'
+  if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle, usually within a minute; its result appears below.'
   if (view.nextCalibrationAt === null)
     return 'Calibration runs weekly while active memory is on for this agent or one of its channel bindings. It is off everywhere, so none is scheduled.'
   const due = Date.parse(view.nextCalibrationAt)
@@ -252,6 +267,7 @@ const calibrationReasons: Record<string, string | null> = {
   applied: null,
   unchanged: null,
   too_few_samples: 'Too few recent messages or relevant matches to refit the thresholds.',
+  unavailable: 'No usable compaction or embedding provider, so nothing could be judged. Set them under Connections → Default providers, then calibrate again.',
   override_pinned: 'A manual override is pinned, so nothing was changed; the changes are what calibration would have made.',
   stopped: 'The server stopped during calibration.',
   error: 'Calibration failed; it is retried after a day.',
