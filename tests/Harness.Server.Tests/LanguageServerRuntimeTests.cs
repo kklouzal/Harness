@@ -66,7 +66,13 @@ public sealed class LanguageServerRuntimeTests
         await using var fixture = new LanguageRuntimeFixture();
         var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: ["--never-publish"]));
         var token = TestContext.Current.CancellationToken;
-        await fixture.Manager.SyncAsync(fixture.Root, pack, "warm.fake", "x\n", null, TimeSpan.FromMilliseconds(500), token);
+        // Warm until the server is ready, however slow its start under load: a server still starting at the end of
+        // the timed wait answers starting (docs/language-packs.md), which is not what this test is about. A ready
+        // server that never publishes answers timeout.
+        var warm = await fixture.Manager.SyncAsync(fixture.Root, pack, "warm.fake", "x\n", null, TimeSpan.FromMilliseconds(500), token);
+        for (var attempt = 0; warm.Status == LanguageStatus.Starting && attempt < 60; attempt++)
+            warm = await fixture.Manager.SyncAsync(fixture.Root, pack, "warm.fake", "x\n", null, TimeSpan.FromMilliseconds(500), token);
+        Assert.Equal(LanguageStatus.Timeout, warm.Status);
         var started = System.Diagnostics.Stopwatch.StartNew();
         var result = await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "ERROR: x\n", null, TimeSpan.FromMilliseconds(700), token);
         Assert.Equal(LanguageStatus.Timeout, result.Status);
