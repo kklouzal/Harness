@@ -27,6 +27,8 @@ export type MiningStatus = {
   lastFailure?: string | null
   /** Whether a usable skill-learning provider is selected; absent from an older server. */
   learningProviderReady?: boolean
+  /** Conversations with nothing in progress that still have something to read (queued past conversations or new work); absent from an older server. */
+  waiting?: number
 }
 export type SkillFilter = { status: SkillStatus | null; query: string }
 export type SkillLibraryRequest = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -104,7 +106,8 @@ export function decodeMiningStatus(value: unknown): MiningStatus {
   if (!isRecord(value) || !['pending', 'completed', 'failed', 'stale', 'calls', 'unknownUsageCalls'].every(key => count(value[key])) ||
       !(value.promptTokens === null || count(value.promptTokens)) || !(value.completionTokens === null || count(value.completionTokens)) ||
       !(value.lastFailure === undefined || nullableText(value.lastFailure)) ||
-      !(value.learningProviderReady === undefined || value.learningProviderReady === null || typeof value.learningProviderReady === 'boolean'))
+      !(value.learningProviderReady === undefined || value.learningProviderReady === null || typeof value.learningProviderReady === 'boolean') ||
+      !(value.waiting === undefined || count(value.waiting)))
     throw new Error('Invalid Skill Library mining status.')
   return value as MiningStatus
 }
@@ -152,6 +155,22 @@ export function describeMiningFailure(code: string): { summary: string; stage: s
   if (!summary) return null
   const stage = /(?:^|;)\s*stage=([a-z_]+)/.exec(code)?.[1] ?? null
   return { summary, stage: stage === null ? null : miningStageLabels[stage] ?? stage.replaceAll('_', ' ') }
+}
+
+/** Whether mining can still move by itself, so its counters are worth following: work is queued and learning can run. */
+export function miningIsMoving(status: MiningStatus | null, mode: SkillMode | null): boolean {
+  if (status === null || mode === null || mode === 'disabled' || status.learningProviderReady === false) return false
+  return status.pending > 0 || (status.waiting ?? 0) > 0
+}
+
+/**
+ * What "Retry failed" did. A conversation retries one failed part at a time, and not while another part of it is
+ * being learned from, so fewer than all (or none) can be queued; the message says what to do about the rest.
+ */
+export function describeMiningRetry(retried: number, failed: number): string {
+  if (retried === 0) return 'Nothing could be retried just now: those conversations are still being learned from. Use Retry failed again when In progress reaches 0.'
+  const queued = `${retried.toLocaleString()} of ${Math.max(failed, retried).toLocaleString()} failed queued for another attempt.`
+  return retried < failed ? `${queued} The rest wait their turn; use Retry failed again when these finish.` : queued
 }
 
 const DAY = 86_400_000

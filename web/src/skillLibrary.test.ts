@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import {
   SKILL_LIBRARY_PATH, libraryListPath, librarySkillPath, decodeSkillPage,
   decodeSkillDetail, decodeSkillMode, decodeMiningStatus, canActivateSkill, emptySkillPageMessage,
-  describeMiningFailure, describeSkillRetention, skillStatusMeaning, skillTextSegments,
+  describeMiningFailure, describeMiningRetry, describeSkillRetention, miningIsMoving, skillStatusMeaning, skillTextSegments,
 } from './skillLibrary.ts'
 import { workspaceViewIds, workspaceViews, renderWorkspaceView, type WorkspaceViewRenderers } from './viewArchitecture.ts'
 
@@ -182,6 +182,28 @@ test('mining failures are described in words, with the missing provider told apa
   assert.equal(decodeMiningStatus({ ...status, learningProviderReady: false }).learningProviderReady, false)
   assert.equal(decodeMiningStatus(status).learningProviderReady, undefined)
   assert.throws(() => decodeMiningStatus({ ...status, learningProviderReady: 'no' }))
+})
+
+test('queued past conversations keep mining followed, and only while learning can run', () => {
+  const idle = { pending: 0, completed: 4, failed: 0, stale: 0, calls: 9, promptTokens: 1, completionTokens: 1, unknownUsageCalls: 0 }
+  assert.equal(decodeMiningStatus({ ...idle, waiting: 3 }).waiting, 3)
+  assert.equal(decodeMiningStatus(idle).waiting, undefined)
+  assert.throws(() => decodeMiningStatus({ ...idle, waiting: -1 }))
+  assert.equal(miningIsMoving(idle, 'shadow'), false)
+  assert.equal(miningIsMoving({ ...idle, pending: 1 }, 'active'), true)
+  // Nothing is in progress between two windows of a long history pass; the queue alone keeps it followed.
+  assert.equal(miningIsMoving({ ...idle, waiting: 3 }, 'shadow'), true)
+  assert.equal(miningIsMoving({ ...idle, waiting: 3 }, 'disabled'), false)
+  assert.equal(miningIsMoving({ ...idle, waiting: 3, learningProviderReady: false }, 'shadow'), false)
+  assert.equal(miningIsMoving(null, 'active'), false)
+})
+
+test('a retry says how many failures were queued and what to do about the rest', () => {
+  assert.equal(describeMiningRetry(2, 2), '2 of 2 failed queued for another attempt.')
+  assert.equal(describeMiningRetry(1, 4), '1 of 4 failed queued for another attempt. The rest wait their turn; use Retry failed again when these finish.')
+  assert.match(describeMiningRetry(0, 3), /^Nothing could be retried just now/)
+  // The count shown can lag the server's; the message never claims more failures than were queued.
+  assert.equal(describeMiningRetry(3, 1), '3 of 3 failed queued for another attempt.')
 })
 
 test('exhausting a later page does not declare the whole library empty', () => {

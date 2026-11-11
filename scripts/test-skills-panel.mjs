@@ -55,7 +55,8 @@ try {
       if (deleted) return route.fulfill({ status: 503, json: { error: 'Controlled refresh failure after deletion' } })
       return route.fulfill({ json: mining })
     }
-    if (path === `${base}/mine`) { mining.pending += 2; return route.fulfill({ json: 2 }) }
+    // Enrolling queues past conversations; nothing is in progress until the worker freezes their first window.
+    if (path === `${base}/mine`) { mining.waiting = 2; return route.fulfill({ json: 2 }) }
     if (path === `${base}/mining/retry`) { mining.pending++; mining.failed = 0; mining.lastFailure = null; return route.fulfill({ json: 1 }) }
     if (path === base && method === 'GET') {
       const second = { id: skillB, title: 'Second page procedure', status: 'retired', revision: 1, retirementReason: 'operator', originAgentId: agentB, originAgentName: 'Agent B',
@@ -135,15 +136,27 @@ try {
   await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
   await page.getByRole('status').filter({ hasText: 'all your agents' }).waitFor()
   assert.equal(requests.some(request => request.path.endsWith('/mine')), false)
+  // Timers created from here on (the mining poll) run on a clock the test can advance.
+  await page.clock.install()
   await page.getByRole('button', { name: 'Confirm mining', exact: true }).click()
   await page.getByText('2 past conversations queued for mining.', { exact: false }).waitFor()
   const progressText = async () => (await page.locator('.skill-library-progress').innerText()).replace(/\s+/g, ' ')
-  assert.match(await progressText(), /In progress 2 Finished 2 Failed 1 Out of date 2/i)
+  assert.match(await progressText(), /In progress 0 Finished 2 Failed 1 Out of date 2/i)
+  // The queue is shown, and followed although nothing is in progress yet.
+  await page.getByText('2 conversations still to read.', { exact: true }).waitFor()
+  Object.assign(mining, { pending: 1, completed: 3, waiting: 1 })
+  const miningReads = () => requests.filter(request => request.path === '/api/skills/mining').length
+  const readsBeforePoll = miningReads()
+  await page.clock.fastForward(21_000)
+  await page.getByText('1 conversation still to read.', { exact: true }).waitFor()
+  assert.equal(miningReads(), readsBeforePoll + 1)
+  assert.match(await progressText(), /In progress 1 Finished 3 Failed 1 Out of date 2/i)
+  await page.getByText('Mining finished more conversations. Refresh to see any new skills.', { exact: true }).waitFor()
   await page.getByText('Last failure: Controlled capacity hold', { exact: true }).waitFor()
   await page.getByText('4 provider calls · 120 input tokens · 30 output tokens · usage not reported for 1 call', { exact: true }).waitFor()
   await page.getByRole('button', { name: 'Retry failed', exact: true }).click()
-  await page.getByText('1 failed conversation queued for another attempt.', { exact: true }).waitFor()
-  assert.match(await progressText(), /In progress 3 Finished 2 Failed 0 Out of date 2/i)
+  await page.getByText('1 of 1 failed queued for another attempt.', { exact: true }).waitFor()
+  assert.match(await progressText(), /In progress 2 Finished 3 Failed 0 Out of date 2/i)
   assert.equal(await page.getByRole('button', { name: 'Retry failed', exact: true }).count(), 0)
   assert.equal(await page.getByText('Last failure:', { exact: false }).count(), 0)
   assert.equal(await page.getByText('No usable skill-learning provider', { exact: false }).count(), 0)

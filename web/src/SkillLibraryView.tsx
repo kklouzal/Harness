@@ -4,8 +4,8 @@ import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, Workspa
 import { workspaceClasses } from './viewArchitecture.ts'
 import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
-  canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeSkillRetention,
-  emptySkillPageMessage, libraryListPath, librarySkillPath, noSkillFilter, SKILL_LIBRARY_PATH, SKILL_QUERY_MAX_LENGTH, skillStatusLabels,
+  canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeMiningRetry, describeSkillRetention,
+  emptySkillPageMessage, libraryListPath, librarySkillPath, miningIsMoving, noSkillFilter, SKILL_LIBRARY_PATH, SKILL_QUERY_MAX_LENGTH, skillStatusLabels,
   skillStatusMeaning, skillTextSegments, type MiningStatus, type SkillCounts, type SkillDetail, type SkillFilter,
   type SkillLibraryRequest, type SkillStatus, type SkillSummary,
 } from './skillLibrary.ts'
@@ -165,11 +165,12 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
     return () => window.clearTimeout(timer)
   }, [busy, queryText, filter.query, showFirstPage])
 
-  // While mining is in progress its counters follow along quietly. Nothing else is touched, so an
-  // opened skill or an armed confirmation stays as it is; new results are announced, not swapped in.
-  const pending = mining?.pending ?? 0
+  // While mining can move (work in progress or conversations still to read) its counters follow along
+  // quietly. Nothing else is touched, so an opened skill or an armed confirmation stays as it is; new results
+  // are announced, not swapped in.
+  const moving = miningIsMoving(mining, mode)
   useEffect(() => {
-    if (pending === 0) return
+    if (!moving) return
     const controller = new AbortController()
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
@@ -182,7 +183,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
       }).catch(() => { /* The next tick or Refresh reports a lasting failure. */ })
     }, MINING_POLL_MS)
     return () => { controller.abort(); window.clearInterval(timer) }
-  }, [pending, send])
+  }, [moving, send])
 
   const filtered = filter.status !== null || filter.query !== ''
   const total = counts ? counts.active + counts.shadow + counts.retired : null
@@ -228,7 +229,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               }, 'rail')}>Mine past conversations</ConfirmButton>
             {mining !== null && mining.failed > 0 && <button type="button" disabled={miningBlocked} onClick={() => void perform(async signal => {
               const retried = decodeQueuedCount(await send<unknown>(`${SKILL_LIBRARY_PATH}/mining/retry`, { method: 'POST', signal }))
-              if (!signal.aborted) setNotice({ text: `${plural(retried, 'failed conversation')} queued for another attempt.`, place: 'rail' })
+              if (!signal.aborted) setNotice({ text: describeMiningRetry(retried, mining.failed), place: 'rail' })
               await load(signal)
             }, 'rail')}>Retry failed</button>}
           </div>
@@ -238,8 +239,12 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               <div><dt>In progress</dt><dd>{mining.pending.toLocaleString()}</dd></div>
               <div><dt>Finished</dt><dd>{mining.completed.toLocaleString()}</dd></div>
               <div><dt>Failed</dt><dd>{mining.failed.toLocaleString()}</dd></div>
-              <div title="The conversation changed or was removed before learning finished."><dt>Out of date</dt><dd>{mining.stale.toLocaleString()}</dd></div>
+              <div title="The conversation changed or was removed, or the skill mode changed, before learning finished. A changed conversation is read again by itself."><dt>Out of date</dt><dd>{mining.stale.toLocaleString()}</dd></div>
             </dl>
+            {mining.waiting !== undefined && mining.waiting > 0 && <p className="muted" role="status">
+              {plural(mining.waiting, 'conversation')} still to read{learningOff ? '; paused while skill use is Disabled'
+                : mining.learningProviderReady === false ? '; waiting for a skill-learning provider' : ''}.
+            </p>}
             {mining.calls > 0 && <p className="muted">
               {plural(mining.calls, 'provider call')}
               {mining.promptTokens !== null && <> · {mining.promptTokens.toLocaleString()} input tokens</>}
