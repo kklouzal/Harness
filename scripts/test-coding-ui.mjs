@@ -1070,7 +1070,8 @@ try {
       await rail.getByText('No conversations yet.').waitFor()
       await title.filter({ hasText: 'No conversation selected' }).waitFor()
       assert.deepEqual(await listed(), [])
-      await page.locator('.workspace-content').getByText('Choose a conversation to view its messages.').waitFor()
+      // Chat mode has no conversation of this agent: the content says so and offers the first one.
+      await page.locator('.workspace-content').getByRole('button', { name: 'Start a conversation', exact: true }).waitFor()
       // Coding mode's selection is on this agent: it is shown without a reload of the list.
       await modeButton('Coding').click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()

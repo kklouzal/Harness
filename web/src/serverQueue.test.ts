@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { QueuedTurn } from './composerQueue.ts'
 import { decodeQueueDeletion, decodeQueueResponse, decodeServerQueuedTurn, isConversationState } from './appState.ts'
-import { composeQueueList, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { composeQueueList, idleContextActionBlocked, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 
 const file = (id: string) => ({ id, fileName: `${id}.txt`, kind: 'file', mediaType: 'text/plain', previewable: false, byteLength: 5,
   sha256: 'a'.repeat(64), workspacePath: `inbox/${id}/${id}.txt`, createdAt: '2026-11-11T10:00:00.000Z' })
@@ -84,4 +84,14 @@ test('a held queue says what it waits for and what sends it', () => {
   assert.match(queueHoldExplanation('question'), /Answer or dismiss the question, and they are sent in order/)
   assert.match(queueHoldExplanation('stopped'), /the work before them was stopped/)
   assert.match(queueHoldExplanation('stopped'), /sent in order after the next message you send/)
+})
+
+test('Clear Ctx and Compact say why they wait, and a held queue is no reason', () => {
+  const idle = { working: false, compacting: false, queued: false }
+  assert.equal(idleContextActionBlocked(idle), null)
+  assert.match(idleContextActionBlocked({ ...idle, working: true, queued: true })!, /agent is working/)
+  assert.match(idleContextActionBlocked({ ...idle, compacting: true })!, /being compacted/)
+  assert.match(idleContextActionBlocked({ ...idle, queued: true })!, /wait to be sent/)
+  // The hold text names what still works while the queue is held.
+  assert.match(queueHoldExplanation('stopped'), /edit and send again counts.*Clear Ctx and Compact leave them queued/)
 })

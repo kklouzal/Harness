@@ -143,8 +143,12 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
   }).catch((reason: unknown) => {
     // queue_unavailable: the work that is running is not the ordinary conversation's (a scheduled occurrence), so the
     // server cannot hold the message behind it; it waits here for that run's end, as every message did before.
+    // queue_full: the server holds its bound of queued messages for this conversation. This one waits here the same
+    // way: each run's end sends one of the server's, which makes room, and this one then joins in order. The bound is
+    // backpressure, not a failure the person has to retry.
+    const queueFull = reason instanceof ApiError && reason.status === 409 && reason.code === 'queue_full'
     const conflict = reason instanceof ApiError && reason.status === 409
-      && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending' || reason.code === 'queue_unavailable')
+      && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending' || reason.code === 'queue_unavailable' || queueFull)
     if (conflict) {
       const wakePending = reason.code === 'conversation_wake_pending'
       const conflictedRunId = latestRun?.id ?? null
@@ -179,7 +183,9 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
                   disposition.wait ? disposition.retryAfterRunId : undefined,
                   disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
                     ? undefined
-                    : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
+                    // A full queue with nothing running is held (a question, a stopped run): only the person can make room.
+                    : queueFull ? reason.message
+                      : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
                 ),
           ),
         }))

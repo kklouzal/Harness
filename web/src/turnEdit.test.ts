@@ -51,6 +51,11 @@ test('the edit notice says what is hidden and whether files are restored', () =>
   assert.match(turnEditNotice(edit), /its reply and the 1 later turn \(they stay collapsed/)
   assert.match(turnEditNotice(edit), /In a coding conversation the files are also restored/)
   assert.match(turnEditNotice({ ...edit, coding: true }), /This project's files are restored to how they were before this message\./)
+  // A held queue follows the edited turn, and a pending rewind is replaced by it: the banner says both, and neither otherwise.
+  assert.doesNotMatch(turnEditNotice(edit), /queued|pending rewind/)
+  assert.match(turnEditNotice(edit, { heldMessages: 1 }), /The queued message is sent after it\./)
+  assert.match(turnEditNotice(edit, { heldMessages: 3, replacesRewind: 4 }), /The 3 queued messages are sent after it\. This replaces the pending rewind to checkpoint #4\./)
+  assert.doesNotMatch(turnEditNotice(edit, { heldMessages: 0, replacesRewind: null }), /queued|pending rewind/)
   assert.doesNotMatch(turnEditNotice({ ...edit, coding: false }), /files/)
   assert.match(turnEditNotice({ ...edit, hiddenTurns: 1, coding: false, attachments: 2 }),
     /^Sending hides this message and the reply to it .*Its 2 attached files are not sent again\.$/)

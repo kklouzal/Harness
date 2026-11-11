@@ -4,10 +4,11 @@ import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, 
 import { formatDateTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
-import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
 import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
 import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
+import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 
 /** The accepted bounded attention page and its navigation (owned by App). */
 export type AttentionView = {
@@ -32,6 +33,11 @@ type ConversationRailProps = {
   /** The agent list could not be read: not the same as having no agent. */
   agentsLoadFailed: boolean
   loadingConversations: boolean
+  /** What a conversation still needs before it can start (chatSetup.ts): shown here on phones, where the rail is the
+   * first thing seen; wider screens show it in the content pane, or here too while that pane shows a conversation. */
+  setup: ChatSetupNeed | null
+  administrator: boolean
+  openSetup: (target: ChatSetupTarget) => void
   editConversationTitle: string
   conversationEditStatus: string | null
   savingConversationId: string | null
@@ -55,8 +61,9 @@ type ConversationRailProps = {
   deleteConversation: () => void
   selectConversation: (conversationId: string) => void
   selectAgent: (agentId: string) => void
-  selectView: (view: WorkspaceViewId) => void
   openChannelConversation: (agentId: string, conversationId: string) => void
+  /** Opens a message-search hit's conversation at that message. */
+  openMessageHit: (hit: MessageSearchHit) => void
   /** The Chat page's Conversation/Coding switch. */
   modeSwitch: ReactNode
 }
@@ -65,12 +72,12 @@ type ConversationRailProps = {
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
   agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
-  loadingAgents, agentsLoadFailed, loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
+  loadingAgents, agentsLoadFailed, loadingConversations, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
-  selectConversation, selectAgent, selectView, openChannelConversation, modeSwitch,
+  selectConversation, selectAgent, openChannelConversation, openMessageHit, modeSwitch,
 }: ConversationRailProps) {
   const page = attention.page
   // Badges come from the selected agent's pending set, never from page membership.
@@ -82,6 +89,8 @@ export const ConversationRail = memo(function ConversationRail({
     .filter((item) => item.agentId === selectedAgent?.id).map((item) => item.conversationId)), [page, selectedAgent?.id])
   const approvalTotal = page?.deviceConfirmations.totalCount ?? 0
   const totalCount = page?.totalCount ?? 0
+  // Without a provider a new conversation is refused: the hint replaces the ways to start one.
+  const providerNeeded = setup === 'provider' || setup === 'provider-choice'
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
@@ -91,7 +100,8 @@ export const ConversationRail = memo(function ConversationRail({
       />
       {modeSwitch}
       <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
-      {selectedAgent && <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={creatingConversation || selectedAgentMutating}
+      {selectedAgent && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversation ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
+      {selectedAgent && !providerNeeded && <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={creatingConversation || selectedAgentMutating}
         onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
         <Icon name="plus" /><span>Start a conversation</span></button>}
       {approvalTotal > 0 && <>
@@ -148,16 +158,14 @@ export const ConversationRail = memo(function ConversationRail({
               <button onClick={() => attention.showPage(page.nextCursor)} type="button">Next</button>}
           </div>}
       </>}
-      {selectedAgent && <ConversationSearch open={openChannelConversation} selectedConversationId={selectedConversationId} />}
+      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {!selectedAgent && (loadingAgents
         ? <p className="muted" role="status">Loading agents…</p>
         : agentsLoadFailed
           ? <WorkspaceEmptyState description="The agent list could not be read, so no conversation can be shown. Check the connection and reload the page." headingLevel="h3" title="Agents could not be loaded">
             <button onClick={() => window.location.reload()} type="button">Reload</button>
           </WorkspaceEmptyState>
-          : <WorkspaceEmptyState description="Create an agent before starting a conversation." headingLevel="h3" title="No agent available">
-            <button onClick={() => selectView('agents')} type="button">Go to Agents</button>
-          </WorkspaceEmptyState>
+          : <div className="chat-setup-rail"><ChatSetupNotice administrator={administrator} headingLevel="h3" need="agent" open={openSetup} /></div>
       )}
       {selectedAgent && (
         <>
@@ -197,7 +205,7 @@ export const ConversationRail = memo(function ConversationRail({
             setEditConversationTitle={setEditConversationTitle}
             updateConversation={updateConversation}
           />}
-          <details className="conversation-controls">
+          {!providerNeeded && <details className="conversation-controls">
             <summary>New conversation</summary>
             <form className="create-form" onSubmit={createConversation}>
               <label>
@@ -211,19 +219,35 @@ export const ConversationRail = memo(function ConversationRail({
                 {creatingConversation ? 'Creating…' : 'Create conversation'}
               </button>
             </form>
-          </details>
+          </details>}
         </>
       )}
     </WorkspaceRail>
   )
 })
 
+/** What is missing before a conversation can start, and the way to it (chatSetup.ts). */
+export function ChatSetupNotice({ need, administrator, open, headingLevel = 'h2' }: {
+  need: ChatSetupNeed; administrator: boolean; open: (target: ChatSetupTarget) => void; headingLevel?: 'h2' | 'h3'
+}) {
+  const copy = chatSetupCopy(need, administrator)
+  return <WorkspaceEmptyState description={copy.description} headingLevel={headingLevel} title={copy.title}>
+    <div className="chat-setup-actions">
+      {copy.actions.map((action, index) => <button className={index === 0 ? undefined : 'secondary-button'} key={action.target}
+        onClick={() => open(action.target)} type="button">{action.label}</button>)}
+    </div>
+  </WorkspaceEmptyState>
+}
+
 /**
- * Finds a conversation by title across every agent of the account (GET /api/conversations/search). Results replace
- * nothing: they are listed under the box while it holds text, and choosing one opens it (switching agent or mode as
- * needed). Escape, or clearing the box, closes them.
+ * Finds a conversation by title, or by the text of a message, across every agent of the account (GET
+ * /api/conversations/search and …/message-search). Results replace nothing: they are listed under the box while it
+ * holds text, and choosing one opens it (switching agent or mode as needed), a message hit at that message. Escape,
+ * or clearing the box, closes them.
  */
-function ConversationSearch({ open, selectedConversationId }: { open: (agentId: string, conversationId: string) => void; selectedConversationId: string | null }) {
+function ConversationSearch({ open, openMessage, selectedConversationId }: {
+  open: (agentId: string, conversationId: string) => void; openMessage: (hit: MessageSearchHit) => void; selectedConversationId: string | null
+}) {
   const [query, setQuery] = useState('')
   type Found = { query: string; titles: ConversationSearchHit[] | null; messages: MessageSearchHit[] | null; error: string | null }
   const [found, setFound] = useState<Found | null>(null)
@@ -263,7 +287,7 @@ function ConversationSearch({ open, selectedConversationId }: { open: (agentId: 
       </button>)}
       {current?.messages && current.messages.length > 0 && <p className="context-label">Messages</p>}
       {current?.messages?.map((hit) => <button className={`${workspaceClasses.row} conversation-search-message`} key={hit.messageId}
-        onClick={() => choose(hit.agentId, hit.conversationId)} title={`${hit.role === 'user' ? 'You' : hit.agentName}, ${formatDateTime(hit.createdAt)}`} type="button">
+        onClick={() => { openMessage(hit); setQuery('') }} title={`Open at this message · ${hit.role === 'user' ? 'You' : hit.agentName}, ${formatDateTime(hit.createdAt)}`} type="button">
         <span className="agent-list-copy"><strong>{hit.title}</strong>
           <small>{hit.agentName}{hit.projectId ? ' · coding' : ''} · {hit.role === 'user' ? 'you' : 'reply'} · {formatDateTime(hit.createdAt)}</small>
           <small className="conversation-search-snippet">{hit.snippet}</small></span>

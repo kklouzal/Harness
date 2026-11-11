@@ -697,15 +697,31 @@ export function providerDraft(
     // The basic username is shown (it is returned so the Administrator recognises it); a replacement starts from it.
     credential: stored ? { ...emptyProviderCredentialDraft(), kind: stored.kind, action: 'keep', username: stored.username ?? '' }
       : emptyProviderCredentialDraft(),
-  } : {
+  } : newProviderDraft(plugins)
+}
+
+/** An empty form. Its type is the first registrable one that can chat (the provider every installation needs first,
+ * and the usual one to add), not the first in the list, which is an image generator. Native kinds (Codex, Claude Code)
+ * are signed in to under Account, never registered here. */
+function newProviderDraft(plugins: ProviderPluginDescriptor[]): ProviderDraft {
+  const plugin = plugins.find((item) => item.supportedPurposes.includes('chat') && !isNativeProviderKind(item.type)) ?? plugins[0]
+  return {
     name: '',
-    type: plugins[0]?.type ?? '',
-    model: providerModelValue(plugins[0]?.type ?? '', ''),
-    requestTimeoutSeconds: defaultProviderTimeoutSeconds(plugins[0]),
-    configuration: initialProviderConfiguration(plugins[0]),
+    type: plugin?.type ?? '',
+    model: providerModelValue(plugin?.type ?? '', ''),
+    requestTimeoutSeconds: defaultProviderTimeoutSeconds(plugin),
+    configuration: initialProviderConfiguration(plugin),
     enabled: true,
     credential: emptyProviderCredentialDraft(),
   }
+}
+
+/** Whether the provider a draft describes would take chat prompts (providerSupportsPurpose, with the draft's Use for). */
+export function providerDraftServesChat(draft: ProviderDraft, plugins: ProviderPluginDescriptor[]): boolean {
+  const plugin = plugins.find((item) => item.type === draft.type)
+  const field = useForField(plugin)
+  const chosen = field ? draft.configuration[field.key] : null
+  return providerSupportsPurpose(plugin, 'chat', typeof chosen === 'string' && chosen !== '' ? chosen as ProviderUseFor : null)
 }
 
 /** The draft without any typed secret (the username is not one); unchanged when nothing was typed. */
@@ -795,7 +811,8 @@ export function validateProviderDraft(
   const plugin = plugins.find((item) => item.type === draft.type)
   if (!plugin) errors.type = 'Choose an available provider plugin.'
   const model = providerModelValue(draft.type, draft.model)
-  if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
+  if (model.length < 1) errors.model = 'Enter the model’s name. Where Discover models is offered, it lists what the server has.'
+  else if (model.length > 500) errors.model = 'Enter at most 500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) {
     errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}.`

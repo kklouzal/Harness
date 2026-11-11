@@ -491,6 +491,9 @@ try {
         ? json({ error: 'The database is unavailable.', status: 'not_ready', database: 'unavailable' }, 503)
         : json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+      // A new installation: no provider is chosen for new conversations (Program.cs GET /api/provider/status).
+      if (p === '/api/provider/status' && state.noChatProvider)
+        return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
@@ -3701,6 +3704,40 @@ try {
     await context.close()
   })
 
+  // First use: with no provider chosen for new conversations, Chat and the system status say so and lead an
+  // Administrator to Settings → Connections; once one exists the hint is gone and a conversation can be started.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    state.noChatProvider = true
+    state.agentAConversations = []
+    await page.goto(origin)
+    const content = page.locator('.workspace-content')
+    const railStart = page.locator('.workspace-rail .rail-new-conversation')
+    await check('a new installation says that a provider comes first, where to add it, and stops saying so once one exists', async () => {
+      await content.getByRole('heading', { name: 'Add a provider first', exact: true }).waitFor()
+      assert.match(await content.innerText(), /Settings → Connections/)
+      // Nothing offers a conversation that would be refused, and the status names the step instead of an outage.
+      assert.equal(await railStart.count(), 0)
+      assert.equal(await page.locator('.workspace-rail .conversation-controls').filter({ hasText: 'New conversation' }).count(), 0)
+      const status = page.locator('.system-status')
+      assert.match(await status.locator('summary').innerText(), /No provider/)
+      assert.doesNotMatch(await status.locator('summary').innerText(), /unavailable/)
+      await status.locator('summary').click()
+      await status.getByRole('button', { name: 'Add a provider', exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await content.getByRole('button', { name: 'Add a provider', exact: true }).click()
+      await page.getByRole('heading', { name: 'Default providers', exact: true }).waitFor()
+      // The provider now exists (added here, or by someone else): returning to Chat reads again and the hint is gone.
+      state.noChatProvider = false
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await railStart.waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'Add a provider first', exact: true }).count(), 0)
+      assert.doesNotMatch(await status.locator('summary').innerText(), /No provider/)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // What another tab, device, command or channel changes reaches this page through its two streams, without a
   // reload: the list (conversations-changed), the wake marker and pending steering (live state), the server's clock.
   sections.add(async () => {
@@ -3715,7 +3752,7 @@ try {
     const railTitles = () => page.evaluate((titles) => [...document.querySelectorAll('button > strong')]
       .map((title) => title.textContent.trim()).filter((title) => titles.includes(title)),
     ['Made on the phone', 'Renamed elsewhere', 'Empty conversation', 'Alpha conversation'])
-    await check('a conversation renamed, created or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
+    await check('a conversation renamed, created, used or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
       await page.locator('#message').fill('An unsent draft')
       const rows = await page.locator('[data-transcript-key]').count()
       const reads = listReads()
@@ -3734,6 +3771,17 @@ try {
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
       // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
       assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
+
+      // A turn started elsewhere (another tab, a channel, the queue): its row moves to the top at once, with no read,
+      // and the selection, transcript and draft stay. A conversation this list does not hold changes nothing.
+      const now = new Date(Date.now() + 60_000).toISOString()
+      await page.evaluate(([match, events]) => { for (const data of events) window.__emit(match, 'conversations-changed', data) },
+        [notifications, [{ conversationId: beta, change: 'activity', at: now }, { conversationId: empty, change: 'activity', at: now }]])
+      await page.waitForFunction(() => [...document.querySelectorAll('.workspace-rail .workspace-list > button > strong')][0]?.textContent.trim() === 'Empty conversation')
+      assert.deepEqual((await railTitles()).slice(0, 2), ['Empty conversation', 'Made on the phone'])
+      assert.equal(listReads(), reads + 1)
+      assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
 
       // Deleted elsewhere: a conversation that is not shown just leaves the list (no read) ...
       await changed([empty, 'deleted'])

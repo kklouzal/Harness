@@ -240,7 +240,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // The production App on one conversation; `failWindowStarts` window-start reads fail before the server answers again.
-  async function openApp(data, title, { failWindowStarts = 0 } = {}) {
+  async function openApp(data, title, { failWindowStarts = 0, messageHits = null } = {}) {
     const conversationId = data.conversationId
     const conversation = { id: conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
       providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }
@@ -261,6 +261,8 @@ try {
         if (tail === 'context-estimate') return { status: 503, json: { error: 'No estimate' } }
         return { json: [] }
       }
+      // The rail's search box: no title hit, and the message hits the check supplies for the typed text.
+      if (p === '/api/conversations/message-search' && messageHits) return { json: messageHits(url.searchParams.get('q')) }
       if (p === '/api/providers') return { json: [{ ...provider, scope: 'instance' }] }
       if (p === '/api/admin/providers') return { json: { providers: [provider], unavailableDefaultRoles: [] } }
       if (p === '/api/provider-plugins') return { json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'],
@@ -700,6 +702,89 @@ try {
     assert.deepEqual(view.state.errors, [])
     await view.page.close()
   })
+  // A message-search hit opens its conversation at that message (docs/api.md message-search `runId`).
+  {
+    const foundId = '55555555-5555-4555-8555-555555555555'
+    const found = history(foundId, 'eeeeeee', 120)
+    const messageOf = (content) => found.messages.find((row) => row.content === content)
+    const hit = (content, overrides = {}) => { const message = messageOf(content); return { conversationId: foundId, agentId, agentName: 'Fixture agent',
+      title: 'Searched conversation', projectId: null, messageId: message.id, runId: message.runId, role: message.role, createdAt: message.createdAt,
+      snippet: content, ...overrides } }
+    const hits = { old: [hit('Question 7')], held: [hit('Reply 110')], gone: [hit('Question 100', { messageId: 'eeeeeee2-0000-4000-8000-999999999999', snippet: 'Deleted since' })] }
+    const view = await openApp(found, 'Searched conversation', { messageHits: (query) => hits[query] ?? [] })
+    const messages = view.page.locator('.messages')
+    const row = (content) => messages.locator('[data-transcript-key]').filter({ has: view.page.getByText(content, { exact: true }) })
+    const search = view.page.getByRole('searchbox', { name: /Search titles and messages/ })
+    const openHit = async (query) => {
+      await search.fill(query)
+      await view.page.locator('.conversation-search-message').first().click()
+    }
+    const inView = (content) => row(content).evaluate((element) => {
+      const scroller = element.closest('.messages').getBoundingClientRect(), box = element.getBoundingClientRect()
+      return box.top >= scroller.top - 1 && box.top < scroller.bottom
+    })
+    const fromBottom = () => messages.evaluate((element) => Math.round(element.scrollHeight - element.clientHeight - element.scrollTop))
+    await view.page.goto(view.origin)
+    await messages.getByText('Reply 120', { exact: true }).waitFor()
+    await view.idle()
+    const heldFloor = found.runs[80].id // run 81: the newest 40 runs are held
+
+    await check('a search hit older than the held window reads the history from its run and shows the message', async () => {
+      assert.equal(await messages.getByText('Question 80', { exact: true }).count(), 0)
+      const start = view.state.reads.length
+      await openHit('old')
+      await row('Question 7').waitFor()
+      await view.idle()
+      const reads = historyReads(view.state, foundId, start)
+      // One read of each list, from the hit's run up to the held window: no window-start read, no walk through windows.
+      assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort())
+      for (const read of reads) assert.deepEqual([read.from, read.before], [found.runs[6].id, heldFloor], read.tail)
+      assert.equal(await inView('Question 7'), true, 'the message is in view')
+      assert.ok(await fromBottom() > 1000, 'the view left the newest messages')
+      assert.equal(await row('Question 7').getAttribute('data-found'), '', 'the message is marked')
+      assert.equal(await row('Question 7').evaluate((element) => element === document.activeElement), true, 'focus is on the message')
+      assert.equal(await messages.getByText('Reply 6', { exact: true }).count(), 0, 'nothing older than the hit was read')
+      assert.equal(await view.page.getByRole('button', { name: 'Load older history', exact: true }).count(), 1)
+      assert.equal(await view.page.getByRole('button', { name: 'Jump to latest', exact: true }).count(), 1)
+      assert.equal(await search.inputValue(), '')
+    })
+
+    await check('the shown message keeps its place through live updates, its mark ends, and Jump to latest follows again', async () => {
+      const top = () => row('Question 7').evaluate((element) => Math.round(element.getBoundingClientRect().top))
+      const before = await top()
+      await view.emit('conversation-state', liveWindow(found))
+      await view.emit('conversation-history-invalidated', { conversationId: foundId })
+      await view.idle()
+      assert.equal(await top(), before, 'a repair of the held window does not move the reader')
+      assert.equal(await messages.getByText('Reply 8', { exact: true }).count(), 1, 'the history read back for the hit is still held')
+      await view.page.waitForFunction(() => document.querySelector('.messages [data-found]') === null, null, { timeout: 6000 })
+      await view.page.getByRole('button', { name: 'Jump to latest', exact: true }).click()
+      await view.page.waitForFunction(() => { const element = document.querySelector('.messages'); return element.scrollHeight - element.clientHeight - element.scrollTop < 2 })
+      assert.equal(await view.page.getByRole('button', { name: 'Jump to latest', exact: true }).count(), 0)
+    })
+
+    await check('a hit inside the held history is shown without a read', async () => {
+      const start = view.state.reads.length
+      await openHit('held')
+      await view.page.waitForFunction(() => document.querySelector('.messages [data-found]') !== null)
+      await view.idle()
+      assert.deepEqual(historyReads(view.state, foundId, start), [])
+      assert.equal(await row('Reply 110').getAttribute('data-found'), '')
+      assert.equal(await inView('Reply 110'), true)
+    })
+
+    await check('a hit whose message is gone says so and leaves the transcript where it was', async () => {
+      const place = await fromBottom()
+      await openHit('gone')
+      await messages.getByText('The message found is no longer in this conversation.').waitFor()
+      await view.idle()
+      assert.equal(await fromBottom(), place)
+      await messages.getByRole('button', { name: 'Dismiss', exact: true }).click()
+      assert.equal(await messages.getByText('The message found is no longer in this conversation.').count(), 0)
+      assert.deepEqual(view.state.errors, [])
+    })
+    await view.page.close()
+  }
   console.log(JSON.stringify({ checks, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {
   const cleanup = await Promise.allSettled([browser?.close(), server ? new Promise((resolve, reject) => server.httpServer.close((error) => error ? reject(error) : resolve())) : undefined,

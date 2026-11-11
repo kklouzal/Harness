@@ -11,6 +11,8 @@ export type ProviderStatus = {
   provider: string
   model: string
   status: 'reachable' | 'unavailable' | 'unknown' | 'signed_in' | 'sign_in_required'
+  /** The page's own, never sent: the read answered that no provider is chosen for the account's new conversations (chatSetup.ts). */
+  notConfigured?: true
   contextMaximum: number | null
   contextCapabilityStatus: string
   compatibilityStatus: string
@@ -406,6 +408,8 @@ export type ProviderOutage = {
 export type RegistryProviderStatus = {
   providerId: string
   status: 'reachable' | 'unavailable' | 'unknown' | 'signed_in' | 'sign_in_required'
+  /** The page's own, never sent: the read answered that no provider is chosen for the account's new conversations (chatSetup.ts). */
+  notConfigured?: true
   /** Why the provider is not reachable, in the server's fixed wording; absent when reachable or not reported. */
   detail?: string | null
   metadata: {
