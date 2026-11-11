@@ -242,6 +242,50 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
         }
 
+        // Messages written with the same timestamp (the column default is clock_timestamp(), so only
+        // explicit writes tie) are dreamed in the transcript's own order, (created_at, id), as the run
+        // context loaders read it (ConversationContextService), every time.
+        [PostgreSqlFact]
+        public async Task DreamBatchesFollowTranscriptOrderWhenTimestampsTie()
+        {
+            var scope = await CreateScopeAsync("dream-order-tie");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            try
+            {
+                for (var index = 0; index < 6; index++) await AddMessageAsync(scope, "2026-07-01T12:00:00Z");
+                Assert.Single(await PassAsync(scope, clock, store, "2026-07-03T05:00:10Z"));
+                MemoryMaintenanceStore.MaintenanceRun run;
+                while ((run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync())).ConversationId != scope.Conversation)
+                    Assert.True(await store.CompleteAsync(run));
+                var transcript = new List<Guid>();
+                await using (var connection = new NpgsqlConnection(scope.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand("""
+                        SELECT id FROM messages WHERE conversation_id=@conversation ORDER BY created_at, id;
+                        """, connection);
+                    command.Parameters.AddWithValue("conversation", scope.Conversation);
+                    await using var reader = await command.ExecuteReaderAsync();
+                    while (await reader.ReadAsync()) transcript.Add(reader.GetGuid(0));
+                }
+                Assert.Equal(6, transcript.Count);
+                Assert.Equal(transcript, (await store.LoadDreamMessageBatchAsync(run, 10)).Messages.Select(message => message.Id));
+                // Paged in twos with the (created_at, id) cursor, the same order without loss or repetition.
+                var paged = new List<Guid>();
+                MemoryMaintenanceStore.DreamMessageBatch batch;
+                do
+                {
+                    batch = await store.LoadDreamMessageBatchAsync(run, 2,
+                        paged.Count == 0 ? null : Utc("2026-07-01T12:00:00Z"), paged.Count == 0 ? null : paged[^1]);
+                    paged.AddRange(batch.Messages.Select(message => message.Id));
+                } while (batch.HasMore);
+                Assert.Equal(transcript, paged);
+                Assert.True(await store.CompleteAsync(run));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
         // Consolidation keeps the same daily cycle: one window per local day, opened at its first
         // pass, even when the previous day's window finished after midnight.
         [PostgreSqlFact]
