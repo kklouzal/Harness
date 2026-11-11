@@ -147,7 +147,18 @@ internal sealed class ChannelMessageMutationService(
         var disposition = source.SharedRun ? "combined_voice_turn" : "too_late";
         var mutationStatus = "ignored";
 
-        if (input.Kind == "edit")
+        // A message recorded as not addressed to the agent holds text a later turn may carry (ChannelAddressedTurns).
+        if (source.Status == "ignored" && source.RunId is null
+            && await ChannelAddressedTurns.MutateUnaddressedAsync(connection, transaction, source.Id,
+                input.Kind == "edit" ? input.Content : null,
+                input.Kind == "edit" ? JsonSerializer.Serialize(ProjectAttachments(input, source)) : null,
+                source.MutationRevision, cancellationToken) is { } unaddressed)
+        {
+            cleanupGeneration = cleanupGeneration with { Revision = unaddressed.Revision };
+            disposition = unaddressed.Disposition;
+            mutationStatus = "applied";
+        }
+        else if (input.Kind == "edit")
         {
             var replacementAttachments = ProjectAttachments(input, source);
             var sourceAttachments = ReadAttachments(source.AttachmentsJson);
@@ -277,6 +288,7 @@ internal sealed class ChannelMessageMutationService(
             if (await remove.ExecuteScalarAsync(cancellationToken) is long removedRevision)
             {
                 cleanupGeneration = cleanupGeneration with { Revision = removedRevision };
+                await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
                 disposition = "queued_message_deleted";
                 mutationStatus = "applied";
                 discardAllAttachments = true;
@@ -334,6 +346,7 @@ internal sealed class ChannelMessageMutationService(
                         ?? throw new InvalidOperationException("Channel deletion source changed before publication."))
                 };
                 cancelledRunId = cancelled.StartedAt is null ? null : deleteRunId;
+                await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
                 stateChanged = true;
                 disposition = source.RunStatus == "queued"
                     ? "queued_run_deleted" : "running_run_deleted";
@@ -725,12 +738,13 @@ internal sealed class ChannelMessageMutationService(
             await messageLock.ExecuteScalarAsync(token);
         }
         var budget = await ConversationWakeStore.ReadSteeringBudgetAsync(connection, transaction, runId, null, token);
-        if (!budget.Content.StartsWith(oldPrefix, StringComparison.Ordinal))
-            throw new InvalidOperationException("Channel source no longer matches its canonical user-message prefix.");
+        // An addressed turn's message begins with the context it carries; the source's own text follows it.
+        var lead = ChannelAddressedTurns.ContextLead(budget.Content, oldPrefix)
+            ?? throw new InvalidOperationException("Channel source no longer matches its canonical user-message prefix.");
         var occupied = budget.OccupiedBytes - Encoding.UTF8.GetByteCount(oldPrefix)
             + Encoding.UTF8.GetByteCount(newPrefix);
         return occupied <= ConversationWakeStore.MaximumMessageBytes
-            ? newPrefix + budget.Content[oldPrefix.Length..] : null;
+            ? lead + newPrefix + budget.Content[(lead.Length + oldPrefix.Length)..] : null;
     }
 
     // An admitted source keeps the sender and reply labels decided at its admission

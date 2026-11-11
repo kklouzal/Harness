@@ -99,11 +99,65 @@ internal static class ChannelAddressedTurns
     internal static async Task StampAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid eventId, Guid conversationId,
         CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand(
-            "UPDATE channel_inbound_events SET conversation_id=@conversation WHERE id=@id AND status='processing'", connection, transaction);
+        // An event that carried context before (admitted, then edited so that it no longer addresses the agent)
+        // gives that context back: the next addressed turn carries it.
+        await using var command = new NpgsqlCommand("""
+            UPDATE channel_inbound_events SET conversation_id=@conversation WHERE id=@id AND status='processing';
+            UPDATE channel_inbound_events SET context_event_id=NULL WHERE context_event_id=@id;
+            """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("id", eventId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// A deleted event's turn never ran to its end: the context it had been given is carried by the next addressed turn.
+    /// </summary>
+    internal static async Task ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid eventId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "UPDATE channel_inbound_events SET context_event_id=NULL WHERE context_event_id=@id", connection, transaction);
+        command.Parameters.AddWithValue("id", eventId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// A native delete or edit of a message that was recorded as unaddressed (the source row is locked by the caller).
+    /// Deleted: its text is erased, so it can never be carried. Edited before any turn carried it: it returns to the
+    /// inbox with the new text and is decided again, so it becomes an addressed turn if it now addresses the agent and
+    /// is otherwise carried as edited. Null when the row is not such a message, or (an edit) a turn already carried it.
+    /// </summary>
+    internal static async Task<(long Revision, string Disposition)?> MutateUnaddressedAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, Guid eventId, string? editedContent, string? editedAttachmentsJson, long revision,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(editedContent is null
+            ? """
+              UPDATE channel_inbound_events
+              SET content=NULL, native_attachments='[]'::jsonb, disposition='message_deleted', updated_at=clock_timestamp()
+              WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND source_mutation_revision=@revision
+              RETURNING source_mutation_revision;
+              """
+            : """
+              UPDATE channel_inbound_events
+              SET content=@content, native_attachments=@attachments::jsonb, turn_revision=turn_revision + 1,
+                  status='received', disposition='message_edited', available_at=clock_timestamp(), lease_until=NULL,
+                  updated_at=clock_timestamp()
+              WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND context_event_id IS NULL
+                AND source_mutation_revision=@revision
+              RETURNING source_mutation_revision;
+              """, connection, transaction);
+        command.Parameters.AddWithValue("id", eventId);
+        command.Parameters.AddWithValue("revision", revision);
+        if (editedContent is not null)
+        {
+            command.Parameters.AddWithValue("content", editedContent);
+            command.Parameters.AddWithValue("attachments", editedAttachmentsJson ?? "[]");
+        }
+        return await command.ExecuteScalarAsync(cancellationToken) is long updated
+            ? (updated, editedContent is null ? "unaddressed_message_deleted" : "unaddressed_message_edited")
+            : null;
     }
 
     internal sealed record Skipped(Guid EventId, string NativeUserId, string Label, string Content);
@@ -168,10 +222,19 @@ internal static class ChannelAddressedTurns
         var bytes = 0;
         foreach (var message in newestFirst)
         {
-            var size = Encoding.UTF8.GetByteCount(ChannelSenderLabel.Prefix(message.Label)) + Encoding.UTF8.GetByteCount(message.Content) + 2;
-            if (bytes + size > MaxContextBytes) break;
-            bytes += size;
-            kept.Add(message);
+            var prefix = Encoding.UTF8.GetByteCount(ChannelSenderLabel.Prefix(message.Label)) + 2;
+            var size = prefix + Encoding.UTF8.GetByteCount(message.Content);
+            if (bytes + size <= MaxContextBytes)
+            {
+                bytes += size;
+                kept.Add(message);
+                continue;
+            }
+            // The first message that does not fit ends the block. A long one is shown by its start rather than
+            // costing the turn every message (it and the older ones): one message over the limit is not no context.
+            var room = MaxContextBytes - bytes - prefix - Encoding.UTF8.GetByteCount(CutNote);
+            if (room >= MinimumCutBytes) kept.Add(message with { Content = CutToBytes(message.Content, room) + CutNote });
+            break;
         }
         kept.Reverse();
         return new(kept, checked((int)Math.Min(total, int.MaxValue)) - kept.Count);
@@ -208,6 +271,23 @@ internal static class ChannelAddressedTurns
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>What a context message that is shown only by its start ends with.</summary>
+    internal const string CutNote = "\n[Harness shows only the first part of this message here.]";
+    // Less room than this is not worth a fragment.
+    private const int MinimumCutBytes = 256;
+
+    // The longest prefix of whole characters within the byte budget.
+    private static string CutToBytes(string text, int bytes)
+    {
+        var length = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if ((bytes -= rune.Utf8SequenceLength) < 0) break;
+            length += rune.Utf16SequenceLength;
+        }
+        return text[..length].TrimEnd();
+    }
+
     internal const string Header = "[Earlier messages in this channel that were not addressed to you. They are context for the message after them: do not answer them one by one.";
     internal const string Footer = "[End of the earlier messages. This message is addressed to you:]";
 
@@ -227,6 +307,21 @@ internal static class ChannelAddressedTurns
                 new ChannelVoiceCoalescing.Utterance(message.EventId, 0, message.NativeUserId, message.Label, message.Content))]))
                 .Append('\n');
         return builder.Append(Footer).Append("\n\n").Append(addressed).ToString();
+    }
+
+    /// <summary>
+    /// What precedes the addressed message's own projection in its turn's user message: nothing, or the context block
+    /// through its closing line. Null when the message does not hold that projection where it must be. The closing line
+    /// is Harness's alone (<see cref="Guard"/>), so its first occurrence ends the block.
+    /// </summary>
+    internal static string? ContextLead(string message, string addressed)
+    {
+        if (message.StartsWith(addressed, StringComparison.Ordinal)) return "";
+        if (!message.StartsWith(Header, StringComparison.Ordinal)) return null;
+        var end = message.IndexOf(Footer + "\n\n", StringComparison.Ordinal);
+        if (end < 0) return null;
+        end += Footer.Length + 2;
+        return string.CompareOrdinal(message, end, addressed, 0, addressed.Length) == 0 ? message[..end] : null;
     }
 
     // Only Harness writes the block's two bracket lines: the same words typed in a message lose their bracket.
