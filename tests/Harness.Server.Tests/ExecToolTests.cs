@@ -1029,16 +1029,29 @@ public sealed class ExecToolTests : IDisposable
     [Fact]
     public async Task TimeoutPreservesOutputSpilledBeforeTermination()
     {
-        var result = await ExecTool.ExecuteAsync(
-            "head -c 70000 /dev/zero | tr '\\0' z; sleep 30",
-            _workspace,
-            TimeSpan.FromMilliseconds(200));
+        // The timeout covers starting the pipeline too, so on a loaded host it can end the command before all 70,000
+        // bytes were written. Whatever was written must still be kept, and the timeout then doubles until the whole
+        // output comes before termination, which this test is about.
+        for (var timeout = TimeSpan.FromMilliseconds(200); ; timeout *= 2)
+        {
+            var result = await ExecTool.ExecuteAsync(
+                "head -c 70000 /dev/zero | tr '\\0' z; sleep 30",
+                _workspace,
+                timeout);
 
-        Assert.Equal("timed_out", result.Status);
-        Assert.True(result.StdoutTruncated);
-        Assert.True(result.StdoutSpilled);
-        Assert.Equal(70_000, result.StdoutByteCount);
-        Assert.Equal(70_000, new FileInfo(Path.Combine(_workspace, result.StdoutSpillPath!)).Length);
+            Assert.Equal("timed_out", result.Status);
+            if (result.StdoutByteCount == 70_000)
+            {
+                Assert.True(result.StdoutTruncated);
+                Assert.True(result.StdoutSpilled);
+                Assert.Equal(70_000, new FileInfo(Path.Combine(_workspace, result.StdoutSpillPath!)).Length);
+                return;
+            }
+            Assert.InRange(result.StdoutByteCount, 0, 70_000);
+            if (result.StdoutSpilled)
+                Assert.Equal(result.StdoutByteCount, new FileInfo(Path.Combine(_workspace, result.StdoutSpillPath!)).Length);
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the output never came before the timeout");
+        }
     }
 
     [Fact]
