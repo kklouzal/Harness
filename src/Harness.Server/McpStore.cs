@@ -685,11 +685,13 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private const string AccountUnreadable =
         "Your saved credential for this MCP server could not be decrypted. Enter it again in Account → MCP servers.";
 
-    private const string AccountSummaryColumns = "server_id, kind, header_names, has_token, oauth_issuer, oauth_scope, oauth_expires_at, updated_at";
+    private const string AccountSummaryColumns =
+        "server_id, kind, header_names, has_token, oauth_issuer, oauth_scope, oauth_expires_at, updated_at, advertised::text, advertised_at";
 
     private static McpAccountCredentialSummary ReadAccountSummary(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(1),
         reader.GetFieldValue<string[]>(2), reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4),
-        reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6), reader.GetDateTime(7));
+        reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6), reader.GetDateTime(7),
+        McpAccountListing.Parse(reader.IsDBNull(8) ? null : reader.GetString(8)), reader.IsDBNull(9) ? null : reader.GetDateTime(9));
 
     /// <summary>The account's own credentials by server: presence and display facts, never a value.</summary>
     internal async Task<IReadOnlyDictionary<Guid, McpAccountCredentialSummary>> ListAccountCredentialsAsync(Guid owner, CancellationToken token)
@@ -752,7 +754,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             VALUES(@server, @owner, 'static', @ciphertext, @names, @token)
             ON CONFLICT (server_id, owner_user_id) DO UPDATE SET kind='static', ciphertext=EXCLUDED.ciphertext,
                 header_names=EXCLUDED.header_names, has_token=EXCLUDED.has_token, oauth_issuer=NULL, oauth_scope=NULL,
-                oauth_expires_at=NULL, generation=nextval('mcp_account_credential_generations'), updated_at=clock_timestamp()
+                oauth_expires_at=NULL, generation=nextval('mcp_account_credential_generations'), updated_at=clock_timestamp(),
+                advertised=NULL, advertised_at=NULL
             RETURNING {AccountSummaryColumns}
             """, ownerDb.Connection, ownerDb.Transaction);
         upsert.Parameters.AddWithValue("server", serverId);
@@ -768,6 +771,25 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         await ownerDb.CommitAsync(token);
         return saved;
+    }
+
+    /// <summary>
+    /// Records what the account's own session listed, for the credential generation that session was opened with: a
+    /// listing of a credential that was replaced meanwhile is dropped. A replaced credential starts with none.
+    /// </summary>
+    internal async Task RecordAccountListingAsync(Guid serverId, Guid owner, long generation, McpAccountListing listing, CancellationToken token)
+    {
+        await using var ownerDb = await BeginAsync(owner, token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE mcp_account_credentials SET advertised=@listing::jsonb, advertised_at=clock_timestamp()
+            WHERE server_id=@server AND owner_user_id=@owner AND generation=@generation
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("server", serverId);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("generation", generation);
+        command.Parameters.AddWithValue("listing", listing.Serialize());
+        await command.ExecuteNonQueryAsync(token);
+        await ownerDb.CommitAsync(token);
     }
 
     /// <summary>Removes the account's own credential or sign-in for a server. False when it had none.</summary>
@@ -921,7 +943,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             ON CONFLICT (server_id, owner_user_id) DO UPDATE SET kind='oauth', ciphertext=EXCLUDED.ciphertext, header_names='{}',
                 has_token=TRUE, oauth_issuer=EXCLUDED.oauth_issuer, oauth_scope=EXCLUDED.oauth_scope,
                 oauth_expires_at=EXCLUDED.oauth_expires_at, updated_at=clock_timestamp()
-                {{(advance ? ", generation=nextval('mcp_account_credential_generations')" : "")}}
+                {{(advance ? ", generation=nextval('mcp_account_credential_generations'), advertised=NULL, advertised_at=NULL" : "")}}
             RETURNING generation
             """, ownerDb.Connection, ownerDb.Transaction);
         upsert.Parameters.AddWithValue("server", serverId);
@@ -1499,7 +1521,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         await using var ownerDb = await ScopeAsync(owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
-            SELECT {PromptColumns}, COALESCE((s.capabilities->>'completions')::boolean, false)
+            SELECT {PromptColumns}, COALESCE((s.capabilities->>'completions')::boolean, false), s.credential_mode='per_account',
+                (SELECT a.advertised->'prompts'->>p.prompt_name FROM mcp_account_credentials a WHERE a.server_id=s.id AND a.owner_user_id=@owner)
             FROM mcp_conversation_servers cs
             JOIN mcp_servers s ON s.id=cs.server_id AND s.enabled AND s.retired_at IS NULL
             JOIN mcp_server_prompts p ON p.server_id=s.id AND p.removed_at IS NULL
@@ -1515,7 +1538,15 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(token);
         var prompts = new List<(PromptRow, bool)>();
-        while (await reader.ReadAsync(token)) prompts.Add((ReadPrompt(reader), reader.GetBoolean(11)));
+        while (await reader.ReadAsync(token))
+        {
+            var prompt = ReadPrompt(reader);
+            // On a per-account server: only a prompt this account's own credential lists, exactly as the registry has it.
+            if (reader.GetBoolean(12) && (reader.IsDBNull(13)
+                    || reader.GetString(13) != McpAccountListing.PromptHash(prompt.Title, prompt.Description, prompt.Arguments)))
+                continue;
+            prompts.Add((prompt, reader.GetBoolean(11)));
+        }
         return prompts;
     }
 

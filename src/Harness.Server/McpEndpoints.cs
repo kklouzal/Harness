@@ -194,7 +194,7 @@ internal static class McpEndpoints
             McpSelectionStore selections, McpConnectionManager connections, CancellationToken token) =>
             await HandleAsync(context, async () =>
                 await selections.GetAsync(identity.User.Id, id, (row, own) => connections.ConsumerStatus(row, identity.User.Id, own), token)
-                    is { } view ? Results.Ok(SelectionJson(view)) : ConversationNotFound()));
+                    is { } view ? Results.Ok(SelectionJson(Relisting(view, connections, identity.User.Id))) : ConversationNotFound()));
         app.MapPut("/api/conversations/{id:guid}/mcp", async (Guid id, HttpContext context, CurrentIdentity identity,
             McpSelectionStore selections, McpConnectionManager connections, AssistantDeltaBroadcaster broadcaster,
             CancellationToken token) => await HandleAsync(context, async () =>
@@ -360,6 +360,11 @@ internal static class McpEndpoints
                 // The fence comes first, as for a server change: the old credential's session must not stay open.
                 await connections.CloseOwnerServerAsync(identity.User.Id, id);
                 await AuditAsync(accounts, identity, "mcp.account_credential.save", id, token);
+                // Connect once with it: the account's own session lists what this credential is offered (without that
+                // listing none of the server's tools is), and the answer says at once whether the server accepted it.
+                if (await store.GetConfigAsync(id, token) is { Enabled: true, PerAccount: true } config)
+                    try { await connections.ReconnectAsync(config, identity.User.Id, token); }
+                    catch (McpException) { /* The account's view below carries the session's status and reason. */ }
                 return await AccountServerAsync(store, views, identity.User.Id, id, token);
             }));
         app.MapDelete("/api/account/mcp-credentials/{id:guid}", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
@@ -400,6 +405,14 @@ internal static class McpEndpoints
                 await AuditAsync(accounts, identity, "mcp.account_credential.sign_in", id, token);
                 return await AccountServerAsync(store, views, identity.User.Id, id, token);
             }));
+    }
+
+    // An owner whose own session has not listed a per-account server since its registry listing was last published gets
+    // a new listing in the background; the view shown now is what that owner was offered so far.
+    internal static McpSelectionStore.View Relisting(McpSelectionStore.View view, McpConnectionManager connections, Guid owner)
+    {
+        foreach (var server in view.Servers.Where(server => server.OwnListingStale)) connections.QueueOwnListing(server.ServerId, owner);
+        return view;
     }
 
     private static async Task<McpServerConfig> PerAccountAsync(McpStore store, Guid id, CancellationToken token) =>

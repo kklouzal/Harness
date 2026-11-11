@@ -357,6 +357,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     await SqlAsync("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", ("id", without.Run));
 
                     await mcp.SaveAccountCredentialAsync(fixture.OwnerId, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "owner-token-0001", token);
+                    // The owner's own session lists what its credential is offered.
+                    await connections.ReconnectAsync(server, fixture.OwnerId, token);
                     var with = await RunOfAsync("second-own");
                     Assert.Contains("chanown__echo", with.Tools, StringComparison.Ordinal);
                     // The run's call, as RunWorker makes it: with the run's owner.

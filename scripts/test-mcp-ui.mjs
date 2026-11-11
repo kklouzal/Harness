@@ -206,7 +206,8 @@ function selectionView(state, conversationId) {
       credentialMode: item.credentialMode, ownCredential: perAccount ? own : null,
       ownCredentialKind: perAccount ? (item.authKind === 'oauth' ? 'sign_in' : 'credential') : null,
       capabilities: item.capabilities, offerPrompts: item.offerPrompts,
-      tools: (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
+      // A per-account server's tools are shown only to an account whose own credential lists them.
+      tools: perAccount && !own ? [] : (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
   })
   const effective = servers.filter(item => item.enabled && item.ownCredential !== false).flatMap(item => item.tools.filter(tool => tool.enabled && tool.unavailableReason === null))
   return { readOnly: false, servers, totals: { enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) } }
@@ -1548,7 +1549,7 @@ try {
       await loaded(dialog)
       const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'tickets' })
       await row.locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
-      await row.getByText('Not offered yet · 1 of 1 tool checked').waitFor()
+      await row.getByText('Not offered yet · 0 of 0 tools checked').waitFor()
       await row.getByText(/everyone enters their own, and your agents use only yours\. Until you have entered it, none of its tools is offered to your agents/).waitFor()
       // An OAuth server in the same dialog is a sign-in, as in Account.
       const oauthRow = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'desk' })

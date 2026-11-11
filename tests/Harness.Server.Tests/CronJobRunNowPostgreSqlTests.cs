@@ -125,6 +125,8 @@ public sealed partial class CronJobStorePostgreSqlTests
             await SetRunTerminal(connectionString, without.Run);
 
             await mcp.SaveAccountCredentialAsync(owner.Id, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "owner-token-0001", token);
+            // The owner's own session lists what its credential is offered.
+            await connections.ReconnectAsync(server, owner.Id, token);
             var with = await OccurrenceAsync();
             Assert.Contains("cronown__echo", with.Tools, StringComparison.Ordinal);
             // The run's call, as RunWorker makes it: with the run's owner.
