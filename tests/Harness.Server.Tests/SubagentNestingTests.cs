@@ -281,6 +281,46 @@ public sealed partial class SubagentStoreTests
         return (lead, leaf);
     }
 
+    // The root may meet a nested member's handle (a report, the board, the web): status names it with its parent, not
+    // "unknown". A listing stays the caller's own members, and a sibling's or stranger's handle stays unknown.
+    [PostgreSqlFact]
+    public async Task StatusAnswersForANamedNestedMemberWithItsParent()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var (lead, leaf) = await TwoLevels(f);
+            var named = await f.Status(leaf.Handle, "ghost-9");
+            Assert.Equal(2, named.GetArrayLength());
+            Assert.Equal((leaf.Handle, lead.Handle, "running"), (named[0].GetProperty("handle").GetString(),
+                named[0].GetProperty("parent").GetString(), named[0].GetProperty("state").GetString()));
+            Assert.Equal("unknown", named[1].GetProperty("state").GetString());
+            var listed = await f.Status();
+            Assert.Equal(lead.Handle, Assert.Single(listed.EnumerateArray()).GetProperty("handle").GetString());
+            Assert.False(listed[0].TryGetProperty("parent", out _));
+        });
+    }
+
+    // A member that asked nobody is refused at once instead of sitting out the default timeout; one that asked, or that
+    // names its own timeout, waits.
+    [PostgreSqlFact]
+    public async Task AMemberWaitsOnlyAfterAskingSomeoneOrWithSomethingOutstanding()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            var member = await f.Running(child);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Wait(member));
+            Assert.StartsWith("Nothing to wait for: you have sent no message in this run", refused.Message, StringComparison.Ordinal);
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM team_waits WHERE conversation_id=@c", ("c", child.Conversation)));
+            // A wait with its own timeout is deliberate (for a sibling's board post, which is never pushed).
+            using (var timed = JsonDocument.Parse(await f.Wait(member, timeout: 2)))
+                Assert.Equal(2, timed.RootElement.GetProperty("timeout_min").GetInt32());
+            await Board(f, member, "Found the parser entry point.");
+            using var waiting = JsonDocument.Parse(await f.Wait(member));
+            Assert.Equal("waiting", waiting.RootElement.GetProperty("status").GetString());
+        });
+    }
+
     [PostgreSqlFact]
     public async Task CancellingAMemberCancelsItsWholeSubtreeSilently()
     {

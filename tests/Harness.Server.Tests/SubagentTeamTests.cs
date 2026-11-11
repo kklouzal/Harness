@@ -353,7 +353,9 @@ public sealed partial class SubagentStoreTests
             var running = await f.Create("Interrupted");
             await f.Running(running);
             var waiting = await f.Create("Waiting");
-            await f.Wait(await f.Running(waiting), timeout: 5);
+            var asking = await f.Running(waiting);
+            await f.Send(asking, "parent", "Which branch?");
+            await f.Wait(asking, timeout: 5);
             await f.Complete(waiting, "Asked.");
             await RunWorker.FailInterruptedRunsAsync(f.ConnectionString, f.Token);
             await f.Store.RecoverAsync(f.Token);

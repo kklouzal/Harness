@@ -26,7 +26,9 @@ public sealed partial class SubagentStoreTests
             await f.Execute("UPDATE runs SET error=@error WHERE id=@child", ("child", failed.Id), ("error", new string('e', 1_000)));
             await f.Complete(failed, "Partial.", "failed");
             var waiting = await f.Create("Waiting");
-            await f.Wait(await f.Running(waiting));
+            var asking = await f.Running(waiting);
+            await f.Send(asking, "parent", "Which branch?");
+            await f.Wait(asking);
             await f.Complete(waiting, "Asked the parent.");
             var (_, pending) = await f.CreateQueued("Pending");
 
