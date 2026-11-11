@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { goalHistoryPath, loadGoalHistoryPage } from './goalHistory.ts'
+import { goalHistoryPath, goalHistoryStates, loadGoalHistoryPage } from './goalHistory.ts'
 
 const scopeId = '10000000-0000-0000-0000-000000000001'
 const goalId = '10000000-0000-0000-0000-000000000002'
@@ -11,6 +11,15 @@ test('goal pages retain run scope selectors and encode opaque cursor data', () =
   assert.equal(url.searchParams.get('runId'), 'run')
   assert.equal(url.searchParams.get('after'), '+cursor=/')
   assert.equal(url.searchParams.get('limit'), '25')
+  assert.equal(url.searchParams.has('state'), false)
+})
+
+test('a state filter is sent only when it narrows the list', () => {
+  const state = (value?: 'all' | 'satisfied') => new URL(goalHistoryPath('conversation', undefined, null, value), 'http://harness.test').searchParams.get('state')
+  assert.equal(state(), null)
+  assert.equal(state('all'), null)
+  assert.equal(state('satisfied'), 'satisfied')
+  assert.deepEqual([...goalHistoryStates], ['all', 'active', 'paused', 'satisfied', 'cancelled'])
 })
 
 test('goal page loading validates scope and rejects a stale response after cancellation', async () => {

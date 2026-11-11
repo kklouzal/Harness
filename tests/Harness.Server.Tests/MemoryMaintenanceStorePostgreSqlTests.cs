@@ -1972,6 +1972,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(conversation.Id.ToString("D"),
                     transcript.GetProperty("conversationId").GetString());
                 Assert.Equal(1, transcript.GetProperty("backlogMessages").GetInt64());
+                // The Dream forecast: a message written just now is too young, and is dreamed at a later midnight.
+                Assert.Equal(1, transcript.GetProperty("newMessages").GetInt64());
+                Assert.Equal("message_age", transcript.GetProperty("nextRunState").GetString());
+                var nextRunAt = transcript.GetProperty("nextRunAt").GetDateTime();
+                Assert.True(nextRunAt > DateTime.UtcNow.AddHours(23) && nextRunAt < DateTime.UtcNow.AddHours(50));
+                Assert.True(transcript.GetProperty("newMessagesEligibleAt").GetDateTime() > DateTime.UtcNow.AddHours(23));
+                Assert.Equal(JsonValueKind.Null, transcript.GetProperty("lastRunStatus").ValueKind);
+                var nextCycleAt = payload.RootElement.GetProperty("nextCycleAt").GetDateTime();
+                Assert.True(nextCycleAt > DateTime.UtcNow && nextCycleAt <= DateTime.UtcNow.AddHours(25));
+                Assert.False(payload.RootElement.GetProperty("dreamHeldForCuration").GetBoolean());
+                Assert.Equal(100, payload.RootElement.GetProperty("dreamCandidateHoldLimit").GetInt32());
+                Assert.False(payload.RootElement.GetProperty("transcriptsTruncated").GetBoolean());
+                Assert.Equal(0, payload.RootElement.GetProperty("quarantinedIndexSources").GetInt64());
 
                 using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
                 using var otherClient = otherFactory.CreateClient();

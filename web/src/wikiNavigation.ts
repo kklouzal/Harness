@@ -86,3 +86,20 @@ export function decodeWikiPage(value: unknown, selection: string): MemoryWikiPag
   return { id: value.id, path: value.path, title: value.title, markdown: value.markdown,
     createdAt: value.createdAt, updatedAt: value.updatedAt }
 }
+
+const lintLabels: Readonly<Record<string, string>> = {
+  wiki_multiple_titles: 'It has more than one top-level title.',
+  wiki_repeated_heading: 'Some headings repeat.',
+  wiki_timeline_shape: 'Most headings are dates rather than subjects.',
+  wiki_reference_shape: 'It is long and has no section headings.',
+  wiki_repeated_paragraph: 'Some paragraphs repeat word for word.',
+  wiki_large_topic: 'It is larger than the 24 KiB the curator aims for.',
+  wiki_link_invalid: 'It has a malformed internal link.',
+  wiki_link_bound: 'It has more than 64 internal links; only the first 64 are checked.',
+}
+
+/** A structure note for the reader. The server's message addresses the curator, so a known code gets
+ * its own sentence and an unknown one falls back to that message. */
+export function wikiLintLabel(issue: { code: string; message: string }): string {
+  return lintLabels[issue.code] ?? issue.message
+}

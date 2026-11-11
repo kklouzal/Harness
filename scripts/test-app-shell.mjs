@@ -346,7 +346,11 @@ try {
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
         if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
           candidateMessageTokens: 0, availableTokens: 262044 })
-        if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
+        if (tail === 'goals') return json({ goals: url.searchParams.get('state') === 'paused' ? [] : [{ id: uuid(401), goalRef: 'g1', outcome: 'Ship the release', state: 'satisfied', details: [] }], nextCursor: null, scopeId: uuid(400) })
+        if (tail === `goals/${uuid(401)}/history`) return json({ scopeId: uuid(400), goalId: uuid(401), nextCursor: null, revisions: [
+          { revision: '1', changedAt: stamp(1), observationId: null, goal: { outcome: 'Ship the release', state: 'active', details: [] } },
+          { revision: '2', changedAt: stamp(2), observationId: null, goal: { outcome: 'Ship the release', state: 'satisfied',
+            details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         if (tail === 'context-reset') return json({ status: 'reset' })
         if (tail === 'context-injections') {
@@ -393,6 +397,7 @@ try {
       if (/\/memory-wiki\/pages\/[^/]+\/links$/.test(p)) return json({ error: 'Link inspection unavailable' }, 503)
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
+      if (/\/memory-wiki\/edits$/.test(p)) return json({ edits: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
       if (p === '/api/providers/provider-a/deletion-preview') return json({ providerId: 'provider-a', providerName: 'Fixture provider',
         conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',
@@ -745,21 +750,29 @@ try {
       await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
       await page.getByRole('heading', { name: 'Memory Wiki' }).waitFor()
       assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
+      await page.getByRole('heading', { name: 'This agent has no Wiki pages yet' }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
       const directoryReads = requested(/memory-wiki\/directory/).length
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       assert.equal(requested(/memory-wiki\/directory/).length, directoryReads + 1)
-      await page.getByRole('group', { name: 'Memory maintenance status' }).locator('summary').click()
-      await page.getByText('Dreaming · provider could not measure or admit the context').waitFor()
-      assert.equal(await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('context_unavailable', { exact: false }).count(), 0)
+      // The rail row counts what needs the owner (2 failed requests and the failed Dream run) and opens the status page.
+      const statusRow = page.getByRole('button', { name: /^Memory status/ })
+      assert.match(await statusRow.textContent(), /3 items need attention/)
+      await statusRow.click()
+      const status = page.getByRole('region', { name: 'Memory status' })
+      await status.getByRole('heading', { name: 'Memory status' }).waitFor()
+      await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
+      assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
+      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
       await page.getByRole('button', { name: 'Requeue failed curation requests (2)' }).click()
       await page.getByText(/Requeue acknowledged for 2 requests/).waitFor()
-      await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('Unavailable', { exact: true }).waitFor() // the refresh after settling failed
+      await page.getByRole('heading', { name: 'Memory status is unavailable' }).waitFor() // the refresh after settling failed
+      assert.match(await page.getByRole('button', { name: /^Memory status/ }).textContent(), /Unavailable/)
       assert.equal(state.requeued, 1)
       assert.equal(await page.getByText(/Requeue acknowledged for 2 requests/).count(), 1)
     })
@@ -921,6 +934,22 @@ try {
       const goals = requested(/\/goals\?/)
       assert.equal(goals.length, 1)
       assert.equal(new URLSearchParams(goals[0].search).has('runId'), false)
+    })
+
+    await check('goal history filters by state from its first page and reads a goal\'s changes when opened', async () => {
+      const history = page.locator('.goal-history')
+      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
+      assert.equal(await history.getByRole('button', { name: /Previous goals|Next goals/ }).count(), 0)
+      assert.equal(requested(/\/history\?/).length, 0)
+      await history.locator('.goal-changes > summary').click()
+      await history.getByText('State: active → satisfied', { exact: true }).waitFor()
+      assert.deepEqual(await history.locator('.goal-changes > ol > li li').allTextContents(),
+        ['active: Ship the release', 'State: active → satisfied', 'Added progress: Deployed'])
+      assert.equal(requested(/\/history\?/).length, 1)
+      await history.getByRole('combobox', { name: 'Show' }).selectOption('paused')
+      await history.getByText('No paused goals.', { exact: true }).waitFor()
+      const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
+      assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
     })
 
     await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
@@ -2873,7 +2902,7 @@ try {
       const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length
       await viewButton('Memory Wiki').click()
       await page.waitForFunction((id) => document.querySelector('#wiki-agent')?.value === id, agentC)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
       await page.locator('.workspace-content').getByText('Loading wiki page').waitFor({ state: 'detached' })
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length, betaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/pages/`)).length, 0, 'no page of another agent is read under this agent')

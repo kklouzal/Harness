@@ -321,6 +321,54 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@id", ("id", third.Input)));
     }
 
+    // "Try a message": the same query, retrieval, gate and summary as a live message, without a run and without a record.
+    [PostgreSqlFact]
+    public async Task APreviewDecidesAsALiveMessageWouldAndRecordsNothing()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02 in Lyon.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var activeMemory = scene.Services.ActiveMemory;
+        Task<ActiveMemoryService.Preview> PreviewAsync(string message, bool summarize = false) =>
+            activeMemory.PreviewAsync(scene.Owner, scene.Agent, message, summarize, pastConversations: false, CancellationToken.None);
+
+        // Without a summary: the note a live message gets, with the match that passed and its numbers.
+        var strict = await PreviewAsync("When was Neo the beagle born?");
+        Assert.Equal((ActiveMemoryOutcomes.Injected, "strict", "passed"), (strict.Outcome, strict.Mode, strict.Reason));
+        Assert.Equal(ActiveMemoryService.Block(strict.Note!), await scene.DeliverAsync("When was Neo the beagle born?"));
+        var match = Assert.Single(strict.Candidates, candidate => candidate.Passed);
+        Assert.Equal(("Pets › Neo", true, true), (match.Source, match.Wiki, match.SharesWord));
+        Assert.Equal(strict.TopScore, match.Score);
+        Assert.NotNull(strict.Thresholds);
+
+        // With a summary: the model's note, NONE, and a rejected note's fallback to the single best match.
+        scene.Services.Summarizer.Reply = (_, _) => Task.FromResult("Neo the beagle was born on 2019-04-02 in Lyon.");
+        var summarized = await PreviewAsync("When was Neo the beagle born?", summarize: true);
+        Assert.Equal((ActiveMemoryOutcomes.Injected, "Neo the beagle was born on 2019-04-02 in Lyon.", null),
+            (summarized.Outcome, summarized.Note, summarized.Stage));
+        scene.Services.Summarizer.Reply = (_, _) => Task.FromResult("NONE");
+        Assert.Equal(ActiveMemoryOutcomes.ModelNone, (await PreviewAsync("When was Neo the beagle born?", summarize: true)).Outcome);
+        scene.Services.Summarizer.Reply = (_, _) => Task.FromResult("Hello! Neo is allergic to chicken and loves swimming.");
+        var fallback = await PreviewAsync("When was Neo the beagle born?", summarize: true);
+        Assert.Equal((ActiveMemoryOutcomes.Injected, "summary_rejected", "Pets › Neo: Neo the beagle was born on 2019-04-02 in Lyon."),
+            (fallback.Outcome, fallback.Stage, fallback.Note));
+
+        // Nothing relevant, a trivial message, an unavailable embedding provider and missing thresholds each say so.
+        var gated = await PreviewAsync("How do I configure the Kubernetes ingress controller?");
+        Assert.Contains(gated.Outcome, new[] { ActiveMemoryOutcomes.Gated, ActiveMemoryOutcomes.NoCandidates });
+        Assert.Null(gated.Note);
+        Assert.Equal(ActiveMemoryOutcomes.Trivial, (await PreviewAsync("ok thanks")).Outcome);
+        scene.Services.Embedding.Failure = new HttpRequestException("down");
+        var unavailable = await PreviewAsync("Which city was Neo the beagle born in?");
+        Assert.Equal((ActiveMemoryOutcomes.Unavailable, "embedding"), (unavailable.Outcome, unavailable.Stage));
+        scene.Services.Embedding.Failure = null;
+        await Execute(scene.Cs, "DELETE FROM active_memory_thresholds WHERE agent_id=@agent", ("agent", scene.Agent));
+        Assert.Equal(ActiveMemoryOutcomes.Uncalibrated, (await PreviewAsync("When was Neo the beagle born?")).Outcome);
+
+        // Only the one live delivery above left a record.
+        Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes"));
+    }
+
     [PostgreSqlFact]
     public async Task RepetitionGuardsSkipWhatTheConversationSaysAndTheSameMemoryTwiceInARow()
     {

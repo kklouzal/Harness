@@ -1,11 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { decodeMemoryIndexStatus, memoryIndexPath, retryMemoryIndexJobs, type MemoryIndexStatus } from './memoryIndex.ts'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { decodeMemoryIndexStatus, memoryIndexFailureLabel, memoryIndexPath, retryMemoryIndexJobs, type MemoryIndexStatus } from './memoryIndex.ts'
+import { formatWhen } from './memoryStatus.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
 
-const attemptCount = (count: number, kind: string) => `${count} ${kind} attempt${count === 1 ? '' : 's'}`
+const attemptCount = (count: number, kind: string) => `${count.toLocaleString()} ${kind} attempt${count === 1 ? '' : 's'}`
 
-export function MemoryIndexPanel({ agentId, request }: { agentId: string; request: Request }) {
+/** The agent's conversation-index status and the recovery of sources that were set aside. `onSettled` runs after a
+ * retry request settles, so the owner of the page's other status can re-read it. */
+export function MemoryIndexPanel({ agentId, request, onSettled, openConversation }: {
+  agentId: string; request: Request; onSettled?: () => void
+  /** Shows a failure's conversation in Chat; without it the conversation is named only. */
+  openConversation?: (conversationId: string) => void
+}) {
   const [status, setStatus] = useState<{ agentId: string; value: MemoryIndexStatus } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -62,39 +71,67 @@ export function MemoryIndexPanel({ agentId, request }: { agentId: string; reques
         accepted = true
         if (currentAgent.current === owner) {
           setSelected([])
-          setNotice(`Recovery acknowledged for ${sources.length} source message${sources.length === 1 ? '' : 's'}; indexing completion remains pending.`)
+          setNotice(`Retry scheduled for ${sources.length} message${sources.length === 1 ? '' : 's'}. Indexing runs in the background; refresh to see the result.`)
         }
       })
     } catch (reason) {
       if (currentAgent.current === owner)
-        setError(reason instanceof Error ? reason.message : accepted ? 'Recovery was acknowledged; refresh its status.' : 'Recovery request failed.')
+        setError(reason instanceof Error ? reason.message : accepted ? 'The retry was scheduled; refresh to see its status.' : 'The retry request failed.')
     } finally {
       setRecovering(false)
-      if (currentAgent.current === owner) setRefresh((value) => value + 1)
+      if (currentAgent.current === owner) { setRefresh((value) => value + 1); onSettled?.() }
     }
   }
 
-  return <details className="wiki-maintenance" aria-label="Memory indexing status">
-    <summary><span><strong>Conversation memory index</strong><small>{visible ? `${visible.pending} pending · ${visible.quarantined} quarantined` : loading ? 'Loading…' : 'Unavailable'}</small></span></summary>
-    <div className="wiki-maintenance-body">
-      <p>Attachment text is indexed without silently clipping it to the embedding context. Indexing is separate from wiki curation and is not proof that a conversation was completed.</p>
-      <button disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">Refresh memory indexing status</button>
-      {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
-      {visible && <>
-        <p>{visible.running} running · {visible.retrying} retrying · {visible.quarantined} quarantined. Transient failures are bounded to {visible.maxAttempts} attempts; quarantined jobs require corrected inputs/configuration and explicit recovery.</p>
-        {visible.failures.map((failure) => <div key={failure.sourceMessageId}>
-          <label><input checked={selected.includes(failure.sourceMessageId)} disabled={recovering} onChange={(event) => {
-            const checked = event.target.checked
-            setSelected((previous) => checked
-              ? previous.includes(failure.sourceMessageId) ? previous : [...previous, failure.sourceMessageId]
-              : previous.filter((id) => id !== failure.sourceMessageId))
-          }} type="checkbox" /> Source <code>{failure.sourceMessageId}</code></label>
-          <p>{failure.error} ({failure.failureKind} / {failure.errorCode}; {attemptCount(failure.attempts, 'classified')}{failure.historicalAttempts === undefined ? '' : `; ${attemptCount(failure.historicalAttempts, 'historical')}`})</p>
-        </div>)}
-        {visible.quarantined > visible.failures.length && <p>Showing up to 100 quarantined sources. Refresh after recovery to inspect remaining jobs.</p>}
-        <button disabled={recovering || selected.length === 0} onClick={() => void recover()} type="button">{recovering ? 'Requesting recovery…' : `Retry selected quarantined jobs (${selected.length})`}</button>
-      </>}
-    </div>
-  </details>
+  const failures = visible?.failures ?? []
+  const allSelected = failures.length > 0 && selected.length === failures.length
+  const titleId = useId()
+
+  return <section aria-labelledby={titleId} className={`${workspaceClasses.surface} memory-status-section memory-index`}>
+    <WorkspaceSurfaceHeader
+      actions={<button disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>}
+      description="Finished messages are indexed so memory_search and active memory can find past conversations. This is separate from the Wiki."
+      title="Conversation search index"
+      titleId={titleId}
+    />
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {!visible && !error && <p className="muted" role="status">Loading the index status…</p>}
+    {visible && <>
+      <dl className="memory-status-facts">
+        {visible.indexed !== undefined && <div><dt>Searchable</dt><dd>{visible.indexed.toLocaleString()} messages</dd></div>}
+        <div><dt>Waiting</dt><dd>{visible.pending.toLocaleString()}</dd></div>
+        <div><dt>Indexing now</dt><dd>{visible.running.toLocaleString()}</dd></div>
+        <div><dt>Retrying</dt><dd>{visible.retrying.toLocaleString()}</dd></div>
+        <div><dt>Need attention</dt><dd>{visible.quarantined.toLocaleString()}</dd></div>
+      </dl>
+      {visible.quarantined === 0
+        ? <p className="muted">{visible.pending + visible.running + visible.retrying === 0 ? 'Everything is indexed.' : 'Indexing continues in the background; a temporary failure is retried up to ' + visible.maxAttempts + ' times.'}</p>
+        : <>
+          <p>{visible.quarantined.toLocaleString()} {visible.quarantined === 1 ? 'message was' : 'messages were'} set aside after failing. Fix the cause (usually the embedding provider in Settings), then select and retry. Until then {visible.quarantined === 1 ? 'it is' : 'they are'} found by wording only, not by meaning.</p>
+          <div className="memory-index-toolbar">
+            <label className="checkbox-label"><input checked={allSelected} disabled={recovering} type="checkbox"
+              onChange={(event) => setSelected(event.target.checked ? failures.map((failure) => failure.sourceMessageId) : [])} />
+              <span>Select all {failures.length.toLocaleString()} shown</span></label>
+            <button disabled={recovering || selected.length === 0} onClick={() => void recover()} type="button">{recovering ? 'Requesting retry…' : `Retry selected (${selected.length})`}</button>
+          </div>
+          <ul aria-label="Messages that need attention" className="memory-index-failures">
+            {failures.map((failure) => <li key={failure.sourceMessageId}>
+              <label className="checkbox-label"><input checked={selected.includes(failure.sourceMessageId)} disabled={recovering} onChange={(event) => {
+                const checked = event.target.checked
+                setSelected((previous) => checked
+                  ? previous.includes(failure.sourceMessageId) ? previous : [...previous, failure.sourceMessageId]
+                  : previous.filter((id) => id !== failure.sourceMessageId))
+              }} type="checkbox" />
+                <span>{failure.conversationTitle !== undefined
+                  ? <>{failure.role === 'user' ? 'Your message' : 'Reply'} in “{failure.conversationTitle || 'Untitled conversation'}”, {formatWhen(failure.messageCreatedAt!)}</>
+                  : <>Message <code>{failure.sourceMessageId}</code></>}</span></label>
+              <small>{memoryIndexFailureLabel(failure.errorCode)}: {failure.error} {attemptCount(failure.attempts, 'failed')}{failure.historicalAttempts === undefined || failure.historicalAttempts === failure.attempts ? '' : `, ${failure.historicalAttempts.toLocaleString()} in total`}.
+                {openConversation && failure.conversationId !== undefined && <> <button className="memory-conversation-link" onClick={() => openConversation(failure.conversationId!)} type="button">Open conversation</button></>}</small>
+            </li>)}
+          </ul>
+          {visible.quarantined > failures.length && <p className="muted">Showing {failures.length} of {visible.quarantined.toLocaleString()}. Retry these, then refresh to see the rest.</p>}
+        </>}
+    </>}
+  </section>
 }

@@ -4,9 +4,10 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GoalHistory } from './GoalHistoryPanel.ts'
 
-test('goal history paging controls name what they page', () => {
+test('a closed goal history offers the state filter and reload, and no pager before a page needs one', () => {
   const html = renderToStaticMarkup(createElement(GoalHistory, { conversationId: 'conversation', scopeId: 'scope' }))
   assert.match(html, /<summary>Browse all goals<\/summary>/)
-  for (const label of ['Previous goals', 'Next goals', 'Reload goals'])
-    assert.match(html, new RegExp(`<button type="button"[^>]*>${label}</button>`))
+  assert.match(html, /<label>Show <select><option value="all" selected="">All goals<\/option><option value="active">Active<\/option><option value="paused">Paused<\/option><option value="satisfied">Satisfied<\/option><option value="cancelled">Cancelled<\/option><\/select><\/label>/)
+  assert.match(html, /<button type="button">Reload goals<\/button>/)
+  for (const label of ['Previous goals', 'Next goals']) assert.doesNotMatch(html, new RegExp(label))
 })

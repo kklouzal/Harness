@@ -143,6 +143,151 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
         }
 
+        // Maintenance status tells the owner when a conversation is next dreamed and why not sooner
+        // (MemoryDreamForecast). Its answer must be the run the scheduler then creates, at each step.
+        [PostgreSqlFact]
+        public async Task TheStatusForecastNamesTheRunTheSchedulerCreates()
+        {
+            var scope = await CreateScopeAsync("dream-day-forecast");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            async Task<(MemoryMaintenanceStore.DreamTranscriptStatus Transcript, MemoryDreamForecast.Forecast Forecast)> ForecastAsync(string now)
+            {
+                clock.Now = new DateTimeOffset(Utc(now));
+                var transcript = Assert.Single((await store.GetStatusAsync(scope.Owner, scope.Agent)).Transcripts);
+                return (transcript, store.DreamForecast(transcript));
+            }
+            try
+            {
+                // Written 6 March 15:00 CST: old enough at 7 March 15:00 CST, so dreamed at 8 March 00:00 CST.
+                await AddMessageAsync(scope, "2026-03-06T21:00:00Z");
+                var young = await ForecastAsync("2026-03-07T16:00:00Z");
+                Assert.Equal(1, young.Transcript.NewMessages);
+                Assert.Equal(Utc("2026-03-07T21:00:00Z"), young.Transcript.NewMessagesEligibleAt);
+                Assert.Equal(new(MemoryDreamForecast.MessageAge, Utc("2026-03-08T06:00:00Z")), young.Forecast);
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T16:00:00Z"));
+
+                // Old enough since the afternoon, but evidence is judged at the day's start.
+                Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-08T06:00:00Z")),
+                    (await ForecastAsync("2026-03-08T05:59:00Z")).Forecast);
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-08T05:59:00Z"));
+
+                // After midnight and before the scheduling scan: due; the scan creates the forecast run.
+                Assert.Equal(new(MemoryDreamForecast.Due, null), (await ForecastAsync("2026-03-08T06:00:10Z")).Forecast);
+                Assert.Equal([Utc("2026-03-08T06:00:00Z")], await PassAsync(scope, clock, store, "2026-03-08T06:00:30Z"));
+                Assert.Equal(new(MemoryDreamForecast.Queued, null), (await ForecastAsync("2026-03-08T06:01:00Z")).Forecast);
+
+                // A failure waits for the next local midnight, 23 hours later across the daylight-saving change.
+                await SettleAsync(scope, "failed", "2026-03-08T06:10:00Z");
+                var failed = await ForecastAsync("2026-03-08T12:00:00Z");
+                Assert.Equal("failed", failed.Transcript.LastRunStatus);
+                Assert.Equal(new(MemoryDreamForecast.AfterFailure, Utc("2026-03-09T05:00:00Z")), failed.Forecast);
+                Assert.Single(await PassAsync(scope, clock, store, "2026-03-09T04:59:00Z"));
+                Assert.Equal(Utc("2026-03-09T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-03-09T05:00:10Z"))[^1]);
+
+                // A succeeded run that left the message undreamed: it is assessed again at the next midnight.
+                await SettleAsync(scope, "succeeded", "2026-03-09T05:20:00Z");
+                Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-10T05:00:00Z")),
+                    (await ForecastAsync("2026-03-09T12:00:00Z")).Forecast);
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-03-10T04:59:00Z")).Count);
+                Assert.Equal(Utc("2026-03-10T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-03-10T05:00:10Z"))[^1]);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        // The status reads each conversation's backlog, its not-yet-reviewed part and the agent's total in one
+        // pass over the messages: a reviewed message is not backlog, a message on an open page is backlog but
+        // not new, and a conversation is listed for backlog, an open page or an active run.
+        [PostgreSqlFact]
+        public async Task TheStatusCountsBacklogAndNewMessagesPerConversationAndInTotal()
+        {
+            var scope = await CreateScopeAsync("dream-day-counts");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", new DateTimeOffset(Utc("2026-07-10T15:00:00Z")));
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            Guid reviewed = Guid.NewGuid(), paged = Guid.NewGuid(), fresh = Guid.NewGuid(), young = Guid.NewGuid();
+            Guid done = Guid.NewGuid(), doneMessage = Guid.NewGuid(), queued = Guid.NewGuid(), idle = Guid.NewGuid();
+            Guid run = Guid.NewGuid(), closedPage = Guid.NewGuid(), openPage = Guid.NewGuid(), donePage = Guid.NewGuid(), queuedRun = Guid.NewGuid();
+            try
+            {
+                await using (var connection = new NpgsqlConnection(scope.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("""
+                        INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES
+                            (@done, @owner, @agent, 'done'), (@queued, @owner, @agent, 'queued'), (@idle, @owner, @agent, 'idle');
+                        INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at) VALUES
+                            (@reviewed, @owner, @conversation, 'user', 'Reviewed three times.', '2026-07-01T00:00:00Z'),
+                            (@paged, @owner, @conversation, 'assistant', 'On an open page.', '2026-07-02T00:00:00Z'),
+                            (@fresh, @owner, @conversation, 'user', 'New and old enough.', '2026-07-08T00:00:00Z'),
+                            (@young, @owner, @conversation, 'user', 'New and young.', '2026-07-10T14:00:00Z'),
+                            (@done_message, @owner, @done, 'user', 'Reviewed three times.', '2026-07-01T00:00:00Z');
+                        INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
+                            completed_at, created_at, updated_at) VALUES
+                            (@run, @owner, @agent, @conversation, 'dream', 'succeeded', '2026-07-09T05:00:00Z',
+                             '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z', '2026-07-09T05:10:00Z');
+                        INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at)
+                        VALUES (@queued_run, @owner, @agent, @queued, 'dream', 'pending', '2026-07-10T05:00:00Z');
+                        INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
+                            stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, available_at) VALUES
+                            (@closed_page, @owner, @agent, @conversation, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@done_page, @owner, @agent, @done, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@open_page, @owner, @agent, @conversation, 2, '2026-07-09T05:10:00Z', NULL, NULL, '2026-07-11T05:00:00Z');
+                        INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id) VALUES
+                            (@closed_page, 0, @reviewed), (@open_page, 0, @paged), (@done_page, 0, @done_message);
+                        INSERT INTO memory_dream_receipts (source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                            outcome, content_hash, projection_version, stage, page_id)
+                        SELECT message.id, @owner, @agent, @run, 'processed', sha256(convert_to(message.content, 'UTF8')), @projection,
+                               stage.number, CASE message.id WHEN @reviewed THEN @closed_page WHEN @paged THEN @open_page ELSE @done_page END
+                        FROM messages message CROSS JOIN (VALUES (1), (2), (3)) stage(number)
+                        WHERE message.id IN (@reviewed, @done_message) OR (message.id=@paged AND stage.number=1);
+                        """, connection);
+                    foreach (var (name, value) in new (string, Guid)[]
+                    {
+                        ("owner", scope.Owner), ("agent", scope.Agent), ("conversation", scope.Conversation), ("done", done), ("queued", queued),
+                        ("idle", idle), ("reviewed", reviewed), ("paged", paged), ("fresh", fresh), ("young", young), ("done_message", doneMessage),
+                        ("run", run), ("queued_run", queuedRun), ("closed_page", closedPage), ("open_page", openPage), ("done_page", donePage),
+                    }) seed.Parameters.AddWithValue(name, value);
+                    seed.Parameters.AddWithValue("projection", AttachmentIndexProjection.Version);
+                    await seed.ExecuteNonQueryAsync();
+                }
+
+                var status = await store.GetStatusAsync(scope.Owner, scope.Agent);
+                // The paged, the old-enough and the young message; the reviewed ones and the empty conversations add none.
+                Assert.Equal(3, status.DreamBacklog);
+                Assert.Equal(["day", "queued"], status.Transcripts.Select(transcript => transcript.Title));
+                var working = status.Transcripts[0];
+                Assert.Equal((3L, 2L, 1L), (working.BacklogMessages, working.NewMessages, working.OpenPages));
+                // The first new message was old enough on 9 July 00:00 UTC, a day after it was written.
+                Assert.Equal(Utc("2026-07-09T00:00:00Z"), working.NewMessagesEligibleAt);
+                Assert.Equal(("succeeded", Utc("2026-07-09T05:10:00Z")), (working.LastRunStatus, working.LastRunAt));
+                // The 9 July run left it unreviewed, so the 10 July scan owes the conversation a run.
+                Assert.Equal(new(MemoryDreamForecast.Due, null), store.DreamForecast(working));
+                var waiting = status.Transcripts[1];
+                Assert.Equal((0L, 0L, "pending"), (waiting.BacklogMessages, waiting.NewMessages, waiting.ActiveStatus));
+                Assert.Equal(new(MemoryDreamForecast.Queued, null), store.DreamForecast(waiting));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        // A reviewed page waits a night for its next review; a running run is reported as such.
+        [Fact]
+        public void TheForecastExplainsPagesAndActiveRuns()
+        {
+            var zone = TimeZoneInfo.FindSystemTimeZoneById("America/Chicago");
+            var now = Utc("2026-07-10T15:00:00Z");
+            MemoryMaintenanceStore.DreamTranscriptStatus Transcript(DateTime? pageAt, string? active = null, DateTime? assessed = null) =>
+                new(Guid.NewGuid(), "t", 3, pageAt is null ? 0 : 1, 0, pageAt is null ? 0 : 1, 0, pageAt, null, active,
+                    LastAssessmentAt: assessed);
+            // Stage one finished in the run cut off at 10 July 00:00 CDT: stage two is due at 11 July 00:00 CDT.
+            Assert.Equal(new(MemoryDreamForecast.NextStage, Utc("2026-07-11T05:00:00Z")),
+                MemoryDreamForecast.For(Transcript(Utc("2026-07-11T05:00:00Z"), assessed: Utc("2026-07-10T05:00:00Z")), now, zone));
+            // A page due at an odd time of day (the former rolling schedule) waits for the first midnight after it.
+            Assert.Equal(new(MemoryDreamForecast.NextStage, Utc("2026-07-11T05:00:00Z")),
+                MemoryDreamForecast.For(Transcript(Utc("2026-07-10T19:30:00Z")), now, zone));
+            Assert.Equal(new(MemoryDreamForecast.Running, null), MemoryDreamForecast.For(Transcript(now, "processing"), now, zone));
+            Assert.Equal(new(MemoryDreamForecast.None, null), MemoryDreamForecast.For(Transcript(null), now, zone));
+        }
+
         // A run still pending or processing at midnight holds that day's run until it finishes; then the
         // day's run follows at the next scan, cut off at that day's start, and only once.
         [PostgreSqlFact]

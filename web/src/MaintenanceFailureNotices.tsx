@@ -12,7 +12,7 @@ export function MaintenanceFailureNotices({ failures }: { failures: MaintenanceF
         <p>{failure.diagnostic}</p>
         <p>{failure.kind === 'conversation'
           ? 'The conversation’s context was not changed. Harness tries again when maintenance is next due; Compact (or /compact) retries it now.'
-          : 'The conversation’s context was not changed. Harness tries again at the next turn.'}</p>
+          : 'The conversation’s context was not changed. Harness tries again at the next turn.'}{' '}If it keeps failing, check the provider named below in Settings.</p>
         <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{formatDateTime(failure.lastFailedAt)}</time></small>
       </div>
     </article>

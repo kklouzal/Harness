@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
 import { AgentActiveMemory } from './AgentActiveMemory.tsx'
-import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
-import { api, jsonRequest } from './appApi.ts'
+import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
+import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import { decodeAgent } from './workspaceContracts.ts'
@@ -30,6 +30,9 @@ import {
 import type { WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
+// Names need not be unique (the server allows duplicates), but every agent selector lists names only.
+const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
+
 type AgentsWorkspaceProps = {
   /** Whether the Agents view is shown. Hidden owners keep unsaved drafts. */
   active: boolean
@@ -51,7 +54,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     selectedAgentIdRef: chatAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents,
     setConversations, setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, acknowledgeContextControlChange, tryAcquireAgentMutation,
-    releaseAgentMutation, resetConversationState,
+    releaseAgentMutation, resetConversationState, selectAgent, selectView,
   } = controls
   // Editor selection stays local: changing it must not navigate the chat owner.
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
@@ -107,6 +110,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const systemPromptLimitKiB = AGENT_SYSTEM_PROMPT_MAX_BYTES / 1024
   const parsedEditStepLimit = parseAgentStepLimit(editStepLimit)
   const editStepLimitError = 'error' in parsedEditStepLimit ? parsedEditStepLimit.error : null
+  const newAgentNameTaken = agentNameTaken(agents, agentName, null)
+  const editAgentNameTaken = agentNameTaken(agents, editAgentName, editingAgentId)
   const editingAgentDirty = editingAgent
     ? editStepLimitError !== null || agentDraftIsDirty(editingAgent, {
       name: editAgentName, systemPrompt: editSystemPrompt,
@@ -223,7 +228,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       if (ownsEditor()) {
         setAgentError(acknowledged
           ? 'The agent was saved, but its response could not be read. Reload Harness to verify it.'
-          : reason instanceof Error ? reason.message : 'Could not update agent.')
+          // The route answers 404 with no body; the bare status says nothing a person can act on.
+          : reason instanceof ApiError && reason.status === 404
+            ? 'This agent no longer exists; it was deleted in another tab or session. Copy any edits you want to keep, then reload Harness.'
+            : reason instanceof Error ? reason.message : 'Could not update agent.')
       }
     } finally {
       if (savingDraftRef.current === saving) savingDraftRef.current = null
@@ -248,7 +256,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setDeletingAgentId(agentId)
     setAgentError(null)
     try {
-      await api<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
+      try {
+        await api<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
+      } catch (reason) {
+        // Already deleted elsewhere: the outcome the person asked for, so finish the local cleanup.
+        if (!(reason instanceof ApiError && reason.status === 404)) throw reason
+      }
       const conversationIds = knownConversationIdsForAgent(
         composerSessionRef.current,
         agentId,
@@ -283,7 +296,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       conversations.filter((conversation) => conversation.agentId === editingAgent.id), pendingAttachmentWork)
     const unsentWork = localSummary.conversationCount === 0 ? null
       : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local work will also be deleted.`
-    return { message: `Permanently delete agent “${editingAgent.name}” and all of its conversations and history?${unsentWork ? ` ${unsentWork}` : ''} This cannot be undone.`, unsentWork }
+    return { message: `Permanently delete agent “${editingAgent.name}” with all of its conversations and history, its memory, its Cron jobs and its channel bindings?${unsentWork ? ` ${unsentWork}` : ''} This cannot be undone.`, unsentWork }
   }, [active, composerSession, conversations, editingAgent, pendingAttachmentWork])
 
   if (!active) return null
@@ -330,7 +343,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           />
           <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
             <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
-            <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => { createDraftGenerationRef.current += 1; setAgentName(e.target.value) }} />
+            <input aria-describedby={newAgentNameTaken ? 'new-agent-name-taken' : undefined} autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => { createDraftGenerationRef.current += 1; setAgentName(e.target.value) }} />
+            {newAgentNameTaken && <small className="agent-name-taken" id="new-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
             <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
             <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => { createDraftGenerationRef.current += 1; setSystemPrompt(e.target.value) }} />
             <div className={workspaceClasses.toolbar}>
@@ -372,6 +386,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 title={editingAgent.name}
                 eyebrow="Agent configuration"
                 actions={<>
+                  {/* Chat shows the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
+                  <button className="secondary-button" onClick={() => { selectAgent(editingAgent.id); selectView('chat') }} title={`Open Chat with ${editingAgent.name} selected`} type="button">Open chat</button>
                   <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
                     {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
                   </span>
@@ -384,10 +400,11 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
                   <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
-                  <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
+                  <input aria-describedby={editAgentNameTaken ? 'edit-agent-name-taken' : undefined} autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
+                  {editAgentNameTaken && <small className="agent-name-taken" id="edit-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent. An AGENTS.md file in the agent’s workspace is also delivered to every run as project instructions; this prompt takes precedence where they conflict." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                   <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                   <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                   {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
@@ -407,7 +424,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               <div>
                 <div>
                   <strong>Delete this agent</strong>
-                  <p>Removes its conversations and history. Shared skills stay in the Skill Library.</p>
+                  <p>Removes its conversations and history, its memory (wiki pages and saved memories), its Cron jobs and its channel bindings. Shared skills stay in the Skill Library.</p>
                   {agentDeletionWarning.unsentWork && <p className="error">{agentDeletionWarning.unsentWork}</p>}
                 </div>
                 <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}

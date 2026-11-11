@@ -43,10 +43,10 @@ test('renders relationship references and history availability without inventing
   assert.match(html, /g2: Verify/)
   assert.match(html, /Parent g1 is outside/)
   assert.match(html, /Bound constraints: d3/)
-  assert.match(html, /d4 dependency/)
-  assert.match(html, /related goal: g1, outside this view/)
-  assert.match(html, /constraints outside this view are not shown/)
-  assert.match(html, /Supporting evidence needs review/)
+  assert.match(html, /<span class="goal-ref">d4<\/span> <span>dependency<\/span> Review first/)
+  assert.match(html, /constraints outside this working view are not shown/)
+  // A real space separates the detail from its notice (they are inline siblings).
+  assert.match(html, /\(related goal: g1, outside this working view\) <small class="goal-support-review">Supporting evidence needs review\.<\/small>/)
   assert.match(html, /Additional goals are available in goal history/)
 })
 
@@ -73,6 +73,19 @@ test('inline labels stay separate words', () => {
     goals: [{ id: 'goal', outcome: 'Ship', state: 'active',
       details: [{ id: 'detail', detailRef: 'd1', kind: 'acceptance', text: 'Check evidence' }] }],
   } }))
-  assert.match(html, /<span>d1 acceptance<\/span> Check evidence/)
+  assert.match(html, /<span class="goal-ref">d1<\/span> <span>acceptance<\/span> Check evidence/)
   assert.match(html, /active<\/span> <strong>Ship<\/strong> <small>Current focus<\/small>/)
+})
+
+test('a page of saved goals says other goals are on another page and names an empty filter', () => {
+  const page = renderToStaticMarkup(createElement(GoalLedgerTree, { showFocus: false, ledger: { focus: 'Saved goal history',
+    goals: [{ id: 'child', goalRef: 'g2', parentRef: 'g1', parentId: 'parent', constraintRefs: ['d3'], outcome: 'Verify', state: 'active',
+      details: [{ id: 'detail', detailRef: 'd4', kind: 'dependency', text: 'Review first', relatedGoalRef: 'g1' }] }] } }))
+  assert.match(page, /Parent g1 is not on this page\./)
+  assert.match(page, /\(constraints not on this page are not shown\)/)
+  assert.match(page, /related goal: g1, not on this page/)
+  assert.doesNotMatch(page, /working view/)
+  const empty = renderToStaticMarkup(createElement(GoalLedgerTree, { showFocus: false, emptyText: 'No paused goals.',
+    ledger: { focus: 'Saved goal history', goals: [] } }))
+  assert.match(empty, /<p>No paused goals\.<\/p>/)
 })

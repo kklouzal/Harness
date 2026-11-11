@@ -177,7 +177,7 @@ internal sealed class SkillLearningWorker(
 
     internal async Task<bool> ProcessOneAsync(CancellationToken token)
     {
-        var selection = await store.SelectAsync(token);
+        var selection = await store.SelectAsync(token, CanLearnAsync);
         var job = selection.Job;
         if (job is null) return selection.MadeProgress;
         // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
@@ -193,12 +193,11 @@ internal sealed class SkillLearningWorker(
                 return true;
             }
             var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, authority);
-            if (provider is null || !provider.Enabled
-                || !adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
-                || !adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
-                || !adapters.TryResolveCapability<IProviderFunctionSubmissionCapability>(provider.Type, out _))
+            // Selection passes over an owner without a usable provider; one removed or disabled since then makes
+            // this job wait like the rest of that owner's work, not fail.
+            if (provider is null || !CanLearnWith(provider, adapters))
             {
-                await store.FailAsync(job, "provider_unavailable", false, token);
+                await store.DeferAsync(job, token);
                 return true;
             }
             jobProvider = provider;
@@ -356,6 +355,9 @@ internal sealed class SkillLearningWorker(
         }
     }
 
+    private async Task<bool> CanLearnAsync(Guid owner, CancellationToken token) =>
+        await providers.GetDefaultSkillLearningAsync(owner, token) is { } provider && CanLearnWith(provider, adapters);
+
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
         instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
@@ -367,6 +369,12 @@ internal sealed class SkillLearningWorker(
     // Durable categories carry fixed codes only. Adapter metadata/count failures occur before
     // generation and are environmental: they use the bounded attempt retry instead of the
     // permanent hold reserved for worker-owned capacity bounds and semantic rejections.
+    /// <summary>The provider is enabled and offers exact prompt metrics, text completion and private function submission.</summary>
+    internal static bool CanLearnWith(ProviderConfig provider, ProviderAdapterCatalog adapters) => provider.Enabled
+        && adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
+        && adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
+        && adapters.TryResolveCapability<IProviderFunctionSubmissionCapability>(provider.Type, out _);
+
     internal static (string Category, bool Retry) Classify(Exception exception, string stage) => exception switch
     {
         SkillLearningResponseException response => (response.Diagnostic(stage), false),

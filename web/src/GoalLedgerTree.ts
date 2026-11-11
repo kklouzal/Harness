@@ -1,9 +1,14 @@
 import { createElement, Fragment, type ReactNode } from 'react'
 import type { ConversationGoalLedger, GoalLedgerGoal } from './appTypes.ts'
 
-export function GoalLedgerTree({ ledger, showFocus = true }: {
-  ledger: NonNullable<ConversationGoalLedger['ledger']>; showFocus?: boolean
+/** The conversation's working view (`showFocus`), or one page of saved goals (Browse all goals), where
+ * a parent, constraint or related goal that is not listed is on another page and `emptyText` names the filter. */
+export function GoalLedgerTree({ ledger, showFocus = true, emptyText = 'No goals recorded.', goalExtra }: {
+  ledger: NonNullable<ConversationGoalLedger['ledger']>; showFocus?: boolean; emptyText?: string
+  /** Rendered under a goal's details, before its child goals (Browse all goals: its saved changes). */
+  goalExtra?: (goal: GoalLedgerGoal) => ReactNode
 }): ReactNode {
+  const elsewhere = showFocus ? 'outside this working view' : 'not on this page'
   const goals = ledger.goals
   const ids = new Set(goals.map((goal) => goal.id).filter(Boolean))
   const goalRefs = new Set(goals.map((goal) => goal.goalRef).filter(Boolean))
@@ -29,15 +34,19 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
       goal.supportPending ? createElement('p', { className: 'goal-support-review' },
         'Supporting evidence changed; this goal needs review.') : null,
       goal.parentId && !ids.has(goal.parentId) ? createElement('small', null,
-        goal.parentRef ? `Parent ${goal.parentRef} is outside this working view.` : 'Parent goal is outside this working view.') : null,
+        goal.parentRef ? `Parent ${goal.parentRef} is ${elsewhere}.` : `Parent goal is ${elsewhere}.`) : null,
       goal.constraintRefs?.length ? createElement('p', null, `Bound constraints: ${goal.constraintRefs.join(', ')}`,
-        goal.constraintRefs.some((reference) => !detailRefs.has(reference)) ? ' (constraints outside this view are not shown)' : null) : null,
+        goal.constraintRefs.some((reference) => !detailRefs.has(reference)) ? ` (constraints ${elsewhere} are not shown)` : null) : null,
       goal.details.length ? createElement('ul', null, goal.details.map((detail, detailIndex) =>
         createElement('li', { key: detail.id ?? `${detail.kind}-${detailIndex}` },
-          // The label is styled inline; a real space keeps it a separate word in text and speech.
-          createElement('span', null, detail.detailRef ? `${detail.detailRef} ${detail.kind}` : detail.kind), ' ', detail.text,
-          detail.relatedGoalRef ? ` (related goal: ${detail.relatedGoalRef}${goalRefs.has(detail.relatedGoalRef) ? '' : ', outside this view'})` : null,
+          // The labels are styled inline; real spaces keep them separate words in text and speech. The
+          // reference keeps its case (d4), as in "Bound constraints" and in what the agent is told.
+          detail.detailRef ? createElement('span', { className: 'goal-ref' }, detail.detailRef) : null, detail.detailRef ? ' ' : null,
+          createElement('span', null, detail.kind), ' ', detail.text,
+          detail.relatedGoalRef ? ` (related goal: ${detail.relatedGoalRef}${goalRefs.has(detail.relatedGoalRef) ? '' : `, ${elsewhere}`})` : null,
+          detail.supportPending ? ' ' : null,
           detail.supportPending ? createElement('small', { className: 'goal-support-review' }, 'Supporting evidence needs review.') : null))) : null,
+      goalExtra?.(goal) ?? null,
       branch.length ? createElement('ol', null, branch.map(render)) : null,
     )
     return createElement('li', { key: goal.id ?? `${goal.outcome}-${index}`, 'data-goal-id': goal.id },
@@ -48,7 +57,7 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
   return createElement(Fragment, null,
     showFocus ? createElement('p', null, createElement('strong', null, 'Current focus'), ledger.focus) : null,
     goals.length ? createElement('ol', null, roots.map(render))
-      : createElement('p', null, 'No goals recorded.'),
+      : createElement('p', null, emptyText),
     ledger.version === 3 && goals.some((goal) => goal.parentRef) ? createElement('p', null,
       'Child goals inherit their ancestors’ constraints.') : null,
     // The working view lists closed goals as outcome records; canonical history keeps their details.

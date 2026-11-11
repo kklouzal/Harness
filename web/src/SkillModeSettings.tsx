@@ -14,11 +14,11 @@ export function SkillModeControl({ mode, disabled, onChange }: {
   return <>
     <label htmlFor={id}>Skill use across all agents</label>
     <select id={id} aria-describedby={`${id}-help`} disabled={disabled || mode === null} value={mode ?? 'disabled'} onChange={event => onChange(event.target.value as SkillMode)}>
-      <option value="disabled">Disabled — no new learning or guidance</option>
-      <option value="shadow">Shadow — learn without new guidance</option>
-      <option value="active">Active — learn and use skills</option>
+      <option value="disabled">Disabled</option>
+      <option value="shadow">Shadow — learn only</option>
+      <option value="active">Active — learn and use</option>
     </select>
-    <p id={`${id}-help`} className="muted">Applies immediately to all your agents. Active mode does not activate existing shadow skills; review and activate those individually in the Skill Library. Previously delivered guidance remains until normal context compaction.</p>
+    <p id={`${id}-help`} className="muted">Applies to all your agents at once. Disabled learns and supplies nothing. Skills learned in Shadow stay unused until you activate each one in the Skill Library. Guidance an agent already received stays in its conversation until that conversation is compacted.</p>
   </>
 }
 

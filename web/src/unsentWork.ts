@@ -4,6 +4,7 @@ import {
   type ComposerConversationMetadata,
   type ComposerSessionState,
 } from './composerSession.ts'
+import { compactByteCount } from './byteCount.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 
 type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
@@ -136,17 +137,21 @@ export function summarizeConversationUnsentWork(
   return summarizeConversationIds(state, [conversationId], pendingAttachments)
 }
 
+/** What a removal would lose, in counts only (never message text): "1 draft and 2 queued turns. …". */
 export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string {
-  const drafts = summary.draftCount === 0
-    ? 'No draft'
-    : summary.draftCount === 1 ? 'Draft present' : `${summary.draftCount} drafts present`
-  const unknown = summary.deliveryUnknownCount > 0
-    ? ` Delivery may be unknown for ${summary.deliveryUnknownCount} queued ${summary.deliveryUnknownCount === 1 ? 'turn' : 'turns'}.`
-    : ''
-  const files = summary.pendingFileCount > 0
-    ? ` ${summary.pendingFileCount} selected ${summary.pendingFileCount === 1 ? 'file is' : 'files are'} awaiting upload or verification (${summary.pendingFileBytes} bytes).`
-    : ''
-  return `${drafts}; ${summary.queuedTurnCount} queued ${summary.queuedTurnCount === 1 ? 'turn' : 'turns'}.${unknown}${files}`
+  const count = (n: number, one: string) => `${n.toLocaleString()} ${n === 1 ? one : `${one}s`}`
+  const kept = [
+    ...(summary.draftCount > 0 ? [count(summary.draftCount, 'draft')] : []),
+    ...(summary.queuedTurnCount > 0 ? [count(summary.queuedTurnCount, 'queued turn')] : []),
+  ]
+  const sentences = [
+    ...(kept.length > 0 ? [`${kept.join(' and ')}.`] : []),
+    ...(summary.deliveryUnknownCount > 0
+      ? [`Delivery may be unknown for ${count(summary.deliveryUnknownCount, 'queued turn')}.`] : []),
+    ...(summary.pendingFileCount > 0
+      ? [`${count(summary.pendingFileCount, 'selected file')} (${compactByteCount(summary.pendingFileBytes)}) ${summary.pendingFileCount === 1 ? 'is' : 'are'} still uploading or being checked.`] : []),
+  ]
+  return sentences.join(' ')
 }
 
 export function removeConversationsFromComposerSession(

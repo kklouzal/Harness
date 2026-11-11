@@ -274,7 +274,7 @@ These use the project’s UI smoke harnesses; they do not install browsers autom
 
 `test:live-snapshots` builds the actual App with isolated HTTP and event-stream fixtures. It verifies old edits/deletions, coalesced physical read cancellation, healthy SSE during held history, complete-to-partial reconnect, accepted turns preceding stale frames, same-conversation Reload, revealed summary pages and terminal/malformed runtime metadata. It removes the newer `AbortSignal.any` API to exercise the declared browser-compatible cancellation path. It contacts no provider or production database.
 
-The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, explicit all-agent history enrollment, exact reviewed-revision activation, pagination, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
+The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, row summaries and removal dates, the status filter and search, mode feedback, the missing-provider warning, explicit all-agent history enrollment, the procedure shown by its parts, exact reviewed-revision activation, pagination both ways, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
 
 Bounded private-function provider checks in `PrivateFunctionLiveTests` require
 `HARNESS_TEST_FUNCTION_BASE_URL`, `HARNESS_TEST_FUNCTION_MODEL`, and the nonsecret

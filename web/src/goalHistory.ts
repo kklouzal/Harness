@@ -5,8 +5,13 @@ import type { GoalLedgerGoal } from './appTypes.ts'
 
 export type GoalHistoryPage = { scopeId: string; goals: GoalLedgerGoal[]; nextCursor: string | null }
 
-export function goalHistoryPath(conversationId: string, runId?: string, cursor?: string | null): string {
+/** The list route's `state` values; `all` is its default and is not sent. */
+export const goalHistoryStates = ['all', 'active', 'paused', 'satisfied', 'cancelled'] as const
+export type GoalHistoryState = typeof goalHistoryStates[number]
+
+export function goalHistoryPath(conversationId: string, runId?: string, cursor?: string | null, state: GoalHistoryState = 'all'): string {
   const query = new URLSearchParams({ limit: '25' })
+  if (state !== 'all') query.set('state', state)
   if (runId) query.set('runId', runId)
   if (cursor) query.set('after', cursor)
   return `/api/conversations/${encodeURIComponent(conversationId)}/goals?${query}`

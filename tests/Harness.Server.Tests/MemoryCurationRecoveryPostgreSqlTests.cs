@@ -127,6 +127,29 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
         Assert.InRange(b.DelaySeconds, 170, 180.5);
     }
 
+    // What Memory status words as "nothing has failed" (web/src/memoryStatus.ts describeCurationWait): a batch put back
+    // for a busy or silent provider waits as the ordered head with no error and no attempt, and holds the requests behind it.
+    [PostgreSqlFact]
+    public async Task ALoadDeferredBatchWaitsAsTheOrderedHeadWithoutAnErrorOrAnAttempt()
+    {
+        await using var f = await Fixture.Create();
+        var first = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Remember, "first", f.Token);
+        var lease = await f.Queue.ClaimBatchAsync(5, f.Token);
+        Assert.Single(lease);
+        Assert.True(await f.Queue.DeferBatchAsync(lease, BackgroundProviderLoadGate.RecheckDelay, f.Token));
+        var later = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Forget, "first", f.Token);
+
+        var row = await f.Row(first.Id);
+        Assert.Equal(("pending", 0, 0, (string?)null), (row.Status, row.Attempts, row.UnavailableAttempts, row.LastError));
+        Assert.InRange(row.DelaySeconds, 20, 30.5);
+        var status = await f.Queue.GetQueueStatusAsync(f.Owner.Id, f.Agent, f.Token);
+        Assert.Equal(("ordered_head_backoff", (string?)null, 1L, 1L, 0L),
+            (status.State, status.HeadLastError, status.Delayed, status.ReadyExplicit, status.Failed));
+        // The later request is ready but may not overtake the waiting head.
+        Assert.Empty(await f.Queue.ClaimBatchAsync(5, f.Token));
+        Assert.Equal("pending", (await f.Row(later.Id)).Status);
+    }
+
     [PostgreSqlFact]
     public async Task ExplicitRequeueSchedulesEligibleFailuresAndLeavesSupersededWorkFailed()
     {
@@ -163,6 +186,10 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             using (var missing = await client.PostAsync($"/api/agents/{Guid.NewGuid()}/memory-wiki/curation/retry", null, f.Token))
                 Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
             Assert.Equal("failed", (await f.Row(retained)).Status);
+            // The status says how many of the failed requests a requeue would schedule: here 3 of 6.
+            using (var before = await client.GetFromJsonAsync<JsonDocument>($"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token))
+                Assert.Equal((6, 3), (before!.RootElement.GetProperty("curation").GetProperty("failed").GetInt64(),
+                    before.RootElement.GetProperty("curation").GetProperty("requeueableFailed").GetInt64()));
 
             using (var accepted = await client.PostAsync(route, null, f.Token))
             {
@@ -188,6 +215,8 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
                 $"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token);
             var curation = maintenance!.RootElement.GetProperty("curation");
             Assert.Equal(3, curation.GetProperty("failed").GetInt64());
+            // What stays failed was superseded: nothing is left for the owner to requeue.
+            Assert.Equal(0, curation.GetProperty("requeueableFailed").GetInt64());
             Assert.Equal("provider_unavailable", curation.GetProperty("headLastError").GetString());
             var failedError = Assert.Single(curation.GetProperty("failedErrors").EnumerateArray());
             Assert.Equal("provider_unavailable", failedError.GetProperty("error").GetString());

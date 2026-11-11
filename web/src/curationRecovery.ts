@@ -34,3 +34,11 @@ export async function requeueFailedCuration(
     throw new Error('Requeue was acknowledged, but its result was invalid. Refresh status; do not repeat automatically.')
   return { requeued: result.requeued, remainingFailed: result.remainingFailed }
 }
+
+/** What to show when a requeue was not accepted. The server answers 409 when none of the failed requests can be
+ * requeued (MemoryEditQueue.RequeueFailedAsync): each was replaced by a later request, or changed meanwhile. */
+export function describeRequeueRefusal(reason: unknown): string {
+  if (typeof reason === 'object' && reason !== null && (reason as { status?: unknown }).status === 409)
+    return 'None of the failed requests can be requeued: each was replaced by a later request (the same request sent again, or a later Correct or Forget), or changed just now. They stay listed as failed; refresh to see the current state.'
+  return reason instanceof Error ? reason.message : 'The requeue could not be sent.'
+}

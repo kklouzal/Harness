@@ -296,23 +296,28 @@ try {
   assert.equal(turnCount, 0)
   assert.equal(steering.length, 1)
   checks.push('Malformed steering 2xx retains failed original request rather than automatically sending a normal turn')
+  // The Storage section measures when it is shown and again on Refresh; a held first read must not replace the newer one.
   holdStorage = true
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
-  await assertEventually(() => Boolean(heldStorage))
-  await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByRole('button', { name: /^Storage/ }).click()
+  await assertEventually(() => Boolean(heldStorage))
   const storageView = page.locator('.storage-governance')
-  await storageView.getByText('4 messages', { exact: false }).waitFor()
+  await storageView.getByRole('button', { name: 'Refreshing…', exact: true }).waitFor()
+  assert.equal(await storageView.getByRole('button', { name: 'Refreshing…', exact: true }).isDisabled(), true)
+  await page.getByRole('button', { name: /^Connections/ }).click()
+  await page.getByRole('button', { name: /^Storage/ }).click()
+  await storageView.getByText('4 · 20 B', { exact: false }).waitFor()
   await heldStorage.fulfill({ json: { ...storage, messageCount: 999 } })
   await page.waitForTimeout(100)
-  assert.match(await storageView.innerText(), /4 messages/)
-  assert.doesNotMatch(await storageView.innerText(), /999 messages/)
-  assert.match(await storageView.innerText(), /2 pending cleanup · 1 blocked/)
+  assert.match(await storageView.innerText(), /4 · 20 B/)
+  assert.doesNotMatch(await storageView.innerText(), /999/)
+  assert.match(await storageView.innerText(), /File copies awaiting deletion\s+2\s+Removed unsent files whose copy on disk is still to be deleted\.\s+1 could not be deleted automatically/i)
+  assert.doesNotMatch(await storageView.innerText(), /Housekeeping runs/)
   invalidStorage = true
-  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
   await storageView.getByRole('alert').filter({ hasText: 'invalid or unsupported retention metadata' }).waitFor()
   assert.equal(await storageView.locator('.storage-metrics').count(), 0)
-  checks.push('Actual storage view fences an abort-ignoring stale response, reports committed retirement separately, and rejects an unsupported retention policy without old/zero metrics')
+  checks.push('Actual storage view measures when shown, fences an abort-ignoring stale response, reports copies awaiting deletion separately, refreshes on request and rejects an unsupported retention policy without old/zero metrics')
   await page.evaluate(() => {
     const native = window.requestAnimationFrame.bind(window), held = []
     window.requestAnimationFrame = callback => { held.push(callback); return -held.length }

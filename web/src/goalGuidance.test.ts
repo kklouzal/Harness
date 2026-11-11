@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConversationGoalLedger, GoalGuidanceDelivery } from './appTypes.ts'
-import { goalDeliveryLabel, validGoalDelivery } from './goalGuidance.ts'
+import { GOAL_ROUTINE_ALLOWANCE, goalDeliveryLabel, goalDeliveryUsage, validGoalDelivery } from './goalGuidance.ts'
 import { captureContextEstimateSource } from './contextEstimate.ts'
 
 const source = (goals: ConversationGoalLedger | null) => captureContextEstimateSource({
@@ -40,9 +40,30 @@ for (const [field, value] of [
 test('byte fallback and native uncertainty remain distinct from successful delivery', () => {
   assert.equal(validGoalDelivery({ ...delivery, unit: 'utf8_bytes', retentionUnknown: true }), true)
   const description = goalDeliveryLabel({ ...delivery, status: 'retention_unknown', retentionUnknown: true })
-  assert.match(description, /Acknowledged goal-state revision 3/)
-  assert.match(description, /retained context cannot be verified/)
+  assert.match(description, /The agent received goal revision 3\./)
+  assert.match(description, /the guidance it kept cannot be verified/)
   assert.doesNotMatch(description, /model followed|succeeded|erased/)
+  // The status already says retention is unverified; the general caveat is for the other statuses.
+  assert.doesNotMatch(description, /before a provider compaction/)
+  assert.match(goalDeliveryLabel({ ...delivery, retentionUnknown: true }), /The latest update was received\. Guidance kept from before a provider compaction is not verified\.$/)
+})
+test('every delivery status the snapshot admits has a plain sentence that claims reception at most', () => {
+  const statuses = ['not_delivered', 'current', 'pending', 'submitted', 'delivered', 'delivery_unknown', 'retention_unknown',
+    'guidance_disabled', 'pending_evidence', 'progress_cooldown', 'progress_budget', 'retained_budget',
+    'boundary_unavailable', 'admission_deferred', 'counting_unavailable']
+  for (const status of statuses) {
+    assert.equal(validGoalDelivery({ ...delivery, status }), true, status)
+    const label = goalDeliveryLabel({ ...delivery, status })
+    assert.doesNotMatch(label, /_/, status)
+    assert.doesNotMatch(label, /followed|succeeded|erased|boundary|admission|marginal/i, status)
+  }
+})
+test('usage names both budgets with their units and the routine limit', () => {
+  assert.equal(GOAL_ROUTINE_ALLOWANCE, 4096)
+  assert.equal(validGoalDelivery({ ...delivery, routineUsed: 4097 }), false)
+  assert.equal(goalDeliveryUsage({ ...delivery, retainedBytes: 18432, routineUsed: 1200 }),
+    'Goal guidance kept in context: 18,432 bytes. Routine progress allowance used: 1,200 of 4,096 tokens.')
+  assert.match(goalDeliveryUsage({ ...delivery, unit: 'utf8_bytes' }), /50 of 4,096 bytes \(this provider cannot count tokens exactly\)\.$/)
 })
 test('observer attempts and cooldown status do not trigger unchanged-context recounts', () => {
   const first = source(ledger(delivery))
