@@ -67,7 +67,7 @@ export function parseMusicCommand(content, botId) {
   const mention = new RegExp(`^\\s*${MENTION_ENTITY_RE.source}\\s*`).exec(content)
   if (!mention || mention[1].replaceAll('-', '').toLowerCase() !== botId.replaceAll('-', '').toLowerCase())
     return null
-  const match = /^\/(play|playlist|clear|stop|skip|pause|resume|volume|queue|nowplaying|shuffle|remove)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
+  const match = /^\/(play|playlist|clear|stop|skip|pause|resume|volume|queue|nowplaying|shuffle|remove|music)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
   if (!match) return null
   const name = match[1].toLowerCase()
   const argument = match[2]?.trim() || null
@@ -746,12 +746,19 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     return finished
   }
 
+  // The next track becomes the current one, at once: a skip (or a play-now) is answered from the state
+  // it leaves, so its reply, /resume and the agent's status never see the moment between two tracks.
+  function promote() {
+    current = queue.shift() ?? null
+    // A pause lasts while there is music; an emptied queue starts the next /play at once.
+    if (!current) paused = false
+  }
+
   async function run() {
     while (!closed) {
       if (!current) {
-        current = queue.shift() ?? null
-        // A pause lasts while there is music; an emptied queue starts the next /play at once.
-        if (!current) { paused = false; return }
+        promote()
+        if (!current) return
       }
       const item = current
       prefetch()
@@ -870,7 +877,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
         place = current ? 1 : 0
         if (when === 'now' && current) {
           discard(current)
-          current = null
+          promote()
           stopActive()
           place = 0
         }
@@ -917,7 +924,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     skip(serverId) {
       if (current?.serverId !== serverId) return false
       discard(current)
-      current = null
+      promote()
       stopActive()
       ensureRunning()
       return true

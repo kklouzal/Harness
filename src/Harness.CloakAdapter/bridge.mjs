@@ -5918,21 +5918,39 @@ const pausedNote = (music, serverId) => music.paused(serverId) ? ' Music is paus
 // "@bot /play|/playlist|/skip|/clear|/pause|/resume|/queue|/nowplaying|/shuffle|/remove|/volume" from any channel of a server (docs/channels.md, "Voice music").
 // Anyone who can mention the bot may use them; answers go to the channel the command came from.
 async function handleMusicCommand(msg, command) {
-  const music = voiceMusic, volumes = musicVolumes
-  const reply = text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) }))
-  if (!music || !volumes || !validString(msg.serverId)) return
+  if (!voiceMusic || !musicVolumes || !validString(msg.serverId)) return
   const serverId = normalizedCloakId(msg.serverId)
-  // One line in /queue: no control characters, a bounded length.
-  const requester = cleanName(msg.authorName)?.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64) || null
+  const connection = client?.voiceConnection()
+  await runMusicCommand({ music: voiceMusic, volumes: musicVolumes, serverId, command,
+    inVoice: Boolean(connection) && normalizedCloakId(connection.serverId) === serverId,
+    // One line in /queue: no control characters, a bounded length.
+    requester: cleanName(msg.authorName)?.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64) || null,
+    reply: text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) })),
+    reportError: reason => emit({ type: 'error', error: safeError(reason) }) })
+}
+
+// What "@bot /music" answers: every text command in one message.
+export const MUSIC_HELP = [
+  'Music commands (start the message by mentioning me):',
+  '/play <YouTube link>: queue one song',
+  '/playlist <YouTube link>: queue a whole playlist',
+  '/pause, /resume, /skip',
+  '/queue, /nowplaying',
+  '/shuffle, /remove <number>',
+  '/volume <1-10>',
+  '/clear: stop the music and clear the queue',
+].join('\n')
+
+// One text music command against the player; every answer goes through reply. inVoice: the bot is in a
+// voice channel of this server.
+export async function runMusicCommand({ music, volumes, serverId, command, inVoice, requester, reply, reportError }) {
   try {
     if (command.name === 'play' || command.name === 'playlist') {
       const whole = command.name === 'playlist'
       if (whole ? command.playlistId === null : command.videoId === null && command.playlistId === null)
         return await reply(whole ? 'Mention me with /playlist and a YouTube or YouTube Music playlist link.'
           : 'Mention me with /play and a YouTube or YouTube Music link.')
-      const connection = client?.voiceConnection()
-      if (!connection || normalizedCloakId(connection.serverId) !== serverId)
-        return await reply("I'm not in a voice channel in this server.")
+      if (!inVoice) return await reply("I'm not in a voice channel in this server.")
       const result = await queueMusic(music, { serverId, videoId: command.videoId, playlistId: command.playlistId,
         whole, requester, reply })
       if (result === null)
@@ -5960,6 +5978,8 @@ async function handleMusicCommand(msg, command) {
     } else if (command.name === 'stop') {
       // Not a command any more: an easy slip that would lose the whole queue.
       await reply('Use /pause to pause, or /clear to stop the music and clear the queue.')
+    } else if (command.name === 'music') {
+      await reply(MUSIC_HELP)
     } else if (command.name === 'pause') {
       const outcome = music.pause(serverId)
       await reply(outcome === 'paused' ? 'Paused.' : outcome === 'already' ? 'Already paused.' : 'Nothing is playing.')
@@ -5975,7 +5995,9 @@ async function handleMusicCommand(msg, command) {
       await reply(count < 2 ? 'There is nothing to shuffle.' : `Shuffled ${count} upcoming tracks.`)
     } else if (command.name === 'remove') {
       if (command.number === null) return await reply('Mention me with /remove and a number from /queue.')
-      if (command.number === 1) return await reply('#1 is playing now; use /skip for it.')
+      // #1 is the current track, which may be playing, paused or still getting ready, or there may be none.
+      if (command.number === 1)
+        return await reply(music.nowPlaying(serverId) === null ? 'The queue is empty.' : '#1 is the current track; use /skip for it.')
       const removed = music.remove(serverId, command.number)
       await reply(removed === null ? `There is no #${command.number} in the queue.`
         : `Removed #${command.number}: ${removed.title ?? removed.url}.`)
@@ -5986,7 +6008,7 @@ async function handleMusicCommand(msg, command) {
     } else {
       try { await volumes.set(serverId, command.level) }
       catch (reason) {
-        emit({ type: 'error', error: safeError(reason) })
+        reportError(reason)
         return await reply(`Volume set to ${command.level}/10, but it could not be saved; it resets when I restart.`)
       }
       await reply(`Volume set to ${command.level}/10.`)
