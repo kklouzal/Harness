@@ -1,3 +1,4 @@
+import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
@@ -728,6 +729,10 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   const [errors, setErrors] = useState<McpServerDraftErrors>({})
   const [submitted, setSubmitted] = useState(false)
   const dirty = base === null || mcpServerDraftChanged(draft, base)
+  // The form is unmounted when Settings is left: the shell asks before a typed draft would go with it. A new
+  // server's form counts once something was typed.
+  const [blank] = useState(emptyMcpServerDraft)
+  useLeaveGuard(() => base === null ? JSON.stringify(draft) !== JSON.stringify(blank) : mcpServerDraftChanged(draft, base))
   // A newer saved server replaces an unchanged form; a changed form keeps its draft and reports the newer revision.
   if (saved !== null && saved !== base && !(base !== null && mcpServerDraftChanged(draft, base))) {
     setBase(saved); setDraft(mcpServerDraft(saved))

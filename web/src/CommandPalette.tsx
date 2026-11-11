@@ -1,17 +1,21 @@
-import { useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
-import { filterPaletteItems, groupPaletteItems, type PaletteItem } from './commandPalette.ts'
+import { filterPaletteItems, groupPaletteItems, mergePaletteItems, PALETTE_REMOTE_SEARCH_MIN, type PaletteItem } from './commandPalette.ts'
+import { useFeedbackShell } from './FeedbackDialog.tsx'
 
 /** A destination the palette offers; `run` goes there. */
 export type PaletteDestination = PaletteItem & { run: () => void }
 
 /**
- * "Go to": one search over the views, the current agent's conversations, the agents and (for an Administrator) the
- * Settings sections. Typing narrows the list, the arrow keys move through it and Enter goes to the highlighted
- * destination. It is a modal dialog: Escape or a press outside closes it and focus returns to where it was.
+ * "Go to": one search over the views, a few actions, the conversations (the current agent's at once; by title across
+ * every agent once two characters are typed), the agents and (for an Administrator) the Settings sections. Typing
+ * narrows the list, the arrow keys move through it and Enter goes to the highlighted destination. It is a modal
+ * dialog: Escape or a press outside closes it and focus returns to where it was.
  */
-export function CommandPalette({ destinations, shortcut, onClose }: {
+export function CommandPalette({ destinations, searchConversations, shortcut, onClose }: {
   destinations: readonly PaletteDestination[]
+  /** Conversations of any agent whose title contains the text (GET /api/conversations/search), as destinations. */
+  searchConversations?: (text: string, signal: AbortSignal) => Promise<PaletteDestination[]>
   /** The key that opens it, shown as a reminder. */
   shortcut: string
   onClose: () => void
@@ -19,7 +23,28 @@ export function CommandPalette({ destinations, shortcut, onClose }: {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
   const listId = useId()
-  const sections = useMemo(() => groupPaletteItems(filterPaletteItems(destinations, query)), [destinations, query])
+  const text = query.trim()
+  const [found, setFound] = useState<{ text: string; items: PaletteDestination[]; failed: boolean } | null>(null)
+  useEffect(() => {
+    if (!searchConversations || text.length < PALETTE_REMOTE_SEARCH_MIN) { setFound(null); return }
+    const controller = new AbortController()
+    // A short pause, so a typed word is one request; what is already listed stays usable meanwhile.
+    const timer = window.setTimeout(() => {
+      searchConversations(text, controller.signal).then(
+        (items) => { if (!controller.signal.aborted) setFound({ text, items, failed: false }) },
+        () => { if (!controller.signal.aborted) setFound({ text, items: [], failed: true }) })
+    }, 250)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [searchConversations, text])
+  const current = found?.text === text ? found : null
+  const feedback = useFeedbackShell()
+  const offered = useMemo((): readonly PaletteDestination[] => {
+    const local = feedback
+      ? [...destinations, { id: 'action:feedback', group: 'Actions' as const, label: 'Send feedback', keywords: 'report problem idea question bug', run: feedback.open }]
+      : destinations
+    return current ? mergePaletteItems(local, current.items) : local
+  }, [destinations, feedback, current])
+  const sections = useMemo(() => groupPaletteItems(filterPaletteItems(offered, query)), [offered, query])
   const shown = useMemo(() => sections.flatMap((section) => section.items), [sections])
   const activeIndex = Math.min(active, shown.length - 1)
   const optionId = (index: number) => `${listId}-option-${index}`
@@ -41,7 +66,7 @@ export function CommandPalette({ destinations, shortcut, onClose }: {
         aria-autocomplete="list"
         aria-controls={listId}
         aria-expanded="true"
-        aria-label="Search views, conversations, agents and settings"
+        aria-label="Search views, actions, conversations, agents and settings"
         autoComplete="off"
         data-autofocus
         onChange={(event) => { setQuery(event.target.value); setActive(0) }}
@@ -78,7 +103,8 @@ export function CommandPalette({ destinations, shortcut, onClose }: {
           </div>
         ))}
       </div>
-      <p className="muted command-palette-empty" role="status">{shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.' : ''}</p>
+      <p className="muted command-palette-empty" role="status">{shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.' : ''}{
+        current?.failed ? `${shown.length === 0 ? ' ' : ''}Other agents’ conversations could not be searched.` : ''}</p>
     </Dialog>
   )
 }

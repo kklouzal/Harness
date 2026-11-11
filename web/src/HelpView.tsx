@@ -40,11 +40,13 @@ const guideTopics = [
   { id: 'help-chat', title: 'Chat', summary: 'Messages, files and context' },
   { id: 'help-commands', title: 'Slash commands', summary: 'Typed in the message box' },
   { id: 'help-coding', title: 'Coding', summary: 'Projects, changes and rewinds' },
+  { id: 'help-teams', title: 'Subagents', summary: 'Teams an agent starts' },
   { id: 'help-agents', title: 'Agents and memory', summary: 'Prompts, Wiki and skills' },
   { id: 'help-cron', title: 'Cron', summary: 'Scheduled prompts' },
   { id: 'help-devices', title: 'Devices and SSH', summary: 'Your computers and hosts' },
   { id: 'help-channels', title: 'Channels', summary: 'Cloak text and voice' },
   { id: 'help-account', title: 'Account', summary: 'Sign-in, providers, notifications' },
+  { id: 'help-admin', title: 'Administration', summary: 'Accounts, providers and limits' },
   { id: 'help-keyboard', title: 'Keyboard and times', summary: 'Shortcuts and how times are shown' },
 ] as const
 
@@ -105,18 +107,20 @@ export function HelpView() {
                 <dd>{viewPurposes[view]}</dd>
               </div>)}
             </dl>
-            <p><strong>Go to</strong> (the magnifier, or <kbd>{shortcut}</kbd>) searches the views, the current agent’s conversations, your agents and, for an Administrator, the Settings sections. Type a few letters, move with the arrow keys and press Enter.</p>
+            <p><strong>Go to</strong> (the magnifier, or <kbd>{shortcut}</kbd>) is one search over the views, the Settings sections (for an Administrator), your agents and your conversations: the current agent’s at once, and from two typed characters the titles of every agent’s. It also offers <strong>New conversation</strong>, <strong>Add cron job</strong> and <strong>Send feedback</strong>. Type a few letters, move with the arrow keys and press Enter.</p>
             <p>On a phone the views are behind the button that names the current one, and a view shows one pane at a time: the page you opened, with a back control at the top that shows its list (conversations, jobs, sections) again.</p>
-            <p>The browser’s Back and Forward buttons move between views, and a reload reopens the view you were in with the same agent and conversation. Each agent remembers the conversation and Wiki page you last had open.</p>
+            <p>The browser’s Back and Forward buttons move between views and between Settings sections, and each has its own address, which you can bookmark. A reload reopens the view you were in with the same agent and conversation. Each agent remembers the conversation and Wiki page you last had open.</p>
             <p>The <strong>status</strong> pill shows whether Harness and its database answer and which provider and model new conversations use by default. Open it for details, including any provider that is down and the conversations waiting for it; they continue by themselves when it returns.</p>
             <p><strong>Feedback</strong>, at the right end, sends a problem, idea or question to the Administrators, with an optional screenshot. Account → Feedback shows what you sent and its status.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-chat">
             <WorkspaceSurfaceHeader title="Chat" description="One agent at a time; each conversation keeps its own provider, model and thinking level." />
-            <p>Choose the agent above the conversation list. <strong>New conversation</strong> and <strong>Manage selected</strong> (rename, delete) are at the bottom of the list. The selectors under the title change the provider, the model and, where the model offers levels, how much it thinks; <strong>MCP</strong> chooses which connected tool servers this conversation may use.</p>
+            <p>Choose the agent above the conversation list. <strong>Start a conversation</strong> opens one at once, titled later from its first message; <strong>New conversation</strong> at the bottom of the list starts one with a title you type, and <strong>Manage selected</strong> renames or deletes. The list is ordered by latest activity. <strong>Search conversations</strong> finds a conversation of any of your agents by its title. A conversation that a Cloak channel is bound to carries a badge; what you type here is not sent to that channel.</p>
+            <p>The selectors under the title change the provider, the model and, where the model offers levels, how much it thinks; <strong>MCP</strong> chooses which connected tool servers this conversation may use.</p>
             <p>Write in the message box. <kbd>Enter</kbd> sends and <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. <strong>Attach files</strong>, or paste a file, to send it with the message.</p>
-            <p>While the agent is working the button reads <strong>Queue</strong>: what you send waits its turn, and each waiting message can be edited, removed or sent as <strong>Steer</strong>, which hands it to the agent at its next pause instead of after it finishes. <strong>Stop</strong> ends the work in progress.</p>
+            <p>While the agent is working the button reads <strong>Queue</strong>: what you send waits its turn, and each waiting message can be edited, removed or sent as <strong>Steer</strong> (<strong>Interrupt</strong> with Claude Code), which hands it to the agent at its next pause instead of after it finishes. <strong>Stop</strong>, beside the title, stops the work in progress. The title line also says what is happening: working, waiting to start, paused for a provider that is not responding, or compacting.</p>
+            <p>Every message has <strong>Copy</strong>, which copies its Markdown source, and every code block has its own. When you have scrolled up, <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
             <p><strong>Edit</strong> on one of your messages puts it back in the box; sending it hides that message and everything after it and continues from there.</p>
             <p>When an agent asks you something, or a device asks before a risky change, a card appears in the conversation and the Chat entry shows a count. The agent waits for your answer.</p>
             <p>The line under the message box shows how much of the model’s context the conversation uses. Older history is summarized automatically when it fills; <strong>Compact</strong> does that now, and <strong>Clear Ctx</strong> starts the model’s context empty while keeping the messages on screen. <strong>Expand Reasoning</strong> opens the model’s thinking, and <strong>Show Injections</strong> shows what Harness added to the prompt (remembered facts, status, instructions).</p>
@@ -146,41 +150,54 @@ export function HelpView() {
           <section className={workspaceClasses.surface} id="help-coding">
             <WorkspaceSurfaceHeader title="Coding" description="Chat → Coding: conversations that work in a git repository Harness manages." />
             <p>A <strong>project</strong> is a repository: empty, copied from an agent’s workspace or cloned from GitHub, stored on the server or on a network share. Every coding conversation gets its own branch and working folder, so conversations never overwrite each other.</p>
-            <p>The bar above the messages shows the branch and its state and switches between <strong>Plan</strong> and <strong>Build</strong>. The inspector beside the conversation has <strong>Changes</strong> (the diff against the base), <strong>Checkpoints</strong> (restore the files, or the files and the conversation, to an earlier point), <strong>Files</strong>, <strong>Problems</strong> (diagnostics from the installed language packs), <strong>Terminal</strong> and <strong>Runtime</strong>.</p>
-            <p>Each finished turn that changed files is committed to the conversation’s branch. With a GitHub upstream configured on the project, the bar also opens a pull request for the branch.</p>
+            <p>The bar above the messages shows the branch and its state and switches between <strong>Plan</strong> and <strong>Build</strong>. In Plan mode the agent reads and proposes and changes no files; switch to Build to let it carry the plan out. When the base branch has moved on, <strong>Sync with …</strong> writes a request to bring the branch up to date into the message box for you to send. The inspector beside the conversation has <strong>Changes</strong> (the diff against the base), <strong>Checkpoints</strong> (restore the files, or the files and the conversation, to an earlier point), <strong>Files</strong>, <strong>Problems</strong> (diagnostics from the installed language packs; a position opens the file at that line), <strong>Terminal</strong> and <strong>Runtime</strong>.</p>
+            <p>Each finished turn that changed files is committed to the conversation’s branch. With a GitHub upstream configured on the project, the bar also opens a pull request for the branch. In the project list a conversation shows <strong>Working</strong> while a turn runs and <strong>Needs input</strong> when the agent waits for your answer. Deleting a project that still has conversations asks once, says what is lost and what stays, and then deletes them one by one.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-teams">
+            <WorkspaceSurfaceHeader title="Subagents" description="An agent can hand parts of a task to a team of subagents it starts itself." />
+            <p>The team is listed under the conversation, one row per member with its state and token use. Open a member to read its transcript; it takes no messages from you, and <strong>Back to Main</strong> returns. <strong>Stop subagent</strong> stops only that member’s current run: the main agent is told you stopped it and can continue it later. <strong>Team messages</strong> shows what the members sent each other.</p>
+            <p>The team heading shows the <strong>turn budget</strong>, the tokens the team has used out of what one turn may spend; when it is used up the members stop and no more are started. An Administrator sets the limits under Settings → Runtime → Subagents. Members that finished and stayed idle are retired after an hour; their transcripts are kept.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
-            <p><strong>Agents</strong> edits the name, the system prompt and the step limit, and turns on <strong>active memory</strong>, which looks up relevant remembered facts before each reply. Deleting an agent removes its conversations and history.</p>
-            <p><strong>Memory Wiki</strong> shows the pages an agent keeps. Agents write to it when asked to remember something, and nightly <strong>Dreaming</strong> reads the day’s conversations and files what is worth keeping. Dreaming starts at midnight in the server’s time zone, which the Wiki’s Memory status page names; that page also shows what is pending and lets you retry failures.</p>
-            <p><strong>Skill Library</strong> holds procedures learned from finished work, shared by all your agents. <strong>Disabled</strong> neither learns nor uses them, <strong>Shadow</strong> learns without using them, and <strong>Active</strong> does both. A skill learned in Shadow stays unused until you read and activate it; retiring one stops its use, and deleting removes it.</p>
+            <p><strong>Agents</strong> edits the name, the system prompt and the step limit, and <strong>Open chat</strong> goes to that agent’s conversations. <strong>Active memory</strong> looks up relevant remembered facts before each reply; <strong>Try a message</strong> shows what it would add for a message of yours without recording anything. Deleting an agent removes its conversations and history.</p>
+            <p><strong>Memory Wiki</strong> shows the pages an agent keeps. Agents write to it when asked to remember something, and nightly <strong>Dreaming</strong> reads the conversations that have rested long enough and files what is worth keeping. Dreaming starts at midnight in the server’s time zone, which <strong>Memory status</strong> names.</p>
+            <p><strong>Memory status</strong>, in the Wiki’s list, has four parts: Dreaming (which conversations wait and when they are next read), Memory requests, Wiki consolidation and the Conversation search index, each showing what is waiting and what failed. To change what an agent remembers, use <strong>Send a request</strong> there, or <strong>Correct or forget something on this page</strong> under an article: you say what to remember, correct or forget, the agent’s curator edits the pages, and <strong>Recent requests</strong> shows what happened to it. Pages are not edited by hand.</p>
+            <p><strong>Skill Library</strong> holds procedures learned from finished work, shared by all your agents. <strong>Disabled</strong> neither learns nor uses them, <strong>Shadow</strong> learns without using them, and <strong>Active</strong> does both. A skill learned in Shadow stays unused until you read and activate it; retiring one stops its use, and deleting removes it. The list can be searched by title and summary and narrowed to active, shadow or retired skills.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-cron">
             <WorkspaceSurfaceHeader title="Cron" description="A prompt sent to an agent on a schedule, without you." />
             <p>Choose the agent at the top of the list, then <strong>Add cron job</strong>: the prompt, the provider and model, how often it runs and the longest one run may take. A <strong>one-shot</strong> job runs once. A <strong>continuous</strong> job keeps one history across its runs, so each run sees the earlier ones; an <strong>isolated</strong> job starts every run fresh.</p>
-            <p>The list shows each job’s state and schedule. Open a job to see its next run, change it, cancel a run in progress or delete it.</p>
+            <p>The list shows each job’s state and schedule. Open a job to change it, set its <strong>Next run</strong> to a date and time of your choosing, cancel a run in progress or delete it. <strong>Run now</strong> runs the saved job once without changing its schedule, and <strong>Run history</strong> shows what its runs said and did; if a run asked a question you answer it there. A job whose provider is disabled is <strong>on hold</strong> until the provider is enabled or another is chosen. Times name their time zone.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-devices">
             <WorkspaceSurfaceHeader title="Devices and SSH" description="Places other than the Harness server where your agents can run commands." />
-            <p><strong>Add device</strong> gives you an installer for the Harness companion. Once a computer is registered, a conversation can run commands on it, read and write its files and, where a desktop is available, see and control the screen. Choose where a conversation’s tools run with the node selector in Chat.</p>
+            <p><strong>Add device</strong> gives you an installer for the Harness companion. Once a computer is registered, a conversation can run commands on it, read and write its files and, where a desktop is available, see and control the screen. Choose where a conversation’s tools run with the node selector in Chat. A device’s page lists under <strong>Used by</strong> the conversations, channel bindings and cron jobs set to it, which stop working if you remove it.</p>
             <p>A device asks you before deleting outside its <strong>approved folders</strong>, before writing to system or protected files and before commands that could break the system. The request appears as a card in the conversation. This is a guard against accidents, not a sandbox: read what Add device says before installing.</p>
             <p><strong>SSH</strong> hosts are servers and network devices reached with a key Harness keeps. Add or generate a key, install its public half on the host, then use <strong>Test connection</strong> to confirm the host’s own key. Nothing runs on a host until that is done.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-channels">
             <WorkspaceSurfaceHeader title="Channels" description="Talking to an agent from Cloak, in text or by voice. Administrators set this up." />
-            <p>Settings → Channels holds the Cloak account Harness signs in with. <strong>Channel Bindings</strong> then connects one Cloak channel to one agent: who is allowed to talk to it, which provider and model answer, which tools are on, and for voice channels when the agent listens and what stops it speaking.</p>
+            <p>Settings → Channels holds the Cloak account Harness signs in with, and lists under <strong>What failed</strong> the recent messages that could not be delivered (never their text), with <strong>Dismiss all</strong>. <strong>Channel Bindings</strong> then connects one Cloak channel to one agent: who is allowed to talk to it, which provider and model answer, which tools are on, and for voice channels when the agent listens and what stops it speaking. In a text channel with several people, <strong>Only respond when mentioned or named</strong> keeps the agent quiet unless it is addressed.</p>
             <p>In a bound channel the slash commands above work as messages. <strong>Open chat</strong> on a binding shows the same conversation here, and <strong>Start fresh</strong> gives the channel a new one while keeping the old.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-account">
             <WorkspaceSurfaceHeader title="Account" description="Everything that belongs to you rather than to the whole Harness." />
-            <p><strong>Profile and security</strong> changes your display name and password; a new password signs you out everywhere. <strong>Sessions</strong> lists the browsers you are signed in from and ends any of them.</p>
-            <p><strong>Providers</strong> signs in your own Codex or Claude Code subscription, which only your account can use, and chooses the provider new conversations start with.</p>
-            <p><strong>Notifications</strong> turns on browser notifications for questions, finished turns and failures. They work with the page closed only over the trusted HTTPS address. <strong>Usage</strong> shows what your conversations, files and Wiki pages store.</p>
+            <p><strong>Profile and security</strong> changes your display name and password (15 to 128 characters; a long phrase works well); a new password signs you out everywhere. If you forget it, the sign-in page sends a reset link to your confirmed recovery address, or tells you to ask the person who operates this Harness. <strong>Sessions</strong> lists the browsers you are signed in from and signs any of them out.</p>
+            <p><strong>Providers</strong> signs in your own Codex or Claude Code subscription, which only your account can use, lets you <strong>Edit</strong> each configuration’s name, model, timeout and whether it is enabled, and chooses the provider new conversations start with.</p>
+            <p><strong>Notifications</strong> turns on browser notifications for questions, finished turns and failures; <strong>Send test notification</strong> checks that this browser shows them. They work with the page closed only over the trusted HTTPS address. <strong>Usage</strong> shows what your conversations, files and Wiki pages store, and <strong>Feedback</strong> what you sent to the Administrators and its status.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-admin">
+            <WorkspaceSurfaceHeader title="Administration" description="Settings and Channel Bindings, for accounts with the Administrator role." />
+            <p><strong>Accounts</strong> creates an account and shows a one-time link with which the person chooses a password; it also changes roles, disables or deletes an account and signs one out everywhere. The audit below it records who changed what, never content, and can be narrowed by area and account. With mail settings saved, people can reset a forgotten password by email, and <strong>Send a test message to</strong> checks the settings.</p>
+            <p><strong>Connections</strong> lists the providers and, under <strong>Default providers</strong>, which provider does each job (chat, compaction, memory, embeddings, speech and the others). A provider that stops responding is shown as not responding with the time of the next attempt; conversations waiting for it continue by themselves. <strong>Runtime</strong> holds the limits for context, commands, terminals and subagents, <strong>Rules</strong> what tools and commands may never do, and <strong>Storage</strong> what is kept and for how long.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-keyboard">
@@ -188,11 +205,11 @@ export function HelpView() {
             <dl className="help-flag-list help-term-list">
               <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
-              <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Enter</kbd> or <kbd>Tab</kbd> completes, <kbd>Esc</kbd> closes.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Tab</kbd> completes, <kbd>Enter</kbd> completes or, once the name is typed in full, runs the command; <kbd>Esc</kbd> closes.</dd></div>
               <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm.</dd></div>
               <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
             </dl>
-            <p>A button that deletes or cannot be undone asks twice in place: the first press turns it into <strong>Confirm</strong> beside a Cancel, and the second does it. The agent and channel binding editors ask before a switch would discard unsaved changes.</p>
+            <p>A button that deletes or cannot be undone asks twice in place: the first press turns it into <strong>Confirm</strong> beside a Cancel, and the second does it; moving away with the keyboard takes the Confirm back. Where leaving a form would lose unsaved changes, Harness asks first; the agent, cron and binding editors and the Settings forms keep what you typed while you look at another view.</p>
             <p>Dates and times are shown in this browser’s time zone and language. Work the server schedules by the clock, such as nightly Dreaming, follows the server’s time zone, which can differ.</p>
           </section>
 

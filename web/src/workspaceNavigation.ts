@@ -29,7 +29,7 @@ export type WorkspaceNavigation = {
 type StorageReader = Pick<Storage, 'getItem'>
 type StorageWriter = Pick<Storage, 'setItem'>
 
-const settingsSections: readonly SettingsSectionId[] = ['connections', 'accounts', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs', 'feedback']
+export const settingsSections: readonly SettingsSectionId[] = ['connections', 'accounts', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs', 'feedback']
 const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels', 'mcp']
 const chatModes: readonly ChatMode[] = ['conversation', 'coding']
 

@@ -1,6 +1,6 @@
 // The "Go to" palette's pure parts: which key opens it and how a query narrows and orders its destinations.
 
-export type PaletteGroup = 'Views' | 'Settings' | 'Agents' | 'Conversations' | 'Help'
+export type PaletteGroup = 'Views' | 'Actions' | 'Settings' | 'Agents' | 'Conversations' | 'Help'
 
 export type PaletteItem = {
   /** Unique among the items shown together. */
@@ -13,7 +13,7 @@ export type PaletteItem = {
   keywords?: string
 }
 
-export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Conversations', 'Agents', 'Settings', 'Help']
+export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Actions', 'Conversations', 'Agents', 'Settings', 'Help']
 
 type ShortcutKey = { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }
 
@@ -56,4 +56,13 @@ export function groupPaletteItems<T extends PaletteItem>(items: readonly T[]): {
   return paletteGroupOrder
     .map((group) => ({ group, items: items.filter((item) => item.group === group) }))
     .filter((section) => section.items.length > 0)
+}
+
+/** A title search across every agent is worth a request from this many characters on. */
+export const PALETTE_REMOTE_SEARCH_MIN = 2
+
+/** `local` followed by the `found` items it does not already hold (same id): what the palette then filters. */
+export function mergePaletteItems<T extends PaletteItem>(local: readonly T[], found: readonly T[]): T[] {
+  const known = new Set(local.map((item) => item.id))
+  return [...local, ...found.filter((item) => !known.has(item.id))]
 }

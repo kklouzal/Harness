@@ -45,6 +45,8 @@ type Request = typeof api
 // Host status changes only when a call or a Test records it; the list never connects.
 const SSH_POLL_MS = 15_000
 
+/** A new key joins the list above its form, which pushes the form and its outcome down: keep the outcome in view. */
+const showOutcome = (form: HTMLFormElement) => requestAnimationFrame(() => form.querySelector('.workspace-success')?.scrollIntoView({ block: 'nearest' }))
 const when = (value: string | null, none = 'Never'): string => value ? formatDateTime(value) : none
 
 export type SshInventoryState = {
@@ -305,6 +307,7 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const form = event.currentTarget as HTMLFormElement
     setSaving(true)
     setError(null)
     setCreated(null)
@@ -313,6 +316,7 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
       setCreated(`Key ${key.name} generated. Install its public key on your hosts.`)
       setName('')
       await reload()
+      showOutcome(form)
     } catch (failure) {
       const refusal = sshRefusal(failure, 'The key could not be generated.')
       setError({ message: refusal.message, field: refusal.field })
@@ -352,6 +356,7 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const form = event.currentTarget as HTMLFormElement
     setSaving(true)
     setError(null)
     setCreated(null)
@@ -362,6 +367,7 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
       setPrivateKey('')
       setPassphrase('')
       await reload()
+      showOutcome(form)
     } catch (failure) {
       const refusal = sshRefusal(failure, 'The key could not be imported.')
       setError({ message: refusal.message, field: refusal.field })

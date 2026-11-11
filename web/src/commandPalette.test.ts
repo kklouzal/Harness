@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { filterPaletteItems, groupPaletteItems, isApplePlatform, isPaletteShortcut, paletteShortcutLabel, type PaletteItem } from './commandPalette.ts'
+import { filterPaletteItems, groupPaletteItems, isApplePlatform, isPaletteShortcut, mergePaletteItems, paletteShortcutLabel, type PaletteItem } from './commandPalette.ts'
 
 const items: PaletteItem[] = [
   { id: 'view:chat', group: 'Views', label: 'Chat' },
@@ -54,4 +54,17 @@ test('the shortcut is Control+K, or Command+K on Apple platforms, with no other 
   assert.equal(isApplePlatform('Win32'), false)
   assert.equal(paletteShortcutLabel(true), '⌘K')
   assert.equal(paletteShortcutLabel(false), 'Ctrl+K')
+})
+
+test('conversations found on the server join the list once each, after the local ones, and actions follow the views', () => {
+  const found: PaletteItem[] = [
+    { id: 'conversation:1', group: 'Conversations', label: 'Release check', detail: 'Claudia' },
+    { id: 'conversation:9', group: 'Conversations', label: 'Release notes', detail: 'Other agent' },
+  ]
+  const merged = mergePaletteItems(items, found)
+  assert.deepEqual(ids(merged), [...ids(items), 'conversation:9'])
+  assert.deepEqual(ids(filterPaletteItems(merged, 'release')), ['conversation:1', 'conversation:9'])
+  const withAction = [...merged, { id: 'action:new', group: 'Actions' as const, label: 'New conversation' }]
+  assert.deepEqual(groupPaletteItems(filterPaletteItems(withAction, 'c')).map((section) => section.group),
+    ['Views', 'Actions', 'Conversations', 'Agents', 'Settings'])
 })

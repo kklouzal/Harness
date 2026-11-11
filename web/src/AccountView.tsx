@@ -17,6 +17,7 @@ import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 
@@ -112,6 +113,8 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
   const [name, setName] = useState(current)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
+  // This panel is unmounted when Account is left: the shell asks before an edited name would go with it.
+  useLeaveGuard(() => name !== current)
   async function submit(event: FormEvent) {
     event.preventDefault()
     const restoreFocus = rememberFocus()
@@ -143,6 +146,7 @@ function ChangePasswordForm({ username }: { username: string }) {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [repeat, setRepeat] = useState('')
+  useLeaveGuard(() => current !== '' || next !== '' || repeat !== '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
@@ -187,6 +191,7 @@ function ChangePasswordForm({ username }: { username: string }) {
 /** `current` is the confirmed address. A new one replaces it only once its own confirmation link is opened. */
 function RecoveryEmailForm({ current }: { current: string | null }) {
   const [email, setEmail] = useState('')
+  useLeaveGuard(() => email.trim() !== '')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
