@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyThreePostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyTwoSql = """
+    internal const string RestoreSchemaTwentyTwoSql = SchemaVersionTwentyFourPostgreSqlTests.RestoreSchemaTwentyThreeSql + """
         UPDATE harness_schema_version SET version = 22;
         CREATE OR REPLACE FUNCTION harness_mcp_run_tools(p_owner uuid, p_conversation uuid) RETURNS jsonb
             LANGUAGE sql STABLE AS $body$

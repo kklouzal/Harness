@@ -3884,9 +3884,9 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var jobConversation = context.Claim.IsSubagent ? context.Claim.ConversationId
-                    : await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, statusJobId, cancellationToken)
-                        ?? context.Claim.ConversationId;
+                // A member that created members reaches their jobs as a root does (the same scoped lookup).
+                var jobConversation = await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, statusJobId, cancellationToken)
+                    ?? context.Claim.ConversationId;
                 var read = await context.ExecJobStore.GetProviderPayloadReadAsync(
                     context.Claim.OwnerUserId,
                     jobConversation,
@@ -3909,7 +3909,7 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId,
                     context.Claim.ConversationId,
                     call.ExecHistory,
-                    cancellationToken, context.Claim.IsSubagent ? null : context.Claim);
+                    cancellationToken, context.Claim);
                 content = ModelInputJson.Serialize(payload);
                 status = "succeeded";
                 error = null;
@@ -3918,9 +3918,8 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var jobConversation = context.Claim.IsSubagent ? context.Claim.ConversationId
-                    : await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, cancelJobId, cancellationToken)
-                        ?? context.Claim.ConversationId;
+                var jobConversation = await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, cancelJobId, cancellationToken)
+                    ?? context.Claim.ConversationId;
                 var cancellation = await context.ExecJobStore.CancelAsync(
                     context.Claim.OwnerUserId,
                     jobConversation,
@@ -4313,7 +4312,8 @@ internal sealed class RunWorker(
                     call.Edit.Action,
                     call.Edit.Content,
                     cancellationToken);
-                content = MemoryTools.EditReceipt(call.Edit.Action, queued.CurationStatus, queued.Id);
+                content = MemoryTools.EditReceipt(call.Edit.Action, queued.CurationStatus, queued.Id,
+                    canRead: !context.Claim.DisabledTools.Contains(MemoryTools.GetName));
                 status = "succeeded";
                 error = null;
             }
@@ -4495,7 +4495,7 @@ internal sealed class RunWorker(
                 // Only memory_edit writes. A failed read changed nothing, so its receipt must
                 // not send the model to verify a write that never existed.
                 publicError = call.Call.Name == MemoryTools.EditName
-                    ? "Memory operation failed. A failed response does not prove that a write made no changes. Check the known memory/receipt with memory_get before retrying an edit; report uncertainty if it cannot be read."
+                    ? MemoryTools.EditFailure(canRead: !context.Claim.DisabledTools.Contains(MemoryTools.GetName))
                     : $"{call.Call.Name} could not read memory right now; nothing was changed. Retry once later, or continue without recalled memory and say that recall was unavailable.";
             }
             else if (CronTools.IsKnown(call.Call.Name))
@@ -4631,7 +4631,7 @@ internal sealed class RunWorker(
     // stay quiet (CronDelivery.RunNote).
     internal const string CronDeliversNote = "Each run's final reply is posted to this conversation (in a channel, as a " +
         "message there); the runs themselves are in the Cron view.";
-    internal const string CronVoiceNote = "Each occurrence runs in a conversation of its own, shown in the Cron view; " +
+    internal const string CronVoiceNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
         "results are never spoken into a voice conversation. Say so when confirming the schedule.";
 
     internal const string CronVoiceDeliveryError = "This job was created in a voice conversation; results are never spoken, " +
@@ -6055,7 +6055,7 @@ internal sealed class RunWorker(
                 && message.SourceMessageId == context.StatusAnchor))
             throw new InvalidOperationException("The coding notice requires the run's durable input in its context.");
         if (!await CodingOverlay.RecordFrameAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
-                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, due.ForkNoted, cancellationToken)) return context;
+                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, due.ForkNoted, cancellationToken, due.Checkpoints)) return context;
         RuntimeStatusFrame frame = new(context.StatusAnchor, false, due.Content, RuntimeFrameKind.Coding,
             coding.Mode == CodingMode.Plan ? "plan" : "build");
         return context with
