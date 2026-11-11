@@ -67,7 +67,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(bytes, Decode(first.Content).Concat(Decode(second.Content)).ToArray());
         using var provider = JsonDocument.Parse(FileTools.ProviderContent(first));
         Assert.Equal(first.Content, provider.RootElement.GetProperty("content").GetString());
-        Assert.Equal(JsonValueKind.Null, provider.RootElement.GetProperty("metadata").GetProperty("total_lines").ValueKind);
+        Assert.False(provider.RootElement.GetProperty("metadata").TryGetProperty("total_lines", out _));
         Assert.Equal(encoding, provider.RootElement.GetProperty("encoding").GetString());
         Assert.Equal("invalid_utf8", (await Read("binary.bin")).Code);
     }

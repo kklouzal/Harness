@@ -37,7 +37,6 @@ internal sealed record ConversationWakeBoundaryDelivery(
 internal sealed class ConversationWakeStore(
     IConfiguration configuration,
     ConversationWakeSignal wakeSignal,
-    ExecJobSchedulingPolicy? schedulingPolicy = null,
     IPendingConversationRewindSource? pendingRewinds = null,
     SubagentWakeSignal? subagentWake = null)
 {
@@ -164,7 +163,6 @@ internal sealed class ConversationWakeStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly ExecJobSchedulingPolicy _execScheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
     private readonly IPendingConversationRewindSource _pendingRewinds =
         pendingRewinds ?? NoPendingConversationRewindSource.Instance;
 
@@ -1068,16 +1066,17 @@ internal sealed class ConversationWakeStore(
     }
 
     // A subagent member's events are its team's messages (its task prompt first) and its wait's timeout: delivered as
-    // they are, without the scheduler preamble (about 100 tokens per activation) that an agent's other events carry.
-    private string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member)
+    // they are, without the events header that an agent's other events carry.
+    internal static string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member)
     {
         if (member && wakes.All(wake => wake.Kind is "agent_message" or "team_wait"))
             return string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content));
-        return $"[Harness events: {wakes.Count} ready; oldest ready {wakes.Min(w => w.WakeAt):O}; assembled {DateTime.UtcNow:O}]\n" +
-               $"Flush: due event, max {MaximumBatchSize}/batch; scheduler poll 5s, then steering/provider boundary or idle run admission. " +
-               $"Workers: {RunWorker.ReadMaxConcurrency(configuration)} runs / {_execScheduling.TotalConcurrency} background jobs " +
-               $"({_execScheduling.FiniteConcurrency} finite + {_execScheduling.ServiceConcurrency} unlimited services). " +
-               "No wall-clock delivery guarantee while blocked/busy; excess events remain queued, not dropped.\n\n" +
+        // The header's two times show any delay. Scheduler internals (poll interval, batch size, worker counts) were
+        // about 70 tokens in every batch and gave the model nothing to act on.
+        // Whole seconds: a round-trip timestamp's seven fractional digits cost about 8 tokens each and tell the model nothing.
+        static string Time(DateTime value) => value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        return $"[Harness events: {wakes.Count} ready; oldest ready {Time(wakes.Min(w => w.WakeAt))}; assembled {Time(DateTime.UtcNow)}]\n" +
+               "Events can arrive late while the conversation is busy; none is dropped.\n\n" +
                string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content)) +
                "\n\nHandle relevant events together; do not merely acknowledge them.";
     }

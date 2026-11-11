@@ -15,6 +15,8 @@ internal sealed class ExecJobStore(
     IOwnerRuntimes? ownerRuntimes = null)
 {
     internal const int TailBytes = 32_768;
+    internal const string JobNotFoundError =
+        "Background exec job was not found in this conversation. exec_history lists its job IDs; do not guess one.";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
@@ -254,7 +256,7 @@ internal sealed class ExecJobStore(
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token))
-            return new(new { error = "Background exec job was not found in this conversation." }, null);
+            return new(new { error = JobNotFoundError }, null);
         var stdoutPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
         var stderrPath = VisibleOutputPath(

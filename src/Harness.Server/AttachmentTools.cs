@@ -136,6 +136,20 @@ internal sealed class AssistantAttachmentService(
     /// <summary>Whether this service can run generate_audio, so a run offers it while an audio default is configured.</summary>
     internal bool GeneratesAudio => audio is not null;
 
+    internal const string SubagentDeliveryNote = "A subagent's messages are not delivered to the user's chat or channel, so this " +
+        "file is only in your own transcript. Give workspace_path to your parent in your report; your parent sends files to the user.";
+
+    /// <summary>
+    /// A subagent member keeps the attachment tools (the catalogue is not restricted by role), but its assistant
+    /// message is not the user's chat: the receipt says where the file went and how it reaches the user.
+    /// </summary>
+    internal static void DescribeDelivery(Dictionary<string, object?> payload, bool subagent)
+    {
+        if (!subagent) return;
+        payload["delivery"] = "subagent_message_only";
+        payload["note"] = ToolResultNote.Join(payload.GetValueOrDefault("note") as string, SubagentDeliveryNote);
+    }
+
     internal async Task<string> AttachFileAsync(
         RunWorker.RunClaim claim,
         Guid agentId,
@@ -306,6 +320,7 @@ internal sealed class AssistantAttachmentService(
         if (note is not null) payload["note"] = note;
         if (extra is not null)
             foreach (var (key, value) in extra) payload[key] = value;
+        DescribeDelivery(payload, claim.IsSubagent);
         var providerContent = ModelInputJson.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(

@@ -138,8 +138,9 @@ internal sealed class RuntimeContextStatusService(
         // model and effort are not repeated here: they do not change what the model should do.
         return "[Harness context status]\n" +
             $"Snapshot: {LocalSnapshot(timeProvider.GetUtcNow(), timeZoneId)}\n" +
-            $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} " +
-            "(visible shared limits, not free).\n" +
+            // No running Pod, or one whose limits could not be read: three unknowns tell the model nothing.
+            (budget is { Cpu: "unknown", Memory: "unknown", Pids: "unknown" } ? ""
+                : $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} (visible shared limits, not free).\n") +
             (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
             $"Context utilization: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +

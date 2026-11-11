@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 internal static class ExecTool
 {
@@ -461,46 +462,58 @@ internal static class ExecTool
     }
 
     // Command output is model input, not HTML: keep <, >, &, quotes and non-ASCII literal.
-    internal static string ProviderContent(ExecResult result) => ModelInputJson.Serialize(ToProviderPayload(result));
+    internal static string ProviderContent(ExecResult result) => ToProviderPayload(result).ToJsonString(ModelInputJson.Options);
 
-    internal static object ToProviderPayload(ExecResult result) => new
+    // Every result is model input the conversation keeps, so it carries what this command produced and nothing that is
+    // the same for every command: counts and spill fields only for a stream that was cut or spilled, the settlement flag
+    // only when settlement is unconfirmed, and the shell environment only when the command could not be run
+    // (execution_failed, or exit 126/127: not executable, not found), where PATH and HOME explain the failure.
+    internal static JsonObject ToProviderPayload(ExecResult result)
     {
-        status = result.Status,
-        process_settlement_confirmed = result.ProcessSettlementConfirmed,
-        exit_code = result.ExitCode,
-        stdout = result.Stdout,
-        stderr = result.Stderr,
-        stdout_bytes = result.StdoutByteCount,
-        stdout_truncated = result.StdoutTruncated,
-        stdout_spilled = result.StdoutSpilled,
-        stdout_spill_path = result.StdoutSpillPath,
-        stdout_spill_error = result.StdoutSpillError,
-        stderr_bytes = result.StderrByteCount,
-        stderr_truncated = result.StderrTruncated,
-        stderr_spilled = result.StderrSpilled,
-        stderr_spill_path = result.StderrSpillPath,
-        stderr_spill_error = result.StderrSpillError,
-        environment = result.Environment is null ? null : new
+        var payload = new JsonObject { ["status"] = result.Status };
+        if (!result.ProcessSettlementConfirmed) payload["process_settlement_confirmed"] = false;
+        if (result.ExitCode is { } exitCode) payload["exit_code"] = exitCode;
+        payload["stdout"] = result.Stdout;
+        payload["stderr"] = result.Stderr;
+        AddStream(payload, "stdout", result.StdoutByteCount, result.StdoutTruncated, result.StdoutSpilled, result.StdoutSpillPath,
+            result.StdoutSpillError);
+        AddStream(payload, "stderr", result.StderrByteCount, result.StderrTruncated, result.StderrSpilled, result.StderrSpillPath,
+            result.StderrSpillError);
+        if (result.Environment is { } environment && (result.Status == "execution_failed" || result.ExitCode is 126 or 127))
         {
-            shell = result.Environment.Shell,
-            path = result.Environment.Path,
-            home = result.Environment.Home,
-            lang = result.Environment.Lang,
-            lc_all = result.Environment.LcAll,
-            tz = result.Environment.TimeZone,
-            debian_frontend = result.Environment.DebianFrontend,
-            tmpdir = result.Environment.Tmpdir,
-            tmux_tmpdir = result.Environment.TmuxTmpdir
-        },
-        execution = result.Environment is null ? null : new
+            payload["environment"] = new JsonObject
+            {
+                ["shell"] = environment.Shell,
+                ["path"] = environment.Path,
+                ["home"] = environment.Home,
+                ["lang"] = environment.Lang,
+                ["lc_all"] = environment.LcAll,
+                ["tz"] = environment.TimeZone,
+                ["debian_frontend"] = environment.DebianFrontend,
+                ["tmpdir"] = environment.Tmpdir,
+                ["tmux_tmpdir"] = environment.TmuxTmpdir
+            };
+            payload["execution"] = new JsonObject
+            {
+                ["shell"] = BashInvocation,
+                ["initial_cwd"] = Path.GetDirectoryName(environment.Home),
+                ["umask"] = "002",
+                ["sourced_files"] = false
+            };
+        }
+        if (result.Error is not null) payload["error"] = result.Error;
+        return payload;
+
+        static void AddStream(JsonObject payload, string stream, long bytes, bool truncated, bool spilled, string? spillPath, string? spillError)
         {
-            shell = BashInvocation,
-            initial_cwd = Path.GetDirectoryName(result.Environment.Home),
-            umask = "002",
-            sourced_files = false
-        },
-        error = result.Error
-    };
+            if (!truncated && !spilled && spillError is null) return;
+            payload[stream + "_bytes"] = bytes;
+            payload[stream + "_truncated"] = truncated;
+            payload[stream + "_spilled"] = spilled;
+            if (spillPath is not null) payload[stream + "_spill_path"] = spillPath;
+            if (spillError is not null) payload[stream + "_spill_error"] = spillError;
+        }
+    }
 
     // HOME/TMPDIR/.tools/bin are always inside the execution root (agent
     // workspace or worktree, D1.4); a policy root adds its own variables

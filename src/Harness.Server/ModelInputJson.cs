@@ -10,5 +10,14 @@ internal static class ModelInputJson
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    // A result property that is null says nothing ("error": null), yet it stays in the conversation for every
+    // later request. Results written with these options leave such properties out.
+    internal static readonly JsonSerializerOptions WithoutNulls = new(Options)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
+
+    internal static string SerializeWithoutNulls<T>(T value) => JsonSerializer.Serialize(value, WithoutNulls);
 }
