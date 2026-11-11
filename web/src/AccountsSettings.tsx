@@ -21,10 +21,11 @@ import {
 } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPaths } from './remoteRoots.ts'
-import { ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
+import { ConfirmButton, CountBadge, FormStatus, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
@@ -98,7 +99,7 @@ function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & 
     }
   }
   return <section aria-labelledby="accounts-invitation-title" className={`${workspaceClasses.surface} devices-created`}>
-    <WorkspaceSurfaceHeader description={`Expires ${formatLocalDateTime(invitation.expiresAt)}. This link is shown only now: anyone holding it can set this account's password, so send it privately.`}
+    <WorkspaceSurfaceHeader description={`Expires ${formatDateTime(invitation.expiresAt)}. This link is shown only now: anyone holding it can set this account's password, so send it privately.`}
       title={`Activation link for ${invitation.username}`} titleId="accounts-invitation-title" />
     <label>Activation link<input aria-label={`Activation link for ${invitation.username}`} onFocus={(event) => event.target.select()} readOnly ref={link} value={invitation.activationUrl} /></label>
     {copied && <p className="muted" role="status">{copied}</p>}
@@ -195,8 +196,8 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
     <summary>
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
-      <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatLocalDateTime(account.activatedAt)}` : ` · created ${formatLocalDateTime(account.createdAt)}`}
-        {account.state !== 'pending' && ` · ${account.lastSignInAt ? `last sign-in ${formatLocalDateTime(account.lastSignInAt)}` : 'no sign-in recorded'}`}</small>
+      <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatDateTime(account.activatedAt)}` : ` · created ${formatDateTime(account.createdAt)}`}
+        {account.state !== 'pending' && ` · ${account.lastSignInAt ? `last sign-in ${formatDateTime(account.lastSignInAt)}` : 'no sign-in recorded'}`}</small>
     </summary>
     <div className="accounts-row-body">
       {/* What the deployment operator's --recover-account names, when no other recovery method is left (spec 5.3). */}
@@ -390,7 +391,7 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
       <caption className="visually-hidden">Account audit events, newest first</caption>
       <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">Outcome</th><th scope="col">Actor</th><th scope="col">Target</th></tr></thead>
       <tbody>{entries.map((entry) => <tr key={entry.id}>
-        <td data-label="When">{formatLocalDateTime(entry.at)}</td>
+        <td data-label="When">{formatDateTime(entry.at)}</td>
         <td data-label="Action"><code>{entry.action}</code></td>
         <td data-label="Outcome">{entry.outcome}</td>
         <td data-label="Actor">{who(entry.actorUserId, 'system')}</td>

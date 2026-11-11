@@ -68,6 +68,7 @@ import { BindingStopWordsField } from './BindingStopWordsField.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -1330,7 +1331,7 @@ export function ChannelSettings({
                 description={`Your most recent failures on this account${failures.items.length >= failures.limit ? ` (the newest ${failures.limit})` : ''}. Message text is not shown. Dismissing clears them from the counts; nothing is retried or deleted.`}
                 actions={<button disabled={mutation} onClick={dismissFailures} type="button">Dismiss all</button>} />
               <ul className="channel-failure-list">{failures.items.map((failure) => <li key={failure.id}>
-                <span><strong>{channelFailureSummary(failure)}</strong><small>{failure.bindingName ?? 'No binding'} · <time dateTime={failure.at}>{new Date(failure.at).toLocaleString()}</time></small></span>
+                <span><strong>{channelFailureSummary(failure)}</strong><small>{failure.bindingName ?? 'No binding'} · <time dateTime={failure.at}>{formatDateTime(failure.at)}</time></small></span>
                 {failure.detail && <small className="channel-failure-detail">{failure.detail}</small>}
               </li>)}</ul>
             </section>}

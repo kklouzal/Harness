@@ -1,5 +1,6 @@
 // Feedback (docs/design/feedback.md): the draft, the client's copy of the server's limits (FeedbackContract.cs, which
 // decides), the diagnostic context and the API's response shapes. No DOM at import time, so node:test can load it.
+import { formatDateTime } from './dateTime.ts'
 import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 export const FEEDBACK_CATEGORIES = [
@@ -98,7 +99,7 @@ export function feedbackContextRows(context: Readonly<Record<string, unknown>>):
       ? `${viewport.width} × ${viewport.height}${typeof context.devicePixelRatio === 'number' ? ` at ${context.devicePixelRatio}× pixel ratio` : ''}`
       : plain(context.viewport)],
     timestamp: () => ['Time', typeof context.timestamp === 'string' && Number.isFinite(Date.parse(context.timestamp))
-      ? new Date(context.timestamp).toLocaleString() : plain(context.timestamp)],
+      ? formatDateTime(context.timestamp) : plain(context.timestamp)],
     theme: () => ['Theme', plain(context.theme)],
   }
   // `view` repeats the page's first segment, and the pixel ratio is part of Window when the window is there.

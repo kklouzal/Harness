@@ -4,11 +4,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { accountProviderPaths, decodeAccountProviders, type AccountProviders, type NativeProviderKind } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
-import { ConfirmButton, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
 import { decodeProviderPlugins, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const DEFAULT_NATIVE_TIMEOUT_SECONDS = 120
 
@@ -151,7 +152,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
       title={kind.displayName}
       titleId={titleId}
     />
-    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {formatLocalDateTime(kind.status.verifiedAt)}</small>}</p>
+    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {formatDateTime(kind.status.verifiedAt)}</small>}</p>
     {kind.status.refreshFailed && <p className="muted">The last check could not reach {kind.displayName}, so this may be out of date.</p>}
     {kind.status.state === 'signed_in' && (kind.status.displayIdentifier || kind.status.planType) && <dl className="provider-detail-grid provider-auth-details">
       {kind.status.displayIdentifier && <div><dt>Account</dt><dd>{kind.status.displayIdentifier}</dd></div>}
