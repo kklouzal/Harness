@@ -100,5 +100,14 @@ export const STEER_EXPLANATION = 'Steer puts the first one into the running work
 export function queueHoldExplanation(hold: QueueHold): string {
   return hold === 'question'
     ? 'Queued messages wait for your answer: they were sent before the agent asked its question, so they do not answer it. Answer or dismiss the question, and they are sent in order, each as its own turn.'
-    : 'Queued messages are waiting: the work before them was stopped. They are sent in order after the next message you send; delete the ones you no longer want.'
+    : 'Queued messages are waiting: the work before them was stopped. They are sent in order after the next message you send (a message you edit and send again counts); delete the ones you no longer want. Clear Ctx and Compact leave them queued.'
+}
+
+/** Why Clear Ctx and Compact cannot be used right now, in the words of their tooltips; null when they can. A held
+ * queue is not a reason: nothing is about to be sent, and both leave it as it is. */
+export function idleContextActionBlocked(state: { working: boolean; compacting: boolean; queued: boolean }): string | null {
+  if (state.working) return 'Not while the agent is working: wait for it, or stop it.'
+  if (state.compacting) return 'Not while the context is being compacted.'
+  if (state.queued) return 'Not while messages wait to be sent: they are sent first.'
+  return null
 }

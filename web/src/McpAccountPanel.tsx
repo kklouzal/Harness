@@ -136,14 +136,16 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     setNotice({ text: `Your ${noun(server)} for ${server.name} was removed. Its tools are not offered to your agents until you ${server.authKind === 'oauth' ? 'sign in' : 'enter it'} again.`, failed: false })
     onReload()
   }, 'Your credential was not removed.')
-  // A sign-in still waiting, with nothing stored yet: there is nothing to remove, so it needs no confirmation.
+  // Ends the sign-in that waits for the other tab and nothing else: a sign-in the account already has stays in use
+  // (Sign out removes that), so it needs no confirmation.
   const cancelSignIn = () => void run(async () => {
     cancelled.current = true
-    try { await request<void>(mcpPaths.accountCredential(server.serverId), { method: 'DELETE' }) }
-    catch (failure) { cancelled.current = false; throw failure }
+    try {
+      onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountOAuthCancel(server.serverId), { method: 'POST' }), server.serverId))
+    } catch (failure) { cancelled.current = false; throw failure }
     setAuthorizationUrl(null); setPasting(false)
-    setNotice({ text: `The sign-in to ${server.name} was cancelled.`, failed: false })
-    onReload()
+    setNotice({ text: configured ? `The new sign-in to ${server.name} was cancelled. You are still signed in.`
+      : `The sign-in to ${server.name} was cancelled.`, failed: false })
   }, 'The sign-in was not cancelled.')
   const signIn = () => void run(async () => {
     cancelled.current = false
@@ -224,7 +226,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
         aria-label={`${configured ? 'Sign in again to' : 'Sign in to'} ${server.name}`} onClick={signIn}>{busy ? 'Starting…' : configured ? 'Sign in again' : 'Sign in'}</button>}
       {server.authKind !== 'oauth' && configured && <button disabled={busy} type="button" aria-label={`Replace your ${noun(server)} for ${server.name}`}
         onClick={() => setEditing(true)}>Replace</button>}
-      {pending && !configured && <button className="secondary-button" disabled={busy} type="button" aria-label={`Cancel the sign-in to ${server.name}`}
+      {pending && <button className="secondary-button" disabled={busy} type="button" aria-label={`Cancel the sign-in to ${server.name}`}
         onClick={cancelSignIn}>Cancel sign-in</button>}
       {configured && <ConfirmButton className="danger-button" confirmLabel={`Confirm removing your ${noun(server)} for ${server.name}`} disabled={busy}
         label={`${server.authKind === 'oauth' ? 'Sign out of' : 'Remove your credential for'} ${server.name}`}

@@ -117,6 +117,14 @@ public sealed class CronToolsTests
         Assert.True(CronTools.TryParseEditArguments(
             "{\"action\":\"create\",\"prompt\":\"Run this.\",\"interval_seconds\":86400,\"one_shot\":true,\"first_run_at\":\"2099-01-31T17:00:00-07:00\"}", out var once, out error), error);
         Assert.Equal(new DateTime(2099, 2, 1, 0, 0, 0, DateTimeKind.Utc), once!.FirstRunAt);
+        // Without Z or an offset it is a time on the instance's clock (the status snapshot's), converted by the zone's rules.
+        static DateTime? First(string time, string zone) => CronTools.TryParseEditArguments(
+            $"{{\"action\":\"create\",\"prompt\":\"Run this.\",\"interval_seconds\":7200,\"first_run_at\":\"{time}\"}}",
+            out var parsed, out _, InstanceTimeZone.Named(zone)) ? parsed!.FirstRunAt : null;
+        Assert.Equal(new DateTime(2026, 11, 12, 1, 0, 0, DateTimeKind.Utc), First("2026-11-11T18:00:00", "America/Phoenix"));
+        Assert.Equal(new DateTime(2026, 11, 1, 16, 0, 0, DateTimeKind.Utc), First("2026-11-01T08:00:00", "America/Los_Angeles"));
+        Assert.Equal(new DateTime(2026, 11, 11, 18, 0, 0, DateTimeKind.Utc), First("2026-11-11T18:00:00Z", "America/Phoenix"));
+        Assert.Null(First("2026-10-32T08:00:00", "America/Los_Angeles"));
 
         var id = Guid.NewGuid();
         foreach (var action in new[] { "pause", "resume", "run_now" })
@@ -144,7 +152,7 @@ public sealed class CronToolsTests
     [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"9am\"}", "24-hour clock time HH:MM")]
     [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"09:00\",\"days\":\"workdays\"}", "daily, weekdays, or day names")]
     [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"17:00\",\"first_run_at\":\"2099-01-01T17:00:00Z\"}", "first_run_at belongs to an interval schedule")]
-    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":3600,\"first_run_at\":\"2099-01-01T17:00:00\"}", "RFC 3339 time with Z or a numeric offset")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":3600,\"first_run_at\":\"2099-13-01T17:00:00\"}", "a real time on your status snapshot's clock")]
     [InlineData("{\"action\":\"pause\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"expected_revision\":2,\"deliver\":false}", "pause accepts only action, job_id and expected_revision; drop deliver")]
     [InlineData("{\"action\":\"run_now\",\"job_id\":\"11111111-1111-4111-8111-111111111111\"}", "run_now requires expected_revision;")]
     [InlineData("{\"action\":\"stop\"}", "'create', 'edit', 'remove', 'pause', 'resume' or 'run_now'")]

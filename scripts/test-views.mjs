@@ -171,7 +171,7 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false, 
     const companion = companionFixtureBody(entry.path, entry.method)
     if (companion) return route.fulfill({ json: companion }).catch(() => {})
     // A voice binding's details read its recent activity; a scenario that does not serve it has none.
-    if (entry.path.endsWith('/voice/activity')) return route.fulfill({ json: { activity: [], limit: 40, retentionDays: 30 } }).catch(() => {})
+    if (entry.path.endsWith('/voice/activity')) return route.fulfill({ json: { activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } } }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })
@@ -397,9 +397,11 @@ try {
       connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
-    if (request.path === `/api/channel-bindings/${bindingId}/voice/activity`) return { json: { limit: 40, retentionDays: 30, activity: [
-      { id: 'v2', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'not_spoken', reason: 'synthesis_failed', transcriptionMs: null, quietWaitMs: 0, synthesisMs: 12 },
-      { id: 'v1', kind: 'utterance', at: stamp, endedAt: stamp, speaker: 'Kyle', outcome: 'name_not_said', reason: null, transcriptionMs: 420, quietWaitMs: null, synthesisMs: null }] } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice/activity`) return { json: { limit: 40, retentionDays: 30,
+      pauses: { spokenInParts: 7, withAudiblePause: 1, audibleMs: 300 }, activity: [
+      { id: 'v3', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'spoken', reason: null, transcriptionMs: null, quietWaitMs: 0, synthesisMs: 900, parts: 4, longestPauseMs: 310, audiblePauses: 1 },
+      { id: 'v2', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'not_spoken', reason: 'synthesis_failed', transcriptionMs: null, quietWaitMs: 0, synthesisMs: 12, parts: 0, longestPauseMs: 0, audiblePauses: 0 },
+      { id: 'v1', kind: 'utterance', at: stamp, endedAt: stamp, speaker: 'Kyle', outcome: 'name_not_said', reason: null, transcriptionMs: 420, quietWaitMs: null, synthesisMs: null, parts: null, longestPauseMs: null, audiblePauses: null }] } }
     if (nameTriggerBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
@@ -441,6 +443,9 @@ try {
       const activity = page.getByRole('list', { name: 'Recent voice activity', exact: true })
       await activity.getByText('Fixture agent’s reply was not spoken: text-to-speech failed', { exact: true }).waitFor()
       await activity.getByText('Kyle was heard, but did not say “Fixture agent”', { exact: true }).waitFor()
+      // A reply spoken while it was written: its parts and longest pause, and the room's pause summary.
+      await activity.getByText('Fixture agent answered aloud, spoken in 4 parts, longest pause 0.3 s', { exact: true }).waitFor()
+      await page.getByText('1 of 7 replies spoken in parts in the last 30 days had an audible pause (more than 0.3 s of silence between two parts)', { exact: true }).waitFor()
       // The saved binding's details carry no heading card with the form's how-to, and no raw conversation ID.
       assert.equal(await page.getByText('Fixture routing.', { exact: true }).count(), 0)
       assert.equal(await page.getByText('conversation-1', { exact: true }).count(), 0)

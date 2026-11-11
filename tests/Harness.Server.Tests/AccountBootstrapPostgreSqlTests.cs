@@ -66,6 +66,13 @@ public sealed class AccountBootstrapPostgreSqlTests(PrivatePostgresSchema schema
         var agent = (await agents.Content.ReadFromJsonAsync<JsonElement>(Token))[0].GetProperty("id").GetString();
         using var created = await browser.SendAsync(HttpMethod.Post, $"/api/agents/{agent}/conversations", new { title = "first" });
         Assert.Equal(HttpStatusCode.Conflict, created.StatusCode);
-        Assert.Equal("no_chat_provider", (await created.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("code").GetString());
+        var refusal = await created.Content.ReadFromJsonAsync<JsonElement>(Token);
+        Assert.Equal("no_chat_provider", refusal.GetProperty("code").GetString());
+        // The first Administrator is told where the missing step is, not to ask an Administrator.
+        Assert.Contains("Settings → Connections", refusal.GetProperty("error").GetString(), StringComparison.Ordinal);
+        // The status read says the same state by code, so the web shows a setup hint instead of an outage.
+        using var status = await browser.SendAsync(HttpMethod.Get, "/api/provider/status");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, status.StatusCode);
+        Assert.Equal("no_chat_provider", (await status.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("code").GetString());
     }
 }

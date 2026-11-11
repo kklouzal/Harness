@@ -239,9 +239,15 @@ internal sealed class ActiveMemoryCalibrationWorker(
         {
             // The run that starts is the answer to a pending request, whoever asked for the run.
             await using var start = new NpgsqlCommand("""
-                WITH started AS (
+                WITH agent AS MATERIALIZED (
+                    -- Locked against a withdrawal of the request (DELETE .../active-memory/calibrate): a request the owner
+                    -- withdrew since the pass listed it starts nothing.
+                    SELECT a.id, a.active_memory_calibration_requested_at IS NOT NULL AS waiting FROM agents a
+                    WHERE a.id=@agent AND a.owner_user_id=@owner FOR UPDATE),
+                started AS (
                     INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, lease_until)
-                    VALUES (@id, @owner, @agent, @profile, 'running', clock_timestamp() + @lease)
+                    SELECT @id, @owner, agent.id, @profile, 'running', clock_timestamp() + @lease FROM agent
+                    WHERE NOT @requested OR agent.waiting
                     ON CONFLICT DO NOTHING RETURNING agent_id)
                 UPDATE agents SET active_memory_calibration_requested_at=NULL
                 FROM started WHERE agents.id=started.agent_id AND agents.owner_user_id=@owner
@@ -253,6 +259,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
             start.Parameters.AddWithValue("agent", agent);
             start.Parameters.AddWithValue("profile", profile);
             start.Parameters.AddWithValue("lease", Lease);
+            start.Parameters.AddWithValue("requested", requested);
             if (await start.ExecuteScalarAsync(cancellationToken) is not true) return "running";
         }
         try

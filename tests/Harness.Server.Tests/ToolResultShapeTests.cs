@@ -285,4 +285,18 @@ public sealed class ToolResultShapeTests : IDisposable
             OwnerRuntimeUnavailableException.NetworkPolicy })
             Assert.Contains("Administrator", RunWorker.RuntimeUnavailableNextStep(code));
     }
+
+    // A multi-user conversation has no memory_get (MultiUserMemoryLookups): its receipts name no check that would be refused.
+    [Fact]
+    public void MemoryEditReceiptsNameMemoryGetOnlyWhereTheConversationHasIt()
+    {
+        var id = Guid.NewGuid();
+        Assert.Contains("Check it with memory_get and this id.", MemoryTools.EditReceipt(MemoryEditAction.Revise, "pending", id));
+        var blocked = MemoryTools.EditReceipt(MemoryEditAction.Forget, "pending", id, canRead: false);
+        Assert.DoesNotContain("memory_get", blocked);
+        Assert.Contains("applied by curation. This conversation cannot read memory back, so it cannot be checked from here.", blocked);
+        Assert.Equal(MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id), MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id, canRead: false));
+        Assert.Contains("memory_get", MemoryTools.EditFailure(canRead: true));
+        Assert.DoesNotContain("memory_get", MemoryTools.EditFailure(canRead: false));
+    }
 }

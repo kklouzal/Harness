@@ -258,6 +258,29 @@ public sealed class CodingContractTests
     }
 
     [Fact]
+    public void TheUsersOwnSyncAndMilestoneAreNotedInOrderWithWhatMoved()
+    {
+        var at = new DateTime(2026, 11, 11, 9, 0, 0, DateTimeKind.Utc);
+        var note = CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation,
+            [new(Guid.NewGuid(), 6, "turn", at.AddMinutes(10), 2)], checkpoints:
+            [
+                new(Guid.NewGuid(), 7, "milestone", "Before the refactor", "0123456789abcdef0123456789abcdef01234567", at.AddMinutes(20), 3),
+                new(Guid.NewGuid(), 5, "sync", "Synced with main", "89abcdef0123456789abcdef0123456789abcdef", at, 0)
+            ])!;
+        Assert.Equal("[Harness coding notice]\n" +
+            "The user synced this branch outside a turn (checkpoint 5, Synced with main, 2026-11-11 09:00:00Z): it was rebased onto its " +
+            "base branch, so files changed underneath the earlier messages and this branch's own commits have new IDs. Re-read files " +
+            "before relying on what earlier messages say about them.\n" +
+            "The user restored this conversation's files to checkpoint 6 (turn, 2026-11-11 09:10:00Z): 2 file(s) changed underneath the " +
+            "earlier messages. Re-read files before relying on what earlier messages say about them.\n" +
+            "The user saved a milestone outside a turn (checkpoint 7, \"Before the refactor\", commit 0123456789ab, 2026-11-11 09:20:00Z): " +
+            "the 3 file(s) that were uncommitted are committed on this branch. No file content changed.\n" +
+            "[/Harness coding notice]", note);
+        // Nothing the user did, nothing said.
+        Assert.Null(CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation, [], checkpoints: []));
+    }
+
+    [Fact]
     public void AForkNoteNamesItsSourceConversationAndCheckpointAndJoinsAModeNotice()
     {
         var commit = new string('a', 40);

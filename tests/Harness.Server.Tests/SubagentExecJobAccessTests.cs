@@ -96,6 +96,47 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // exec_status, exec_history and exec_cancel promise "this conversation and scoped children" to every agent that can
+    // create members, so a member that created members reaches their jobs as a root does (RunWorker passes its claim).
+    [PostgreSqlFact]
+    public async Task ADelegatingMemberReachesItsOwnChildrensJobsAndTheRootReachesOnlyItsDirectChildren()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var lead = await f.Create("Lead part");
+            var leadClaim = Below(f.Parent, lead, delegates: true);
+            await f.Running(lead);
+            var started = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, leadClaim,
+                await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
+            var leafClaim = Below(leadClaim, new Child(started.RunId, started.ConversationId, started.Handle));
+            var root = Directory.CreateTempSubdirectory("harness-nested-jobs-").FullName;
+            using var signal = new ExecJobWakeSignal();
+            using var broadcast = new AssistantDeltaBroadcaster();
+            using var cancellation = new ExecJobCancellationCoordinator();
+            try
+            {
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = f.ConnectionString
+                }).Build();
+                var store = new ExecJobStore(configuration, TestWorkspaces.Create(root).AgentRoots(), signal, broadcast, cancellation);
+                var leadJob = await EnqueueJob(f, store, leadClaim);
+                var leafJob = await EnqueueJob(f, store, leafClaim);
+                Assert.Equal(started.ConversationId, await store.ResolveAccessibleConversationAsync(leadClaim, leafJob, f.Token));
+                Assert.Equal(lead.Conversation, await store.ResolveAccessibleConversationAsync(leadClaim, leadJob, f.Token));
+                Assert.Null(await store.ResolveAccessibleConversationAsync(leafClaim, leadJob, f.Token));
+                // The root's scope is its own members, not theirs.
+                Assert.Equal(lead.Conversation, await store.ResolveAccessibleConversationAsync(f.Parent, leadJob, f.Token));
+                Assert.Null(await store.ResolveAccessibleConversationAsync(f.Parent, leafJob, f.Token));
+                using var listed = JsonDocument.Parse(JsonSerializer.Serialize(await store.ListProviderPayloadAsync(
+                    leadClaim.OwnerUserId, leadClaim.ConversationId, new(20, null, null, null, false), f.Token, leadClaim)));
+                Assert.Equal(new[] { leadJob, leafJob }.Order(),
+                    listed.RootElement.GetProperty("jobs").EnumerateArray().Select(job => job.GetProperty("job_id").GetGuid()).Order());
+            }
+            finally { Directory.Delete(root, recursive: true); }
+        });
+    }
+
     [PostgreSqlFact]
     public async Task StatusAcknowledgmentRetainsDetachedJobHandoffMetadata()
     {

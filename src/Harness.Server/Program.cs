@@ -213,6 +213,7 @@ builder.Services.AddSingleton<ChannelAttachmentIngressService>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
 builder.Services.AddSingleton<ChannelTopologyStore>();
 builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
+builder.Services.AddSingleton<ChannelVoiceLiveReplies>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
@@ -549,8 +550,10 @@ app.MapGet("/api/provider/status", async (
         cancellationToken);
     if (provider is null)
     {
+        // Not an outage: nothing is chosen for this account's new conversations yet (a new installation, or an account
+        // without a personal provider where no shared default is set). The code lets the page say what to do.
         return Results.Json(
-            new { error = "The default chat provider is unavailable." },
+            new { error = "No provider is set up for new conversations yet.", code = "no_chat_provider" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
     if (ProviderScope.IsNative(provider.Type))
@@ -559,6 +562,8 @@ app.MapGet("/api/provider/status", async (
         return Results.Ok(new
         {
             provider = provider.Type,
+            // Which registered provider this is (the type names only its kind), so a page can match it to the list.
+            providerId = provider.Id,
             model = provider.Model,
             status = NativeAccountMetadata.StatusOf(known),
             verifiedAt = known?.AccountVerifiedAt,
@@ -589,6 +594,8 @@ app.MapGet("/api/provider/status", async (
         return Results.Ok(new
         {
             provider = provider.Type,
+            // Which registered provider this is (the type names only its kind), so a page can match it to the list.
+            providerId = provider.Id,
             model = provider.Model,
             status = health.Status,
             contextMaximum = metadata?.Capability.ContextMaximum,

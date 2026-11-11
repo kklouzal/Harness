@@ -267,6 +267,18 @@ internal static class McpEndpoints
                 var server = await store.GetServerAsync(id, token) ?? throw NotFound();
                 return Results.Ok(new { server = (await views.ForRequestAsync(identity.User.Id, token)).Server(server) });
             })).RequireAdministrator();
+        // Ends a sign-in still waiting for the browser and nothing else: the saved sign-in and its tokens stay in use
+        // (Sign out is the route that removes them).
+        app.MapPost("/api/mcp/servers/{id:guid}/oauth/cancel", async (Guid id, HttpContext context, CurrentIdentity identity,
+            McpStore store, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
+            {
+                if (await store.GetConfigAsync(id, token) is not { } config) return ServerNotFound();
+                Shared(config);
+                if (!await oauth.CancelPendingAsync(id, null, token))
+                    throw new McpException("no_pending_sign_in", $"No sign-in to MCP server '{config.Name}' is waiting.");
+                var server = await store.GetServerAsync(id, token) ?? throw NotFound();
+                return Results.Ok(new { server = (await views.ForRequestAsync(identity.User.Id, token)).Server(server) });
+            })).RequireAdministrator();
         // The authorization server sends the signing-in person's browser here: a plain page, never a script. A top-level
         // navigation has no session-context header, so the session is proved by the cookie and the flow's own binding.
         // Any signed-in account may arrive, because on a per-account server every account signs in for itself; a flow
@@ -390,6 +402,15 @@ internal static class McpEndpoints
                     expiresAt = started.ExpiresAt,
                     server = (await views.ForRequestAsync(identity.User.Id, token)).AccountServer(server)
                 });
+            }));
+        // Ends the caller's own waiting sign-in and keeps the sign-in it already has (DELETE removes that).
+        app.MapPost("/api/account/mcp-credentials/{id:guid}/oauth/cancel", async (Guid id, HttpContext context, CurrentIdentity identity,
+            McpStore store, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
+            {
+                var config = await PerAccountAsync(store, id, token);
+                if (!await oauth.CancelPendingAsync(id, identity.User.Id, token))
+                    throw new McpException("no_pending_sign_in", $"No sign-in to MCP server '{config.Name}' is waiting.");
+                return await AccountServerAsync(store, views, identity.User.Id, id, token);
             }));
         app.MapPost("/api/account/mcp-credentials/{id:guid}/oauth/complete", async (Guid id, HttpContext context, CurrentIdentity identity,
             McpStore store, AccountStore accounts, McpOAuthService oauth, McpServerViews views, CancellationToken token) =>

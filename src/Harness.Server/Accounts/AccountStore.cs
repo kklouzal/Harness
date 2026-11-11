@@ -299,6 +299,27 @@ internal sealed class AccountStore(
         return new RedeemResult(true, [], account.Username, row.Value.State == AccountStates.Disabled);
     }
 
+    /// <summary>
+    /// Whether <see cref="RedeemAsync"/> would accept the link now, whatever the password: unused, not revoked, not expired,
+    /// and for an account that may still take it. It says no more than a redemption attempt does (which answers an invalid
+    /// link the same whatever the password, and a valid one with the password's own problems), and changes nothing.
+    /// </summary>
+    internal async Task<bool> IsRedeemableAsync(string capability, CancellationToken cancellationToken)
+    {
+        if (!AccountCapability.IsWellFormed(capability)) return false;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM account_invitations i JOIN users u ON u.id=i.user_id
+                WHERE i.secret_hash=@hash AND i.consumed_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>@now
+                  AND u.state<>@deleting AND (i.purpose='operator_recovery' OR u.state=@pending))
+            """, connection);
+        command.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
+        command.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
+        command.Parameters.AddWithValue("deleting", AccountStates.Deleting);
+        command.Parameters.AddWithValue("pending", AccountStates.Pending);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
     private static RedeemResult InvalidCapability() => new(false,
         [new IdentityError { Code = "capability_invalid", Description = "This link is invalid or has expired." }]);
 

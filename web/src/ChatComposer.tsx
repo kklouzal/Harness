@@ -4,7 +4,7 @@ import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, sh
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { QUEUE_EXPLANATION, STEER_EXPLANATION, queueHoldExplanation, type QueueHold } from './serverQueue.ts'
+import { QUEUE_EXPLANATION, STEER_EXPLANATION, idleContextActionBlocked, queueHoldExplanation, type QueueHold } from './serverQueue.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
@@ -36,6 +36,10 @@ type ChatComposerProps = {
   queuedTurns: QueuedTurn[]
   /** The server's queue is held with nothing working: for an open question, or behind a stopped run. */
   queueHold: QueueHold | null
+  /** Messages are about to be sent (not a held queue): Clear and Compact wait for them. */
+  queueBlocksIdleActions: boolean
+  /** A coding conversation's pending files-and-conversation rewind (its checkpoint number), which an edited message replaces. */
+  editReplacesRewind: number | null
   failedQueuedTurn: QueuedTurn | null
   steeringQueuedTurnId: string | null
   /** The active run's provider takes no message mid-run (native Claude Code): steering stops the run and sends the
@@ -83,13 +87,16 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
+  // Why Clear Ctx and Compact are unavailable right now, for their tooltips; null when nothing blocks them.
+  const idleActionBlocked = idleContextActionBlocked({ working: Boolean(activeRun), compacting: Boolean(pendingCompaction) || manualCompacting,
+    queued: queueBlocksIdleActions })
   const slashMenu = useSlashCommandMenu({
     catalog: commandCatalog,
     conversationId: selectedConversationId,
@@ -167,7 +174,7 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       {editedTurn && (
         <div className="turn-edit-banner" role="status">
-          <span>Editing your message from {formatDateTime(editedTurn.createdAt)}. {turnEditNotice(editedTurn)}</span>
+          <span>Editing your message from {formatDateTime(editedTurn.createdAt)}. {turnEditNotice(editedTurn, { heldMessages: queuedTurns.length, replacesRewind: editReplacesRewind })}</span>
           <button disabled={sendingTurnEdit} onClick={cancelTurnEdit} type="button">Cancel edit</button>
         </div>
       )}
@@ -358,16 +365,17 @@ export const ChatComposer = memo(function ChatComposer({
           key={selectedConversationId}
           className="manual-compaction"
           confirmLabel="Confirm clear"
-          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
-          message="Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context."
+          disabled={contextEmpty || clearingContext || idleActionBlocked !== null}
+          message={`Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.${
+            queueHold && queuedTurns.length > 0 ? ' The queued messages stay queued and are sent after your next message.' : ''}`}
           onConfirm={clearConversationContext}
-          title="Keep the transcript but remove all earlier context from the next model turn."
+          title={idleActionBlocked ?? 'Keep the transcript but remove all earlier context from the next model turn.'}
         >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</ConfirmButton>
         <button
           className="manual-compaction"
-          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+          disabled={contextEmpty || clearingContext || idleActionBlocked !== null}
           onClick={compactConversation}
-          title="Summarize older conversation history using the current provider settings."
+          title={idleActionBlocked ?? 'Summarize older conversation history using the current provider settings.'}
           type="button"
         >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
         <button className="message-submit" disabled={editedTurn

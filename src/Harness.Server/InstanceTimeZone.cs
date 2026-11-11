@@ -29,6 +29,26 @@ internal static class InstanceTimeZone
         return new(local, local.Id != "Local" && IsZoneName(name) && zoneFileExists(name) ? name : null);
     }
 
+    private static readonly string[] WallClockFormats =
+    [
+        "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF"
+    ];
+
+    /// <summary>
+    /// A wall-clock time a model names without Z or an offset (2026-01-31T17:00:00), read on the zone's clock, the one the
+    /// status snapshot shows: models write the digits they were shown, and converting them is Harness's work
+    /// (review/feature-audit-20261111/tools.md, Round 3). False for other text and for a time the zone's clock skips
+    /// (the hour a daylight-saving change removes). An hour the clock shows twice is its second, standard-time pass.
+    /// </summary>
+    internal static bool TryParseWallClock(string? text, Value zone, out DateTime utc)
+    {
+        utc = default;
+        if (!DateTime.TryParseExact(text?.Trim(), WallClockFormats, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var wall) || zone.Zone.IsInvalidTime(wall)) return false;
+        utc = TimeZoneInfo.ConvertTimeToUtc(wall, zone.Zone);
+        return true;
+    }
+
     internal static Value Named(string id) => new(TimeZoneInfo.FindSystemTimeZoneById(id), id);
 
     internal static bool IsZoneName(string value) => value.Length <= 128 && value.Split('/').All(segment =>

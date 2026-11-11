@@ -14,6 +14,7 @@ internal static class AccountEndpoints
 
     internal sealed record LoginRequest(string? Username, string? Password);
     internal sealed record ActivateRequest(string? Capability, string? Password);
+    internal sealed record ActivationCheckRequest(string? Capability);
     internal sealed record ResetRequest(string? Username);
     internal sealed record ResetCompleteRequest(string? Capability, string? Password);
     internal sealed record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
@@ -33,6 +34,7 @@ internal static class AccountEndpoints
         app.MapPost("/api/auth/login", LoginAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/logout", LogoutAsync).WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/activate", ActivateAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
+        app.MapPost("/api/auth/activate/check", CheckActivationAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/password-reset/request", RequestResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/password-reset/complete", CompleteResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/activity", ActivityAsync);
@@ -186,6 +188,16 @@ internal static class AccountEndpoints
         // The holder of the link proved it is theirs, so the page can say which name to sign in with.
         // `disabled`: the link was the operator's, so saying so tells no stranger anything, and the person learns why sign-in fails.
         return result.Succeeded ? Results.Ok(new { username = result.Username, disabled = result.Disabled }) : IdentityErrors(result.Errors);
+    }
+
+    // For the page a link opens: whether the form is worth filling in. It shares the redemption's limit, so it adds no
+    // guesses, and answers only what a redemption attempt answers (AccountStore.IsRedeemableAsync).
+    private static async Task<IResult> CheckActivationAsync(
+        ActivationCheckRequest request, HttpContext context, AccountStore store, AccountRateLimits limits, CancellationToken cancellationToken)
+    {
+        if (!limits.TryAcquire(context, "activate", null)) return RateLimited();
+        if (request.Capability is null) return Results.BadRequest(new { error = "A link is required." });
+        return Results.Ok(new { valid = await store.IsRedeemableAsync(request.Capability, cancellationToken) });
     }
 
     private static IResult IdentityErrors(IEnumerable<IdentityError> errors)

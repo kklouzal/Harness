@@ -370,6 +370,12 @@ async function route(state, request) {
       state.ownPending[id] = { flowId: uuid(950), expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() }
       return json({ authorizationUrl: AUTHORIZATION_URL, flowId: uuid(950), expiresAt: state.ownPending[id].expiresAt, server: accountServer(state, current) })
     }
+    if (tail === 'oauth/cancel' && method === 'POST') {
+      state.bodies.push({ method, path: p, body: null })
+      if (!state.ownPending[id]) return json({ error: 'No sign-in is waiting.', code: 'no_pending_sign_in' }, 409)
+      delete state.ownPending[id]
+      return json({ server: accountServer(state, current) })
+    }
     if (tail === 'oauth/complete' && method === 'POST') {
       const request = body()
       if (!URL.canParse(request.callbackUrl) || !new URL(request.callbackUrl).searchParams.get('code'))
@@ -448,6 +454,12 @@ async function route(state, request) {
       if (address.searchParams.get('code') === 'used') return json({ error: 'This sign-in was already used or has expired.' }, 409)
       if (!current.oauth?.pendingFlow) return json({ error: 'No sign-in is waiting; start again.' }, 409)
       return json({ server: signIn(current) })
+    }
+    if (tail === 'oauth/cancel') {
+      state.bodies.push({ method, path: p, body: null })
+      if (!current.oauth?.pendingFlow) return json({ error: 'No sign-in is waiting.', code: 'no_pending_sign_in' }, 409)
+      Object.assign(current, { oauth: { ...current.oauth, pendingFlow: null } })
+      return json({ server: current })
     }
     if (tail === 'oauth/sign-out') {
       const request = body()
@@ -1143,6 +1155,18 @@ try {
       await page.waitForTimeout(2_500)
       assert.equal(state.requests.filter(item => item.method === 'GET' && item.path === '/api/mcp/servers').length, reads, 'polling stops after sign-in')
     })
+    await check('a new sign-in started while signed in can be cancelled, and the server stays signed in', async () => {
+      await section.getByRole('button', { name: 'Sign in again', exact: true }).click()
+      await section.getByText('Waiting for sign-in in the other tab.').waitFor()
+      await section.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
+      await content.getByText('linear: the new sign-in was cancelled. The server is still signed in.').waitFor()
+      await section.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
+      assert.equal(await section.getByText('Waiting for sign-in in the other tab.').count(), 0)
+      assert.equal(await section.getByRole('button', { name: 'Cancel sign-in', exact: true }).count(), 0)
+      assert.equal(state.bodies.filter(item => item.path === `/api/mcp/servers/${linear}/oauth/cancel`).length, 1)
+      assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/sign-out')).length, 0)
+      await section.getByText('https://auth.linear.example').waitFor()
+    })
     await check('Sign out deletes the tokens and returns to sign-in required', async () => {
       await section.getByRole('button', { name: 'Sign out' }).click()
       await content.getByText('linear: signed out. Its tools cannot be used until you sign in again.').waitFor()
@@ -1630,6 +1654,16 @@ try {
       await row.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
       await row.getByText(/Signed in at/).locator('code', { hasText: 'https://auth.desk.example' }).waitFor()
       await row.getByRole('button', { name: 'Sign out of desk' }).waitFor()
+      // Signed in, a new sign-in is started and taken back: the account stays signed in and nothing was removed.
+      const removals = state.bodies.filter(item => item.method === 'DELETE' && item.path === `/api/account/mcp-credentials/${desk}`).length
+      await row.getByRole('button', { name: 'Sign in again to desk' }).click()
+      await row.getByText('Waiting for sign-in in the other tab.').waitFor()
+      await row.getByRole('button', { name: 'Cancel the sign-in to desk' }).click()
+      await row.getByText('The new sign-in to desk was cancelled. You are still signed in.').waitFor()
+      await row.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
+      assert.equal(await row.getByText('Waiting for sign-in in the other tab.').count(), 0)
+      assert.equal(state.bodies.filter(item => item.method === 'DELETE' && item.path === `/api/account/mcp-credentials/${desk}`).length, removals)
+      assert.equal(await row.getByText(/did not finish/).count(), 0)
     })
     await check(`${size} per-account: a User requests nothing administrative, no credential is echoed, no page errors`, () => {
       assert.deepEqual(state.requests.filter(item => item.path.startsWith('/api/mcp/')), [])

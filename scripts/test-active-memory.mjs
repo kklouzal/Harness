@@ -106,6 +106,11 @@ function activeMemoryServer() {
       state.calibrationRequestedAt = stamp
       return { status: 202, json: view() }
     }
+    if (tail === '/calibrate' && method === 'DELETE') {
+      state.calibrateWithdrawals = (state.calibrateWithdrawals ?? 0) + 1
+      state.calibrationRequestedAt = null
+      return { json: view() }
+    }
     if (tail === '/preview' && method === 'POST') {
       assert.deepEqual(Object.keys(body), ['message'])
       state.previews.push(body.message)
@@ -292,6 +297,19 @@ try {
       await section.getByRole('status').filter({ hasText: 'Calibration requested. It starts as soon as the compaction model is idle' }).waitFor()
       assert.equal(await calibrate.isDisabled(), true)
       assert.equal(memory.state.calibrateRequests, 1)
+      // A waiting request can be withdrawn; Calibrate now is offered again, and asking again is one new request.
+      const withdraw = section.getByRole('button', { name: 'Withdraw request', exact: true })
+      // Calibrate now disabled itself: focus is on the control that takes the request back, and returns after it.
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Withdraw request')
+      await withdraw.click()
+      await withdraw.waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Calibrate now')
+      assert.equal(memory.state.calibrateWithdrawals, 1)
+      assert.equal(await section.getByRole('status').filter({ hasText: 'Calibration requested. It starts' }).count(), 0)
+      assert.equal(await calibrate.isEnabled(), true)
+      await calibrate.click()
+      await section.getByRole('status').filter({ hasText: 'Calibration requested. It starts as soon as the compaction model is idle' }).waitFor()
+      memory.state.calibrateRequests = 1
       // The worker ran it: the section re-reads itself and the result heads the calibrations, with no second request.
       memory.state.calibrationRequestedAt = null
       memory.state.extraCalibrations = [{ id: 'c3', status: 'failed', startedAt: stamp, completedAt: stamp, report: { reason: 'unavailable' } }]

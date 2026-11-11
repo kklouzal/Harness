@@ -44,7 +44,7 @@ export const turnEditPath = (conversationId: string) => `/api/conversations/${en
 export const turnEditRequest = (edit: TurnEdit, content: string) => ({ runId: edit.runId, content, requestId: edit.requestId })
 
 /** What sending the edit does, shown while editing (the composer's confirmation). */
-export function turnEditNotice(edit: TurnEdit): string {
+export function turnEditNotice(edit: TurnEdit, also: { heldMessages?: number; replacesRewind?: number | null } = {}): string {
   const later = edit.hiddenTurns - 1
   const hidden = later === 0
     ? 'Sending hides this message and the reply to it'
@@ -55,7 +55,12 @@ export function turnEditNotice(edit: TurnEdit): string {
   const attachments = edit.attachments > 0
     ? ` Its ${edit.attachments} attached file${edit.attachments === 1 ? ' is' : 's are'} not sent again.`
     : ''
-  return `${hidden} (they stay collapsed in the transcript), then sends the edited text as a new turn.${files}${attachments}`
+  // A held queue follows the person's next turn, which the edited message is.
+  const held = also.heldMessages
+    ? ` The ${also.heldMessages === 1 ? 'queued message is' : `${also.heldMessages} queued messages are`} sent after it.` : ''
+  // The newest rewind is the one in effect: files and transcript go to just before this message instead.
+  const rewind = also.replacesRewind != null ? ` This replaces the pending rewind to checkpoint #${also.replacesRewind}.` : ''
+  return `${hidden} (they stay collapsed in the transcript), then sends the edited text as a new turn.${files}${attachments}${held}${rewind}`
 }
 
 // A reload keeps the composer's text (the composer session) but would lose the fact that it is an edit: the old message

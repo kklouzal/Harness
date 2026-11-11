@@ -114,7 +114,9 @@ test('message search builds its request and decodes hits', async () => {
   assert.equal(messageSearchPath(' hotel alfama '), '/api/conversations/message-search?q=hotel%20alfama&limit=20')
   const hit = { conversationId: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, messageId: 'm', role: 'assistant',
     createdAt: '2026-11-09T10:00:00Z', snippet: 'Stayed at Hotel Alfama' }
-  assert.deepEqual(decodeMessageSearch([hit]), [hit])
-  for (const invalid of [null, [{ ...hit, messageId: '' }], [{ ...hit, createdAt: 'soon' }], [{ ...hit, snippet: 5 }], [{ ...hit, agentName: undefined }]])
+  // A hit names its run (the position its conversation is opened at); one without a run, or from an older server, has none.
+  assert.deepEqual(decodeMessageSearch([hit]), [{ ...hit, runId: null }])
+  assert.deepEqual(decodeMessageSearch([{ ...hit, runId: 'r' }, { ...hit, runId: null }]).map((found) => found.runId), ['r', null])
+  for (const invalid of [null, [{ ...hit, messageId: '' }], [{ ...hit, createdAt: 'soon' }], [{ ...hit, snippet: 5 }], [{ ...hit, agentName: undefined }], [{ ...hit, runId: 7 }], [{ ...hit, runId: '' }]])
     assert.throws(() => decodeMessageSearch(invalid), /invalid data/)
 })

@@ -175,6 +175,17 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Null(error);
     }
 
+    // The three tools share one parser: an error names the tool that was called, and a refused extension names the accepted ones.
+    [Fact]
+    public void ErrorsNameTheCalledToolAndTheAcceptedPathExtensions()
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(PlaywrightPageTool.InspectName,
+            """{"action":"screenshot","path":"shots/page.gif"}""", out _, out var error));
+        Assert.Equal("playwright_inspect action 'screenshot' does not accept the file extension in 'path'; use .png, .jpg, .jpeg, .webp.", error);
+        Assert.False(PlaywrightPageTool.TryParseArguments(PlaywrightPageTool.Name, """{"action":"goto"}""", out _, out error));
+        Assert.StartsWith("playwright_page action 'goto' requires 'url'.", error);
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("[]")]

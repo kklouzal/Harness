@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -255,6 +256,32 @@ public sealed class ProviderModelEndpointTests
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.Empty(account.Requests);
+    }
+
+    [Fact]
+    public async Task UnsavedFormCatalogFailureSaysWhatToCheck()
+    {
+        var provider = Provider(ProviderTypes.LlamaCpp);
+        await using var factory = new CatalogFactory(
+            provider, new StubHandler(_ => Json("not-json")), new StubCodexAccountService(),
+            TestApplicationFactory.User with { Role = AccountRoles.Administrator });
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsJsonAsync("/api/providers/model-catalog", new
+        {
+            type = ProviderTypes.LlamaCpp,
+            baseUrl = "http://typed.invalid/",
+            requestTimeoutSeconds = 2,
+            enabled = true,
+        });
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
+        Assert.Equal(
+            "No model list could be read from this server. Check the address and the authentication, and that the server is running; you can also type the model's name.",
+            body.RootElement.GetProperty("error").GetString());
+        Assert.Empty(body.RootElement.GetProperty("models").EnumerateArray());
     }
 
     [Theory]

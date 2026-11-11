@@ -539,7 +539,8 @@ const globalStatus = { provider: 'llama.cpp', model: 'model.gguf', status: 'reac
   exactPromptCountingStatus: 'not_probed' }
 
 test('the default provider status keeps the server context invariant', () => {
-  assert.deepEqual(decodeProviderStatus(globalStatus), { ...globalStatus, providerRuntime: null })
+  assert.deepEqual(decodeProviderStatus(globalStatus), { ...globalStatus, providerId: null, providerRuntime: null })
+  assert.equal(decodeProviderStatus({ ...globalStatus, providerId: 'p-1' }).providerId, 'p-1')
   assert.deepEqual(decodeProviderStatus({ ...globalStatus, contextMaximum: null, contextCapabilityStatus: 'unavailable',
     compatibilityStatus: 'unavailable' }).contextMaximum, null)
   for (const invalid of [{ ...globalStatus, status: 'ok' }, { ...globalStatus, contextMaximum: null },
@@ -1024,4 +1025,16 @@ test('a new conversation provider starts at the 900 s timeout, any other type at
   assert.equal(defaultProviderTimeoutSeconds(speech), '120')
   // The Add provider form opens on the first type, a conversation type here.
   assert.equal(makeProviderDraft(undefined, plugins).requestTimeoutSeconds, '900')
+})
+
+test('the shell status describes a registered provider by its id, not by the type it reports', async () => {
+  const { statusDescribesProvider } = await import('./providerRegistry.ts')
+  const status = decodeProviderStatus({ ...globalStatus, providerId: 'p-1' })
+  // The provider's name never equals the reported type, which is what the old comparison used.
+  assert.equal(statusDescribesProvider(status, { id: 'p-1', model: 'model.gguf' }), true)
+  assert.equal(statusDescribesProvider(status, { id: 'p-2', model: 'model.gguf' }), false)
+  assert.equal(statusDescribesProvider(status, { id: 'p-1', model: 'other.gguf' }), false)
+  assert.equal(statusDescribesProvider(decodeProviderStatus(globalStatus), { id: 'p-1', model: 'model.gguf' }), false)
+  assert.equal(statusDescribesProvider(null, { id: 'p-1', model: 'model.gguf' }), false)
+  assert.equal(statusDescribesProvider(status, null), false)
 })

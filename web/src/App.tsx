@@ -39,7 +39,8 @@ import {
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { settingsPaletteSections } from './settingsSections.ts'
-import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, providerSupportsPurpose, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
@@ -51,7 +52,7 @@ import {
   type ChatMode,
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
-import { api } from './appApi.ts'
+import { api, ApiError } from './appApi.ts'
 import { conversationSearchPath, decodeConversationSearch } from './conversationCreation.ts'
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
@@ -67,7 +68,7 @@ import {
   type ChatModeSelections,
 } from './chatSelection.ts'
 import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
-import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory } from './conversationDirectory.ts'
+import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory, stampConversationActivity } from './conversationDirectory.ts'
 import type {
   Agent,
   Conversation,
@@ -131,9 +132,12 @@ function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
   composer.focus()
 }
 
+const LAST_AGENT_KEY = 'harness.chat.last-agent.v1'
+
 /** Shown when the default provider status cannot be read. */
 const unavailableProviderStatus: ProviderStatus = {
   provider: 'unavailable',
+  providerId: null,
   model: 'unavailable',
   status: 'unavailable',
   contextMaximum: null,
@@ -143,6 +147,9 @@ const unavailableProviderStatus: ProviderStatus = {
   exactPromptCountingStatus: 'not_probed',
   providerRuntime: null,
 }
+
+/** Shown when no provider is chosen for the account's new conversations (the read answered `no_chat_provider`). */
+const noChatProviderStatus: ProviderStatus = { ...unavailableProviderStatus, provider: 'none', model: 'none', notConfigured: true }
 
 /**
  * Workspace shell: bootstrap, navigation and the state shared across views
@@ -262,6 +269,7 @@ export function App({ session }: { session: AccountSession }) {
   const [cronHistory, setCronHistory] = useState<{ jobId: string; token: number } | null>(null)
   const clearCronHistory = useCallback(() => setCronHistory(null), [])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
+  const [providersLoaded, setProvidersLoaded] = useState(false)
   // Settings manages the shared catalog in full; every section consumes the visible union above.
   const [sharedProviders, setSharedProviders] = useState<ProviderRecord[]>([])
   const [unavailableDefaultRoles, setUnavailableDefaultRoles] = useState<string[]>([])
@@ -337,6 +345,12 @@ export function App({ session }: { session: AccountSession }) {
   const composerSessionRef = useRef<ComposerSessionState>(composerSession)
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  // The agent last used in this browser by this account (an identifier only), for a tab opened later.
+  const lastAgentStorage = useMemo(() => scopedStorage(() => window.localStorage, session.scope), [session.scope])
+  useEffect(() => {
+    if (!selectedAgentId) return
+    try { lastAgentStorage.setItem(LAST_AGENT_KEY, selectedAgentId) } catch { /* Storage is blocked or full: nothing depends on it. */ }
+  }, [lastAgentStorage, selectedAgentId])
   // Cron's own agent choice (its rail selector), like the Wiki's: it starts as Chat's agent and never changes it.
   const [cronAgentId, setCronAgentId] = useState<string | null>(null)
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
@@ -476,7 +490,8 @@ export function App({ session }: { session: AccountSession }) {
 
   const loadVisibleProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef, providerListPath: '/api/providers', decodeProviderList: decodeVisibleProviders,
-    setProviders, setProvidersLoading: () => undefined, setProviderError, setSelectedSettingsProviderId: () => undefined, api,
+    setProviders: (list) => { setProviders(list); setProvidersLoaded(true) },
+    setProvidersLoading: () => undefined, setProviderError, setSelectedSettingsProviderId: () => undefined, api,
   })
   const loadSharedProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
@@ -509,7 +524,8 @@ export function App({ session }: { session: AccountSession }) {
     providerStatusReadRef.current = controller
     api<unknown>('/api/provider/status', { signal: controller.signal })
       .then((value) => !controller.signal.aborted && setProviderStatus(decodeProviderStatus(value)))
-      .catch(() => !controller.signal.aborted && setProviderStatus(unavailableProviderStatus))
+      .catch((error: unknown) => !controller.signal.aborted && setProviderStatus(
+        error instanceof ApiError && error.code === 'no_chat_provider' ? noChatProviderStatus : unavailableProviderStatus))
   }, [])
   useEffect(() => () => providerStatusReadRef.current?.abort(), [])
   // Each opening of the status menu reads the current provider outages the same way.
@@ -560,7 +576,11 @@ export function App({ session }: { session: AccountSession }) {
           restored.agentId = null
           restored.conversationId = null
         }
-        const firstAgent = requestedMatch ?? restoredMatch ?? items[0]
+        // A new tab has no place of its own to restore: it opens on the agent this browser used last, not on
+        // whichever is first by name (whose list may be empty while the person's conversations are another agent's).
+        let lastUsedAgentId: string | null = null
+        try { lastUsedAgentId = lastAgentStorage.getItem(LAST_AGENT_KEY) } catch { /* Storage is blocked: the first agent. */ }
+        const firstAgent = requestedMatch ?? restoredMatch ?? items.find((agent) => agent.id === lastUsedAgentId) ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
         setWorkspaceNavigationReady(true)
       })
@@ -642,6 +662,8 @@ export function App({ session }: { session: AccountSession }) {
       if (!change || controller.signal.aborted) return
       const step = conversationDirectoryStep(change, selectedAgentIdRef.current)
       if (step.kind === 'reread') directory.request(step.authoritative)
+      // A turn started elsewhere: the row moves up in the rail (ordered by newest turn) without a read.
+      else if (step.kind === 'activity') setConversations((current) => stampConversationActivity(current, step.conversationId, step.at))
       else if (step.kind === 'remove') {
         // A read in flight may still list the deleted conversation.
         directory.supersede()
@@ -976,6 +998,42 @@ export function App({ session }: { session: AccountSession }) {
     })
   }
 
+  /** Where a setup hint (chatSetup.ts) sends the person. */
+  const openSetup = useStableCallback((target: ChatSetupTarget) => {
+    if (target === 'connections') {
+      whenLeaveAllowed('settings', () => {
+        setSettingsSection('connections')
+        setSettingsRegistry('providers')
+        selectView('settings')
+      })
+    } else selectView(target)
+  })
+  // What a conversation still needs before it can start (no provider, none chosen, no agent); null once it can.
+  const chatSetup = useMemo(() => chatSetupNeed({
+    noChatProvider: providerStatus === null ? null : providerStatus.notConfigured === true,
+    providersLoaded,
+    chatProviderCount: providers.filter((provider) => provider.enabled
+      && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat', provider.useFor)).length,
+    agentsLoaded: !loadingAgents && !agentsLoadFailed,
+    agentCount: agents.length,
+  }), [agents.length, agentsLoadFailed, loadingAgents, providerPlugins, providerStatus, providers, providersLoaded])
+  // The provider may have been added, chosen or signed in to in another view (Settings, Account) or by someone else:
+  // each return to Chat while a provider hint shows reads again, so the hint leaves without a reload. A change of the
+  // provider list rereads the status too, in either direction (the default was removed, or the first one was added).
+  const providerHintShown = chatSetup === 'provider' || chatSetup === 'provider-choice'
+  const providerListReadsRef = useRef(0)
+  useEffect(() => {
+    if (!providersLoaded) return
+    providerListReadsRef.current += 1
+    // The first list arrives beside the bootstrap's own status read.
+    if (providerListReadsRef.current > 1) refreshProviderStatus()
+  }, [providers, providersLoaded, refreshProviderStatus])
+  useEffect(() => {
+    if (activeView !== 'chat' || !providerHintShown) return
+    refreshProviderStatus()
+    void loadVisibleProviders().catch(() => undefined)
+  }, [activeView])
+
   function removeOrphanedUnsentWork(conversationId: string) {
     chatRef.current?.discardPendingAttachments(conversationId)
     setComposerDrafts((current) => removeConversationsFromComposerSession(
@@ -1121,6 +1179,9 @@ export function App({ session }: { session: AccountSession }) {
         attention={attentionNeeded}
         providerOutages={providerOutages}
         providerStatus={providerStatus}
+        setup={chatSetup}
+        administrator={administrator}
+        openSetup={openSetup}
         refreshProviderOutages={refreshProviderOutages}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
@@ -1201,6 +1262,9 @@ export function App({ session }: { session: AccountSession }) {
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
+        setup={chatSetup}
+        administrator={administrator}
+        openSetup={openSetup}
         attention={attention}
         providerPlugins={providerPlugins}
         providers={providers}

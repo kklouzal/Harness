@@ -1199,11 +1199,13 @@ internal sealed class RunWorker(
             var resumedStream = resumePartial is null ? null
                 : new ResumedTurnStream(resumePartial, continuing, deltaBroadcaster, claim);
             resumedStream?.ShowPartial();
-            using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            providerTimeout.CancelAfter(provider.RequestTimeout);
+            // The provider's inactivity deadline runs on the worker's clock and is armed where its call starts below,
+            // so work before the call (the eligibility read, skill and goal input) is never counted as provider silence.
+            using var providerDeadline = new CancellationTokenSource(Timeout.InfiniteTimeSpan, timeProvider ?? TimeProvider.System);
+            using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, providerDeadline.Token);
             void ResetProviderInactivityDeadline(int _)
             {
-                providerTimeout.CancelAfter(provider.RequestTimeout);
+                providerDeadline.CancelAfter(provider.RequestTimeout);
                 activityTracker?.ProviderProgress(claim.Id);
             }
             var streamedAssistantBytes = 0;
@@ -1226,7 +1228,7 @@ internal sealed class RunWorker(
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
                 contextInjections.CaptureRequest(messages, toolCatalog.Tools);
-                providerTimeout.CancelAfter(provider.RequestTimeout);
+                providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
                 attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
@@ -1581,8 +1583,10 @@ internal sealed class RunWorker(
                         turn.AssistantContent, nonterminalReceipt!, nonterminalNotice, nonterminalCapacityFailure!,
                         cancellationToken, noticeReasoning?.Id);
                     // The reply and its notice are durable: replace the transient
-                    // stream with them while the run stays active for the next turn.
-                    deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    // stream with them while the run stays active for the next turn. A cut reply is kept and
+                    // continued (spoken in voice); a tool call written as text is not an answer.
+                    deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        kept: nonterminalNotice == OutputLimitContinuation.Notice);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     ledgerRefresh?.Request();
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
@@ -1662,7 +1666,7 @@ internal sealed class RunWorker(
             // transient output now so the durable assistant message is not duplicated
             // while Core executes those tools.
             deltaBroadcaster?.ResetProviderTurn(
-                claim.OwnerUserId, claim.ConversationId, claim.Id);
+                claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
             // The final step's calls are durable failed receipts; nothing runs.
@@ -2250,7 +2254,7 @@ internal sealed class RunWorker(
                             completedAssistantContent = assistant.Content;
                             ledgerRefresh?.Request();
                         }
-                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                         return true;
                     }
@@ -2340,7 +2344,7 @@ internal sealed class RunWorker(
                     // fresh transient provider segment so later assistant items cannot be
                     // appended to the already-rendered pre-tool message.
                     deltaBroadcaster?.ResetProviderTurn(
-                        claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
 
@@ -3884,9 +3888,9 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var jobConversation = context.Claim.IsSubagent ? context.Claim.ConversationId
-                    : await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, statusJobId, cancellationToken)
-                        ?? context.Claim.ConversationId;
+                // A member that created members reaches their jobs as a root does (the same scoped lookup).
+                var jobConversation = await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, statusJobId, cancellationToken)
+                    ?? context.Claim.ConversationId;
                 var read = await context.ExecJobStore.GetProviderPayloadReadAsync(
                     context.Claim.OwnerUserId,
                     jobConversation,
@@ -3909,7 +3913,7 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId,
                     context.Claim.ConversationId,
                     call.ExecHistory,
-                    cancellationToken, context.Claim.IsSubagent ? null : context.Claim);
+                    cancellationToken, context.Claim);
                 content = ModelInputJson.Serialize(payload);
                 status = "succeeded";
                 error = null;
@@ -3918,9 +3922,8 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var jobConversation = context.Claim.IsSubagent ? context.Claim.ConversationId
-                    : await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, cancelJobId, cancellationToken)
-                        ?? context.Claim.ConversationId;
+                var jobConversation = await context.ExecJobStore.ResolveAccessibleConversationAsync(context.Claim, cancelJobId, cancellationToken)
+                    ?? context.Claim.ConversationId;
                 var cancellation = await context.ExecJobStore.CancelAsync(
                     context.Claim.OwnerUserId,
                     jobConversation,
@@ -4313,7 +4316,8 @@ internal sealed class RunWorker(
                     call.Edit.Action,
                     call.Edit.Content,
                     cancellationToken);
-                content = MemoryTools.EditReceipt(call.Edit.Action, queued.CurationStatus, queued.Id);
+                content = MemoryTools.EditReceipt(call.Edit.Action, queued.CurationStatus, queued.Id,
+                    canRead: !context.Claim.DisabledTools.Contains(MemoryTools.GetName));
                 status = "succeeded";
                 error = null;
             }
@@ -4495,7 +4499,7 @@ internal sealed class RunWorker(
                 // Only memory_edit writes. A failed read changed nothing, so its receipt must
                 // not send the model to verify a write that never existed.
                 publicError = call.Call.Name == MemoryTools.EditName
-                    ? "Memory operation failed. A failed response does not prove that a write made no changes. Check the known memory/receipt with memory_get before retrying an edit; report uncertainty if it cannot be read."
+                    ? MemoryTools.EditFailure(canRead: !context.Claim.DisabledTools.Contains(MemoryTools.GetName))
                     : $"{call.Call.Name} could not read memory right now; nothing was changed. Retry once later, or continue without recalled memory and say that recall was unavailable.";
             }
             else if (CronTools.IsKnown(call.Call.Name))
@@ -4631,7 +4635,7 @@ internal sealed class RunWorker(
     // stay quiet (CronDelivery.RunNote).
     internal const string CronDeliversNote = "Each run's final reply is posted to this conversation (in a channel, as a " +
         "message there); the runs themselves are in the Cron view.";
-    internal const string CronVoiceNote = "Each occurrence runs in a conversation of its own, shown in the Cron view; " +
+    internal const string CronVoiceNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
         "results are never spoken into a voice conversation. Say so when confirming the schedule.";
 
     internal const string CronVoiceDeliveryError = "This job was created in a voice conversation; results are never spoken, " +
@@ -4791,7 +4795,7 @@ internal sealed class RunWorker(
             error);
 
         static string? FirstRunError(DateTime? firstRunAt, DateTime utcNow) => firstRunAt is not { } first ? null
-            : first <= utcNow ? $"first_run_at must be in the future; current Harness UTC time is {YieldUntilTool.FormatUtc(utcNow)}."
+            : first <= utcNow ? $"first_run_at must be in the future; {YieldUntilTool.Now(utcNow)}."
             : first > utcNow.AddSeconds(CronSchedule.MaximumIntervalSeconds) ? "first_run_at must be within 365 days."
             : null;
 
@@ -6055,7 +6059,7 @@ internal sealed class RunWorker(
                 && message.SourceMessageId == context.StatusAnchor))
             throw new InvalidOperationException("The coding notice requires the run's durable input in its context.");
         if (!await CodingOverlay.RecordFrameAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
-                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, due.ForkNoted, cancellationToken)) return context;
+                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, due.ForkNoted, cancellationToken, due.Checkpoints)) return context;
         RuntimeStatusFrame frame = new(context.StatusAnchor, false, due.Content, RuntimeFrameKind.Coding,
             coding.Mode == CodingMode.Plan ? "plan" : "build");
         return context with

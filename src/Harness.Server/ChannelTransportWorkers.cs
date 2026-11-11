@@ -2085,7 +2085,7 @@ internal sealed class ChannelOutboxStore(
         var executionId = reader.GetGuid(0);
         var argumentsJson = reader.GetString(2);
         if (AskUserTool.TryParseArguments(argumentsJson, out var arguments, out _))
-            return AskUserTool.ToQuestion(executionId, arguments!);
+            return AskUserTool.ToChannelQuestion(executionId, arguments!);
         if (logger.IsEnabled(LogLevel.Warning))
             logger.LogWarning(
                 "Run {RunId} contained invalid durable ask_user arguments; using its plain response",

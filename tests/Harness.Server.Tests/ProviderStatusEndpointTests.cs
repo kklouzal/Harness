@@ -48,6 +48,7 @@ public sealed class ProviderStatusEndpointTests
             using (var body = await ReadAsync())
             {
                 Assert.Equal(ProviderTypes.Codex, body.RootElement.GetProperty("provider").GetString());
+                Assert.Equal(provider.Id, body.RootElement.GetProperty("providerId").GetGuid());
                 Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
                 Assert.Equal("unknown", body.RootElement.GetProperty("status").GetString());
                 Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("verifiedAt").ValueKind);
@@ -266,7 +267,7 @@ public sealed class ProviderStatusEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["compatibilityStatus", "contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "providerRuntime", "reservedCompletionTokens", "status"],
+            ["compatibilityStatus", "contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "providerId", "providerRuntime", "reservedCompletionTokens", "status"],
             body.RootElement.EnumerateObject().Select(x => x.Name).Order());
         Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("providerRuntime").ValueKind);
         Assert.Equal("llama.cpp", body.RootElement.GetProperty("provider").GetString());
@@ -324,6 +325,9 @@ public sealed class ProviderStatusEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
+        // The type is the kind; the id names the registered provider (Settings matches it to the instance default).
+        Assert.Equal(ProviderTypes.TensorFold, body.RootElement.GetProperty("provider").GetString());
+        Assert.Equal(tensorFold.Id, body.RootElement.GetProperty("providerId").GetGuid());
         Assert.Equal(8192, body.RootElement.GetProperty("contextMaximum").GetInt32());
         var runtime = body.RootElement.GetProperty("providerRuntime");
         Assert.True(DateTimeOffset.TryParse(runtime.GetProperty("observedAt").GetString(),

@@ -271,6 +271,22 @@ internal static partial class CodingSchema
         """;
 
     /// <summary>
+    /// Schema 24: <c>coding_checkpoints.noted_at</c>, when the agent was told of a checkpoint the user made outside a run
+    /// (CodingOverlay.PendingUserCheckpointNotesAsync), as <c>coding_rewinds.noted_at</c> is for a files-only rewind. The
+    /// user's syncs and milestones that exist when the column is added are marked noted: turns have run since, and a
+    /// notice about them now would describe an old state as news. Idempotent (the mark is made only with the column).
+    /// </summary>
+    internal const string NotedCheckpointsSql = """
+        DO $noted_checkpoints$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                    AND table_name = 'coding_checkpoints' AND column_name = 'noted_at') THEN
+                ALTER TABLE coding_checkpoints ADD COLUMN noted_at timestamptz;
+                UPDATE coding_checkpoints SET noted_at = created_at WHERE run_id IS NULL AND kind IN ('sync', 'milestone');
+            END IF;
+        END $noted_checkpoints$;
+        """;
+
+    /// <summary>
     /// Schema 20: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
     /// Replaces the check of schemas up to 19, <c>CHECK ((kind = 'base') = (run_id IS NULL))</c>. That check was declared
     /// without a name in the table's CREATE TABLE, so PostgreSQL named it (<c>coding_checkpoints_check</c>, or with a

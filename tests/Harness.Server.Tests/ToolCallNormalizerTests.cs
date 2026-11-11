@@ -334,6 +334,9 @@ public sealed class ToolCallNormalizerTests
         Assert.Contains("do not infer names", error, StringComparison.Ordinal);
         foreach (var name in expected) Assert.Contains(name, error, StringComparison.Ordinal);
         if (expected.Length == 0) Assert.DoesNotContain("Closest advertised tools", error, StringComparison.Ordinal);
+        // Only a name shaped like an MCP tool's (server__tool) is told that the tool may have left this run's catalogue.
+        Assert.DoesNotContain("MCP", error, StringComparison.Ordinal);
+        Assert.Contains("If this is an MCP server's tool, it is not offered in this run", Admit("tickets__create_issue", "{}").Error!, StringComparison.Ordinal);
         if (hint is not null) Assert.Contains(hint, error, StringComparison.Ordinal);
         Assert.InRange(error.Length, 1, ExecTool.MaxErrorLength);
     }

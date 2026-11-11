@@ -351,10 +351,12 @@ export const mcpPaths = {
   complete: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp/complete`,
   oauthStart: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/start`,
   oauthComplete: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/complete`,
+  oauthCancel: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/cancel`,
   oauthSignOut: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/sign-out`,
   accountCredentials: '/api/account/mcp-credentials',
   accountCredential: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}`,
   accountOAuthStart: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}/oauth/start`,
+  accountOAuthCancel: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}/oauth/cancel`,
   accountOAuthComplete: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}/oauth/complete`,
   elicitation: (conversationId: string, elicitationId: string) =>
     `/api/conversations/${encodeURIComponent(conversationId)}/mcp/elicitations/${encodeURIComponent(elicitationId)}`,

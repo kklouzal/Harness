@@ -251,6 +251,19 @@ internal static class AskUserTool
                 choice.Label, choice.Description)).ToArray(),
             arguments.AllowMultiple, arguments.AllowCustomResponse);
 
+    // A channel has no Switch to Build control (the web's card switches the mode and then answers): an answer there is
+    // only an answer, and the conversation stays in Plan mode. The channel's card says how to switch.
+    internal const string ChannelBuildModeHint = "To switch, send /build here; an answer alone leaves this conversation in Plan mode.";
+
+    /// <summary>The question as a channel shows it: as asked, with the way to switch for a Build-mode request (when it fits).</summary>
+    internal static UserQuestion ToChannelQuestion(Guid executionId, Arguments arguments)
+    {
+        var question = ToQuestion(executionId, arguments);
+        var prompt = question.Prompt + "\n\n" + ChannelBuildModeHint;
+        return arguments.Intent == RequestBuildModeIntent && prompt.Length <= ChannelPresentationContract.MaxQuestionPromptCharacters
+            ? question with { Prompt = prompt } : question;
+    }
+
     internal static UserQuestion? ProjectQuestion(
         Guid executionId,
         string? providerToolName,

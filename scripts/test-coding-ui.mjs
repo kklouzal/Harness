@@ -1070,7 +1070,8 @@ try {
       await rail.getByText('No conversations yet.').waitFor()
       await title.filter({ hasText: 'No conversation selected' }).waitFor()
       assert.deepEqual(await listed(), [])
-      await page.locator('.workspace-content').getByText('Choose a conversation to view its messages.').waitFor()
+      // Chat mode has no conversation of this agent: the content says so and offers the first one.
+      await page.locator('.workspace-content').getByRole('button', { name: 'Start a conversation', exact: true }).waitFor()
       // Coding mode's selection is on this agent: it is shown without a reload of the list.
       await modeButton('Coding').click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
@@ -1481,6 +1482,10 @@ try {
       const sync = bar.getByRole('button', { name: 'Sync with main' })
       assert.equal(await sync.isDisabled(), true)
       assert.equal(await sync.getAttribute('title'), 'Plan mode changes no files: switch to Build to bring in main.')
+      // The reason is also a line of the bar (a disabled button's title reaches neither touch nor keyboard), named as the button's description.
+      const hint = bar.locator('.coding-bar-hint', { hasText: 'Plan mode changes no files: switch to Build to bring in main.' })
+      await hint.waitFor()
+      assert.equal(await sync.getAttribute('aria-describedby'), await hint.getAttribute('id'))
     })
     await check('the plan file opens from the header', async () => {
       await bar.getByRole('button', { name: 'Plan file' }).click()
@@ -2617,6 +2622,21 @@ try {
       await emitState(childConversations.running, agentA)
       await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
     })
+    await check('subagents: an ended member says in the list why it stopped', async () => {
+      const original = state.subagents[plain].items[2]
+      for (const [error, status, words] of [['Stopped by the user.', 'cancelled', 'stopped by you'],
+        ["Stopped: the team's token budget for this turn is used up.", 'cancelled', 'token budget used up'],
+        ['Subagent activation exceeded its time limit.', 'cancelled', 'time limit'], ['Provider returned HTTP 500.', 'failed', null]]) {
+        state.subagents[plain].items[2] = { ...original, status, error }
+        await emitState(plain, agentA)
+        const ended = entry(page, 'Lexer tests').locator('.subagent-status')
+        await page.waitForFunction(([title]) => document.querySelector('.subagent-entry.finished .subagent-status')?.getAttribute('title') === title, [error])
+        assert.match(await ended.textContent(), words ? new RegExp(`^${status === 'failed' ? 'Failed' : 'Cancelled'} · ${words} · retires`) : /^Failed · retires/)
+      }
+      state.subagents[plain].items[2] = original
+      await emitState(plain, agentA)
+      await page.waitForFunction(() => document.querySelector('.subagent-entry.finished .subagent-status')?.getAttribute('title') === null)
+    })
     await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
       const match = `/conversations/${childConversations.running}/events`
       const problem = page.locator('.subagent-view-problem')
@@ -2856,6 +2876,10 @@ try {
       await page.getByRole('region', { name: 'Subagent view' }).getByText(/works in its own worktree on/).waitFor()
       await page.getByRole('region', { name: 'Subagent view' }).locator('code', { hasText: branch }).waitFor()
       await shot('subagents-desktop-isolated')
+      // Beside the open inspector the column is narrow: the view options stay a row of their own above the team list.
+      const toggles = await page.locator('.subagent-transcript-footer .composer-view-toggles').boundingBox()
+      const teamList = await page.locator('.subagent-list').boundingBox()
+      assert.ok(toggles.y + toggles.height <= teamList.y + 1, `view options end at ${toggles.y + toggles.height}, the team list starts at ${teamList.y}`)
       await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: 'Back to Main' }).click()
       await page.locator('.message-form').waitFor()
       state.subagents[c1].items[2] = { ...state.subagents[c1].items[2], unmerged: null }

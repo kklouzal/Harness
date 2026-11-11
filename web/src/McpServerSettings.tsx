@@ -336,6 +336,16 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     else void loadServers()
   }
 
+  // Ends the sign-in waiting for the browser; a server that was signed in before the new attempt stays signed in.
+  async function cancelSignIn(server: McpServer) {
+    const result = await mutate('cancel-sign-in', async signal => readMcpServerResult(await request<unknown>(mcpPaths.oauthCancel(server.id),
+      { method: 'POST', signal }), server.id),
+    value => value.oauth?.signedIn ? `${value.name}: the new sign-in was cancelled. The server is still signed in.` : `${value.name}: the sign-in was cancelled.`,
+    failure => `${failureText(failure, 'The sign-in was not cancelled.')} Reloading the server.`)
+    if (result) { adoptServer(result); setFlow(null) }
+    else void loadServers()
+  }
+
   async function changeTool(server: McpServer, tool: McpTool, change: { defaultEnabled: boolean } | { readOnly: boolean }) {
     const result = await mutate(`tool:${tool.name}`, async signal => readMcpTool(await request<unknown>(mcpPaths.tool(server.id, tool.name),
       { ...jsonRequest(change, 'PUT'), signal })), () => null,
@@ -402,7 +412,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       {selected.accountCredentials && <McpPerAccountSection accounts={selected.accountCredentials} server={selected} />}
       {selected.oauth && selected.credentialMode === 'shared' && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
         onLed={() => setLeadToSignIn(null)} onPaste={() => setPasting(selected.id)}
-        onSignIn={() => void signIn(selected)} onSignOut={() => void signOut(selected)} server={selected} />}
+        onCancelSignIn={() => void cancelSignIn(selected)} onSignIn={() => void signIn(selected)} onSignOut={() => void signOut(selected)} server={selected} />}
       {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
         onCompleted={server => { adoptServer(server); setPasting(null) }} />}
       <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
@@ -509,7 +519,9 @@ function McpPerAccountSection({ server, accounts }: { server: McpServer; account
 }
 
 /** An oauth server's sign-in: state, the granted access, and Sign in / Sign out. */
-function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onSignOut, onPaste }: {
+function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onSignOut, onCancelSignIn, onPaste }: {
+  /** Ends the waiting sign-in and keeps what was signed in before it. */
+  onCancelSignIn: () => void
   server: McpServer
   oauth: NonNullable<McpServer['oauth']>
   flow: McpSignInFlow | null
@@ -542,6 +554,8 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
       actions={<>
         <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
           {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn || pending ? 'Sign in again' : 'Sign in'}</button>
+        {pending && <button className="secondary-button" disabled={busy !== null} type="button" onClick={onCancelSignIn}>
+          {busy === 'cancel-sign-in' ? 'Cancelling…' : 'Cancel sign-in'}</button>}
         {(oauth.signedIn || pending) && <button disabled={busy !== null} type="button" onClick={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</button>}
       </>} />
     {!available && <p className="storage-warning" role="note">Sign-in is unavailable: {oauth.unavailableReason}</p>}

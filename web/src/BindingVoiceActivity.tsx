@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
-import { decodeVoiceActivity, voiceActivityNeedsAttention, voiceActivitySummary, type VoiceActivity } from './bindingVoiceActivity.ts'
+import { decodeVoiceActivity, voiceActivityNeedsAttention, voiceActivitySummary, voicePauseSummary, type VoiceActivity, type VoicePauseSummary } from './bindingVoiceActivity.ts'
 
 export function BindingVoiceActivity({ bindingId, agentName, active, request }: {
   bindingId: string
@@ -11,7 +11,7 @@ export function BindingVoiceActivity({ bindingId, agentName, active, request }: 
   active: boolean
   request: <T>(path: string, init?: RequestInit) => Promise<T>
 }) {
-  const [state, setState] = useState<{ bindingId: string; activity: VoiceActivity[]; retentionDays: number } | null>(null)
+  const [state, setState] = useState<{ bindingId: string; activity: VoiceActivity[]; retentionDays: number; pauses: VoicePauseSummary } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [refresh, setRefresh] = useState(0)
@@ -29,12 +29,14 @@ export function BindingVoiceActivity({ bindingId, agentName, active, request }: 
     return () => controller.abort()
   }, [active, bindingId, request, refresh])
   const shown = state?.bindingId === bindingId ? state : null
+  const pauses = shown ? voicePauseSummary(shown.pauses, shown.retentionDays) : null
   return <section aria-labelledby="binding-voice-activity-title" className={`${workspaceClasses.surface} binding-voice-activity`}>
     <WorkspaceSurfaceHeader headingLevel="h3" title="Recent voice activity" titleId="binding-voice-activity-title"
       description="What became of what was said in this room and of each reply, newest first. Nothing that was said is shown. Very short sounds are dropped before they are transcribed and do not appear."
       actions={<button disabled={loading} onClick={() => setRefresh((value) => value + 1)} type="button">Refresh activity</button>} />
     {error && <p className="error" role="status">Voice activity could not be read: {error}</p>}
     {!shown && !error && <p className="muted" role="status">Loading voice activity…</p>}
+    {pauses && <p className="muted">{pauses}</p>}
     {shown && shown.activity.length === 0 && <p className="muted">Nothing has been heard or said in this room in the last {shown.retentionDays} days.</p>}
     {shown && shown.activity.length > 0 && <ul aria-label="Recent voice activity" className="binding-voice-activity-list">
       {shown.activity.map((entry) => <li className={voiceActivityNeedsAttention(entry) ? 'needs-attention' : undefined} key={entry.id}>

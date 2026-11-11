@@ -151,19 +151,22 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     }
 
     /// <summary>
-    /// The coding notice due at this run's input (mode change, files-only rewind notes and, for the
-    /// conversation's own turns, the not yet delivered fork note), or null.
+    /// The coding notice due at this run's input (mode change, files-only rewind notes, the user's own syncs and
+    /// milestones and, for the conversation's own turns, the not yet delivered fork note), or null.
     /// </summary>
-    internal async Task<(string Content, IReadOnlyList<Guid> Rewinds, bool ForkNoted)?> FrameAsync(string? lastNoticedMode,
+    internal async Task<(string Content, IReadOnlyList<Guid> Rewinds, bool ForkNoted, IReadOnlyList<Guid> Checkpoints)?> FrameAsync(string? lastNoticedMode,
         CancellationToken cancellationToken)
     {
         var rewinds = await CodingOverlay.PendingRewindNotesAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId,
             cancellationToken);
+        var checkpoints = await CodingOverlay.PendingUserCheckpointNotesAsync(service.Store.ConnectionString, claim.OwnerUserId,
+            Worktree.ConversationId, cancellationToken);
         var fork = claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
             ? null
             : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId, cancellationToken);
-        var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork, claim.IsSubagent);
-        return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null);
+        var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork, claim.IsSubagent, checkpoints);
+        return content is null ? null
+            : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null, checkpoints.Select(point => point.Id).ToArray());
     }
 
     /// <summary>

@@ -49,7 +49,14 @@ internal sealed class ConversationTurnQueueService(
     ConversationTurnAdmissionService turnAdmission,
     AssistantDeltaBroadcaster broadcaster)
 {
-    /// <summary>Messages one conversation may hold; each is at most a turn's 20,000 characters and six files.</summary>
+    /// <summary>
+    /// Messages one conversation may hold; each is at most a turn's 20,000 characters and six files, so the bound caps
+    /// what a conversation holds unsent at 400,000 characters. Only the web queues (a channel's messages are turns of
+    /// their own), so the entries are what one person typed behind the work in progress: a handful in practice, and
+    /// each becomes a whole later turn. Twenty is several times that and still a list a person can read and prune.
+    /// The web treats a refusal at the bound as backpressure: the message waits in the tab and joins when a run's end
+    /// has sent one of these (queuedTurnDispatch.ts), so nobody has to retry.
+    /// </summary>
     internal const int MaxEntries = 20;
     internal const string AttachmentsOnlyContent = "Attached file(s) for review.";
     // A change that finds its run ended looks again: the entry moved to the next run or was sent.

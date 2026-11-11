@@ -187,6 +187,21 @@ export function subagentTree(items: readonly Subagent[]): SubagentTreeEntry[] {
   return entries
 }
 
+/**
+ * Why an ended member stopped, in a few words for the team list, from the server's reason (SubagentStore: UserStoppedReason,
+ * BudgetReason, the time limit, ParentCancelledReason, a stopped parent run). Null for any other error: the entry's title
+ * and the member's banner carry the full text.
+ */
+export function subagentEndReason(item: Pick<Subagent, 'status' | 'error'>): string | null {
+  if ((item.status !== 'cancelled' && item.status !== 'failed') || !item.error) return null
+  if (item.error === 'Stopped by the user.') return 'stopped by you'
+  if (item.error.startsWith("Stopped: the team's token budget")) return 'token budget used up'
+  if (item.error === 'Subagent activation exceeded its time limit.') return 'time limit'
+  if (item.error === 'Cancelled by its parent.') return 'by its parent'
+  if (item.error.startsWith('Parent run failed, was cancelled')) return 'its parent stopped'
+  return null
+}
+
 /** Waiting's short reason in the list: what the member waits for. */
 export const waitingForLabel = (waitingFor: WaitingFor): string => waitingFor === 'reply' ? 'reply' : 'its subagents'
 

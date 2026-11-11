@@ -18,6 +18,7 @@ import {
   decodeRegistryProviderStatus,
   providerStatusRequestIsCurrent,
   providerSupports,
+  statusDescribesProvider,
   validateProviderDraft,
   withoutProviderCredentialSecrets,
   type ProviderDraft,
@@ -203,8 +204,7 @@ function useSettingsController({
   // until the answer (or when it fails) the shell's status stands in, which is the same provider for most accounts.
   const instanceDefaultChat = providers.find((provider) => provider.isDefaultChat) ?? null
   // The shell's status already describes the instance default when it names the same provider and model: no second read.
-  const shellIsInstanceDefault = instanceDefaultChat !== null && shellProviderStatus !== null
-    && shellProviderStatus.provider === instanceDefaultChat.name && shellProviderStatus.model === instanceDefaultChat.model
+  const shellIsInstanceDefault = statusDescribesProvider(shellProviderStatus, instanceDefaultChat)
   const instanceDefaultChatId = shellIsInstanceDefault ? null : instanceDefaultChat?.id ?? null
   const [instanceWindow, setInstanceWindow] = useState<{ providerId: string; maximum: number | null } | null>(null)
   useEffect(() => {
@@ -666,6 +666,20 @@ function useSettingsController({
     if (dirty) unsavedFormsRef.current.add(key)
     else unsavedFormsRef.current.delete(key)
   })
+  // A provider just added stays open for editing before the list read supplies its record (showCreatedProvider). The
+  // form then still holds what was typed, which the server may have normalized (a base URL's trailing slash): once the
+  // record arrives, an untouched form takes the saved values, so it is not reported as holding unsaved changes.
+  const createdFormRef = useRef<{ id: string; form: ProviderDraft } | null>(null)
+  useEffect(() => {
+    if (providerFormMode !== 'edit' || editingProviderId === null) { createdFormRef.current = null; return }
+    if (!editingProvider) {
+      if (createdFormRef.current?.id !== editingProviderId) createdFormRef.current = { id: editingProviderId, form: providerForm }
+      return
+    }
+    const created = createdFormRef.current
+    createdFormRef.current = null
+    if (created?.id === editingProviderId && created.form === providerForm) setProviderForm(providerDraft(editingProvider, providerPlugins))
+  }, [providerFormMode, editingProviderId, editingProvider, providerForm, providerPlugins])
   /** The provider form differs from the provider it was opened for (or, when adding, has anything typed). */
   const providerFormDirty = providerFormMode === 'edit'
     ? editingProvider !== undefined && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(editingProvider, providerPlugins))

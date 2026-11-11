@@ -54,6 +54,18 @@ public sealed class ChatReadModelPostgreSqlTests
 
                 var conversation = await PostgresTestSupport.CreateConversation(client);
                 AssertChange(await NextAsync(), "created", conversation.AgentId, conversation.Id);
+                // A turn started by any writer (plain SQL here, as the queue's promotion trigger writes it) dates the
+                // conversation for every open page: the conversation and the run's start, nothing else.
+                var run = Guid.NewGuid();
+                await ExecuteAsync(cs, "INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@conversation,'queued')",
+                    ("run", run), ("owner", owner.Id), ("conversation", conversation.Id));
+                var activity = await NextAsync();
+                Assert.Equal("activity", activity.GetProperty("change").GetString());
+                Assert.Equal(conversation.Id, activity.GetProperty("conversationId").GetGuid());
+                Assert.Equal(await ScalarAsync<DateTime>(cs, "SELECT created_at FROM runs WHERE id=@run", ("run", run)),
+                    activity.GetProperty("at").GetDateTimeOffset().UtcDateTime);
+                Assert.Equal(3, activity.EnumerateObject().Count());
+                await ExecuteAsync(cs, "DELETE FROM runs WHERE id=@run", ("run", run));
                 using (var renamed = await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}", new { title = "Renamed" }, deadline.Token))
                     Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
                 AssertChange(await NextAsync(), "changed", conversation.AgentId, conversation.Id);

@@ -244,6 +244,13 @@ function pageSetup() {
       else if (current.child !== current.alternate.child) for (let child = current.child; child; child = child.sibling) visit(child) } }
 }
 
+// Waits (up to 5 s) for something this process observes, such as a request reaching its route handler: the page can
+// show an action's effect before the handler that records its request has run.
+async function eventually(predicate) {
+  for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(predicate())
+}
+
 async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: error.stack ?? String(error) }) }
 }
@@ -491,6 +498,9 @@ try {
         ? json({ error: 'The database is unavailable.', status: 'not_ready', database: 'unavailable' }, 503)
         : json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+      // A new installation: no provider is chosen for new conversations (Program.cs GET /api/provider/status).
+      if (p === '/api/provider/status' && state.noChatProvider)
+        return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
@@ -545,7 +555,7 @@ try {
           channels.bindings = channels.bindings.map(item => item.id === saved.id ? saved : item)
           return json(saved)
         }
-        if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30 }).catch(() => {})
+        if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } }).catch(() => {})
         if (participantRead) return json(participantRead).catch(() => {})
         const match = /^\/api\/channel-bindings(?:\/([^/]+)(?:\/(voice)(?:\/(join|leave))?)?)?$/.exec(p)
         if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
@@ -732,9 +742,14 @@ try {
       const before = requested(/reasoning-messages\/content/).length
       await page.locator('[data-transcript-history] .reasoning-bubble summary').nth(1).click()
       await page.locator('[data-transcript-history] .reasoning-bubble[aria-busy="true"]').getByText('Loading reasoning\u2026').waitFor()
+      // The row shows its loading state as the read starts; the read is counted once it reaches the fixture.
+      await eventually(() => requested(/reasoning-messages\/content/).length > before)
       assert.equal(requested(/reasoning-messages\/content/).length, before + 1)
+      const aborted = page.waitForEvent('requestfailed', { predicate: (request) => new URL(request.url()).pathname.endsWith('/reasoning-messages/content') })
       await page.getByRole('button', { name: 'Empty conversation' }).click()
       await page.getByText('No messages yet.').waitFor()
+      // The abort reaches this process on its own schedule, not with the page's empty state: wait for it.
+      await aborted
       release()
       await page.waitForTimeout(200)
       assert.deepEqual(state.failed.filter((failure) => failure.path.endsWith('/reasoning-messages/content')),
@@ -2570,7 +2585,14 @@ try {
       await selectBinding('Voice room')
       await page.getByRole('button', { name: 'Join voice', exact: true }).click()
       await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
-      await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+      // The join has already read the roster, and Refresh replaces it with the loading state before its own read
+      // lands. Hold that read until the loading state shows, so the roster checked below is the refreshed one and
+      // not the one about to be replaced.
+      const refreshed = gate(new RegExp(`/api/channel-bindings/${uuid(802)}/voice/participants$`))
+      try {
+        await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+        await page.locator('.binding-voice-roster').getByRole('status').filter({ hasText: 'Loading participants…' }).waitFor()
+      } finally { refreshed() }
       const guest = page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true })
       await guest.waitFor()
       assert.equal(await guest.isChecked(), false)
@@ -2851,8 +2873,11 @@ try {
         await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
         await deleting
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+        // The messages read follows the window-start read, so the heading can show before it is sent: count after it.
+        const betaRead = page.waitForResponse((response) => new RegExp(`/api/conversations/${beta}/messages`).test(new URL(response.url()).pathname))
         await page.locator('#chat-agent').selectOption(agentB)
         await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+        await betaRead
         await page.locator('#message').fill('Keep Beta draft')
         const betaReads = requested(new RegExp(`/api/conversations/${beta}/messages`)).length
         const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === `/api/agents/${agentA}`)
@@ -3382,6 +3407,37 @@ try {
 
   sections.add(async () => {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await page.goto(origin)
+    await page.getByRole('button', { name: /^Navigation: Chat/ }).waitFor()
+    await check('phone: Escape on the discard question, asked from a rail entry that the pane change hides, does not leave focus on the page body', async () => {
+      await page.getByRole('button', { name: /^Navigation: Chat/ }).click()
+      await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+      const frame = page.locator('.workspace-frame[data-view="settings"]')
+      await frame.waitFor()
+      const showRail = async () => {
+        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch button').click()
+        await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="settings"]')?.getAttribute('data-pane') === 'rail')
+      }
+      await showRail()
+      // Add provider is a rail control: its press shows the form in the content pane.
+      await frame.getByRole('button', { name: /Add provider/ }).first().click()
+      await page.locator('#provider-name').fill('Unsaved on a phone')
+      await showRail()
+      await page.locator('.settings-navigation').getByRole('button', { name: /^Runtime/ }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.waitFor()
+      await page.keyboard.press('Escape')
+      await discard.waitFor({ state: 'detached' })
+      // The entry that asked is hidden with its pane: focus is on the pane switch, where it goes after any other rail choice.
+      await page.waitForFunction(() => document.activeElement?.closest('.workspace-frame[data-view="settings"] > .workspace-pane-switch') != null, null, { timeout: 5_000 })
+      assert.equal(await page.locator('#provider-name').inputValue(), 'Unsaved on a phone')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     // Presses the pane switch in the same frame the Cron view first shows it: sooner than any person, and than any
     // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
     await page.addInitScript(() => {
@@ -3521,10 +3577,6 @@ try {
     }
     const rows = (tab) => tab.page.locator('.queued-turn-list li')
     const rowTexts = (tab) => rows(tab).evaluateAll((items) => items.map((item) => item.querySelector('.queued-turn-preview').textContent.trim()))
-    const eventually = async (predicate) => {
-      for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50))
-      assert.ok(predicate())
-    }
     const mutations = (tab) => tab.state.requests.filter((request) => request.method !== 'GET' && /\/(queue(\/[^/]+)?|turns|steer)$/.test(request.path))
       .map((request) => `${request.method} ${request.path.split('/').slice(4).join('/')}`)
 
@@ -3701,6 +3753,40 @@ try {
     await context.close()
   })
 
+  // First use: with no provider chosen for new conversations, Chat and the system status say so and lead an
+  // Administrator to Settings → Connections; once one exists the hint is gone and a conversation can be started.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    state.noChatProvider = true
+    state.agentAConversations = []
+    await page.goto(origin)
+    const content = page.locator('.workspace-content')
+    const railStart = page.locator('.workspace-rail .rail-new-conversation')
+    await check('a new installation says that a provider comes first, where to add it, and stops saying so once one exists', async () => {
+      await content.getByRole('heading', { name: 'Add a provider first', exact: true }).waitFor()
+      assert.match(await content.innerText(), /Settings → Connections/)
+      // Nothing offers a conversation that would be refused, and the status names the step instead of an outage.
+      assert.equal(await railStart.count(), 0)
+      assert.equal(await page.locator('.workspace-rail .conversation-controls').filter({ hasText: 'New conversation' }).count(), 0)
+      const status = page.locator('.system-status')
+      assert.match(await status.locator('summary').innerText(), /No provider/)
+      assert.doesNotMatch(await status.locator('summary').innerText(), /unavailable/)
+      await status.locator('summary').click()
+      await status.getByRole('button', { name: 'Add a provider', exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await content.getByRole('button', { name: 'Add a provider', exact: true }).click()
+      await page.getByRole('heading', { name: 'Default providers', exact: true }).waitFor()
+      // The provider now exists (added here, or by someone else): returning to Chat reads again and the hint is gone.
+      state.noChatProvider = false
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await railStart.waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'Add a provider first', exact: true }).count(), 0)
+      assert.doesNotMatch(await status.locator('summary').innerText(), /No provider/)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // What another tab, device, command or channel changes reaches this page through its two streams, without a
   // reload: the list (conversations-changed), the wake marker and pending steering (live state), the server's clock.
   sections.add(async () => {
@@ -3715,7 +3801,7 @@ try {
     const railTitles = () => page.evaluate((titles) => [...document.querySelectorAll('button > strong')]
       .map((title) => title.textContent.trim()).filter((title) => titles.includes(title)),
     ['Made on the phone', 'Renamed elsewhere', 'Empty conversation', 'Alpha conversation'])
-    await check('a conversation renamed, created or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
+    await check('a conversation renamed, created, used or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
       await page.locator('#message').fill('An unsent draft')
       const rows = await page.locator('[data-transcript-key]').count()
       const reads = listReads()
@@ -3734,6 +3820,17 @@ try {
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
       // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
       assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
+
+      // A turn started elsewhere (another tab, a channel, the queue): its row moves to the top at once, with no read,
+      // and the selection, transcript and draft stay. A conversation this list does not hold changes nothing.
+      const now = new Date(Date.now() + 60_000).toISOString()
+      await page.evaluate(([match, events]) => { for (const data of events) window.__emit(match, 'conversations-changed', data) },
+        [notifications, [{ conversationId: beta, change: 'activity', at: now }, { conversationId: empty, change: 'activity', at: now }]])
+      await page.waitForFunction(() => [...document.querySelectorAll('.workspace-rail .workspace-list > button > strong')][0]?.textContent.trim() === 'Empty conversation')
+      assert.deepEqual((await railTitles()).slice(0, 2), ['Empty conversation', 'Made on the phone'])
+      assert.equal(listReads(), reads + 1)
+      assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
 
       // Deleted elsewhere: a conversation that is not shown just leaves the list (no read) ...
       await changed([empty, 'deleted'])
