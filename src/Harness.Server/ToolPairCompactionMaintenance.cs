@@ -99,6 +99,22 @@ internal sealed class ToolPairCompactionMaintenance(
                 protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
                     settings.ProtectedSuffixTokens, contextMaximum);
 
+                // Below the trigger nothing is summarized, so one exact count of the
+                // current context decides it; per-atom weights cost one tokenizer request
+                // per message and two per pair. A context beyond the request content
+                // bound cannot be counted whole and is planned from those weights.
+                var current = CurrentTranscript(loaded);
+                if (HarnessTranscript.MeasureUtf8(current, loaded.ReplayPolicy)
+                        <= HarnessProviderLimits.MaxConversationContextContentBytes
+                    && ProviderResultContract.ValidatePromptTokenCount(await CountPromptAsync(current))
+                        < ConversationCompactionPlanner.TriggerTokens(contextMaximum, settings.TriggerPercentage))
+                {
+                    await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
+                        conversationId, loaded.ScopeId, "toolPair", previousFailure, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+                    return;
+                }
+
                 measurement = await MaintenancePromptMeasurement.CreateAsync(
                     loaded.Messages.Where(message => message.Role == "user")
                         .Select(message => HarnessMessage.User(message.Content)).ToArray(), CountPromptAsync, loaded.Provider.Type, cancellationToken);
@@ -526,26 +542,8 @@ internal sealed class ToolPairCompactionMaintenance(
         }
         if (activeCompaction is not null)
         {
-            var durableMessages = messages.Select(message => new HarnessDurableMessage(
-                message.Id, message.RunId, message.RunSequence, message.Role,
-                    message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
-            { PayloadOmitted = message.PayloadOmitted }).ToArray();
-            var durableTools = tools
-                .Where(tool => tool.Status is not ("pending" or "running"))
-                .Select(tool => new HarnessDurableToolExecution(
-                    tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId,
-                    tool.ToolName,
-                    tool.PairSummary is null
-                        ? tool.ReplayArgumentsJson
-                        : HarnessTranscript.SummaryDerivedArguments(),
-                    tool.PairSummary ?? tool.ReplayResultContent,
-                    tool.PairSummary is not null,
-                    tool.TurnGroupId,
-                    tool.AssistantMessageId,
-                    tool.CreatedAt,
-                        tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource)
-                { PayloadOmitted = tool.PayloadOmitted })
-                .ToArray();
+            var durableMessages = DurableMessages(messages);
+            var durableTools = DurableTools(tools);
             var projected = ConversationCompactionProjection.Apply(
                 durableMessages, durableTools, activeCompaction);
             var messageIds = projected.Messages.Select(message => message.Id).ToHashSet();
@@ -718,6 +716,40 @@ internal sealed class ToolPairCompactionMaintenance(
 
     private static int Utf8Bytes(string value) =>
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
+
+    private static HarnessDurableMessage[] DurableMessages(IEnumerable<LoadedMessage> messages) =>
+        messages.Select(message => new HarnessDurableMessage(
+            message.Id, message.RunId, message.RunSequence, message.Role,
+            message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
+        { PayloadOmitted = message.PayloadOmitted }).ToArray();
+
+    // Completed pairs as the model sees them: a summarized pair replays its summary.
+    private static HarnessDurableToolExecution[] DurableTools(IEnumerable<LoadedTool> tools) =>
+        tools.Where(tool => tool.Status is not ("pending" or "running"))
+            .Select(tool => new HarnessDurableToolExecution(
+                tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId,
+                tool.ToolName,
+                tool.PairSummary is null
+                    ? tool.ReplayArgumentsJson
+                    : HarnessTranscript.SummaryDerivedArguments(),
+                tool.PairSummary ?? tool.ReplayResultContent,
+                tool.PairSummary is not null,
+                tool.TurnGroupId,
+                tool.AssistantMessageId,
+                tool.CreatedAt,
+                tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource)
+            { PayloadOmitted = tool.PayloadOmitted })
+            .ToArray();
+
+    // The durable context the trigger is defined over, projected as conversation
+    // compaction measures it. Unbounded here: the caller applies the request bound.
+    private static List<HarnessMessage> CurrentTranscript(LoadedConversation loaded) =>
+        GoalGuidance.Current(SkillContextSession.Project(RuntimeStatusFrames.Project(
+                HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction,
+                    DurableMessages(loaded.Messages), DurableTools(loaded.Tools),
+                    maximumContentBytes: int.MaxValue, replayPolicy: loaded.ReplayPolicy),
+                loaded.StatusFrames), loaded.Skills),
+            loaded.GoalFrames, loaded.GoalLedger, loaded.GoalSystemRole);
 
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(LoadedConversation loaded)
     {

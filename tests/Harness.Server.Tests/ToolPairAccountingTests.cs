@@ -31,13 +31,18 @@ public sealed class ToolPairAccountingTests
     public Task ActiveLedgerIsCountedOnceAsGuidanceWithoutAnActiveCompaction() =>
         CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
 
-    [PostgreSqlFact]
-    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow() =>
-        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, malformed: true);
+    // Below the trigger the one window is the whole current context; above it the
+    // per-pair call and pair windows follow that count.
+    [PostgreSqlTheory]
+    [InlineData(70)]
+    [InlineData(1)]
+    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow(int triggerPercentage) =>
+        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: triggerPercentage == 1 ? 1 : 0, malformed: true,
+            triggerPercentage: triggerPercentage);
 
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool ledger = false, bool malformed = false)
+        bool native = false, bool ledger = false, bool malformed = false, int triggerPercentage = 70)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -50,7 +55,7 @@ public sealed class ToolPairAccountingTests
                 await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
             var plugin = new CountingPlugin(provider.Type);
             var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
-            var policy = new CompactionPolicySettings(70, 10, 16);
+            var policy = new CompactionPolicySettings(triggerPercentage, 10, 16);
             var service = new ProviderCompactionService(policy, registry, adapters);
             var settings = new GoalLedgerSettings(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>());
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
@@ -128,21 +133,21 @@ public sealed class ToolPairAccountingTests
             count.Parameters.AddWithValue("conversation", conversation);
             count.Parameters.AddWithValue("owner", owner.Id);
             Assert.Equal((long)expectedSummaries, await count.ExecuteScalarAsync());
-            Assert.Equal(assistantBytes >= 15_000 ? 2 : 0, plugin.Completions);
+            Assert.Equal(assistantBytes >= 15_000 || triggerPercentage == 1 ? 2 : 0, plugin.Completions);
             if (malformed)
             {
-                var windows = plugin.Counted.Where(messages => messages.Any(m => m.ToolCalls.Any(c => c.CallId == "call-1"))).ToArray();
-                Assert.Equal(2, windows.Length);
-                foreach (var window in windows)
+                // The whole-context count carries the full pair; above the trigger the
+                // call window (no result) and the pair window follow (a summary's own window aside).
+                var windows = plugin.Counted.Where(messages => messages.SelectMany(m => m.ToolCalls).Any(c => c.CallId == "call-1"
+                    && c.ArgumentsJson != HarnessTranscript.SummaryDerivedArguments())).ToArray();
+                int[] expected = triggerPercentage == 1 ? [resultBytes, 0, resultBytes] : [resultBytes];
+                Assert.Equal(expected, windows.Select(window =>
                 {
-                    var call = Assert.Single(window.SelectMany(m => m.ToolCalls));
+                    var call = Assert.Single(window.SelectMany(m => m.ToolCalls), c => c.CallId == "call-1");
                     Assert.Equal("{}", call.ArgumentsJson);
-                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
+                    using var result = JsonDocument.Parse(Assert.Single(window,
+                        m => m.Kind == HarnessMessageKind.ToolResult && m.ToolCallId == "call-1").Content!);
                     Assert.Equal("{bad", result.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
-                }
-                Assert.Equal(new[] { 0, resultBytes }, windows.Select(window =>
-                {
-                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
                     return result.RootElement.GetProperty("receivedResult").GetString()!.Length;
                 }));
                 await using var original = new NpgsqlCommand("""
