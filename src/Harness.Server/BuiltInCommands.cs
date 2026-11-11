@@ -304,7 +304,11 @@ internal sealed class BuiltInCommands(
         if (started == ManualCompactionStartStatus.Accepted && invocation.Surface == CommandSurface.Channel
             && manualCompaction.Operation(route.OwnerUserId, route.ConversationId) is { } operation)
         {
-            if (await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, cancellationToken)) != operation)
+            using var waited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var first = await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, waited.Token));
+            waited.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (first != operation)
                 return CommandResult.Completed("command_compaction_started",
                     "Compacting older conversation history; it is taking a while. New messages wait until it is done, and /status shows when that is.");
             ConversationCompactionOutcome outcome;

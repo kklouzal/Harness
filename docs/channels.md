@@ -72,7 +72,7 @@ checks, native visibility and revision guards.
 
 ### Channel conversations in Chat
 
-In Chat, a conversation that a binding writes to carries a badge in the conversation list (`Cloak`, `Cloak voice`, `Cloak forum post`, `Cloak forum defaults`) and a line under its title naming the binding, with a link to Channel Bindings (`GET /api/channel-bindings/conversations`, the caller's own, refreshed every minute while Chat is visible). The line says what arrives there and that what is typed in Chat is answered in Chat only: web turns are never sent to, or spoken in, the channel.
+In Chat, a conversation that a binding writes to carries a badge in the conversation list (`Cloak`, `Cloak voice`, `Cloak forum post`, `Cloak forum defaults`) and a line under its title naming the binding, with a link to Channel Bindings (`GET /api/channel-bindings/conversations`, the caller's own, refreshed every minute while Chat is visible). The line says whose messages they are and that what is typed in Chat is answered in Chat only: web turns are never sent to, or spoken in, the channel.
 
 ## Who owns what
 

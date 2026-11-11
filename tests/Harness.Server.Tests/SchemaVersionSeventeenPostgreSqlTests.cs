@@ -63,7 +63,7 @@ public sealed class SchemaVersionSeventeenPostgreSqlTests
             "UPDATE channel_bindings SET require_agent_name=TRUE WHERE id=@binding", ("binding", text)))).SqlState);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_attribute WHERE attrelid IN ('channel_inbound_events'::regclass,'channel_outbox'::regclass) " +
             "AND attname IN ('context_event_id','failure_dismissed_at') AND NOT attisdropped"));
-        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relname='channel_inbound_events_unaddressed_idx' AND relnamespace=current_schema()::regnamespace"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relname IN ('channel_inbound_events_unaddressed_idx','channel_inbound_events_context_idx') AND relnamespace=current_schema()::regnamespace"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {
             await connection.OpenAsync(token);

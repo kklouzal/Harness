@@ -34,6 +34,8 @@ internal static class ChannelAddressedTurns
         CREATE INDEX IF NOT EXISTS channel_inbound_events_unaddressed_idx
             ON channel_inbound_events (binding_id, created_at, id)
             WHERE status = 'ignored' AND disposition = 'agent_name_not_present' AND context_event_id IS NULL;
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_context_idx
+            ON channel_inbound_events (context_event_id) WHERE context_event_id IS NOT NULL;
         ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS failure_dismissed_at timestamp with time zone;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS failure_dismissed_at timestamp with time zone;
         """;
@@ -98,15 +100,23 @@ internal static class ChannelAddressedTurns
     internal static async Task<Context> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         ChannelInboundReceipt receipt, Guid bindingId, Guid conversationId, DateTime headCreatedAt, CancellationToken cancellationToken)
     {
+        // Two index-bound branches (the uncarried ones of this binding in the window, and the ones this event carried
+        // before), never a scan of the binding's history: channel_inbound_events keeps every event.
         await using var command = new NpgsqlCommand($"""
+            WITH candidates AS (
+                SELECT e.* FROM channel_inbound_events e
+                WHERE e.binding_id=@binding AND e.status='ignored' AND e.disposition='agent_name_not_present'
+                  AND e.context_event_id IS NULL AND e.created_at < @head AND e.created_at >= @head - @age
+                UNION ALL
+                SELECT e.* FROM channel_inbound_events e WHERE e.context_event_id=@event
+            )
             SELECT e.id, e.native_user_id, e.native_user_display_name, e.native_user_name, e.content, u.display_name,
                    count(*) OVER ()
-            FROM channel_inbound_events e
+            FROM candidates e
             LEFT JOIN channel_allowed_users u
               ON u.binding_id=e.binding_id AND u.owner_user_id=e.owner_user_id AND u.native_user_id=e.native_user_id
             WHERE e.owner_user_id=@owner AND e.binding_id=@binding
               AND e.status='ignored' AND e.disposition='agent_name_not_present'
-              AND (e.context_event_id IS NULL OR e.context_event_id=@event)
               AND e.channel_mode='text' AND e.content IS NOT NULL
               AND e.route_generation IS NOT DISTINCT FROM @generation
               AND e.native_thread_id IS NOT DISTINCT FROM @thread
