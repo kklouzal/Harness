@@ -112,6 +112,8 @@ try {
   let holdCount = false, heldCount, holdCatalog = false, heldCatalog, holdHttps = false, heldHttps, malformedHttps = false
   let holdAttemptPage = false, heldAttemptPage
   let holdStorage = false, heldStorage, invalidStorage = false, retirementConfirmed = false, attachmentDeletes = 0
+  // What GET /api/storage adds or withholds by role (StorageGovernanceStatus.VisibleTo); empty: an older server's reply.
+  let storageRole = {}
   const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 4, messageBytes: 20,
     attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
     semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
@@ -203,7 +205,7 @@ try {
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
     if (pathname === '/api/storage') {
       if (holdStorage) { holdStorage = false; heldStorage = route; return }
-      return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : storage })
+      return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : { ...storage, ...storageRole } })
     }
     if (pathname === `/api/conversations/${conversationId}/attachments`) {
       if (request.method() === 'POST') {
@@ -313,6 +315,28 @@ try {
   assert.doesNotMatch(await storageView.innerText(), /999/)
   assert.match(await storageView.innerText(), /File copies awaiting deletion\s+2\s+Removed unsent files whose copy on disk is still to be deleted\.\s+1 could not be deleted automatically/i)
   assert.doesNotMatch(await storageView.innerText(), /Housekeeping runs/)
+  // An Administrator's reply has the instance-wide figures: the housekeeping pass and the database size.
+  const refreshStorage = async (reply) => {
+    storageRole = reply
+    await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await storageView.getByRole('button', { name: 'Refresh', exact: true }).waitFor()
+    return (await storageView.innerText()).replace(/\s+/g, ' ')
+  }
+  const administratorStorage = await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: '2026-10-01T12:00:00Z', lastRemoved: 14, lastFailedSteps: [], nextRunAt: '2026-10-01T18:00:00Z' } })
+  assert.match(administratorStorage, /Housekeeping runs every 6 hours\. Last run .+: removed 14 items across all accounts\. Next run .+\./)
+  assert.match(administratorStorage, /Database 1\.0 KiB The whole server, every account\./i)
+  // Until the first pass after a start finishes (it starts with the server), the card says so instead of a time.
+  assert.match(await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: null, lastRemoved: null, lastFailedSteps: [], nextRunAt: null } }),
+    /Housekeeping runs every 6 hours\. The first run since the server started has not finished yet\./)
+  assert.match(await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: '2026-10-01T12:00:00Z', lastRemoved: 0, lastFailedSteps: ['staged-file'], nextRunAt: '2026-10-01T12:05:00Z' } }),
+    /The last run could not clean up unsent files\. It tries again .+; the server log has the cause\./)
+  // A User's reply withholds both (null): the card shows the account's own figures and claims nothing about a pass or the server.
+  const userStorage = await refreshStorage({ databaseBytes: null, housekeeping: null })
+  assert.match(userStorage, /Messages 4 · 20 B/i)
+  assert.doesNotMatch(userStorage, /Housekeeping runs|Last run|all accounts|every account/i)
+  assert.equal(await storageView.locator('.storage-metrics dt').filter({ hasText: 'Database' }).count(), 0)
+  checks.push('Storage shows an Administrator the housekeeping pass (finished, not yet finished, a failed step) and the database size, and a reply without them (a User’s) only the account’s own figures')
+  storageRole = {}
   invalidStorage = true
   await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
   await storageView.getByRole('alert').filter({ hasText: 'invalid or unsupported retention metadata' }).waitFor()
