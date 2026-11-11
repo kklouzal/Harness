@@ -109,6 +109,56 @@ export function curationStateLabel(state: string): string {
   return Object.hasOwn(curationStates, state) ? curationStates[state]! : state.replaceAll('_', ' ')
 }
 
+type Curation = NonNullable<MemoryMaintenanceStatus['curation']>
+
+/** The queue's state for the facts list. A queue whose oldest request waits without a recorded failure is not
+ * retrying anything: the curator put the batch back because its model was busy or not answering. */
+export function curationQueueLabel(curation: Pick<Curation, 'state' | 'headLastError'>): string {
+  return curation.state === 'ordered_head_backoff' && curation.headLastError === null ? 'Waiting for the curator model' : curationStateLabel(curation.state)
+}
+
+/**
+ * Why the oldest request waits and what happens next (state `ordered_head_backoff`), by what the server recorded for it
+ * (MemoryCuratorWorker.ProcessBatchAsync):
+ * - no error: the batch was put back for 30 seconds because the provider was busy or down; no attempt is counted;
+ * - `provider_unavailable`: no usable curator provider; retried after 30 s more each time, 15 minutes at most, no attempt counted;
+ * - anything else: a counted failure, retried the same way, marked failed after five attempts together with its batch.
+ * `headLastError` is absent from an older server; the wait is then described without a cause.
+ */
+export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 'nextRetryAt'>, now: number): string {
+  const next = curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? curation.nextRetryAt : null
+  if (curation.headLastError === null)
+    return 'Nothing has failed. The curator model is busy with other work or is not answering, so the curator put its batch back and looks again about every 30 seconds. No attempt is used up.'
+  if (curation.headLastError === 'provider_unavailable')
+    return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatWhen(next)}` : ''}; none is lost and no attempt is used up. If this lasts, check the memory curator provider in Settings.`
+  const again = `waiting to be tried again${next ? ` at ${formatWhen(next)}` : ''}. Requests are applied in order, so the others wait behind it.`
+  if (curation.headLastError === undefined) return `The oldest request is ${again}`
+  return `The oldest request failed (${maintenanceFailureLabel(curation.headLastError)}) and is ${again} After five failed attempts it is marked failed, with the requests curated in the same batch, and the rest continue.`
+}
+
+/** What failed requests mean and what to do about them. `breakdown` is describeCurationFailures' text. */
+export function describeCurationFailed(failed: number, breakdown: string): string {
+  return `${plural(failed, 'request')} failed${breakdown ? `: ${breakdown}` : ''}. ${failed === 1 ? 'It is' : 'They are'} not tried again by ${failed === 1 ? 'itself' : 'themselves'}. `
+    + 'A failed Remember stays findable by the agent’s memory search but is not in the Wiki; a failed Correct or Forget changed nothing. '
+    + 'Fix the cause (for a provider failure, the memory curator provider in Settings), then requeue.'
+}
+
+/**
+ * When consolidation runs next. A queued run does not start while the request queue has anything waiting, nor before
+ * the night's Dreaming unless it has waited six hours (MemoryMaintenanceStore.ClaimAsync, ConsolidationOverdueInterval).
+ */
+export function describeConsolidationNext(status: MemoryMaintenanceStatus, now: number): string | null {
+  const run = status.consolidation
+  if (!run) return null
+  if (run.status === 'processing') return 'Running now'
+  if (run.status !== 'pending') return whenWithRelative(run.nextDueAt, now)
+  const curation = status.curation
+  if (curation && curation.readyExplicit + curation.readyDream + curation.delayed + curation.processing > 0)
+    return 'Queued. It starts once the memory request queue is empty.'
+  if (status.activeDreamTranscripts > 0) return 'Queued. It starts after tonight’s Dreaming, or six hours after it was queued if Dreaming takes longer.'
+  return Date.parse(run.nextDueAt) > now ? `Queued. It is tried again at ${formatWhen(run.nextDueAt)}.` : 'Queued. It starts shortly.'
+}
+
 /** How many things on the status page need the owner to act (failed requests, quarantined index sources, failed routines). */
 export function memoryAttentionCount(status: MemoryMaintenanceStatus | null): number {
   return (status?.curation?.failed ?? 0) + (status?.quarantinedIndexSources ?? 0)

@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import type { MemoryMaintenanceStatus } from './appTypes.ts'
 import {
-  curationStateLabel, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, memoryAttentionCount, memoryStatusSummary, relativeWhen,
+  curationQueueLabel, curationStateLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, memoryAttentionCount, memoryStatusSummary, relativeWhen,
   sortDreamTranscripts,
 } from './memoryStatus.ts'
 
@@ -109,4 +109,53 @@ test('conversations are listed by what happens to them first: at work, failed, t
   // Without a forecast (an older server) the server's order stands.
   const { nextRunState: _state, ...older } = transcript({ title: 'Z' })
   assert.deepEqual(sortDreamTranscripts([older as Transcript, listed[0]!]).map((item) => item.title), ['Z', 'A later'])
+})
+
+test('a queue held for a busy or silent provider is not described as a failure', () => {
+  // The curator put the batch back without recording an error (load or outage deferral): nothing failed.
+  const deferred = { state: 'ordered_head_backoff', headLastError: null, nextRetryAt: '2026-11-10T18:00:30Z' }
+  assert.equal(curationQueueLabel(deferred), 'Waiting for the curator model')
+  assert.match(describeCurationWait(deferred, now), /^Nothing has failed\. The curator model is busy with other work or is not answering/)
+  assert.match(describeCurationWait(deferred, now), /about every 30 seconds\. No attempt is used up\.$/)
+  assert.doesNotMatch(describeCurationWait(deferred, now), /failed and/)
+})
+
+test('an unusable curator provider names the growing pause and where to look', () => {
+  const unavailable = { state: 'ordered_head_backoff', headLastError: 'provider_unavailable', nextRetryAt: '2026-11-10T18:10:00Z' }
+  assert.equal(curationQueueLabel(unavailable), 'Waiting to retry')
+  const text = describeCurationWait(unavailable, now)
+  assert.match(text, /^The curator model cannot be used: no enabled memory curator provider is set, or it does not answer\./)
+  assert.match(text, /a growing pause \(30 seconds at first, 15 minutes at most\), next at /)
+  assert.match(text, /no attempt is used up\. If this lasts, check the memory curator provider in Settings\.$/)
+  assert.doesNotMatch(text, /at most every 15 minutes/)
+})
+
+test('a counted failure says the others wait and what five attempts lead to', () => {
+  const text = describeCurationWait({ headLastError: 'wiki_validation_failed', nextRetryAt: null }, now)
+  assert.equal(text, 'The oldest request failed (wiki edit failed validation) and is waiting to be tried again. Requests are applied in order, so the others wait behind it. '
+    + 'After five failed attempts it is marked failed, with the requests curated in the same batch, and the rest continue.')
+  // An older server sends no cause.
+  assert.equal(describeCurationWait({ nextRetryAt: null }, now), 'The oldest request is waiting to be tried again. Requests are applied in order, so the others wait behind it.')
+})
+
+test('failed requests say what each kind left behind and never claim five attempts', () => {
+  const text = describeCurationFailed(2, '2 the check of the proposed Wiki change found a problem the curator did not resolve')
+  assert.match(text, /^2 requests failed: 2 the check of the proposed Wiki change found a problem the curator did not resolve\. They are not tried again by themselves\./)
+  assert.match(text, /A failed Remember stays findable by the agent’s memory search but is not in the Wiki; a failed Correct or Forget changed nothing\./)
+  assert.doesNotMatch(text, /five attempts/)
+  assert.match(describeCurationFailed(1, ''), /^1 request failed\. It is not tried again by itself\./)
+})
+
+test('a queued consolidation says what it waits for', () => {
+  const queued = { ...routine, status: 'pending' as const, nextDueAt: '2026-11-10T17:00:00Z' }
+  const curation = { readyExplicit: 0, readyDream: 3, delayed: 0, processing: 0, failed: 0, oldestReadyAt: null, nextRetryAt: null, state: 'ready',
+    completed: 0, applied: 0, alreadyRepresented: 0, notRetained: 0 }
+  assert.equal(describeConsolidationNext(status({ consolidation: queued, curation }), now), 'Queued. It starts once the memory request queue is empty.')
+  assert.equal(describeConsolidationNext(status({ consolidation: queued, curation: { ...curation, readyDream: 0 }, activeDreamTranscripts: 2 }), now),
+    'Queued. It starts after tonight’s Dreaming, or six hours after it was queued if Dreaming takes longer.')
+  assert.equal(describeConsolidationNext(status({ consolidation: queued, curation: { ...curation, readyDream: 0 }, activeDreamTranscripts: 0 }), now), 'Queued. It starts shortly.')
+  assert.match(describeConsolidationNext(status({ consolidation: { ...queued, nextDueAt: '2026-11-10T19:00:00Z' }, activeDreamTranscripts: 0 }), now)!, /^Queued\. It is tried again at /)
+  assert.equal(describeConsolidationNext(status({ consolidation: { ...routine, status: 'processing' } }), now), 'Running now')
+  assert.match(describeConsolidationNext(status({ consolidation: { ...routine, status: 'succeeded', nextDueAt: '2026-11-11T06:00:00Z' } }), now)!, / \(in 12 hours\)$/)
+  assert.equal(describeConsolidationNext(status({ consolidation: null }), now), null)
 })

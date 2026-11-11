@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { curationRetryPath, describeCurationFailures, maxCurationRequeueBatch, requeueFailedCuration } from './curationRecovery.ts'
+import { curationRetryPath, describeCurationFailures, describeRequeueRefusal, maxCurationRequeueBatch, requeueFailedCuration } from './curationRecovery.ts'
 
 test('curation requeue posts once to the encoded owner-scoped route and returns the acknowledged counts', async () => {
   let calls = 0, acknowledgements = 0
@@ -54,4 +54,12 @@ test('the recovery control posts only from its explicit action', () => {
   assert.equal(control.match(/requeueFailedCuration\(/g)?.length, 1)
   assert.match(control, /onClick=\{\(\) => void recover\(\)\}/)
   assert.doesNotMatch(control, /useEffect\(/)
+})
+
+test('a refused requeue says why nothing was requeued instead of the API wording', () => {
+  const refused = Object.assign(new Error('No failed curation request is eligible for requeue. Superseded, recall-suppressed or concurrently changed requests remain unchanged; refresh status.'), { status: 409 })
+  assert.match(describeRequeueRefusal(refused), /^None of the failed requests can be requeued: each was replaced by a later request/)
+  assert.doesNotMatch(describeRequeueRefusal(refused), /recall-suppressed|eligible/)
+  assert.equal(describeRequeueRefusal(Object.assign(new Error('Memory wiki not found.'), { status: 404 })), 'Memory wiki not found.')
+  assert.equal(describeRequeueRefusal('offline'), 'The requeue could not be sent.')
 })
