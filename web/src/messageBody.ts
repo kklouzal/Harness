@@ -4,7 +4,7 @@ import ReactMarkdown, { defaultUrlTransform, type Components, type Options } fro
 import remarkGfm from 'remark-gfm'
 import { CopyButton } from './CopyButton.ts'
 
-type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
+type MessageBodyKind = 'assistant' | 'message' | 'wiki' | 'plain'
 type MessageBodyProps = { content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void }
 
 // ReactMarkdown parses its source on every render. Stable plugin/component inputs plus
@@ -59,6 +59,15 @@ function CodeBlock({ children, contentKey, props }: { children?: ReactNode; cont
     createElement(CopyButton, { className: 'code-copy', label: 'Copy code', text: () => ref.current?.querySelector('pre')?.textContent ?? '' }))
 }
 
+// The page has one h1 (the product) and h2 view titles. Markdown headings in a chat message are part of that
+// message, so they sit below them in the outline: `#` is an h3, `##` an h4, and so on down to h6. The written level
+// stays in `data-level`, which the styles size by. Chat passes `kind: 'message'`; a document shown on its own (a wiki
+// page, a dialog's plan) keeps its headings.
+const heading = (level: 1 | 2 | 3 | 4 | 5 | 6): NonNullable<Components['h1']> => ({ children, node: _node, ...props }) =>
+  createElement(`h${Math.min(6, level + 2)}`, { ...props, 'data-level': level }, children)
+
+const demotedHeadings: Components = { h1: heading(1), h2: heading(2), h3: heading(3), h4: heading(4), h5: heading(5), h6: heading(6) }
+
 const sharedComponents: Components = {
   img: ({ alt }) => alt || 'Image',
   pre: ({ children, node, ...props }) => createElement(CodeBlock, { contentKey: node?.position?.end.offset, props }, children),
@@ -73,6 +82,8 @@ const assistantComponents: Components = {
   ...sharedComponents,
   a: ({ children, href, node: _node, ...props }) => externalLink(href, props, children),
 }
+
+const messageComponents: Components = { ...assistantComponents, ...demotedHeadings }
 
 const wikiComponents = (onWikiNavigate: ((path: string) => void) | undefined): Components => ({
   ...sharedComponents,
@@ -99,7 +110,7 @@ function MessageBodyContent({ content, kind, onWikiNavigate }: MessageBodyProps)
     createElement(ReactMarkdown, {
       remarkPlugins,
       urlTransform: wiki ? wikiUrlTransform : defaultUrlTransform,
-      components: wiki ? wikiComponents(onWikiNavigate) : assistantComponents,
+      components: wiki ? wikiComponents(onWikiNavigate) : kind === 'message' ? messageComponents : assistantComponents,
     }, content),
   )
 }
@@ -175,7 +186,7 @@ export function promoteStreamedBlocks(blocks: StreamedBlocks, content: string, p
 }
 
 const markdown = (content: string) => createElement(ReactMarkdown,
-  { remarkPlugins, urlTransform: defaultUrlTransform, components: assistantComponents }, content)
+  { remarkPlugins, urlTransform: defaultUrlTransform, components: messageComponents }, content)
 const StreamedBlock = memo(function StreamedBlock({ text }: { text: string }) { return markdown(text) })
 
 /**
@@ -206,6 +217,6 @@ export const StreamingAssistantBody = memo(function StreamingAssistantBody({ con
   const children: ReactNode[] = []
   current.texts.forEach((text, index) => { if (index > 0) children.push('\n'); children.push(createElement(StreamedBlock, { key: index, text })) })
   if (children.length > 0 && /[^ \t\r\n]/.test(tail)) children.push('\n')
-  children.push(createElement(ReactMarkdown, { key: 'tail', remarkPlugins: capture, urlTransform: defaultUrlTransform, components: assistantComponents }, tail))
+  children.push(createElement(ReactMarkdown, { key: 'tail', remarkPlugins: capture, urlTransform: defaultUrlTransform, components: messageComponents }, tail))
   return createElement('div', { className: 'assistant-message-body' }, children)
 })

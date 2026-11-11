@@ -131,3 +131,13 @@ test('a code block carries a Copy action beside its text', () => {
   // Inline code has none.
   assert.equal(html.match(/copy-button/g)?.length, 1)
 })
+
+test('a chat message keeps its headings below the page outline; the written level stays for styling', () => {
+  const html = renderToStaticMarkup(createElement(MessageBody, { kind: 'message', content: '# Plan\n\n## Steps\n\n###### Deep\n\n[link](https://example.com)' }))
+  assert.match(html, /<h3 data-level="1">Plan<\/h3>/)
+  assert.match(html, /<h4 data-level="2">Steps<\/h4>/)
+  assert.match(html, /<h6 data-level="6">Deep<\/h6>/)
+  assert.doesNotMatch(html, /<h1|<h2/)
+  // Otherwise it renders as assistant Markdown does.
+  assert.match(html, /<a href="https:\/\/example.com" target="_blank" rel="noopener noreferrer">link<\/a>/)
+})

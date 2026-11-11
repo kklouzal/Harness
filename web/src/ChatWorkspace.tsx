@@ -288,6 +288,8 @@ type ChatWorkspaceProps = {
   composerSession: ComposerSessionState
   /** Recovered queues, read once to restore an in-progress queued-turn edit. */
   initialQueues: Record<string, QueuedTurn[]>
+  /** The agent list could not be read (as opposed to being empty). */
+  agentsLoadFailed: boolean
   /** Keeps an edit of a sent message across a reload of this tab (turnEdit.ts). */
   turnEdits: TurnEditStore
   attention: AttentionView
@@ -312,7 +314,7 @@ type CodingDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, turnEdits, attention, agentMutations, chatMode, switchChatMode, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, turnEdits, agentsLoadFailed, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
@@ -507,6 +509,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [loadingMessages, setLoadingMessages] = useState(false)
   /** Why the last context estimate failed (the server's reason), shown with "unavailable". */
   const [contextEstimateError, setContextEstimateError] = useState<string | null>(null)
+  const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   // The conversation whose history read failed last: an empty transcript is then unknown, not "no messages".
   const [historyUnavailableFor, setHistoryUnavailableFor] = useState<string | null>(null)
   // The conversation whose live stream and history may load: one the chat view
@@ -558,6 +561,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
   const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
+  // Why the Thinking menu offers nothing, said in the menu and its tooltip.
+  const thinkingUnavailableLabel = conversationModelCatalogLoading ? 'Loading…'
+    : !selectedConversationModel ? 'Unavailable (model not in the catalog)' : 'Provider default (no levels reported)'
+  const thinkingUnavailableReason = conversationModelCatalogLoading ? 'The model catalog is loading.'
+    : !selectedConversationModel ? 'The saved model is not in the provider’s catalog, so its thinking levels are unknown. Choose a listed model.'
+      : null
   const selectedReasoningEffort = canonicalReasoningEffort(
     selectedConversationModel, selectedConversation?.reasoningEffort ?? null)
   const visibleExecJobs = execJobsConversationId === selectedConversationId
@@ -1068,6 +1077,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolExecutions([])
     setCompactions([])
     compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
     historyFloorRef.current = undefined
     setHasOlderHistory(false)
@@ -1553,6 +1563,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           if (!loadedRest) {
             compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
               coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
+            setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
             setHasEarlierCompactions(loadedCompactions.boundary !== null)
           }
           setExecJobs(current => reconcileExecJobs(current, loadedExecJobs))
@@ -2185,7 +2196,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         const chosen = stagedAttachmentsRef.current
         const nextFile = batch.pending[0]!
         if (uploadRefusal([nextFile], chosen, mediaLimitsRef.current, queuedAttachmentCount(batch.conversationId))) {
-          batch.problem = 'Ready files (and files in queued messages) already reach this turn’s capacity. Remove a selected file, or wait for the queued messages to be sent, before continuing; remaining files have not been sent.'
+          batch.problem = 'Ready files already reach this turn’s capacity. Remove a selected file before continuing; remaining files have not been sent.'
+            + (queuedAttachmentCount(batch.conversationId) > 0 ? ' Files in queued messages count toward it until they are sent.' : '')
           batch.paused = true
           return
         }
@@ -3111,6 +3123,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolExecutions([])
     setCompactions([])
     compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
     historyFloorRef.current = undefined
     setHasOlderHistory(false)
@@ -3410,6 +3423,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedConversation={selectedConversation}
         selectedConversationId={selectedConversationId}
         loadingAgents={loadingAgents}
+        agentsLoadFailed={agentsLoadFailed}
         loadingConversations={loadingConversations}
         editConversationTitle={editConversationTitle}
         conversationEditStatus={conversationEditStatus}
@@ -3500,11 +3514,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || selectedReasoningEfforts.length === 0}
                 id="conversation-thinking"
                 onChange={(event) => switchConversationReasoning(event.target.value)}
-                title={selectedReasoningEffort ?? 'Provider default'}
+                title={selectedReasoningEfforts === null && thinkingUnavailableReason ? thinkingUnavailableReason : selectedReasoningEffort ?? 'Provider default'}
                 value={selectedReasoningEffort ?? ''}
               >
                 {selectedReasoningEfforts === null
-                  ? <option value="">Effort selection unavailable</option>
+                  ? <option value="">{thinkingUnavailableLabel}</option>
                   : <option value="">Provider default</option>}
                 {selectedReasoningEffort !== null
                   && !selectedReasoningEfforts?.includes(selectedReasoningEffort)
@@ -3546,7 +3560,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
-        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">{conversationSelectionLockedNote}</p>}
+        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note selection-locked">{conversationSelectionLockedNote}</p>}
         {selectedConversation && !shownSubagent && goalLedger && <GoalLedgerInspector
           conversationId={selectedConversation.id} goalLedger={goalLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
@@ -3572,6 +3586,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 </button>
                 {chatHistory.olderError && <p role="alert">{chatHistory.olderError}{' '}
                   {/reload the conversation/i.test(chatHistory.olderError) && <button onClick={stableReloadConversation} type="button">Reload conversation</button>}</p>}
+                {compactionAttemptPage?.hasMore && compactionAttemptPage.beforeId && <small>
+                  Earlier compaction attempts are outside the loaded window. Load older history shows the earlier summaries; the transcript itself is complete.
+                </small>}
               </div>
             )}
             {!selectedConversation && (chatMode === 'coding' ? codingEmptyState

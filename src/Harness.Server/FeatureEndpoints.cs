@@ -22,6 +22,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
+        app.MapGet("/api/conversations/search", SearchConversationsAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
@@ -1369,6 +1370,53 @@ internal static class FeatureEndpoints
         }
 
         return Results.Ok(conversations);
+    }
+
+    internal const int MaxConversationSearchLength = 100;
+    internal const int MaxConversationSearchResults = 50;
+
+    internal sealed record ConversationSearchResult(
+        Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt);
+
+    // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title contains the text
+    // (case-insensitive, the text taken literally), most recently active first. The same conversations the rails list:
+    // no cron-job conversations and no subagent children. Titles only: an account has at most a few thousand
+    // conversations, which the owner index reads directly; searching message text needs a text index of its own.
+    private static async Task<IResult> SearchConversationsAsync(
+        string? q, int? limit, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var text = q?.Trim() ?? string.Empty;
+        if (text.Length is 0 or > MaxConversationSearchLength || !TextBounds.IsPersistable(text))
+            return Results.BadRequest(new { error = $"q must contain 1 to {MaxConversationSearchLength} characters." });
+        if (limit is < 1 or > MaxConversationSearchResults)
+            return Results.BadRequest(new { error = $"limit must be between 1 and {MaxConversationSearchResults}." });
+        const string sql = """
+            SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, activity.last_activity_at
+            FROM conversations c
+            INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
+            LEFT JOIN LATERAL (
+                SELECT max(r.created_at) AS last_activity_at FROM runs r
+                WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id) activity ON true
+            WHERE c.owner_user_id=@owner
+              AND c.title ILIKE '%' || @pattern || '%' ESCAPE '\'
+              AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
+              AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
+            ORDER BY activity.last_activity_at DESC NULLS LAST, c.title, c.id
+            LIMIT @limit;
+            """;
+        var results = new List<ConversationSearchResult>();
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        // LIKE wildcards in the text are matched as themselves.
+        command.Parameters.AddWithValue("pattern", text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_"));
+        command.Parameters.AddWithValue("limit", limit ?? 20);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
+        return Results.Ok(results);
     }
 
     private static async Task<IResult> DeleteAgentAsync(

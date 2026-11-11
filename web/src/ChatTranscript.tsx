@@ -212,7 +212,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         </span>
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>
-      <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+      <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
       {attachments.length > 0 && (
@@ -268,9 +268,7 @@ const TranscriptReasoning = memo(function TranscriptReasoning({ id, content, con
   const loading = wanted !== null && (state === undefined || state.status === 'loading')
   return (
     <article className="reasoning-bubble" aria-busy={loading || undefined}>
-      {/* A block the reader opened stays open when Expand Reasoning is turned off again: only their own toggles
-          (made while it is off) change what they chose. */}
-      <details open={open} onToggle={(event) => { if (!expand) setUserOpen(event.currentTarget.open) }}>
+      <details open={expand ? true : undefined} onToggle={(event) => setUserOpen(event.currentTarget.open)}>
         <summary>Reasoning <span>{compactByteCount(contentBytes ?? utf8ByteLength(content ?? ''))}</span></summary>
         {open && (text !== undefined ? <MessageBody content={text} kind="plain" />
           : <LoadedContentStatus noun="reasoning" retry={() => loader?.retry(id)} state={state} />)}

@@ -232,6 +232,7 @@ export function App({ session }: { session: AccountSession }) {
   )
   const [contextControlRevision, setContextControlRevision] = useState(0)
   const [loadingAgents, setLoadingAgents] = useState(true)
+  const [agentsLoadFailed, setAgentsLoadFailed] = useState(false)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
@@ -460,6 +461,7 @@ export function App({ session }: { session: AccountSession }) {
     api<unknown>('/api/agents', { signal: controller.signal })
       .then((value) => {
         const items = decodeAgents(value)
+        setAgentsLoadFailed(false)
         setAgents(items)
         const requestedAgent = initialNotificationRouteRef.current?.agentId
         const requestedMatch = items.find((agent) => agent.id === requestedAgent)
@@ -478,8 +480,11 @@ export function App({ session }: { session: AccountSession }) {
         if (firstAgent) setSelectedAgentId(firstAgent.id)
         setWorkspaceNavigationReady(true)
       })
-      .catch((reason: Error) => !controller.signal.aborted &&
-        setChannelError('bootstrap', reason.message))
+      .catch((reason: Error) => {
+        if (controller.signal.aborted) return
+        setAgentsLoadFailed(true)
+        setChannelError('bootstrap', reason.message)
+      })
       .finally(() => !controller.signal.aborted && setLoadingAgents(false))
 
     void loadProviderPlugins(controller.signal)
@@ -934,6 +939,7 @@ export function App({ session }: { session: AccountSession }) {
         conversations={conversations}
         initialQueues={composerRecovery.session.queues}
         turnEdits={turnEdits}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
         attention={attention}

@@ -83,6 +83,19 @@ test('the rail lists conversations by their newest turn, new ones first', async 
     { id: 'd', title: 'Delta', lastActivityAt: null },
     { id: 'e', title: 'Echo', lastActivityAt: '2026-11-09T10:00:00Z' },
   ]
-  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['d', 'c', 'b', 'e', 'a'])
+  // Without a turn first, in listed order; equal times keep the listed order too.
+  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['c', 'd', 'b', 'e', 'a'])
   assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e'])
+})
+
+test('conversation search builds its request and decodes hits', async () => {
+  const { conversationSearchPath, decodeConversationSearch } = await import('./conversationCreation.ts')
+  assert.equal(conversationSearchPath('  trip & plan '), '/api/conversations/search?q=trip%20%26%20plan&limit=20')
+  assert.deepEqual(decodeConversationSearch([{ id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z' },
+    { id: 'd', agentId: 'b', agentName: 'Coder', title: 'Fix', projectId: 'p' }]), [
+    { id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z' },
+    { id: 'd', agentId: 'b', agentName: 'Coder', title: 'Fix', projectId: 'p', lastActivityAt: null },
+  ])
+  for (const invalid of [null, {}, [{}], [{ id: 'c', agentId: 'a', agentName: 'Nova', title: '' }], [{ id: 'c', agentId: 'a', agentName: 'Nova', title: 'T', projectId: 5 }]])
+    assert.throws(() => decodeConversationSearch(invalid), /invalid data/)
 })

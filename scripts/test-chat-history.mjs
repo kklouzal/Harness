@@ -89,7 +89,7 @@ try {
   for(const kind of ['toggle','unrelated','burst','toggle'])await scenario(kind,kind==='toggle'?1:5)
   await stable(browsed,'detail toggles and parent renders while browsing');checks.push('reading anchor survives detail toggles, parent-only renders and streaming')
   // Overflowing Markdown code/table blocks become named keyboard-focusable regions; fitting ones add no tab stop.
-  await mount(20);const region=()=>page.locator('.partial-assistant .assistant-message-body > pre, .partial-assistant .assistant-message-table-scroll').evaluateAll(els=>els.map(el=>({tag:el.tagName,tabIndex:el.getAttribute('tabindex'),role:el.getAttribute('role'),label:el.getAttribute('aria-label'),overflow:el.scrollWidth>el.clientWidth})))
+  await mount(20);const region=()=>page.locator('.partial-assistant .assistant-message-body .code-block > pre, .partial-assistant .assistant-message-table-scroll').evaluateAll(els=>els.map(el=>({tag:el.tagName,tabIndex:el.getAttribute('tabindex'),role:el.getAttribute('role'),label:el.getAttribute('aria-label'),overflow:el.scrollWidth>el.clientWidth})))
   await page.evaluate(()=>window.harness.setPartial('~~~\nshort\n~~~'));assert.deepEqual(await region(),[{tag:'PRE',tabIndex:null,role:null,label:null,overflow:false}])
   await page.evaluate(()=>window.harness.setPartial('~~~\n'+'wide '.repeat(400)+'\n~~~'));assert.deepEqual(await region(),[{tag:'PRE',tabIndex:'0',role:'region',label:'Code block',overflow:true}])
   await page.locator('.partial-assistant pre').focus();assert.equal(await page.evaluate(()=>document.activeElement?.tagName),'PRE')

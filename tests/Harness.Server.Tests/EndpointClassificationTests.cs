@@ -89,6 +89,7 @@ public sealed class EndpointClassificationTests
         "GET /api/attachments/{attachmentId}/preview",
         "GET /api/client/bootstrap",
         "GET /api/commands",
+        "GET /api/conversations/search",
         "GET /api/conversations/{conversationId}/attachments",
         "GET /api/conversations/{conversationId}/checkpoints",
         "GET /api/conversations/{conversationId}/checkpoints/{checkpointId}/diff",

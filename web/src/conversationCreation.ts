@@ -51,11 +51,34 @@ export function autoConversationTitle(firstMessage: string): string | null {
 }
 
 /**
- * The rail's order: conversations by their newest turn, newest first; ones without a turn yet (just created) lead,
- * by title. Equal times fall back to the title, then the id, so the order is stable.
+ * The rail's order: conversations by their newest turn, newest first; ones without a turn yet (just created) lead.
+ * Conversations with equal times keep the order they were listed in (the server lists by title).
  */
-export function orderConversationsByActivity<T extends { id: string; title: string; lastActivityAt?: string | null }>(conversations: readonly T[]): T[] {
+export function orderConversationsByActivity<T extends { lastActivityAt?: string | null }>(conversations: readonly T[]): T[] {
   const time = (conversation: T) => conversation.lastActivityAt ? Date.parse(conversation.lastActivityAt) : Number.POSITIVE_INFINITY
-  return [...conversations].sort((left, right) => time(right) - time(left) || left.title.localeCompare(right.title)
-    || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+  return [...conversations].sort((left, right) => {
+    const newer = time(right), older = time(left)
+    return newer === older ? 0 : newer > older ? 1 : -1
+  })
+}
+
+/** One hit of `GET /api/conversations/search`: a conversation of any of the caller's agents whose title matches. */
+export type ConversationSearchHit = { id: string; agentId: string; agentName: string; title: string; projectId: string | null; lastActivityAt: string | null }
+
+export const conversationSearchPath = (query: string, limit = 20) =>
+  `/api/conversations/search?q=${encodeURIComponent(query.trim())}&limit=${limit}`
+
+export function decodeConversationSearch(value: unknown): ConversationSearchHit[] {
+  if (!Array.isArray(value)) throw new Error('Conversation search returned invalid data.')
+  return value.map((item: unknown) => {
+    const hit = item as Record<string, unknown> | null
+    const text = (candidate: unknown): candidate is string => typeof candidate === 'string' && candidate.length > 0
+    if (typeof hit !== 'object' || hit === null || !text(hit.id) || !text(hit.agentId) || !text(hit.agentName) || !text(hit.title)
+        || !(hit.projectId === null || hit.projectId === undefined || text(hit.projectId))
+        || !(hit.lastActivityAt === null || hit.lastActivityAt === undefined || text(hit.lastActivityAt)))
+      throw new Error('Conversation search returned invalid data.')
+    return { id: hit.id, agentId: hit.agentId, agentName: hit.agentName, title: hit.title,
+      projectId: typeof hit.projectId === 'string' ? hit.projectId : null,
+      lastActivityAt: typeof hit.lastActivityAt === 'string' ? hit.lastActivityAt : null }
+  })
 }

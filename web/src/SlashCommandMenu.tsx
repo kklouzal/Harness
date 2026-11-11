@@ -190,7 +190,7 @@ export function SlashCommandNotice({ notice, dismiss, cancel }: { notice: Comman
     <div className="side-answer-body">
       <p className="side-answer-label">Side answer · not added to the conversation</p>
       <p className="side-answer-question">{notice.sideQuestion}</p>
-      <MessageBody content={notice.text} kind="assistant" />
+      <MessageBody content={notice.text} kind="message" />
     </div>
     <button aria-label="Dismiss side answer" onClick={dismiss} type="button">Dismiss</button>
   </div>
