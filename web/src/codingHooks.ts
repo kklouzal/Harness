@@ -178,13 +178,23 @@ export function useCodingProjects(enabled: boolean) {
     setStorage(({ [projectId]: _removed, ...rest }) => rest)
   }, [])
 
+  /**
+   * These conversations were deleted on the server: their rows leave the project's list in the commit that says so,
+   * without waiting for the list read that follows.
+   */
+  const removeConversations = useCallback((projectId: string, conversationIds: readonly string[]) => setConversations(current => {
+    const list = current[projectId]
+    return list?.status === 'loaded'
+      ? { ...current, [projectId]: { status: 'loaded', value: list.value.filter(item => !conversationIds.includes(item.conversationId)) } } : current
+  }), [])
+
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
   return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject,
-    removeProject, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
-    reloadConversations, reloadProjects, reloadUpstream, removeProject, reportStorageFailure, setUpstream, storage, storageObserved,
-    upsertProject, upstreams])
+    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
+    reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, storage,
+    storageObserved, upsertProject, upstreams])
 }
 
 export type CodingProjects = ReturnType<typeof useCodingProjects>

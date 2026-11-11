@@ -2065,8 +2065,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   /** Project settings deleted these conversations with their project (ProjectDialogs DeleteProject). */
-  function projectConversationsDeleted(deleted: readonly { agentId: string; conversationId: string }[]) {
+  function projectConversationsDeleted(projectId: string, deleted: readonly { agentId: string; conversationId: string }[]) {
     forgetDeletedConversations(deleted)
+    // The rail and the Delete tab stop listing them together with the message that they are gone.
+    codingProjects.removeConversations(projectId, deleted.map(item => item.conversationId))
     // A coding conversation has no neighbour to fall back to (appState adjacentConversationIdAfterDelete).
     if (deleted.some(item => item.conversationId === selectedConversationIdRef.current && item.agentId === selectedAgentIdRef.current))
       showAfterDeletedConversation(null)
@@ -4094,7 +4096,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       created={codingConversationCreated} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
       project={codingDialog.project} />}
     {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
-      conversations={codingProjects.conversations[settingsProject.id]} conversationsDeleted={projectConversationsDeleted}
+      conversations={codingProjects.conversations[settingsProject.id]} conversationsDeleted={deleted => projectConversationsDeleted(settingsProject.id, deleted)}
       reloadConversations={() => codingProjects.reloadConversations(settingsProject.id)}
       deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}
       initialTab={codingDialog.tab} openRules={openProjectRules && (project => { setCodingDialog(null); openProjectRules(project) })} project={settingsProject}

@@ -489,7 +489,11 @@ async function route(state, request) {
       state.projects = state.projects.filter(item => item.id !== id)
       return { status: 204 }
     }
-    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
+    if (tail === 'conversations' && method === 'GET') {
+      // A slow list read: what the page shows before it arrives is its own state.
+      if (state.conversationListDelayMs) await new Promise(resolve => setTimeout(resolve, state.conversationListDelayMs))
+      return json(state.projectConversations[id].map(item => listRow(state, item)))
+    }
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
@@ -1202,10 +1206,13 @@ try {
       // The project's own deletion fails once after its conversations are gone: the dialog says exactly what is left,
       // and the plain delete finishes it.
       state.projectDeleteFailures = { [p1]: 'The share is busy and could not be unmounted.' }
+      // The list read that follows is slow: the rows leave the rail with the message, not with that read.
+      state.conversationListDelayMs = 400
       await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).click()
       await dialog.getByRole('button', { name: 'Confirm delete' }).click()
       await dialog.getByRole('alert').getByText('All 2 conversations were deleted, but the project itself was not: The share is busy and could not be unmounted. Nothing else is lost; Delete project again finishes it.').waitFor()
       assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), [])
+      state.conversationListDelayMs = 0
       state.projectDeleteFailures = {}
       await dialog.getByRole('button', { name: 'Delete project', exact: true }).click()
       await dialog.getByRole('button', { name: 'Confirm delete' }).click()
