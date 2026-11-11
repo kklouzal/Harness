@@ -68,6 +68,15 @@ try {
   assert.equal(await select.inputValue(), 'disabled')
   await select.selectOption('shadow')
   await page.waitForFunction(() => document.querySelector('select')?.value === 'shadow' && !document.querySelector('select').disabled)
+  // Keyboard only: the field is disabled while its own save runs, and has the focus again when the save ends,
+  // so the arrow keys keep working.
+  await select.focus()
+  await page.keyboard.press('ArrowUp')
+  await page.waitForFunction(() => document.querySelector('select')?.value === 'disabled' && !document.querySelector('select').disabled)
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SELECT')
+  await page.keyboard.press('ArrowDown')
+  await page.waitForFunction(() => document.querySelector('select')?.value === 'shadow' && !document.querySelector('select').disabled)
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SELECT')
   invalid = true
   await select.selectOption('active')
   await page.getByRole('alert').filter({ hasText: 'Invalid skill-mode response.' }).waitFor()

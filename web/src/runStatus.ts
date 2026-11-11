@@ -23,7 +23,8 @@ export function conciseTerminalRunStatus(
 ): string | null {
   // One line: the transcript's "Run failed" card holds the whole error.
   if (status === 'failed') return error ? `Run failed: ${firstLine(error)}` : 'Run failed.'
-  if (status === 'cancelled') return 'Run cancelled.'
+  // A run nobody cancelled by hand says what stopped it (a deleted or withdrawn skill, for example).
+  if (status === 'cancelled') return error ? `Run cancelled: ${firstLine(error)}` : 'Run cancelled.'
   return null
 }
 

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
   canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeMiningRetry, describeSkillRetention,
-  emptySkillPageMessage, libraryListPath, librarySkillPath, miningIsMoving, noSkillFilter, SKILL_LIBRARY_PATH, SKILL_QUERY_MAX_LENGTH, skillStatusLabels,
-  skillStatusMeaning, skillTextSegments, type MiningStatus, type SkillCounts, type SkillDetail, type SkillFilter,
+  emptySkillPageMessage, libraryListPath, librarySkillPath, MINING_STALE_MEANING, miningIsMoving, noSkillFilter, SKILL_GONE_NOTICE, skillIsGone,
+  SKILL_LIBRARY_PATH, skillNeighbour, SKILL_QUERY_MAX_LENGTH, skillStatusLabels, skillStatusMeaning, skillTextSegments, type MiningStatus, type SkillCounts, type SkillDetail, type SkillFilter,
   type SkillLibraryRequest, type SkillStatus, type SkillSummary,
 } from './skillLibrary.ts'
 
@@ -84,6 +84,8 @@ function SkillBody({ detail }: { detail: SkillDetail }) {
 
 type Place = 'rail' | 'content'
 type Message = { text: string; place: Place }
+const SEARCH_ID = 'skill-library-search'
+const readButtonId = (skillId: string) => `skill-read-${skillId}`
 
 export function SkillLibraryView({ request: send = api, onContextChange }: { request?: SkillLibraryRequest; onContextChange?: () => void }) {
   const [mode, setMode] = useState<SkillMode | null>(null)
@@ -109,10 +111,27 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
   const shown = useRef({ after, filter })
   shown.current = { after, filter }
 
-  const perform = useCallback(async (action: (signal: AbortSignal) => Promise<void>, place: Place = 'content') => {
+  // Every control is disabled while a request runs, which drops the keyboard focus from the one that started it.
+  // When the request ends the focus returns to that control, or, when it is gone or unavailable by then (a deleted
+  // row, a Retire control on a now retired skill, Next page on the last page), to the first of `fallbackIds` that is.
+  const focusAfter = useRef<{ element: Element | null; fallbackIds: readonly string[] } | null>(null)
+  useLayoutEffect(() => {
+    if (busy) return
+    const wanted = focusAfter.current
+    focusAfter.current = null
+    // Focus elsewhere means the person moved on meanwhile; it is theirs.
+    if (!wanted || !(wanted.element instanceof HTMLElement) || wanted.element === document.body || document.activeElement !== document.body) return
+    const usable = (element: HTMLElement | null) => element !== null && element.isConnected && !(element as HTMLButtonElement).disabled
+    const target = usable(wanted.element) ? wanted.element
+      : wanted.fallbackIds.map(id => document.getElementById(id)).find(usable)
+    target?.focus()
+  }, [busy])
+
+  const perform = useCallback(async (action: (signal: AbortSignal) => Promise<void>, place: Place = 'content', fallbackIds: readonly string[] = []) => {
     current.current?.abort()
     const controller = new AbortController()
     current.current = controller
+    focusAfter.current = { element: document.activeElement, fallbackIds }
     setBusy(true); setError(null); setNotice(null)
     try { await action(controller.signal) }
     catch (failure) {
@@ -143,6 +162,17 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
     requestedQuery.current = pageFilter.query
   }, [send])
 
+  // A skill another tab or the retention sweep removed answers 404. That is not a failure of this request to
+  // puzzle over: the list is read again and says so.
+  const onSkill = useCallback(async (signal: AbortSignal, action: () => Promise<void>) => {
+    try { await action() }
+    catch (failure) {
+      if (!skillIsGone(failure) || signal.aborted) throw failure
+      await load(signal)
+      if (!signal.aborted) setNotice({ text: SKILL_GONE_NOTICE, place: 'content' })
+    }
+  }, [load])
+
   // Mutations re-read the page being viewed (its cursor and filter), not the first page.
   // The view mounts only when selected from top navigation. Leaving it aborts
   // every outstanding read/mutation response, never changes conversation state.
@@ -151,9 +181,9 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
     return () => { current.current?.abort(); current.current = null }
   }, [load, perform])
 
-  const showFirstPage = useCallback((pageFilter: SkillFilter) => {
+  const showFirstPage = useCallback((pageFilter: SkillFilter, fallbackIds: readonly string[] = [SEARCH_ID]) => {
     requestedQuery.current = pageFilter.query
-    void perform(signal => load(signal, null, pageFilter, []))
+    void perform(signal => load(signal, null, pageFilter, []), 'content', fallbackIds)
   }, [load, perform])
 
   // Typing searches after a short pause; Enter (the form) searches at once. A search that failed is
@@ -207,7 +237,11 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               const settings = await send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
               onContextChange?.()
               const savedMode = decodeSkillMode(settings)
-              if (!signal.aborted) { setMode(savedMode); setNotice({ text: 'Skill mode saved.', place: 'rail' }) }
+              if (signal.aborted) return
+              setMode(savedMode); setNotice({ text: 'Skill mode saved.', place: 'rail' })
+              // What waits to be read, and whether anything can move, depends on the mode.
+              const status = decodeMiningStatus(await send<unknown>(`${SKILL_LIBRARY_PATH}/mining`, { signal }))
+              if (!signal.aborted) { completedMining.current = status.completed; setMining(status) }
             } finally {
               setPendingMode(null)
             }
@@ -215,7 +249,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
         }} />
         {messages('rail')}
         <section aria-labelledby="skill-mining-title" className="skill-library-mining">
-          <h3 id="skill-mining-title">Learning from conversations</h3>
+          <h3 id="skill-mining-title" tabIndex={-1}>Learning from conversations</h3>
           <p className="muted">New work is learned from automatically. Older conversations are read only when you ask, which uses the skill-learning provider.</p>
           {mining?.learningProviderReady === false && !learningOff &&
             <p className="storage-warning" role="status">No usable skill-learning provider is selected, so nothing can be learned. Choose one in Settings → Connections.</p>}
@@ -231,7 +265,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               const retried = decodeQueuedCount(await send<unknown>(`${SKILL_LIBRARY_PATH}/mining/retry`, { method: 'POST', signal }))
               if (!signal.aborted) setNotice({ text: describeMiningRetry(retried, mining.failed), place: 'rail' })
               await load(signal)
-            }, 'rail')}>Retry failed</button>}
+            }, 'rail', ['skill-mining-title'])}>Retry failed</button>}
           </div>
           {learningOff && <p className="muted">Skill use is Disabled. Choose Shadow or Active above to learn from conversations.</p>}
           {mining && <>
@@ -239,8 +273,9 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               <div><dt>In progress</dt><dd>{mining.pending.toLocaleString()}</dd></div>
               <div><dt>Finished</dt><dd>{mining.completed.toLocaleString()}</dd></div>
               <div><dt>Failed</dt><dd>{mining.failed.toLocaleString()}</dd></div>
-              <div title="The conversation changed or was removed, or the skill mode changed, before learning finished. A changed conversation is read again by itself."><dt>Out of date</dt><dd>{mining.stale.toLocaleString()}</dd></div>
+              <div title={MINING_STALE_MEANING}><dt>Out of date</dt><dd>{mining.stale.toLocaleString()}</dd></div>
             </dl>
+            {mining.stale > 0 && <p className="muted">Out of date: {MINING_STALE_MEANING}</p>}
             {mining.waiting !== undefined && mining.waiting > 0 && <p className="muted" role="status">
               {plural(mining.waiting, 'conversation')} still to read{learningOff ? '; paused while skill use is Disabled'
                 : mining.learningProviderReady === false ? '; waiting for a skill-learning provider' : ''}.
@@ -265,10 +300,12 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
         <div aria-busy={busy}>
           <form className="skill-library-filter" role="search" onSubmit={event => {
             event.preventDefault()
-            showFirstPage({ status: filter.status, query: queryText.trim() })
+            // Starting a read abandons the request in progress, which may be a save; the typed text is searched
+            // for by itself once that request ends.
+            if (!busy) showFirstPage({ status: filter.status, query: queryText.trim() })
           }}>
-            <label className="visually-hidden" htmlFor="skill-library-search">Search skills</label>
-            <input id="skill-library-search" type="search" maxLength={SKILL_QUERY_MAX_LENGTH} placeholder="Search titles and summaries"
+            <label className="visually-hidden" htmlFor={SEARCH_ID}>Search skills</label>
+            <input id={SEARCH_ID} type="search" maxLength={SKILL_QUERY_MAX_LENGTH} placeholder="Search titles and summaries"
               value={queryText} onChange={event => setQueryText(event.target.value)} />
             <div aria-label="Show" className="skill-library-statuses" role="group">
               {statusFilters.map(value => <button key={value ?? 'all'} type="button" aria-pressed={filter.status === value} disabled={busy}
@@ -308,15 +345,15 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               {retention && <p className={`skill-library-note${retention.soon ? ' skill-library-expiring' : ''}`}>{retention.text}.</p>}
               <div className={workspaceClasses.toolbar}>
                 {open
-                  ? <button aria-controls={`skill-detail-${skill.id}`} aria-expanded="true" aria-label={`Hide ${skill.title}`} type="button" disabled={busy} onClick={() => setDetail(null)}>Hide</button>
-                  : <button aria-expanded="false" aria-label={`Read ${skill.title}`} type="button" disabled={busy} onClick={() => void perform(async signal => {
+                  ? <button aria-controls={`skill-detail-${skill.id}`} aria-expanded="true" aria-label={`Hide ${skill.title}`} id={readButtonId(skill.id)} type="button" disabled={busy} onClick={() => setDetail(null)}>Hide</button>
+                  : <button aria-expanded="false" aria-label={`Read ${skill.title}`} id={readButtonId(skill.id)} type="button" disabled={busy} onClick={() => void perform(signal => onSkill(signal, async () => {
                     const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
                     if (!signal.aborted) setDetail(value)
-                  })}>Read</button>}
+                  }))}>Read</button>}
                 {/* Retirement cannot be undone from this view, so it confirms like deletion. */}
                 {skill.status !== 'retired' && <ConfirmButton confirmLabel="Confirm retire" disabled={busy} label={`Retire ${skill.title}`}
                   message={`Retire “${skill.title}”? It stops being selected for all your agents and cannot be reactivated here; it stays listed as retired.`}
-                  onConfirm={() => void perform(async signal => {
+                  onConfirm={() => void perform(signal => onSkill(signal, async () => {
                     await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
                     onContextChange?.()
                     if (!signal.aborted) {
@@ -324,10 +361,10 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                       setDetail(null); setNotice({ text: 'Skill retired from future selection across all your agents.', place: 'content' })
                     }
                     await load(signal)
-                  })}>Retire</ConfirmButton>}
+                  }), 'content', [readButtonId(skill.id), SEARCH_ID])}>Retire</ConfirmButton>}
                 <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy} label={`Delete ${skill.title}`}
                   message={`Permanently delete “${skill.title}” from the shared library? Active runs using it will stop across all your agents.`}
-                  onConfirm={() => void perform(async signal => {
+                  onConfirm={() => void perform(signal => onSkill(signal, async () => {
                     await send<void>(librarySkillPath(skill.id), { method: 'DELETE', signal })
                     onContextChange?.()
                     if (!signal.aborted) {
@@ -336,12 +373,12 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                       setDetail(null); setNotice({ text: 'Skill deleted and its guidance withdrawn across all your agents.', place: 'content' })
                     }
                     await load(signal)
-                  })}>Delete</ConfirmButton>
+                  }), 'content', [...[skillNeighbour(skills, skill.id)].filter(id => id !== null).map(readButtonId), SEARCH_ID])}>Delete</ConfirmButton>
               </div>
               {open && <div className="skill-library-detail" id={`skill-detail-${skill.id}`}>
                 <p className="skill-library-note">Revision {detail.revision}. {validationLabels[detail.validation] ?? `Validation: ${detail.validation.replaceAll('_', ' ')}.`}</p>
                 <SkillBody detail={detail} />
-                {canActivateSkill(mode, detail) && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
+                {canActivateSkill(mode, detail) && <button type="button" disabled={busy} onClick={() => void perform(signal => onSkill(signal, async () => {
                   await send<void>(librarySkillPath(skill.id, 'activate'), { ...jsonRequest({ expectedRevision: detail.revision }), signal })
                   onContextChange?.()
                   if (!signal.aborted) {
@@ -349,20 +386,20 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                     setDetail(null); setNotice({ text: 'Reviewed skill activated for use across all your agents.', place: 'content' })
                   }
                   await load(signal)
-                })}>Activate reviewed skill</button>}
+                }), 'content', [readButtonId(skill.id), SEARCH_ID])}>Activate reviewed skill</button>}
                 {detail.status === 'shadow' && mode !== null && mode !== 'active' &&
                   <p className="muted">Agents do not receive this skill yet. Set skill use to Active in the library controls, then activate it here.</p>}
               </div>}
             </li>
           })}</ul>
           {(trail.length > 0 || nextCursor) && <nav aria-label="Skill pages" className={`${workspaceClasses.toolbar} skill-library-pages`}>
-            {trail.length > 1 && <button type="button" disabled={busy} onClick={() => showFirstPage(filter)}>First page</button>}
-            <button type="button" disabled={busy || trail.length === 0} onClick={() => {
-              void perform(signal => load(signal, trail.at(-1) ?? null, filter, trail.slice(0, -1)))
+            {trail.length > 1 && <button type="button" disabled={busy} onClick={() => showFirstPage(filter, ['skill-library-next', SEARCH_ID])}>First page</button>}
+            <button id="skill-library-previous" type="button" disabled={busy || trail.length === 0} onClick={() => {
+              void perform(signal => load(signal, trail.at(-1) ?? null, filter, trail.slice(0, -1)), 'content', ['skill-library-next', SEARCH_ID])
             }}>Previous page</button>
             <span className="muted">Page {trail.length + 1}</span>
-            <button type="button" disabled={busy || !nextCursor} onClick={() => {
-              if (nextCursor) void perform(signal => load(signal, nextCursor, filter, [...trail, after]))
+            <button id="skill-library-next" type="button" disabled={busy || !nextCursor} onClick={() => {
+              if (nextCursor) void perform(signal => load(signal, nextCursor, filter, [...trail, after]), 'content', ['skill-library-previous', SEARCH_ID])
             }}>Next page</button>
           </nav>}
         </div>

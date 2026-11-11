@@ -5,6 +5,7 @@ import {
   SKILL_LIBRARY_PATH, libraryListPath, librarySkillPath, decodeSkillPage,
   decodeSkillDetail, decodeSkillMode, decodeMiningStatus, canActivateSkill, emptySkillPageMessage,
   describeMiningFailure, describeMiningRetry, describeSkillRetention, miningIsMoving, skillStatusMeaning, skillTextSegments,
+  skillIsGone, skillNeighbour, SKILL_GONE_NOTICE, MINING_STALE_MEANING,
 } from './skillLibrary.ts'
 import { workspaceViewIds, workspaceViews, renderWorkspaceView, type WorkspaceViewRenderers } from './viewArchitecture.ts'
 
@@ -220,4 +221,28 @@ test('confirmed deletion plus failed refresh does not fabricate an authoritative
   assert.match(view, /setRefreshNeeded\(true\)[\s\S]*setSkills\(items => items\.filter/)
   assert.match(view, /setAfter\(cursor\); setFilter\(pageFilter\); setDetail\(null\); setRefreshNeeded\(false\)/)
   assert.match(view, /emptySkillPageMessage\(after, refreshNeeded, filtered\)/)
+})
+
+test('a skill removed elsewhere is told apart from other failures, and the list is said to be read again', () => {
+  assert.equal(skillIsGone(Object.assign(new Error('Skill not found.'), { status: 404 })), true)
+  assert.equal(skillIsGone(Object.assign(new Error('Reviewed revision changed.'), { status: 409 })), false)
+  assert.equal(skillIsGone(new Error('Failed to fetch')), false)
+  assert.equal(skillIsGone(null), false)
+  assert.match(SKILL_GONE_NOTICE, /no longer in the library; the list has been read again/)
+})
+
+test('when a row leaves the page the keyboard focus has a neighbouring skill to go to', () => {
+  const rows = [{ id }, { id: other }, { id: '33333333-3333-4333-8333-333333333333' }]
+  assert.equal(skillNeighbour(rows, id), other)
+  assert.equal(skillNeighbour(rows, other), rows[2]!.id)
+  // The last row has no next one, so the one before it.
+  assert.equal(skillNeighbour(rows, rows[2]!.id), other)
+  assert.equal(skillNeighbour([{ id }], id), null)
+  assert.equal(skillNeighbour(rows, '44444444-4444-4444-8444-444444444444'), null)
+})
+
+test('out of date is explained without blaming a mode change, which restarts a window instead', () => {
+  assert.match(MINING_STALE_MEANING, /changed, was reset or was removed/)
+  assert.match(MINING_STALE_MEANING, /read again by itself/)
+  assert.doesNotMatch(MINING_STALE_MEANING, /mode/)
 })

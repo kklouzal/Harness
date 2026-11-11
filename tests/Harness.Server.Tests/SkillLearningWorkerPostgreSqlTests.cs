@@ -15,7 +15,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task PublishedShadowProcedureUsesExactlyThreeMockedCalls() => RunLearningAsync(true, 3);
 
     [PostgreSqlFact]
-    public Task ShadowCandidateCannotBecomeActiveAcrossAModeChange() => RunLearningAsync(true, 3, true);
+    // The candidate distilled and reviewed under the Shadow stamp is discarded at the mode change (it may not be
+    // published under a stamp the owner changed), and the same evidence window, which the cursor has already
+    // passed, is learned again from discovery under Active: three calls spent, three more, one active skill.
+    public Task ModeChangeDiscardsTheShadowCandidateAndRelearnsItsWindowUnderTheNewMode() => RunLearningAsync(true, 6, true);
 
     [PostgreSqlFact]
     public Task HistoricalLearningDeliversReviewedBytesOnlyAfterExplicitActivation() => RunLearningAsync(true, 3, false, true);
@@ -539,17 +542,34 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 spent.Parameters.AddWithValue("conversation", conversation);
                 await spent.ExecuteNonQueryAsync(ct);
             }
+            async Task<(long Pending, long Stale)> PendingAndStaleAsync()
+            {
+                var now = await store.GetStatusAsync(owner.Id, agent, ct);
+                return (now.Pending, now.Stale);
+            }
             for (var stage = 0; stage < (candidate ? 4 : 1); stage++)
             {
                 if (switchMode && stage == 3) await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
                 Assert.True(await worker.ProcessOneAsync(ct));
             }
+            if (switchMode)
+            {
+                Assert.Equal(3, plugin.Calls);
+                Assert.Empty(await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct));
+                var restarted = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+                Assert.Equal(("discovery", "active", 0), (restarted.Stage, restarted.Mode, restarted.Attempts));
+                Assert.Null(restarted.State.Candidate);
+                Assert.Empty(restarted.State.Routines);
+                Assert.Single(restarted.State.Sources);
+                Assert.Equal((1L, 0L), await PendingAndStaleAsync());
+                for (var stage = 0; stage < 4; stage++) Assert.True(await worker.ProcessOneAsync(ct));
+                Assert.Null(await store.NextAsync(ct));
+            }
             Assert.Equal(expectedCalls, plugin.Calls);
-            if (switchMode) Assert.Null(await store.NextAsync(ct));
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
-            Assert.Equal(switchMode || incomplete || nullOutput || missingCall || capacityExceeded || exhaustCorrections ? 0 : 1, status.Completed);
+            Assert.Equal(incomplete || nullOutput || missingCall || capacityExceeded || exhaustCorrections ? 0 : 1, status.Completed);
             Assert.Equal(incomplete || nullOutput || missingCall || capacityExceeded || exhaustCorrections ? 1 : 0, status.Failed);
-            Assert.Equal(switchMode ? 1 : 0, status.Stale);
+            Assert.Equal(0, status.Stale);
             if (incomplete || nullOutput || missingCall || capacityExceeded)
             {
                 Assert.Equal(capacityExceeded ? "capacity_exceeded; stage=discovery; path=$.capacityExceeded; reason=capacity_exceeded" : missingCall ? "invalid_response:missing_call" : incomplete ? "invalid_response:incomplete:output_limit; stage=discovery; path=$; reason=contract_violation" : "invalid_response:invalid_schema; stage=discovery; path=$; reason=expected_object", status.LastFailure);
@@ -567,9 +587,11 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(0, status.Pending);
             Assert.Equal(expectedCalls, status.Calls);
             Assert.Equal(expectedCalls * 100, status.PromptTokens);
-            Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            // Published under the stamp of the mode it was learned in: inert in Shadow, supplied in Active.
+            if (switchMode) Assert.Equal("active", Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct)).Status);
+            else Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
             var related = await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct);
-            Assert.Equal(candidate && !switchMode ? 1 : 0, related.Count);
+            Assert.Equal(candidate ? 1 : 0, related.Count);
             if (refine)
             {
                 var revised = Assert.Single(related);
@@ -583,7 +605,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             {
                 Assert.True(await reader.ReadAsync(ct));
                 Assert.Equal("null", reader.GetString(0));
-                Assert.Equal(candidate && !switchMode ? 1 : 0, reader.GetInt32(1));
+                Assert.Equal(candidate ? 1 : 0, reader.GetInt32(1));
                 if (capacityExceeded) Assert.Equal(1, reader.GetInt32(2));
             }
             if (deliver)

@@ -225,6 +225,17 @@ internal static class SkillEndpoints
                 skillLock.Parameters.AddWithValue("owner", identity.User.Id);
                 if (await skillLock.ExecuteScalarAsync(ct) is null) return Results.NotFound();
             }
+            // The runs this deletion stops say why, as those the withdrawal trigger stops do.
+            string? title;
+            await using (var named = new NpgsqlCommand("""
+                SELECT left(r.document->>'title',200) FROM skill_revisions r
+                WHERE r.skill_id=@id AND r.document IS NOT NULL ORDER BY r.revision DESC LIMIT 1;
+                """, connection, transaction))
+            {
+                named.Parameters.AddWithValue("id", skillId);
+                title = await named.ExecuteScalarAsync(ct) as string;
+            }
+            var reason = SkillStore.DeletedSkillStopReason(title);
             // In the run lock order (created_at, id), as the withdrawal trigger and every other multi-run cancellation.
             while (true)
             {
@@ -241,7 +252,7 @@ internal static class SkillEndpoints
                 if (runIds.Count == 0) break;
                 foreach (var run in runIds)
                 {
-                    var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, identity.User.Id, run, ct, suppressAutonomousWakes: true);
+                    var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, identity.User.Id, run, ct, suppressAutonomousWakes: true, reason: reason);
                     if (mutation is not null) cancelled.Add(mutation);
                 }
             }

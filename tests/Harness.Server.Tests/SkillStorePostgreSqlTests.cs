@@ -444,6 +444,11 @@ public sealed class SkillStorePostgreSqlTests
                 command.Parameters.AddWithValue("id", skill.Id);
                 Assert.Equal(1, await command.ExecuteNonQueryAsync(ct));
             });
+            // Every run it stopped says why.
+            await using var reasons = new NpgsqlCommand("SELECT DISTINCT error FROM runs WHERE id=ANY(@runs)", connection);
+            reasons.Parameters.AddWithValue("runs", runs);
+            Assert.Equal("Stopped because the learned skill \"Validate a zebra archive\" this run was using was withdrawn. Send a message to continue without it.",
+                await reasons.ExecuteScalarAsync(ct));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

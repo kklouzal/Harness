@@ -26,6 +26,9 @@ test('concise run status preserves failures and cancellations without verbose ti
   assert.equal(conciseTerminalRunStatus('failed', 'Provider disconnected.'), 'Run failed: Provider disconnected.')
   assert.equal(conciseTerminalRunStatus('failed', null), 'Run failed.')
   assert.equal(conciseTerminalRunStatus('cancelled', null), 'Run cancelled.')
+  // A run stopped by something other than the person says what stopped it.
+  assert.equal(conciseTerminalRunStatus('cancelled', 'Stopped because the learned skill "Validate a zebra archive" this run was using was deleted from the Skill Library. Send a message to continue without it.'),
+    'Run cancelled: Stopped because the learned skill "Validate a zebra archive" this run was using was deleted from the Skill Library. Send a message to continue without it.')
   assert.equal(conciseTerminalRunStatus('succeeded', null), null)
   assert.equal(conciseTerminalRunStatus('running', null), null)
 })

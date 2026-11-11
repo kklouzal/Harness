@@ -30,6 +30,13 @@ export function hasTerminalRunError<T extends { status: string; error: string | 
   return run.status === 'failed' ||
     ((run.status === 'succeeded' || run.status === 'cancelled') && run.error !== null)
 }
+/**
+ * The heading over a finished run's error text. A cancelled run carries text when something other than the person
+ * stopped it (a skill it was using was deleted or withdrawn) or when its cleanup could not be confirmed.
+ */
+export function terminalRunErrorTitle(status: SequencedRunError['status']): string {
+  return status === 'failed' ? 'Run failed' : status === 'cancelled' ? 'Run cancelled' : 'Run cleanup issue'
+}
 export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null; stopReason?: string | null }>(
   run: T,
 ): run is T & { status: SequencedRunError['status'] } {

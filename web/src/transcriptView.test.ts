@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { prepareTranscript, renderTranscript } from './transcriptView.ts'
-import { hasTerminalRunError } from './transcript.ts'
+import { hasTerminalRunError, terminalRunErrorTitle } from './transcript.ts'
 
 // The production seam: App prepares rows once, then renders only the supplied rows.
 const transcriptNodes = (
@@ -25,6 +25,8 @@ test('shows terminal cleanup errors without treating healthy or active runs as f
     { id: 'active', status: 'running', error: 'Not a terminal diagnostic.' },
   ].map((run) => ({ ...run, createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:02Z' }))
   assert.deepEqual(runs.filter(hasTerminalRunError).map((run) => run.id), ['cancelled', 'succeeded', 'failed'])
+  // A cancelled run's text (why it stopped, or a cleanup issue) is headed by what happened to the run.
+  assert.deepEqual((['failed', 'cancelled', 'succeeded'] as const).map(terminalRunErrorTitle), ['Run failed', 'Run cancelled', 'Run cleanup issue'])
   const html = renderToStaticMarkup(transcriptNodes(
     [], [], () => null, () => null, [], () => null,
     runs.filter(hasTerminalRunError),

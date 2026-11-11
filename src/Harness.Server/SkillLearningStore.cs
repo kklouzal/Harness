@@ -679,7 +679,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return null;
-        if (!await CurrentAsync(connection, transaction, job, token)) return null;
+        if (!(await StandingAsync(connection, transaction, job, token)).Current) return null;
         var result = new List<SkillLearningEvidence>();
         var bytes = 2;
         foreach (var source in job.State.Sources)
@@ -857,7 +857,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
-        if (!await CurrentAsync(connection, transaction, job, token)) stage = "stale";
+        var standing = await StandingAsync(connection, transaction, job, token);
+        if (standing.RestartMode is not null) (stage, state) = ("discovery", Restarted(state));
+        else if (!standing.Current) stage = "stale";
         if (stage is "stale" or "failed") state = state with { Candidate = null, Routines = [], Unresolved = [], Reads = [] };
         var openRefs = state.Unresolved.SelectMany(r => r.EvidenceRefs).Distinct().ToHashSet();
         // Discovery validation enforces this bound as a correctable submission error.
@@ -866,7 +868,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await using var command = new NpgsqlCommand("""
             WITH admission AS MATERIALIZED (SELECT octet_length(@state::jsonb::text)<=65536 AS fits),
             updated AS (
-                UPDATE skill_learning_jobs SET stage=@next,state=@state,attempts=0,updated_at=clock_timestamp(),available_at=clock_timestamp()
+                UPDATE skill_learning_jobs SET stage=@next,state=@state,mode=@mode,attempts=0,updated_at=clock_timestamp(),available_at=clock_timestamp()
                 WHERE id=@id AND stage=@old AND (SELECT fits FROM admission)
                 RETURNING scope_id
             ), progress AS (
@@ -877,6 +879,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             """, connection, transaction);
         command.Parameters.AddWithValue("next", stage); command.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
         command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("old", job.Stage);
+        command.Parameters.AddWithValue("mode", standing.RestartMode ?? job.Mode);
         command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("unresolved", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state.Unresolved));
         command.Parameters.AddWithValue("open", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(retainedSources));
         if (await command.ExecuteScalarAsync(token) is not true)
@@ -946,7 +949,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 case null: return false; // Locked by a writer (or gone: deferring it is then a no-op).
             }
         }
-        var current = await CurrentAsync(connection, transaction, job, token);
+        var (current, restartMode) = await StandingAsync(connection, transaction, job, token);
         StoredSkill? published = null;
         if (current)
         {
@@ -957,11 +960,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token, job.State.ExistingSkillId, job.State.ExpectedRevision);
         }
         var next = NextRoutine(job.State);
-        if (!current) next = ("stale", next.State with { Candidate = null, Routines = [], Unresolved = [], Reads = [], CandidateEvidence = [] });
-        await using var update = new NpgsqlCommand("UPDATE skill_learning_jobs SET stage=@stage,state=@state,attempts=0,published_count=published_count+@published,publication_disposition=@disposition,available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=@id AND stage='publish'", connection, transaction);
+        if (restartMode is not null) next = ("discovery", Restarted(job.State));
+        else if (!current) next = ("stale", next.State with { Candidate = null, Routines = [], Unresolved = [], Reads = [], CandidateEvidence = [] });
+        await using var update = new NpgsqlCommand("UPDATE skill_learning_jobs SET stage=@stage,state=@state,mode=@mode,attempts=0,published_count=published_count+@published,publication_disposition=COALESCE(@disposition,publication_disposition),available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=@id AND stage='publish'", connection, transaction);
         update.Parameters.AddWithValue("published", published is null ? 0 : 1);
-        update.Parameters.AddWithValue("disposition", !current ? "stale" : published is null ? "duplicate_or_stale" : "published");
-        update.Parameters.AddWithValue("id", job.Id); update.Parameters.AddWithValue("stage", current ? next.Stage : "stale");
+        update.Parameters.AddWithValue("disposition", NpgsqlDbType.Text, restartMode is not null ? DBNull.Value : !current ? "stale" : published is null ? "duplicate_or_stale" : (object)"published");
+        update.Parameters.AddWithValue("id", job.Id); update.Parameters.AddWithValue("stage", next.Stage);
+        update.Parameters.AddWithValue("mode", restartMode ?? job.Mode);
         update.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(next.State));
         // The job row is locked at this stage, so anything but one row is a broken invariant:
         // a publication never commits without its job transition.
@@ -976,15 +981,23 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var next = state with { RoutineIndex = state.RoutineIndex + 1, Candidate = null, CandidateEvidence = [], ExistingSkillId = null, ExpectedRevision = null };
         return next.RoutineIndex < next.Routines.Length ? ("distill", next) : ("done", next with { Routines = [], Reads = [] });
     }
-    private static async Task<bool> CurrentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, SkillLearningJob job, CancellationToken token)
+    // A job is stamped with the owner's mode when its window is frozen, and publishes under that stamp (Shadow:
+    // an inert revision; Active: a supplied one). It may not publish under a stamp the owner has since changed,
+    // but its evidence is as valid as before and its cursor has already moved past the window, so a mode change
+    // alone restarts it from discovery under the new mode, as Retry failed does, instead of ending it as stale
+    // (which nothing reads again). Disabled keeps the stamp: the restarted job waits unselected until learning is
+    // on again. An advanced evidence epoch or a missing scope is the real staleness and is terminal.
+    private static async Task<(bool Current, string? RestartMode)> StandingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, SkillLearningJob job, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT 1 FROM execution_scopes s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
-            WHERE s.id=@scope AND s.evidence_epoch=@epoch AND settings.mode=@mode
+            SELECT settings.mode FROM execution_scopes s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
+            WHERE s.id=@scope AND s.evidence_epoch=@epoch
             """, connection, transaction);
-        command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("epoch", job.Epoch); command.Parameters.AddWithValue("mode", job.Mode);
-        return await command.ExecuteScalarAsync(token) is not null;
+        command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("epoch", job.Epoch);
+        var mode = await command.ExecuteScalarAsync(token) as string;
+        return mode is null ? (false, null) : mode == job.Mode ? (true, null) : (false, mode == "disabled" ? job.Mode : mode);
     }
+    private static SkillLearningState Restarted(SkillLearningState state) => new(state.Sources, [], 0, null, [], []);
     private static async Task<bool> FenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);

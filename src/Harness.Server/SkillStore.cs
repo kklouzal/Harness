@@ -154,6 +154,7 @@ internal sealed class SkillStore
         END $function$;
         CREATE OR REPLACE FUNCTION withdraw_skill_contexts() RETURNS trigger LANGUAGE plpgsql AS $function$
         DECLARE key text; affected_run uuid; cancelled_id uuid; cancelled_conversation uuid; cancelled_started boolean;
+            skill_title text; cancel_reason text;
             retention boolean := current_setting('harness.skill_cleanup',true)='retention';
         BEGIN
             -- An owner deletion already cascades every scoped run and receipt.
@@ -193,6 +194,16 @@ internal sealed class SkillStore
             END IF;
             IF TG_OP='UPDATE' AND (NEW.retirement_reason IS NOT DISTINCT FROM OLD.retirement_reason
                 OR NEW.retirement_reason NOT IN ('source_corrected','privacy')) THEN RETURN NEW; END IF;
+            -- Nobody asked for these runs to stop, so each says why (runs.error, which Chat shows on the run and a
+            -- team lead receives as its member's outcome). A deleted skill is named by the title the Library showed;
+            -- the revisions are still there because this runs before the delete cascades.
+            SELECT left(r.document->>'title',200) INTO skill_title FROM skill_revisions r
+                WHERE r.skill_id=OLD.id AND r.document IS NOT NULL ORDER BY r.revision DESC LIMIT 1;
+            cancel_reason := 'Stopped because ' || COALESCE('the learned skill "' || skill_title || '"','a learned skill')
+                || ' this run was using was ' || CASE
+                    WHEN TG_OP='DELETE' THEN 'deleted from the Skill Library.'
+                    WHEN NEW.retirement_reason='source_corrected' THEN 'withdrawn: a conversation it was learned from was changed.'
+                    ELSE 'withdrawn.' END || ' Send a message to continue without it.';
             -- Match RunCancellationPersistence: terminalize active runs and tools,
             -- reset continuation, and suppress autonomous wakes in the same commit.
             -- In the order every multi-run cancellation locks runs (created_at, id: route settlement, account
@@ -202,7 +213,7 @@ internal sealed class SkillStore
                   AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.id)) ORDER BY r.created_at,r.id
             LOOP
                 WITH cancelled AS (
-                    UPDATE runs SET status='cancelled',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),error=NULL
+                    UPDATE runs SET status='cancelled',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),error=cancel_reason
                     WHERE id=affected_run AND owner_user_id=OLD.owner_user_id AND status IN ('queued','running')
                     RETURNING id,owner_user_id,execution_scope_id,conversation_id,started_at
                 ), reset_continuation AS (
@@ -295,6 +306,11 @@ internal sealed class SkillStore
         command.Parameters.AddWithValue("owner", owner);
         return ParseMode(await command.ExecuteScalarAsync(cancellationToken) as string);
     }
+
+    // The text withdraw_skill_contexts writes for a deleted skill, for the Library's deletion, which cancels the
+    // retaining runs itself before the trigger runs (SkillEndpoints). Tests hold the two to the same words.
+    internal static string DeletedSkillStopReason(string? title) =>
+        $"Stopped because {(title is null ? "a learned skill" : $"the learned skill \"{title}\"")} this run was using was deleted from the Skill Library. Send a message to continue without it.";
 
     internal async Task SetModeAsync(Guid owner, SkillMode mode, CancellationToken cancellationToken = default)
     {
