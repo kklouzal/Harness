@@ -4258,6 +4258,10 @@ internal sealed class RunWorker(
                             id = MemoryTools.StableId(stored.Id),
                             action = stored.Action,
                             curation_status = stored.CurationStatus,
+                            // What curation did with it and which pages it touched; the failure's category when it failed.
+                            outcome = stored.Outcome,
+                            pages = stored.Pages is { Count: > 0 } pages ? pages : null,
+                            error = stored.ErrorCategory,
                             recall_suppressed = stored.RecallSuppressed
                         }
                     }, ModelInputJson.EscapedWithoutNulls)
@@ -4269,6 +4273,8 @@ internal sealed class RunWorker(
                         memory = (object?)new
                         {
                             id = MemoryTools.StableId(rememberedId.Value),
+                            title = page?.Title,
+                            path = page?.Path,
                             content = rememberedContent
                         }
                     }, ModelInputJson.EscapedWithoutNulls);
@@ -4287,11 +4293,13 @@ internal sealed class RunWorker(
                     memories = recent.Select(item => new
                     {
                         id = MemoryTools.StableId(item.Id),
+                        title = item.Title,
+                        path = item.Path,
                         snippet = MemoryTools.Snippet(item.Content),
                         updated_at = item.UpdatedAt,
                         curation_status = item.CurationStatus
                     })
-                });
+                }, ModelInputJson.EscapedWithoutNulls);
                 status = "succeeded";
                 error = null;
             }
@@ -4305,14 +4313,7 @@ internal sealed class RunWorker(
                     call.Edit.Action,
                     call.Edit.Content,
                     cancellationToken);
-                content = JsonSerializer.Serialize(new
-                {
-                    queued = true,
-                    saved = true,
-                    searchable_now = call.Edit.Action == MemoryEditAction.Remember,
-                    curation_status = queued.CurationStatus,
-                    id = MemoryTools.StableId(queued.Id)
-                });
+                content = MemoryTools.EditReceipt(call.Edit.Action, queued.CurationStatus, queued.Id);
                 status = "succeeded";
                 error = null;
             }
@@ -4576,7 +4577,7 @@ internal sealed class RunWorker(
         }, ModelInputJson.EscapedWithoutNulls);
     }
 
-    private static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
+    internal static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
     {
         var preview = CronTools.PromptPreview(job.Prompt);
         return new
@@ -4592,7 +4593,16 @@ internal sealed class RunWorker(
             provider = job.ProviderName,
             model = job.SelectedModel,
             reasoning_effort = job.ReasoningEffort,
-            next_run_at = job.NextRunAt,
+            // An admitted one-shot has started its single run: it has no next run and is removed once that run settles.
+            next_run_at = job.OneShotAdmitted ? (DateTime?)null : job.NextRunAt,
+            one_shot_admitted = job.OneShotAdmitted ? true : (bool?)null,
+            // Why the scheduler holds due runs (CronJobRecord.Held), in words the model can pass on.
+            on_hold = job.Held switch
+            {
+                null => null,
+                "provider" => "The job's provider is disabled or no longer serves conversations; due runs wait until an Administrator enables it or the job is given another provider in the Cron view.",
+                var reason => reason
+            },
             pending = job.Pending,
             last_run_status = job.LastRun?.Status
         };

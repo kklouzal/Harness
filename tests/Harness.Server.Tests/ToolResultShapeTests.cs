@@ -132,6 +132,25 @@ public sealed class ToolResultShapeTests : IDisposable
     }
 
     [Fact]
+    public void AttachmentReceiptOfAnIsolatedMemberNamesTheMergeNotAPathItsParentCannotRead()
+    {
+        var conversation = Guid.NewGuid();
+        var own = Path.Combine(Path.GetTempPath(), "owner", "projects", Guid.NewGuid().ToString("D"), "worktrees", conversation.ToString("D"));
+        var parents = Path.Combine(Path.GetTempPath(), "owner", "projects", Guid.NewGuid().ToString("D"), "worktrees", Guid.NewGuid().ToString("D"));
+        Assert.True(AssistantAttachmentService.OwnsWorktree(own, conversation));
+        // A shared member works in its parent's worktree, a chat member in the agent workspace: both share the path.
+        Assert.False(AssistantAttachmentService.OwnsWorktree(parents, conversation));
+        Assert.False(AssistantAttachmentService.OwnsWorktree(Path.Combine(Path.GetTempPath(), "owner", "agents", conversation.ToString("D")), conversation));
+
+        var isolated = new Dictionary<string, object?> { ["status"] = "attached", ["delivery"] = "next_assistant_message" };
+        AssistantAttachmentService.DescribeDelivery(isolated, subagent: true, isolated: true);
+        Assert.Equal("subagent_message_only", isolated["delivery"]);
+        Assert.Equal(AssistantAttachmentService.IsolatedDeliveryNote, isolated["note"]);
+        Assert.Contains("merges your branch", AssistantAttachmentService.IsolatedDeliveryNote);
+        Assert.DoesNotContain("Give workspace_path", AssistantAttachmentService.IsolatedDeliveryNote);
+    }
+
+    [Fact]
     public void InteractiveResultStatesTheTerminalOnlyWhenItStartsOrIsResized()
     {
         var result = new InteractiveResult(Guid.NewGuid(), "running", null, ">>> ", 0, 4, 4, false, 40, 120, DateTime.UtcNow, null, null);
@@ -198,5 +217,57 @@ public sealed class ToolResultShapeTests : IDisposable
         using var failed = JsonDocument.Parse(JsonSerializer.Serialize(PlaywrightPageTool.ToProviderPayload(
             new PlaywrightPageResult("execution_failed", "click", "default", null, "target does not match any elements"))));
         Assert.Equal(["status", "action", "session", "error", "guidance"], Names(failed.RootElement));
+    }
+
+    [Fact]
+    public void MemoryEditReceiptSaysWhatWasQueued()
+    {
+        var id = Guid.NewGuid();
+        using var remember = JsonDocument.Parse(MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id));
+        Assert.Equal(["queued", "action", "saved", "searchable_now", "curation_status", "id"], Names(remember.RootElement));
+        Assert.Equal("remember", remember.RootElement.GetProperty("action").GetString());
+        Assert.True(remember.RootElement.GetProperty("saved").GetBoolean());
+        foreach (var action in new[] { MemoryEditAction.Revise, MemoryEditAction.Forget })
+        {
+            using var later = JsonDocument.Parse(MemoryTools.EditReceipt(action, "pending", id));
+            // Nothing is saved or removed until curation applies the request.
+            Assert.False(later.RootElement.TryGetProperty("saved", out _));
+            Assert.Equal(action.ToContractValue(), later.RootElement.GetProperty("action").GetString());
+            Assert.False(later.RootElement.GetProperty("applied").GetBoolean());
+            Assert.False(later.RootElement.GetProperty("searchable_now").GetBoolean());
+            Assert.Contains("memory_get", later.RootElement.GetProperty("note").GetString());
+            Assert.Equal(MemoryTools.StableId(id), later.RootElement.GetProperty("id").GetString());
+        }
+    }
+
+    [Fact]
+    public void CronJobForTheModelStatesAnAdmittedOneShotAndAHold()
+    {
+        CronJobRecord Job(bool oneShotAdmitted = false, string? held = null) => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            "Report.", 3600, 3600, false, oneShotAdmitted, DateTime.UtcNow.AddHours(1), false, 1, DateTime.UtcNow, DateTime.UtcNow,
+            Guid.NewGuid(), "Provider", "model", null, null, Held: held, OneShotAdmitted: oneShotAdmitted);
+        JsonElement Payload(CronJobRecord job) =>
+            JsonSerializer.SerializeToElement(RunWorker.CronJobProviderPayload(job, fullPrompt: true), ModelInputJson.EscapedWithoutNulls);
+
+        var ordinary = Payload(Job());
+        Assert.True(ordinary.TryGetProperty("next_run_at", out _));
+        Assert.False(ordinary.TryGetProperty("one_shot_admitted", out _));
+        Assert.False(ordinary.TryGetProperty("on_hold", out _));
+
+        var admitted = Payload(Job(oneShotAdmitted: true));
+        Assert.False(admitted.TryGetProperty("next_run_at", out _));
+        Assert.True(admitted.GetProperty("one_shot_admitted").GetBoolean());
+
+        var held = Payload(Job(held: "provider"));
+        Assert.Contains("provider is disabled", held.GetProperty("on_hold").GetString());
+        Assert.True(held.TryGetProperty("next_run_at", out _));
+    }
+
+    [Fact]
+    public void SkillLookupEmptyQueryNotesDoNotClaimASearchThatDidNotRun()
+    {
+        Assert.StartsWith("Searched for the current task", SkillLookupTool.EmptyQueryNote);
+        Assert.DoesNotContain("Searched", SkillLookupTool.EmptyQueryNoSearchNote);
+        Assert.Contains("{}", SkillLookupTool.EmptyQueryNoSearchNote);
     }
 }

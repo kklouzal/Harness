@@ -421,7 +421,13 @@ internal sealed partial class MemoryEditQueue
                    CASE WHEN candidate.action = 'remember'
                              AND candidate.status IN ('pending', 'processing', 'failed')
                              AND suppression.memory_id IS NULL
-                        THEN candidate.content ELSE NULL END
+                        THEN candidate.content ELSE NULL END,
+                   candidate.curation_outcome->>'status',
+                   COALESCE(ARRAY(SELECT jsonb_array_elements_text(
+                       CASE WHEN jsonb_typeof(candidate.curation_outcome->'pagePaths')='array'
+                            THEN candidate.curation_outcome->'pagePaths' ELSE '[]'::jsonb END) LIMIT 8), ARRAY[]::text[]),
+                   CASE WHEN candidate.status = 'failed'
+                        THEN substring(candidate.last_error from '^([a-z][a-z_]{0,63})(?::|$)') ELSE NULL END
             FROM memory_write_candidates candidate
             LEFT JOIN agent_memory_recall_suppressions suppression
               ON suppression.owner_user_id = candidate.owner_user_id
@@ -436,11 +442,16 @@ internal sealed partial class MemoryEditQueue
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new MemoryWriteReceipt(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-            reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4));
+            reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetFieldValue<string[]>(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7));
     }
 
+    // Outcome and Pages: what curation did with the request (the Wiki view's Applied / Already in the Wiki / Not kept,
+    // with the pages it touched); ErrorCategory: the failure's category when the request failed.
     internal sealed record MemoryWriteReceipt(
-        Guid Id, string Action, string CurationStatus, bool RecallSuppressed, string? Content);
+        Guid Id, string Action, string CurationStatus, bool RecallSuppressed, string? Content,
+        string? Outcome = null, IReadOnlyList<string>? Pages = null, string? ErrorCategory = null);
 
     internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
         Guid ownerUserId,
@@ -509,12 +520,12 @@ internal sealed partial class MemoryEditQueue
         if (limit is < 1 or > MemoryTools.MaxLimit)
             throw new ArgumentOutOfRangeException(nameof(limit));
         const string sql = """
-            SELECT id, left(content, @snippet_length), updated_at, curation_status FROM (
-                SELECT id, markdown AS content, updated_at, 'curated' AS curation_status
+            SELECT id, left(content, @snippet_length), updated_at, curation_status, title, path FROM (
+                SELECT id, markdown AS content, updated_at, 'curated' AS curation_status, title, path
                 FROM agent_memory_wiki_pages
                 WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
                 UNION ALL
-                SELECT stored.id, stored.content, stored.updated_at, stored.status
+                SELECT stored.id, stored.content, stored.updated_at, stored.status, NULL, NULL
                 FROM memory_write_candidates stored
                 WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
                   AND stored.origin = 'explicit' AND stored.action = 'remember'
@@ -539,11 +550,14 @@ internal sealed partial class MemoryEditQueue
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             results.Add(new RecentMemory(reader.GetGuid(0), reader.GetString(1),
-                reader.GetDateTime(2), reader.GetString(3)));
+                reader.GetDateTime(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
         return results;
     }
 
-    internal sealed record RecentMemory(Guid Id, string Content, DateTime UpdatedAt, string CurationStatus);
+    // Title and Path: a Wiki page's; null for a saved memory still awaiting curation.
+    internal sealed record RecentMemory(Guid Id, string Content, DateTime UpdatedAt, string CurationStatus,
+        string? Title = null, string? Path = null);
 
     internal async Task<bool> ApplyAndCompleteAsync(
         IReadOnlyList<MemoryEditRequest> requests,

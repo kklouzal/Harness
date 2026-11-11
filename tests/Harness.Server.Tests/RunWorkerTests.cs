@@ -5811,12 +5811,19 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(MemoryTools.StableId(page.Id), memory.GetProperty("id").GetString());
                 Assert.Equal("The alpha editor preference is modal editing.",
                     memory.GetProperty("content").GetString());
-                Assert.Equal(2, memory.EnumerateObject().Count());
+                // A curated memory is a Wiki page: its title and path are what the Wiki and search snippets show for it,
+                // not where it is stored (no source or table name appears).
+                Assert.Equal(["id", "title", "path", "content"], memory.EnumerateObject().Select(property => property.Name));
+                Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("title").GetString()));
+                Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("path").GetString()));
                 using var list = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 var recent = list.RootElement.GetProperty("memories").EnumerateArray().ToArray();
                 Assert.Equal(2, recent.Length);
                 Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "pending");
                 Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "curated");
+                // The curated page is listed with its title and path; a memory awaiting curation has neither.
+                Assert.All(recent, item => Assert.Equal(item.GetProperty("curation_status").GetString() == "curated",
+                    item.TryGetProperty("title", out _) && item.TryGetProperty("path", out _)));
                 Assert.DoesNotContain("wiki", executions[0].ProviderResultContent!,
                     StringComparison.OrdinalIgnoreCase);
                 Assert.DoesNotContain("candidate", executions[0].ProviderResultContent!,
@@ -6215,7 +6222,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("pending", providerResult.RootElement.GetProperty("curation_status").GetString());
                 var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
                 var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
-                Assert.Equal(5, providerResult.RootElement.EnumerateObject().Count());
+                // queued, action, saved, searchable_now, curation_status, id: the receipt names what was queued.
+                Assert.Equal("remember", providerResult.RootElement.GetProperty("action").GetString());
+                Assert.Equal(6, providerResult.RootElement.EnumerateObject().Count());
                 using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
                 var remembered = receiptResult.RootElement.GetProperty("memory");

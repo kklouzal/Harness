@@ -143,7 +143,9 @@ internal static class SkillLookupDelivery
 
         string Serialize() => SkillLookupTool.Result(disabled ? "disabled" : delivered.Count > 0 ? "matched"
             : omitted ? "budget_exceeded" : withdrawn || !searchPerformed ? "unavailable" : "no_match", delivered, omitted,
-            ToolResultNote.Join(inputNote, disabled ? "Skill delivery is disabled or in shadow mode."
+            // The empty-query note says a search ran; when none did, it only says how to ask.
+            ToolResultNote.Join(disabled || !searchPerformed ? inputNote is null ? null : SkillLookupTool.EmptyQueryNoSearchNote : inputNote,
+                disabled ? "Skill delivery is disabled or in shadow mode; lookups return nothing until the owner turns it on, so do not call again."
                 : withdrawn ? "Some selected guidance was withdrawn or changed before delivery."
                     : !searchPerformed ? "No lookup was performed because task context or delivery configuration was unavailable." : null),
             alreadyAvailable);
