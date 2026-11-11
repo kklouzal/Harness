@@ -1463,6 +1463,8 @@ try {
     const { context, page, state, shot } = await open({ navigation: settingsNavigation, setup: withPerAccountServers })
     const frame = page.locator('[data-view="settings"]'), rail = frame.locator('.workspace-rail'), content = frame.locator('.workspace-content')
     await check('a per-account server shows its mode, how many accounts signed in (never who) and that tests use the Administrator’s own credential', async () => {
+      await rail.locator('article', { hasText: 'tickets' }).locator('.provider-badges').getByText('Per account', { exact: true }).waitFor()
+      assert.equal(await rail.locator('article', { hasText: 'github' }).locator('.provider-badges').getByText('Per account').count(), 0)
       await rail.getByRole('button', { name: /tickets/ }).click()
       const section = content.getByRole('region', { name: 'Per-account credentials' })
       await section.getByTestId('mcp-account-count').getByText('2 accounts have entered a credential').waitFor()
@@ -1595,6 +1597,15 @@ try {
       await row.getByLabel('Address after sign-in').waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`${size}-account-mcp-waiting`)
+      // Cancelling a sign-in that stored nothing needs no confirmation and is not reported as a failure.
+      await row.getByRole('button', { name: 'Cancel the sign-in to desk' }).click()
+      await row.getByText('The sign-in to desk was cancelled.').waitFor()
+      await row.locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
+      await row.getByRole('button', { name: 'Sign in to desk' }).waitFor()
+      assert.equal(await row.getByText(/did not finish/).count(), 0)
+      assert.equal(await row.getByText('Waiting for sign-in in the other tab.').count(), 0)
+      await row.getByRole('button', { name: 'Sign in to desk' }).click()
+      await row.getByText('Waiting for sign-in in the other tab.').waitFor()
       state.ownSignInReads = 2
       await row.getByText('Signed in to desk.').waitFor({ timeout: 15_000 })
       await row.locator('.status-chip', { hasText: 'Signed in' }).waitFor()

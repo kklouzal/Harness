@@ -381,6 +381,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         <div className="provider-badges">
           <span>{mcpTransportLabels[server.transport]}</span>
           {server.defaultEnabled && <span>On by default</span>}
+          {server.credentialMode === 'per_account' && <span>Per account</span>}
           {server.allowPrivateNetwork && <span>Private network</span>}
         </div>
       </article>)}

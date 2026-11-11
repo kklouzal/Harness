@@ -90,10 +90,13 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   const pending = server.oauth?.pendingFlow ?? null
   // A sign-in that was waiting and no longer is has finished, one way or the other.
   const wasPending = useRef(false)
+  // Set when this account cancelled the waiting sign-in itself: that is said as such, not as a failure.
+  const cancelled = useRef(false)
   useEffect(() => {
     if (wasPending.current && !pending) {
       setPasting(false); setAuthorizationUrl(null)
-      setNotice(configured ? { text: `Signed in to ${server.name}.`, failed: false }
+      if (cancelled.current) cancelled.current = false
+      else setNotice(configured ? { text: `Signed in to ${server.name}.`, failed: false }
         : { text: `The sign-in to ${server.name} did not finish${server.lastError ? `: ${server.lastError}` : '.'}`, failed: true })
     }
     wasPending.current = pending !== null
@@ -128,7 +131,17 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     setNotice({ text: `Your ${noun(server)} for ${server.name} was removed. Its tools are not offered to your agents until you ${server.authKind === 'oauth' ? 'sign in' : 'enter it'} again.`, failed: false })
     onReload()
   }, 'Your credential was not removed.')
+  // A sign-in still waiting, with nothing stored yet: there is nothing to remove, so it needs no confirmation.
+  const cancelSignIn = () => void run(async () => {
+    cancelled.current = true
+    try { await request<void>(mcpPaths.accountCredential(server.serverId), { method: 'DELETE' }) }
+    catch (failure) { cancelled.current = false; throw failure }
+    setAuthorizationUrl(null); setPasting(false)
+    setNotice({ text: `The sign-in to ${server.name} was cancelled.`, failed: false })
+    onReload()
+  }, 'The sign-in was not cancelled.')
   const signIn = () => void run(async () => {
+    cancelled.current = false
     const started = readMcpAccountOAuthStart(await request<unknown>(mcpPaths.accountOAuthStart(server.serverId), jsonRequest({})), server.serverId)
     onChanged(started.server)
     if (started.authorizationUrl === null) {
@@ -186,7 +199,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     {showForm && server.enabled && <form className="mcp-account-form" noValidate onSubmit={event => { event.preventDefault(); save() }}>
       {server.authKind === 'bearer' && <div className="mcp-field"><label htmlFor={`${id}-token`}>{configured ? 'New token' : 'Your token'}</label>
         <input aria-describedby={fieldError ? `${id}-error` : `${id}-token-help`} aria-invalid={fieldError ? true : undefined} autoCapitalize="none"
-          autoComplete="new-password" id={`${id}-token`} maxLength={MAX_CREDENTIAL_TOKEN} spellCheck={false} type="password" value={token}
+          autoComplete="new-password" autoFocus={editing} id={`${id}-token`} maxLength={MAX_CREDENTIAL_TOKEN} spellCheck={false} type="password" value={token}
           onChange={event => { setToken(event.target.value); setFieldError(null) }} />
         <small id={`${id}-token-help`}>Sent as <code>Authorization: Bearer …</code> on your agents’ calls to this server only.</small></div>}
       {server.authKind === 'headers' && <fieldset className="mcp-headers" aria-describedby={fieldError ? `${id}-error` : undefined}>
@@ -206,10 +219,12 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
         aria-label={`${configured ? 'Sign in again to' : 'Sign in to'} ${server.name}`} onClick={signIn}>{busy ? 'Starting…' : configured ? 'Sign in again' : 'Sign in'}</button>}
       {server.authKind !== 'oauth' && configured && <button disabled={busy} type="button" aria-label={`Replace your ${noun(server)} for ${server.name}`}
         onClick={() => setEditing(true)}>Replace</button>}
-      {(configured || pending) && <ConfirmButton className="danger-button" confirmLabel={`Confirm removing your ${noun(server)} for ${server.name}`} disabled={busy}
+      {pending && !configured && <button className="secondary-button" disabled={busy} type="button" aria-label={`Cancel the sign-in to ${server.name}`}
+        onClick={cancelSignIn}>Cancel sign-in</button>}
+      {configured && <ConfirmButton className="danger-button" confirmLabel={`Confirm removing your ${noun(server)} for ${server.name}`} disabled={busy}
         label={`${server.authKind === 'oauth' ? 'Sign out of' : 'Remove your credential for'} ${server.name}`}
         message={`Remove your ${noun(server)} for ${server.name}? Its tools are then not offered to your agents until you ${server.authKind === 'oauth' ? 'sign in' : 'enter it'} again. Nobody else is affected.`}
-        onConfirm={remove}>{server.authKind === 'oauth' ? (pending && !configured ? 'Cancel sign-in' : 'Sign out') : 'Remove'}</ConfirmButton>}
+        onConfirm={remove}>{server.authKind === 'oauth' ? 'Sign out' : 'Remove'}</ConfirmButton>}
     </div>}
   </li>
 }
