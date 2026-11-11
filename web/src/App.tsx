@@ -813,9 +813,12 @@ export function App({ session }: { session: AccountSession }) {
   }
 
   function showCronRunHistory(agentId: string, conversationId: string) {
+    // The view changes only while this is still the latest navigation: one chosen meanwhile is not taken back.
+    const navigation = explicitNavigationGenerationRef.current
     api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`).then((value) => {
       const job = Array.isArray(value) ? value.find((item) => isRecord(item) && item.conversationId === conversationId) : null
-      if (!isRecord(job) || typeof job.id !== 'string' || selectedAgentIdRef.current !== agentId) return
+      if (!isRecord(job) || typeof job.id !== 'string' || selectedAgentIdRef.current !== agentId
+          || explicitNavigationGenerationRef.current !== navigation) return
       if (initialNotificationRouteRef.current?.conversationId === conversationId) initialNotificationRouteRef.current = null
       // Cron keeps its own choice of agent: the job's agent is the one to show.
       setCronAgentId(agentId)
