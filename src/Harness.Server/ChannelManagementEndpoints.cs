@@ -1050,6 +1050,31 @@ internal static partial class ChannelManagementEndpoints
             return null;
         }
 
+        // Asking for active memory on a binding that cannot have it is refused with the reason, as on creation: the
+        // request's own fields decide where it sends them, the stored ones where it omits them. (The UPDATE below
+        // still forces it off when another field of a later request removes the eligibility.)
+        if (input.ActiveMemory is true)
+        {
+            await using var eligibility = new NpgsqlCommand(
+                "SELECT multi_user, allow_memory_lookups, disabled_tools FROM channel_bindings WHERE id=@id AND owner_user_id=@owner",
+                connection, transaction);
+            eligibility.Parameters.AddWithValue("id", bindingId);
+            eligibility.Parameters.AddWithValue("owner", identity.User.Id);
+            bool storedMultiUser, storedLookups;
+            string[] storedDisabledTools;
+            await using (var reader = await eligibility.ExecuteReaderAsync(cancellationToken))
+            {
+                if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+                (storedMultiUser, storedLookups, storedDisabledTools) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetFieldValue<string[]>(2));
+            }
+            var multiUser = input.ConversationKind == "group" && (input.MultiUser ?? storedMultiUser);
+            var lookups = multiUser && (input.AllowMemoryLookups ?? storedLookups);
+            if (!ActiveMemorySettings.Available(multiUser, lookups, input.DisabledTools ?? storedDisabledTools))
+                return Invalid(multiUser && !lookups
+                    ? "Active memory is unavailable on a multi-user binding unless it allows memory lookups."
+                    : "Active memory is unavailable while the binding's memory_search tool is switched off.");
+        }
+
         const string updateSql = """
             UPDATE channel_bindings
             SET agent_id = @agent_id,

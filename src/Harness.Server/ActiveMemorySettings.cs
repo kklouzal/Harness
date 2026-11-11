@@ -193,8 +193,20 @@ internal static class ActiveMemoryEndpoints
             if (string.IsNullOrEmpty(message) || !TextBounds.IsPersistable(message)
                 || message.Length > ActiveMemoryService.MaximumPreviewMessageLength)
                 return Results.BadRequest(new { error = $"Message must contain 1 to {ActiveMemoryService.MaximumPreviewMessageLength} characters." });
-            if (await ReadAsync(configuration, registry, identity.User.Id, agentId, token) is not { } view) return NotFound();
-            return Results.Ok(await activeMemory.PreviewAsync(identity.User.Id, agentId, message, view.Summarize, view.PastConversations, token));
+            // Only the two settings the dry run needs, not the whole report.
+            bool summarize, pastConversations;
+            await using (var ownerDb = await OwnerDb.ScopeAsync(Connection(configuration), identity.User.Id, token))
+            {
+                await using var settings = new NpgsqlCommand(
+                    "SELECT active_memory_summarize, active_memory_past_conversations FROM agents WHERE id=@agent AND owner_user_id=@owner",
+                    ownerDb.Connection);
+                settings.Parameters.AddWithValue("agent", agentId);
+                settings.Parameters.AddWithValue("owner", identity.User.Id);
+                await using var reader = await settings.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token)) return NotFound();
+                (summarize, pastConversations) = (reader.GetBoolean(0), reader.GetBoolean(1));
+            }
+            return Results.Ok(await activeMemory.PreviewAsync(identity.User.Id, agentId, message, summarize, pastConversations, token));
         });
         app.MapPost("/api/agents/{agentId:guid}/active-memory/revert", async (Guid agentId, RevertRequest request,
             IConfiguration configuration, IProviderRegistryReader registry, CurrentIdentity identity, CancellationToken token) =>
@@ -256,7 +268,8 @@ internal static class ActiveMemoryEndpoints
 
     internal sealed record CalibrationView(Guid Id, string Status, DateTime StartedAt, DateTime? CompletedAt, JsonElement Report);
 
-    // BindingsEnabled: channel bindings of the agent with active memory on (each also keeps calibration running).
+    // BindingsEnabled: enabled channel bindings of the agent with active memory on (each also keeps calibration running;
+    // a disabled binding receives no message, so it counts for neither).
     // NextCalibrationAt: when the weekly job next becomes due (now when it has never run), or null while it is running
     // or while active memory is on nowhere for the agent.
     internal sealed record View(bool Enabled, bool Summarize, bool PastConversations, ProfileView? Profile, UsageView Usage,
@@ -271,7 +284,7 @@ internal static class ActiveMemoryEndpoints
         int bindingsEnabled;
         await using (var settings = new NpgsqlCommand("""
             SELECT active_memory, active_memory_summarize, active_memory_past_conversations,
-                (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory)
+                (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory AND b.enabled)
             FROM agents WHERE id=@agent AND owner_user_id=@owner
             """, ownerDb.Connection, ownerDb.Transaction))
         {
