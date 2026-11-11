@@ -534,8 +534,13 @@ public sealed class ProviderScopePostgreSqlTests
         using var client = ClientFor(factory);
         var extra = await CreateProviderAsync(client, ProviderBody("Raced", "llama.cpp", "http://raced.invalid/"));
 
-        // The barrier is the retirements table, which the removal's reads join: the request waits on it while the other
-        // removal deletes the provider, so whichever of its reads resumes finds the provider gone.
+        // The barrier is the retirements table, which the removal's shared preview and fence read and its scope read does
+        // not: a session waits on it while the other removal deletes the provider. What this proves: the 404 and its
+        // text for a removal that carries expectations, and that no retirement row is left. What it does not prove is
+        // which read found the provider gone: by code order the first statement of the request to touch the table is
+        // the preview (ProviderDeletion.DeleteAsync), but the one waiter reads as "COMMIT" in pg_stat_activity, so it
+        // cannot be told from outside that it is the request in its preview and not the request before its scope read
+        // (tried 2026-11-11 by matching the waiting statement's text).
         await using var winner = new NpgsqlConnection(Cs);
         await winner.OpenAsync(Token);
         await using var transaction = await winner.BeginTransactionAsync(Token);
