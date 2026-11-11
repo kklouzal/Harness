@@ -3555,7 +3555,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
           select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
-          setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} truncated={listedSubagents?.truncated ?? false} />}
+          setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} teamTokens={listedSubagents?.teamTokens ?? null} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

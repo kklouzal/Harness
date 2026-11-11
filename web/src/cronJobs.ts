@@ -44,6 +44,8 @@ export type CronJob = Partial<NodeAssignment> & {
   held?: 'provider' | null
   /** A one-shot job whose single occurrence was already admitted: it has no next run and is removed once its work settles. */
   oneShotAdmitted?: boolean
+  /** The instance's IANA time zone (the agent's own clock: its status snapshot and commands); null when it has no name. */
+  instanceTimeZone?: string | null
 }
 
 /** The owned create endpoint supplies this exact relative resource Location.
@@ -69,7 +71,8 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
       || !(value.reasoningEffort === null || text(value.reasoningEffort, 100))
       || !(value.conversationId === undefined || isUuid(value.conversationId))
       || !(value.held === undefined || value.held === null || value.held === 'provider')
-      || !(value.oneShotAdmitted === undefined || typeof value.oneShotAdmitted === 'boolean'))
+      || !(value.oneShotAdmitted === undefined || typeof value.oneShotAdmitted === 'boolean')
+      || !(value.instanceTimeZone === undefined || value.instanceTimeZone === null || text(value.instanceTimeZone, 128)))
     throw new Error('Scheduled job data is invalid, stale, or belongs to another agent. Refresh the job list.')
   if (expectedRevision !== undefined && value.revision !== expectedRevision)
     throw new Error('Scheduled job changed after this write. Review the current server revision before saving this draft.')
@@ -227,4 +230,23 @@ export function cronScheduleSummary(job: CronJob, formatNext: (value: string) =>
     : job.held === 'provider' || cronJobIsActive(job) ? null : `next ${formatNext(job.nextRunAt)}`
   const cadence = job.oneShot ? 'One-shot' : `Every ${formatCronDuration(job.intervalSeconds)}`
   return [cadence, next, job.isolated ? 'isolated' : 'continuous'].filter(Boolean).join(' · ')
+}
+
+/**
+ * A schedule time for the viewer, and in the instance's zone too when the browser is in another one (the agent reads
+ * its clock there): "Nov 11, 2026, 5:00 PM GMT+1 (9:00 AM MST for the agent)". An unknown or invalid instance zone adds nothing.
+ */
+export function formatCronTimeWithInstance(value: string, instanceTimeZone: string | null | undefined, locale?: string, timeZone?: string): string {
+  const shown = formatCronTime(value, locale, timeZone)
+  if (!instanceTimeZone) return shown
+  try {
+    const there = formatCronTime(value, locale, instanceTimeZone)
+    if (there === shown) return shown
+    const time = new Date(value).toLocaleString(locale, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: instanceTimeZone })
+    const sameDay = new Date(value).toLocaleDateString('en-CA', { timeZone: instanceTimeZone })
+      === new Date(value).toLocaleDateString('en-CA', timeZone ? { timeZone } : {})
+    return `${shown} (${sameDay ? time : there} for the agent)`
+  } catch {
+    return shown
+  }
 }

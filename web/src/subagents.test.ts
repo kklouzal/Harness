@@ -3,7 +3,7 @@ import test from 'node:test'
 import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
-  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, isSubagentTool, mainStatus,
+  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
   subagentBranchLabel, subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
@@ -312,4 +312,16 @@ test('a team message shows its time, and its date too when it is from another da
   // The day is the viewer's: 05:30 UTC on the 11th is still the 10th in Phoenix.
   assert.equal(teamMessageTime('2026-11-11T05:30:00Z', now, 'en-US', 'America/Phoenix'), 'Nov 10, 10:30 PM')
   assert.equal(teamMessageTime('2026-11-11T05:30:00Z', now, 'en-US', 'UTC'), '05:30 AM')
+})
+
+test('the team list carries the turn\'s token use against a set budget, and says when it is used up', () => {
+  const parent = '10000000-0000-4000-8000-0000000000aa'
+  const list = (teamTokens?: unknown) => ({ items: [subagent()], truncated: false, teamMessagesVersion: '1:a:0', ...(teamTokens === undefined ? {} : { teamTokens }) })
+  assert.equal(isSubagentList(list(), parent), true)
+  assert.equal(isSubagentList(list(null), parent), true)
+  assert.equal(isSubagentList(list({ used: 49_000, budget: 50_000 }), parent), true)
+  for (const bad of [{ used: -1, budget: 50_000 }, { used: 1, budget: 0 }, { used: 1 }, 'x'])
+    assert.equal(isSubagentList(list(bad), parent), false, JSON.stringify(bad))
+  assert.deepEqual(teamBudgetLabel({ used: 49_000, budget: 50_000 }), { text: 'turn budget 49k / 50k tok', exhausted: false })
+  assert.deepEqual(teamBudgetLabel({ used: 51_200, budget: 50_000 }), { text: 'turn budget 51.2k / 50k tok', exhausted: true })
 })

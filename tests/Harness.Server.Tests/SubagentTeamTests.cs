@@ -330,8 +330,10 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal("15k in/1k out", team.RootElement.GetProperty("team_tokens").GetString());
             await using var connection = await f.Open();
             await using var transaction = await connection.BeginTransactionAsync(f.Token);
-            var item = Assert.Single(Assert.IsType<SubagentStore.SubagentList>(await SubagentStore.ReadListAsync(connection, transaction,
-                f.Parent.OwnerUserId, f.Parent.ConversationId, f.Token)).Items);
+            var listed = Assert.IsType<SubagentStore.SubagentList>(await SubagentStore.ReadListAsync(connection, transaction,
+                f.Parent.OwnerUserId, f.Parent.ConversationId, f.Token));
+            Assert.Null(listed.TeamTokens); // No budget is set.
+            var item = Assert.Single(listed.Items);
             Assert.Equal((15_000L, 1_000L), (item.PromptTokens, item.CompletionTokens));
             Assert.Equal(child.Handle, item.Handle);
         });

@@ -53,6 +53,9 @@ internal static class CronJobEndpoints
         public Guid ConversationId => job.ConversationId;
         public string? Held => job.Held;
         public bool OneShotAdmitted => job.OneShotAdmitted;
+        // The instance's time zone (the agent's status snapshot and commands use it), named when it has an IANA name, so the
+        // Cron view can show a schedule time there too when the browser is in another zone.
+        public string? InstanceTimeZone => global::InstanceTimeZone.Current.Id;
     }
 
     private static async Task<IResult> CreateAsync(

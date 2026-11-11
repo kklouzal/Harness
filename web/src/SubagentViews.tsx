@@ -28,7 +28,7 @@ import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
   childRunStatus, isLiveSubagent, subagentBranchLabel, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
-  waitingForLabel, type MainStatus, type Subagent, type SubagentStatus,
+  teamBudgetLabel, waitingForLabel, type MainStatus, type Subagent, type SubagentStatus, type TeamTokenUse,
 } from './subagents.ts'
 import { TeamMessages } from './TeamMessages.tsx'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -59,7 +59,9 @@ const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', 
  * entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status. A tab beside
  * it shows the team's board and messages instead (TeamMessages.tsx).
  */
-export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen }: {
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null }: {
+  /** The team's token use against its budget this turn, when a budget is set. */
+  teamTokens?: TeamTokenUse | null
   main: { status: MainStatus; rate: number | null }
   subagents: readonly Subagent[]
   truncated: boolean
@@ -97,6 +99,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   // The listed members' provider tokens together (retired members leave the list; subagent status has the whole team's).
   const listedTokens = subagents.reduce((sum, item) => ({ input: sum.input + item.promptTokens, output: sum.output + item.completionTokens }),
     { input: 0, output: 0 })
+  const budget = teamTokens ? teamBudgetLabel(teamTokens) : null
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = entries.findIndex(entry => entry.key === tabKey)
     const next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? Math.min(entries.length - 1, index + 1)
@@ -113,7 +116,11 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
       <div className="subagent-list-header">
         <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span>
           {subagents.length > 0 && <span className="subagent-list-total" title="Provider tokens of the listed subagents together: input / output">
-            {' · '}{tokenCountLabel(listedTokens.input)} / {tokenCountLabel(listedTokens.output)} tok</span>}</h3>
+            {' · '}{tokenCountLabel(listedTokens.input)} / {tokenCountLabel(listedTokens.output)} tok</span>}
+          {budget && <span className={`subagent-list-budget${budget.exhausted ? ' exhausted' : ''}`}
+            title={budget.exhausted ? 'The team token budget for this turn is used up: running subagents are stopped and no new ones start until your next message.'
+              : 'Input plus output tokens of all subagents in this turn of the main conversation, against the team token budget (Settings, Subagents).'}>
+            {' · '}{budget.text}{budget.exhausted && ' (used up)'}</span>}</h3>
         <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
           {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
             key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}

@@ -249,7 +249,7 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 #### Subagent list
 
 The `conversation-state` snapshot of a conversation that has a team adds
-`subagents: { items: [{ id, conversationId, handle, title, status, createdAt, startedAt, completedAt, retiresAt, promptTokens, completionTokens, outputTokensPerSecond, error, parentHandle, depth, waitingFor, branch, branchStatus, unmerged }], truncated, teamMessagesVersion }`;
+`subagents: { items: [{ id, conversationId, handle, title, status, createdAt, startedAt, completedAt, retiresAt, promptTokens, completionTokens, outputTokensPerSecond, error, parentHandle, depth, waitingFor, branch, branchStatus, unmerged }], truncated, teamMessagesVersion, teamTokens }`;
 it is absent when no member is listed (for a member's conversation, its own members). For the team's main conversation
 the list holds the whole team; `parentHandle` names the member that created an item (null when the listed conversation
 did), `depth` is 1 for those and counts down the tree, and `waitingFor` is `reply` or `children` while `status` is
@@ -265,7 +265,7 @@ failure, at most 500 characters. `branch`, `branchStatus` (`active`, `parked`, `
 isolated (worktree) member's branch; all three are null for a member that shares its parent's workspace. Which members are listed (every member not retired, never one whose creation a rewind
 hid), the order (newest first) and the bound (32, active members kept, `truncated` when more exist) are defined in
 [Subagents](execution.md#subagents). Each change of a member's state, start, completion or latest provider call notifies
-the parent's stream, so the list updates without polling. `teamMessagesVersion` (opaque text, at most 100 characters)
+the parent's stream, so the list updates without polling. `teamTokens` is `{ used, budget }` while a team token budget is set (the members' input plus output tokens in the main conversation's current turn, and the budget; the figures the agents' status gives) and `null` otherwise. `teamMessagesVersion` (opaque text, at most 100 characters)
 changes when the [team messages](#team-messages) newest page can read differently: a new message (task, message, post
 or reply) or a member's retirement (shown as `senderRetired`). It is the newest message's creation time and id and the
 team's retired member count; messages are never edited, and deliveries and reply targets go only with the team. Sending a
@@ -389,7 +389,7 @@ The `conversation-state` snapshot lists pending requests as `mcpElicitations: [{
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `GET /api/agents/{agentId}/cron-jobs` | — | Owned agent schedules and current execution state. Each job also carries `conversationId` (its private conversation, whose transcript the Cron view shows as *Run history* through the ordinary conversation routes, answering only the job's pending question there; it stays out of `GET /api/agents/{agentId}/conversations`), `held` (`"provider"` while the job's provider is disabled or not used for chat, so nothing is admitted; otherwise `null`) and `oneShotAdmitted` (a one-shot whose single occurrence was admitted: `nextRunAt` no longer applies). | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
+| `GET /api/agents/{agentId}/cron-jobs` | — | Owned agent schedules and current execution state. Each job also carries `conversationId` (its private conversation, whose transcript the Cron view shows as *Run history* through the ordinary conversation routes, answering only the job's pending question there; it stays out of `GET /api/agents/{agentId}/conversations`), `held` (`"provider"` while the job's provider is disabled or not used for chat, so nothing is admitted; otherwise `null`) `oneShotAdmitted` (a one-shot whose single occurrence was admitted: `nextRunAt` no longer applies) and `instanceTimeZone` (the instance's IANA zone, `null` when it has no name; the Cron view also shows the next run there when the browser is in another zone). | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `POST /api/agents/{agentId}/cron-jobs` | Schedule request; see `CronJobEndpoints`. Optional `nextRunAt`: the first run, an instant with `Z` or a numeric offset, in the future and within 365 days (`400` otherwise) | Create a bounded scheduled task with provider/model/isolation/one-shot policy. Without `nextRunAt` the first run is one interval from now. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `PUT /api/cron-jobs/{jobId}` | Full schedule update; see `CronJobEndpoints`. Optional `nextRunAt` as above | Update inactive eligible work; preserve scheduling and active-run guards. `nextRunAt` sets the next run; without it the next run is kept, or is one interval from now when the interval changed. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `DELETE /api/cron-jobs/{jobId}` | — | Deletes eligible schedule/private history after execution and managed-browser retirement. Active/changed state returns `409`; unavailable/unconfirmed cleanup returns `503`, retaining rows for scoped reconciliation. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |

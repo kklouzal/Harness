@@ -1401,7 +1401,11 @@ internal sealed class SubagentStore(
     // and the team's retired member count. That suffices: a message is written once and never edited; its deliveries and
     // reply target are removed only with whole conversations, and a member conversation goes only with its team's main
     // conversation (the parent's deletion; children are refused); retirement is never undone, so the count only grows.
-    internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated, string TeamMessagesVersion);
+    // TeamTokens: with a team token budget set (Settings, Subagents), the team's member tokens in the root's current turn and
+    // that budget, as the agents' status and `subagent status` give them; null without a budget.
+    internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated, string TeamMessagesVersion,
+        TeamTokenUse? TeamTokens = null);
+    internal sealed record TeamTokenUse(long Used, long Budget);
 
     private static string ItemColumnsSql(string member) => $"""
         {member}.id,{member}.conversation_id,{member}.handle,{member}.title,{StateSql(member)},{member}.created_at,
@@ -1454,7 +1458,10 @@ internal sealed class SubagentStore(
                     ORDER BY post.created_at DESC,post.id DESC LIMIT 1) newest ON true
                 CROSS JOIN LATERAL (SELECT count(*) AS members FROM team_members retired_member
                     WHERE retired_member.team_conversation_id=team.id AND retired_member.retired_at IS NOT NULL) retired
-            ) FROM (
+            ),(SELECT {SubagentSettings.TeamTokenBudgetSql}),
+            (SELECT CASE WHEN {SubagentSettings.TeamTokenBudgetSql} > 0 THEN harness_team_turn_tokens(
+                COALESCE((SELECT team_conversation_id FROM team_members WHERE conversation_id=@conversation), @conversation)) ELSE 0 END)
+            FROM (
                 SELECT {ItemColumnsSql("m")},row_number() OVER (ORDER BY {OccupiesSlotSql("m")} DESC,m.created_at DESC,m.id DESC) AS position
                 FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
                 WHERE m.owner_user_id=@owner AND (m.team_conversation_id=@conversation OR m.parent_conversation_id=@conversation)
@@ -1467,14 +1474,16 @@ internal sealed class SubagentStore(
         var items = new List<ListedSubagent>();
         var truncated = false;
         string? version = null;
+        TeamTokenUse? teamTokens = null;
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
             {
                 version = reader.GetString(20);
+                if (reader.GetInt64(21) is > 0 and var budget) teamTokens = new(reader.GetInt64(22), budget);
                 if (reader.GetInt64(19) > MaximumListed) truncated = true;
                 else items.Add(ReadItem(reader));
             }
-        return items.Count == 0 ? null : new(items, truncated, version!);
+        return items.Count == 0 ? null : new(items, truncated, version!, teamTokens);
     }
 
     /// <summary>

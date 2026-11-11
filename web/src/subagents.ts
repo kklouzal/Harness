@@ -55,7 +55,16 @@ export type UnmergedWork = { commits: number; files: number; insertions: number;
 
 /** `teamMessagesVersion` changes exactly when the Team messages view's newest page would read differently
  * (SubagentStore.ReadListAsync): the view rereads on its change, not on every snapshot. */
-export type SubagentList = { items: Subagent[]; truncated: boolean; teamMessagesVersion: string }
+export type SubagentList = { items: Subagent[]; truncated: boolean; teamMessagesVersion: string
+  /** With a team token budget set: the members' tokens in the main conversation's current turn, and the budget. */
+  teamTokens?: TeamTokenUse | null }
+export type TeamTokenUse = { used: number; budget: number }
+const isTeamTokenUse = (value: unknown): value is TeamTokenUse => isRecord(value) && isCount(value.used) && isCount(value.budget) && value.budget > 0
+
+/** The heading's budget text and whether it is used up (members are then stopped and creation refused). */
+export function teamBudgetLabel(use: TeamTokenUse): { text: string; exhausted: boolean } {
+  return { text: `turn budget ${tokenCountLabel(use.used)} / ${tokenCountLabel(use.budget)} tok`, exhausted: use.used >= use.budget }
+}
 
 /** The server's bounds (SubagentStore.MaximumListed, MaximumListedErrorCharacters, the title column). */
 export const MAX_LISTED_SUBAGENTS = 32
@@ -123,7 +132,8 @@ export function isSubagentList(value: unknown, parentConversationId: string): va
   if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
     || typeof value.teamMessagesVersion !== 'string' || value.teamMessagesVersion.length === 0
     || value.teamMessagesVersion.length > MAX_TEAM_MESSAGES_VERSION
-    || value.items.length === 0 || value.items.some(item => item.status === 'retired')) return false
+    || value.items.length === 0 || value.items.some(item => item.status === 'retired')
+    || !(value.teamTokens === undefined || value.teamTokens === null || isTeamTokenUse(value.teamTokens))) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))
 }

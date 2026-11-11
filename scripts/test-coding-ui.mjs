@@ -407,6 +407,10 @@ async function route(state, request) {
     return json(value, 201)
   }
   if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
+  // An agent's scheduled jobs (CronJobsView); their conversations are never in the agent's conversation list.
+  const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
+  if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
+  if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
 
 
   // Coding projects.
@@ -1023,6 +1027,41 @@ try {
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
     })
     await check('needs input: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // A scheduled job asked a question: its conversation is not a Chat conversation, so the entry opens Cron's run history.
+  sections.add(async () => {
+    const cronConversation = uuid(950), cronJob = uuid(951)
+    const { context, page, state, emitState, shot } = await open({ setup: (value) => {
+      value.cronJobs = { [agentA]: [{ id: cronJob, ownerUserId: 'fixture-user', agentId: agentA, prompt: 'Check the nightly build', intervalSeconds: 86_400,
+        maxRunDurationSeconds: 3_600, isolated: false, oneShot: false, nextRunAt: stamp(1_500), pending: false, revision: 1, createdAt: stamp(1), updatedAt: stamp(1),
+        providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, conversationId: cronConversation, held: null,
+        oneShotAdmitted: false, lastRun: { id: uuid(952), status: 'succeeded', createdAt: stamp(5), startedAt: stamp(5), completedAt: stamp(6), error: null,
+          scheduledFor: stamp(5), cancellationRequestedAt: null, timedOutAt: null } }] }
+      value.pendingQuestions = [{ conversationId: cronConversation, agentId: agentA, runId: uuid(952), executionId: uuid(953), conversationTitle: 'Scheduled job',
+        agentName: 'Coder', createdAt: stamp(6), reminderDueAt: stamp(21) }]
+    } })
+    await check('a Needs input entry for a scheduled job opens Cron on that job\'s run history', async () => {
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      await page.locator('#messages-title').filter({ hasText: 'Plain chat' }).waitFor()
+      await rail.locator('.conversation-needs-input', { hasText: 'Scheduled job' }).click()
+      const banner = page.getByRole('region', { name: 'Run history' })
+      await banner.waitFor()
+      assert.match(await banner.textContent(), /Run history:\s*Check the nightly build/)
+      assert.equal(await page.locator('[data-view="cron"] .cron-job-row[aria-current="true"] strong').textContent(), 'Check the nightly build')
+      await shot('cron-attention-history')
+      // Back shows that job's schedule; the request is spent, so returning to Cron later opens as usual.
+      await banner.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      assert.equal(await page.locator('#cron-prompt').inputValue(), 'Check the nightly build')
+      // The Chat entry's name carries the attention count, so the entries are found by their titles.
+      await page.locator('.primary-navigation button[title="Chat"]').click()
+      await page.locator('#messages-title').filter({ hasText: 'Plain chat' }).waitFor()
+      await page.locator('.primary-navigation button[title="Cron"]').click()
+      await page.getByText('No cron job selected', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('region', { name: 'Run history' }).count(), 0)
+    })
+    await check('cron attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -2229,6 +2268,17 @@ try {
       const status = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-status')
       assert.equal(await status('token-probe-5').getAttribute('title'), 'Asked grammar-check-4 a question and waits for its reply.')
       assert.equal(await status('grammar-check-4').getAttribute('title'), 'Waits for the reports of its own subagents.')
+      // With a team token budget set, the heading adds the turn's use against it, and says when it is used up.
+      state.subagents[plain].teamTokens = { used: 30_600, budget: 500_000 }
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget', { hasText: 'turn budget 30.6k / 500k tok' }).waitFor()
+      assert.equal(await list.locator('.subagent-list-budget.exhausted').count(), 0)
+      state.subagents[plain].teamTokens = { used: 512_000, budget: 500_000 }
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget.exhausted', { hasText: 'turn budget 512k / 500k tok (used up)' }).waitFor()
+      delete state.subagents[plain].teamTokens
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget').waitFor({ state: 'detached' })
       // Waiting members are active (the server's states): they are counted and not dimmed as ended ones are.
       assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 5 active · \S+ \/ \S+ tok$/)
       assert.deepEqual(await list.locator('.subagent-entry.finished .subagent-handle').allTextContents(), ['lexer-tests-2'])

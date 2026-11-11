@@ -17,6 +17,7 @@ import {
   durationSeconds,
   formatCronDuration,
   formatCronTime,
+  formatCronTimeWithInstance,
   localDateTimeInputValue,
   mergeCronJobSnapshot,
   validateCronDuration,
@@ -201,4 +202,16 @@ test('the job decoder accepts the run-history fields and refuses malformed ones'
   assert.equal(decodeCronJob({ ...scheduled }, 'agent').conversationId, undefined)
   for (const bad of [{ conversationId: 'not-a-uuid' }, { held: 'quota' }, { oneShotAdmitted: 'yes' }])
     assert.throws(() => decodeCronJob({ ...wire, ...bad }, 'agent'), /invalid/)
+})
+
+test('a viewer in another zone than the instance also sees the time the agent reads', () => {
+  const at = '2026-11-11T16:00:00Z'
+  assert.equal(formatCronTimeWithInstance(at, 'America/Phoenix', 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1 (9:00 AM MST for the agent)')
+  // Another calendar day there is said in full.
+  assert.equal(formatCronTimeWithInstance('2026-11-11T02:00:00Z', 'America/Phoenix', 'en-US', 'Europe/Berlin'),
+    'Nov 11, 2026, 3:00 AM GMT+1 (Nov 10, 2026, 7:00 PM MST for the agent)')
+  // The same zone, an unnamed instance zone or a name the browser does not know adds nothing.
+  assert.equal(formatCronTimeWithInstance(at, 'America/Phoenix', 'en-US', 'America/Phoenix'), 'Nov 11, 2026, 9:00 AM MST')
+  assert.equal(formatCronTimeWithInstance(at, null, 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
+  assert.equal(formatCronTimeWithInstance(at, 'Not/AZone', 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
 })

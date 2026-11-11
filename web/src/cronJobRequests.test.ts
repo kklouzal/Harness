@@ -29,7 +29,7 @@ const names = [
   'setMutatingJobId', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
   'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setNodeId', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
-  'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryOpen',
+  'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryJobId',
   'validateCronNextRun', 'localDateTimeInputValue', 'setDirty',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
@@ -68,7 +68,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
     isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
-    promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyOpen: false, dirty: false,
+    promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyJobId: null, dirty: false,
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,

@@ -19,6 +19,7 @@ import {
   durationParts,
   durationSeconds,
   formatCronTime,
+  formatCronTimeWithInstance,
   localDateTimeInputValue,
   mergeCronJobSnapshot,
   validateCronDuration,
@@ -101,6 +102,11 @@ type Props = {
   providerPlugins: ProviderPluginDescriptor[]
   request: ApiRequest
   onOpenAgents: () => void
+  /** Shows this job's run history (a notification or Needs input entry named its conversation); `token` distinguishes
+   * repeated requests for the same job. */
+  showHistory?: { jobId: string; token: number } | null
+  /** The request was honoured, so the owner can drop it (a later visit to Cron then opens as usual). */
+  onHistoryShown?: () => void
 }
 
 function DurationFields({
@@ -134,6 +140,8 @@ export function CronJobsView({
   providerPlugins,
   request,
   onOpenAgents,
+  showHistory = null,
+  onHistoryShown,
 }: Props) {
   const [jobs, setJobs] = useState<CronJob[]>([])
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
@@ -149,7 +157,8 @@ export function CronJobsView({
   // The next run as a datetime-local value; sent only after the user changed it (empty: the server's rule).
   const [nextRun, setNextRun] = useState('')
   const [nextRunEdited, setNextRunEdited] = useState(false)
-  const [historyOpen, setHistoryOpen] = useState(false)
+  // The job whose run history is shown in the editor's place (the editor's own state, a draft included, stays as it is).
+  const [historyJobId, setHistoryJobId] = useState<string | null>(null)
   // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
   const [dirty, setDirty] = useState(false)
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
@@ -181,6 +190,7 @@ export function CronJobsView({
   const draftGenerationRef = useRef(0)
   const loadGenerationRef = useRef(0)
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
+  const historyJob = historyJobId === null ? null : jobs.find((job) => job.id === historyJobId) ?? null
   keptDraftRef.current = dirty && formMode !== 'closed' && (formMode === 'create' || editRevision !== null) ? {
     mode: formMode, jobId: formMode === 'edit' ? editRevision!.id : null, revision: formMode === 'edit' ? editRevision!.revision : null,
     prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
@@ -254,7 +264,7 @@ export function CronJobsView({
     setEditRevision(null)
     setSelectedJobId(null)
     setFormMode('closed')
-    setHistoryOpen(false)
+    setHistoryJobId(null)
     setSaving(false)
     setUnconfirmedWrite(false)
     setLoading(false)
@@ -379,23 +389,35 @@ export function CronJobsView({
     setSaveAttempted(false)
     setSelection(draft.selection)
     defaultSelectionOnCatalog.current = false
-    setHistoryOpen(false)
+    setHistoryJobId(null)
     setFormMode(draft.mode)
     setDirty(true)
     setNotice('Your unsaved changes were kept while you were away. Save the job, or choose another to discard them.')
   }
 
+  // A requested run history opens once its job is listed (the first load after the request, or at once).
+  const shownHistoryToken = useRef<number | null>(null)
+  useEffect(() => {
+    if (!showHistory || shownHistoryToken.current === showHistory.token || !jobs.some((job) => job.id === showHistory.jobId)) return
+    shownHistoryToken.current = showHistory.token
+    setHistoryJobId(showHistory.jobId)
+    onHistoryShown?.()
+  }, [jobs, onHistoryShown, showHistory])
+
   // Back to schedule: the keyboard position returns to the control that opened the history.
   const returnFromHistory = useRef(false)
   function closeHistory() {
     returnFromHistory.current = true
-    setHistoryOpen(false)
+    // Opened from a notification, the history's job may not be the one in the editor: Back shows that job's schedule,
+    // unless an unsaved draft of another job is waiting there.
+    if (historyJob && selectedJobId !== historyJob.id && !draftAtRisk) openEdit(historyJob)
+    else setHistoryJobId(null)
   }
   useEffect(() => {
-    if (historyOpen || !returnFromHistory.current) return
+    if (historyJobId !== null || !returnFromHistory.current) return
     returnFromHistory.current = false
     document.getElementById('cron-run-history')?.focus()
-  }, [historyOpen])
+  }, [historyJobId])
 
   function openCreate() {
     editorGenerationRef.current += 1
@@ -411,7 +433,7 @@ export function CronJobsView({
     setNodeId(null)
     setNextRun('')
     setNextRunEdited(false)
-    setHistoryOpen(false)
+    setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
     setSaveAttempted(false)
@@ -435,7 +457,7 @@ export function CronJobsView({
     setNodeId(job.nodeId ?? null)
     setNextRun('')
     setNextRunEdited(false)
-    setHistoryOpen(false)
+    setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
     setSaveAttempted(false)
@@ -789,7 +811,7 @@ export function CronJobsView({
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
-            <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => confirmDiscard(draftAtRisk, () => openEdit(job))} type="button">
+            <button aria-current={job.id === (historyJobId ?? selectedJobId) ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => confirmDiscard(draftAtRisk, () => openEdit(job))} type="button">
               <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)}</small><small>{cronScheduleSummary(job, rowNextRun)}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
             </button>
           ))}
@@ -802,20 +824,20 @@ export function CronJobsView({
         {error && <p className="error workspace-feedback" role="alert">{error}</p>}
         {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
         {discardDialog}
-        {loading && jobs.length === 0 && formMode === 'closed' ? (
+        {historyJob?.conversationId ? (
+          <div className="cron-history">
+            <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
+              conversationId={historyJob.conversationId} details={{ title: cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
+              expandReasoningBlocks={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY} />
+            <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
+          </div>
+        ) : loading && jobs.length === 0 && formMode === 'closed' ? (
           <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
             description={agent ? 'Choose a job or add one from the list.' : 'Create an agent in the Agents tab first; choose an existing agent from Chat.'}
             title={agent ? 'No cron job selected' : 'No agent selected'}
           />
-        ) : historyOpen && selectedJob?.conversationId ? (
-          <div className="cron-history">
-            <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
-              conversationId={selectedJob.conversationId} details={{ title: cronPromptPreview(selectedJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
-              expandReasoningBlocks={false} key={selectedJob.conversationId} showInjections={false} subject={RUN_HISTORY} />
-            <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
-          </div>
         ) : (
           <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null); setDirty(true) }} onSubmit={save}>
             <WorkspaceHeader
@@ -824,7 +846,7 @@ export function CronJobsView({
                 <button aria-describedby={selectedJob && cronJobIsActive(selectedJob) ? 'cron-active-note' : undefined} disabled={saving || unconfirmedWrite || Boolean(selectedJob && cronJobIsActive(selectedJob))} type="submit">{saving ? 'Saving…' : 'Save job'}</button>
               </>}
               eyebrow={formMode === 'create' ? 'New schedule' : selectedJob ? cronJobStatus(selectedJob) : 'Schedule unavailable'}
-              meta={selectedJob ? cronNextRunText(selectedJob) : undefined}
+              meta={selectedJob ? cronNextRunText(selectedJob, (value) => formatCronTimeWithInstance(value, selectedJob.instanceTimeZone)) : undefined}
               title={formMode === 'create' ? 'Add cron job' : 'Edit cron job'}
             />
             <WorkspaceBody className="cron-editor-body">
@@ -834,7 +856,7 @@ export function CronJobsView({
                   actions={<>
                     {selectedJob.lastRun && <span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.status === 'running' && selectedJob.lastRun.timedOutAt ? 'timing out' : selectedJob.lastRun.status === 'running' && selectedJob.lastRun.cancellationRequestedAt ? 'cancelling' : selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span>}
                     <button aria-describedby={selectedJob.held === 'provider' ? 'cron-held-note' : undefined} className="secondary-button" disabled={mutatingJobId !== null || cronJobIsActive(selectedJob) || selectedJob.pending || Boolean(selectedJob.oneShotAdmitted) || selectedJob.held === 'provider'} onClick={() => void runNow(selectedJob)} title="Runs the saved job once now; the schedule is unchanged" type="button">Run now</button>
-                    {selectedJob.conversationId && selectedJob.lastRun && <button className="secondary-button" id="cron-run-history" onClick={() => setHistoryOpen(true)} type="button">Run history</button>}
+                    {selectedJob.conversationId && selectedJob.lastRun && <button className="secondary-button" id="cron-run-history" onClick={() => setHistoryJobId(selectedJob.id)} type="button">Run history</button>}
                   </>}
                   description={selectedJob.lastRun ? <>Scheduled {formatCronTime(selectedJob.lastRun.scheduledFor)}</> : 'This job has not run yet.'}
                   title="Latest run"
