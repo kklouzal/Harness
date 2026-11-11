@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
-import { api, failureText, jsonRequest } from './appApi.ts'
+import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
   codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
@@ -1075,6 +1075,8 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     for (const row of rows) {
       setProgress(`Deleting conversation ${removed.length + 1} of ${rows.length}…`)
       try { await api<void>(`/api/conversations/${encodeURIComponent(row.conversationId)}`, { method: 'DELETE' }) } catch (failure) {
+        // Already deleted elsewhere (another tab, a channel): gone is what was asked for.
+        if (failure instanceof ApiError && failure.status === 404) { removed.push(row); continue }
         refusal = `“${row.title ?? 'Untitled conversation'}” was not deleted: ${failureText(failure, 'The conversation could not be deleted.')} `
           + `${removed.length === 0 ? 'Nothing was deleted' : `${removed.length} of ${rows.length} conversations were deleted`} and the project was kept. `
           + 'Finish or stop what that conversation is doing, then delete the project again.'
@@ -1092,7 +1094,8 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     if (removed.length > 0) conversationsDeleted(removed)
     // The dialog closes with the project: no state of this tab is left to reset.
     if (refusal === null) { deleted(); return }
-    if (removed.length > 0) reloadConversations()
+    // Any refusal may mean the list is not what the server has (a conversation started elsewhere): read it again.
+    reloadConversations()
     setError(refusal)
     setProgress(null)
     setDeleting(false)
@@ -1107,7 +1110,7 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     {count > 0 && <p><strong>This also deletes {count === 1 ? 'the project’s conversation' : `the project’s ${count} conversations`}:</strong>{' '}
       {count === 1 ? 'its transcript, its branch and worktree with any work that was not merged or pushed, and its checkpoints.'
         : 'their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints.'}
-      {' '}A conversation that is still working or has an open terminal is not deleted: the deletion stops there and names it. If a
+      {' '}A conversation that is still working is not deleted: the deletion stops there and names it. Its open terminals are closed. If a
       Cloak channel binding targets this project, remove the project from that binding first, or the project is kept after its
       conversations are gone.</p>}
     {conversations?.status === 'loading' && <p role="status">Reading the project’s conversations…</p>}
