@@ -16,7 +16,7 @@ internal sealed class ProviderSpeechService(
             || !providerAdapters.TryResolveCapability<IProviderSpeechToTextCapability>(
                 provider.Type, out var capability))
             throw new ProviderUnavailableException(
-                "Configured speech-to-text provider is unavailable.");
+                $"No enabled speech-to-text default provider is configured. An Administrator can set one in {GenerationProviderFailures.Settings}.");
 
         return ProviderSpeechContract.Validate(await capability!.TranscribeAsync(
             provider, request, cancellationToken));
@@ -40,7 +40,7 @@ internal sealed class ProviderSpeechService(
             || !providerAdapters.TryResolveCapability<IProviderTextToSpeechCapability>(
                 provider.Type, out var capability))
             throw new ProviderUnavailableException(
-                "Configured text-to-speech provider is unavailable.");
+                $"No enabled text-to-speech default provider is configured; no speech was synthesized. An Administrator can set one in {GenerationProviderFailures.Settings}.");
 
         return ProviderSpeechContract.Validate(await capability!.SynthesizeAsync(
             provider, request, destination, cancellationToken));

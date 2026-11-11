@@ -23,7 +23,7 @@ internal sealed class StableAudioMusicProviderAdapter(GradioAudioTransport trans
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.StableAudioMusic, "Stable Audio music (Gradio)",
         ProviderCapabilities.MusicGeneration | ProviderCapabilities.SoundEffectGeneration | ProviderCapabilities.Health,
-        [StableAudioFields.BaseUrl("http://192.168.1.50:7862/")]);
+        [StableAudioFields.BaseUrl("Stable Audio 3 Medium (music)", "http://192.168.1.50:7862/")]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
 
@@ -40,7 +40,7 @@ internal sealed class StableAudioSoundEffectsProviderAdapter(GradioAudioTranspor
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.StableAudioSoundEffects, "Stable Audio sound effects (Gradio)",
         ProviderCapabilities.SoundEffectGeneration | ProviderCapabilities.Health,
-        [StableAudioFields.BaseUrl("http://192.168.1.50:7861/")]);
+        [StableAudioFields.BaseUrl("Stable Audio 3 Small-SFX (sound effects)", "http://192.168.1.50:7861/")]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
 
@@ -53,9 +53,9 @@ internal sealed class StableAudioSoundEffectsProviderAdapter(GradioAudioTranspor
 
 internal static class StableAudioFields
 {
-    internal static ProviderConfigurationFieldDescriptor BaseUrl(string example) => new(
+    internal static ProviderConfigurationFieldDescriptor BaseUrl(string server, string example) => new(
         "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl, Required: true,
-        HelpText: $"The Gradio server's root, for example {example}",
+        HelpText: $"The {server} Gradio server's root, for example {example}",
         MaximumLength: ProviderConfig.MaxBaseUrlLength, Projection: ProviderConfigurationProjection.BaseUrl);
 }
 
@@ -95,10 +95,13 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
             {
                 if (!response.IsSuccessStatusCode) return new(ProviderHealthState.Unavailable);
                 using var health = await ReadJsonAsync(response, MaxSmallResponseBytes, timeout.Token);
-                return health.RootElement.ValueKind == JsonValueKind.Object
-                    && health.RootElement.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
-                    && status.GetString() == "ready"
-                    ? new(ProviderHealthState.Reachable) : new(ProviderHealthState.Unavailable);
+                if (health.RootElement.ValueKind != JsonValueKind.Object
+                    || !health.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String
+                    || status.GetString() != "ready")
+                    return new(ProviderHealthState.Unavailable);
+                // The sound-effect server has no health route, so one that answers is another server (the music
+                // server, most likely): its endpoint decides, as it will when a clip is asked for.
+                if (server == StableAudioServer.Music) return new(ProviderHealthState.Reachable);
             }
             await ReadEndpointAsync(provider, server, timeout.Token);
             return new(ProviderHealthState.Reachable);
@@ -118,21 +121,17 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
             throw new ProviderUnavailableException("This provider makes sound effects only; no audio was generated.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
-        try
-        {
-            return await GenerateCoreAsync(provider, server, input, timeout.Token);
-        }
-        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new ProviderUnavailableException(
-                $"Audio generation exceeded the provider's {provider.RequestTimeout.TotalSeconds:0} s timeout; the server may still finish it. Do not retry automatically.", exception);
-        }
-        catch (Exception exception) when (exception is HttpRequestException or IOException)
-        {
-            throw new ProviderUnavailableException(
-                "Audio provider is unavailable. Remote generation may still be running; do not retry automatically.", exception);
-        }
+        var token = timeout.Token;
+        return await GenerationProviderFailures.InvokeAsync(
+            () => GenerateCoreAsync(provider, server, input, token), provider, FailureWording, cancellationToken);
     }
+
+    // A connection can fail after the request was queued (the event stream, the download), so "no audio was received"
+    // is all that is claimed.
+    private static readonly GenerationFailureWording FailureWording = new("Audio provider", "no audio was received",
+        static provider => $"Audio generation exceeded the provider's {GenerationProviderFailures.Seconds(provider)} s timeout; " +
+            "the server may still finish it. Do not retry automatically.",
+        "Audio provider is unavailable. Remote generation may still be running; do not retry automatically.");
 
     private async Task<ProviderGeneratedAudio> GenerateCoreAsync(ProviderConfig provider, StableAudioServer server,
         ProviderAudioGenerationRequest input, CancellationToken token)
@@ -155,7 +154,8 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
             if (joined.StatusCode == HttpStatusCode.ServiceUnavailable)
                 throw new ProviderUnavailableException("The audio provider's queue is full; no audio was generated. Try again later.");
             if (!joined.IsSuccessStatusCode)
-                throw new ProviderUnavailableException($"Audio provider refused the request with HTTP {(int)joined.StatusCode}; no audio was generated.");
+                throw new ProviderUnavailableException($"Audio provider refused the request with HTTP {(int)joined.StatusCode}; no audio was generated."
+                    + GenerationProviderFailures.StatusHint(joined.StatusCode));
             using var document = await ReadJsonAsync(joined, MaxSmallResponseBytes, token);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("event_id", out var id) || id.ValueKind != JsonValueKind.String
@@ -331,7 +331,8 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         using var request = Request(provider, HttpMethod.Get, new Uri(baseUrl, "config"));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (!response.IsSuccessStatusCode)
-            throw new ProviderUnavailableException($"Audio provider's Gradio configuration returned HTTP {(int)response.StatusCode}; no audio was generated.");
+            throw new ProviderUnavailableException($"Audio provider's Gradio configuration returned HTTP {(int)response.StatusCode}; no audio was generated."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
         using var config = await ReadJsonAsync(response, MaxConfigBytes, token, maxDepth: 256);
         return ParseEndpoint(baseUrl, config.RootElement, server);
     }

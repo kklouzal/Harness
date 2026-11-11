@@ -511,6 +511,52 @@ public sealed class OpenAiSpeechProviderAdapterTests
             Guid.NewGuid(), new(new MemoryStream([1]), "audio/wav"), CancellationToken.None));
     }
 
+    [Fact]
+    public async Task FailuresSayWhatAnAdministratorCanCheck()
+    {
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice");
+        async Task<string> Synthesis(Func<HttpRequestMessage, Task<HttpResponseMessage>> response)
+        {
+            await using var output = new MemoryStream();
+            return (await Assert.ThrowsAsync<ProviderUnavailableException>(() => TextToSpeech(new StubHandler(response))
+                .SynthesizeAsync(provider, new("hello"), output, CancellationToken.None))).Message;
+        }
+        Assert.Equal("Text-to-speech provider returned HTTP 401 (Unauthorized). An Administrator can check the provider's credential in Settings → Providers.",
+            await Synthesis(_ => Task.FromResult(Json(HttpStatusCode.Unauthorized, "{}"))));
+        Assert.Equal("Text-to-speech provider returned HTTP 404 (NotFound). An Administrator can check the provider's base URL in Settings → Providers.",
+            await Synthesis(_ => Task.FromResult(Json(HttpStatusCode.NotFound, "{}"))));
+        Assert.Equal("Text-to-speech provider returned HTTP 500 (InternalServerError).",
+            await Synthesis(_ => Task.FromResult(Json(HttpStatusCode.InternalServerError, "{}"))));
+        Assert.Equal("Text-to-speech provider could not be reached (the connection failed); no speech was synthesized. "
+            + "An Administrator can check that the server is running and the provider's base URL in Settings → Providers.",
+            await Synthesis(_ => throw new HttpRequestException(HttpRequestError.ConnectionError, "refused")));
+
+        var transcription = await Assert.ThrowsAsync<ProviderUnavailableException>(() => SpeechToText(
+                new StubHandler(_ => Task.FromResult(Json(HttpStatusCode.Forbidden, "{}"))))
+            .TranscribeAsync(SpeechProvider(ProviderTypes.OpenAiSpeechToText), new(new MemoryStream([1]), "audio/wav"), CancellationToken.None));
+        Assert.Equal("Speech-to-text provider returned HTTP 403 (Forbidden). An Administrator can check the provider's credential in Settings → Providers.",
+            transcription.Message);
+
+        // Without a default, the failure says where one is set.
+        var service = new ProviderSpeechService(
+            new StaticSpeechRegistry(Guid.NewGuid(), provider, provider),
+            new ProviderAdapterCatalog([TextToSpeech(new StubHandler(_ => throw new InvalidOperationException("No request is expected.")))]));
+        await using var unused = new MemoryStream();
+        Assert.Equal("No enabled speech-to-text default provider is configured. An Administrator can set one in Settings → Providers.",
+            (await Assert.ThrowsAsync<ProviderUnavailableException>(() => service.TranscribeAsync(
+                Guid.NewGuid(), new(new MemoryStream([1]), "audio/wav"), CancellationToken.None))).Message);
+        Assert.Equal("No enabled text-to-speech default provider is configured; no speech was synthesized. An Administrator can set one in Settings → Providers.",
+            (await Assert.ThrowsAsync<ProviderUnavailableException>(() => service.SynthesizeAsync(
+                Guid.NewGuid(), new("reply"), unused, CancellationToken.None))).Message);
+    }
+
+    [Fact]
+    public void TheBaseUrlHelpSaysToLeaveOutV1()
+    {
+        foreach (var descriptor in new[] { OpenAiSpeechToTextProviderAdapter.PluginDescriptor, OpenAiTextToSpeechProviderAdapter.PluginDescriptor })
+            Assert.Contains("without /v1", descriptor.ConfigurationFields.Single(field => field.Key == "baseUrl").HelpText, StringComparison.Ordinal);
+    }
+
     private static OpenAiSpeechToTextProviderAdapter SpeechToText(HttpMessageHandler handler)
     {
         var factory = new StubFactory(handler);

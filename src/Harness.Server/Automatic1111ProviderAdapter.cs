@@ -10,7 +10,8 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         ProviderCapabilities.ImageGeneration | ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health,
         [
             new("baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl, Required: true,
-                HelpText: "A1111 API root, for example http://192.168.1.50:7860/.",
+                HelpText: "A1111 API root, for example http://192.168.1.50:7860/. The server needs the customized " +
+                          "GET /sdapi/v1/generation/last endpoint; a stock AUTOMATIC1111 is not enough.",
                 MaximumLength: ProviderConfig.MaxBaseUrlLength, Projection: ProviderConfigurationProjection.BaseUrl)
         ]);
 
@@ -18,10 +19,13 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
 
     public Task<ProviderGeneratedImage> GenerateAsync(ProviderConfig provider,
         ProviderImageGenerationRequest request, CancellationToken cancellationToken) =>
-        OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => transport.GenerateAsync(provider, request, cancellationToken),
-            "Image provider is unavailable. Remote generation may still be running; do not automatically retry.",
-            cancellationToken);
+        GenerationProviderFailures.InvokeAsync(
+            () => transport.GenerateAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
+
+    private static readonly GenerationFailureWording FailureWording = new("Image provider", "no image was generated",
+        static provider => $"Image generation exceeded the provider's {GenerationProviderFailures.Seconds(provider)} s request timeout; " +
+            "the server may still finish it. Do not automatically retry.",
+        "Image provider is unavailable. Remote generation may still be running; do not automatically retry.");
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
@@ -573,11 +577,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         {
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound
                 && request.RequestUri!.AbsolutePath.EndsWith("/generation/last", StringComparison.Ordinal))
-                throw new ProviderUnavailableException("No last-generation snapshot is available. Complete a successful txt2img generation in A1111 first; no image was generated.");
+                throw new ProviderUnavailableException(
+                    "No last-generation snapshot is available (HTTP 404). Complete a successful txt2img generation in A1111 first; " +
+                    "if that does not help, the server lacks the customized /sdapi/v1/generation/last endpoint or the provider's base URL is wrong. No image was generated.");
             throw new ProviderUnavailableException(
                 $"Image provider returned HTTP {(int)response.StatusCode}. The request was not retried." +
                 (response.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity
-                    ? await ValidationFailureDetailsAsync(response.Content, timeout.Token) : ""));
+                    ? await ValidationFailureDetailsAsync(response.Content, timeout.Token)
+                    : GenerationProviderFailures.StatusHint(response.StatusCode)));
         }
         if (response.Content.Headers.ContentLength > maximumBytes)
             throw new ProviderProtocolException("Image provider response exceeded the size limit.");

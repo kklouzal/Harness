@@ -35,7 +35,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
-                $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+                $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode})."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
         if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxTranscriptionBytes)
             throw new ProviderProtocolException(
                 "Speech-to-text provider response exceeded the 64 KiB limit.");
@@ -87,7 +88,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
-                $"Text-to-speech provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+                $"Text-to-speech provider returned HTTP {(int)response.StatusCode} ({response.StatusCode})."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
         if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxAudioBytes)
             throw new ProviderProtocolException(
                 "Text-to-speech provider response exceeded the 25 MiB limit.");
@@ -172,7 +174,8 @@ internal static class OpenAiSpeechProviderConfiguration
     internal static readonly ProviderConfigurationFieldDescriptor BaseUrl = new(
         "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
         Required: true,
-        HelpText: "Absolute HTTP(S) OpenAI-compatible endpoint without credentials, query, or fragment.",
+        HelpText: "The OpenAI-compatible server's address without /v1 (Harness appends /v1/audio/transcriptions or " +
+                  "/v1/audio/speech), for example http://speech-host:8000/. No credentials, query or fragment.",
         MaximumLength: ProviderConfig.MaxBaseUrlLength,
         Projection: ProviderConfigurationProjection.BaseUrl);
 
@@ -202,9 +205,12 @@ internal sealed class OpenAiSpeechToTextProviderAdapter(
         ProviderConfig provider,
         ProviderSpeechToTextRequest request,
         CancellationToken cancellationToken) =>
-        await OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => transport.TranscribeAsync(provider, request, cancellationToken),
-            "Speech-to-text provider is unavailable.", cancellationToken);
+        await GenerationProviderFailures.InvokeAsync(
+            () => transport.TranscribeAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
+
+    private static readonly GenerationFailureWording FailureWording = new("Speech-to-text provider", "nothing was transcribed",
+        static provider => $"Speech-to-text provider did not answer within its {GenerationProviderFailures.Seconds(provider)} s request timeout; nothing was transcribed.",
+        "Speech-to-text provider is unavailable.");
 }
 
 internal sealed class OpenAiTextToSpeechProviderAdapter(
@@ -235,9 +241,13 @@ internal sealed class OpenAiTextToSpeechProviderAdapter(
         ProviderTextToSpeechRequest request,
         Stream destination,
         CancellationToken cancellationToken) =>
-        await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        await GenerationProviderFailures.InvokeAsync(
             () => transport.SynthesizeAsync(
                 provider, request, OpenAiSpeechProviderConfiguration.DefaultVoice(provider),
                 destination, cancellationToken),
-            "Text-to-speech provider is unavailable.", cancellationToken);
+            provider, FailureWording, cancellationToken);
+
+    private static readonly GenerationFailureWording FailureWording = new("Text-to-speech provider", "no speech was synthesized",
+        static provider => $"Text-to-speech provider did not answer within its {GenerationProviderFailures.Seconds(provider)} s request timeout; no speech was synthesized.",
+        "Text-to-speech provider is unavailable.");
 }
