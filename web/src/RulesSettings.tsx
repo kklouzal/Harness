@@ -259,7 +259,7 @@ function RuleEditor({ agents, scopes, projects, busy, draft, error, isNew, known
   // keyboard in its first field. It is keyed by the rule, so this runs once for each rule opened.
   const scope = useRef<HTMLSelectElement>(null)
   useEffect(() => {
-    scope.current?.closest('form')?.scrollIntoView({ block: 'nearest' })
+    scope.current?.closest('form')?.scrollIntoView({ block: 'start' })
     scope.current?.focus({ preventScroll: true })
   }, [])
   return <form className="settings-form" onSubmit={event => { event.preventDefault(); onSave() }}>
