@@ -79,9 +79,18 @@ internal sealed class AccountStore(
                ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(u.network_allowlist) AS c),
                s.kind, s.phase, s.requested_at, s.settled_at, s.attempts, s.blocker, s.unresolved_retirements,
                -- The newest sign-in the audit recorded. No session row serves: those go with their deadline.
+               -- Read from account_audit_events_sign_in_idx, whose predicate is this action (AccountSchema.LastSignInIndexSql).
                (SELECT max(e.at) FROM account_audit_events e WHERE e.action='session.login' AND e.target_user_id=u.id)
         FROM users u LEFT JOIN account_lifecycle_settlements s ON s.user_id = u.id
         """;
+
+    /// <summary>Whether any account exists, in any state: false only on an instance nobody has bootstrapped yet.</summary>
+    internal async Task<bool> AnyAccountAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM users)", connection);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
 
     private static AccountSummary ReadSummary(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),

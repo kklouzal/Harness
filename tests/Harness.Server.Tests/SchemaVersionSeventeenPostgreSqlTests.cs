@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionSeventeenPostgreSqlTests
 {
-    internal const string RestoreSchemaSixteenSql = """
+    internal const string RestoreSchemaSixteenSql = SchemaVersionEighteenPostgreSqlTests.RestoreSchemaSeventeenSql + """
         UPDATE harness_schema_version SET version = 16;
         UPDATE channel_bindings SET require_agent_name = FALSE WHERE channel_mode <> 'voice';
         ALTER TABLE channel_bindings DROP CONSTRAINT channel_bindings_require_agent_name_group_check;

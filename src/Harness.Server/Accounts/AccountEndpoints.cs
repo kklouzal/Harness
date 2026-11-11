@@ -66,13 +66,17 @@ internal static class AccountEndpoints
     }
 
     // What a page needs before anything private can load: whether a session exists, its context, and a token.
-    private static async Task<IResult> StateAsync(HttpContext context, IAntiforgery antiforgery, AccountMailService mail, CancellationToken cancellationToken)
+    private static async Task<IResult> StateAsync(HttpContext context, IAntiforgery antiforgery, AccountMailService mail, AccountStore store, CancellationToken cancellationToken)
     {
         var tokens = antiforgery.GetAndStoreTokens(context);
         var authority = context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) ? item as SessionAuthority : null;
         var recovery = await mail.IsConfiguredAsync(cancellationToken);
+        // Only asked for a visitor without a session: whether anybody could sign in at all, so the page can say that the
+        // operator has to create the first Administrator instead of offering a sign-in nobody can pass.
+        var setupRequired = authority is null && !await store.AnyAccountAsync(cancellationToken);
         return Results.Ok(new
         {
+            setupRequired,
             authenticated = authority is not null,
             user = authority is null ? null : new { id = authority.UserId, username = authority.Username, displayName = authority.DisplayName, role = authority.Role },
             sessionContext = authority?.SessionId,
