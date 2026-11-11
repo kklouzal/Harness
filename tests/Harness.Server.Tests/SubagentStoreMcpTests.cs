@@ -61,4 +61,53 @@ public sealed partial class SubagentStoreTests
             }
         });
     }
+
+    // A per-account server (docs/mcp.md#per-account-credentials): a child's run is its owner's, so the server's tools
+    // reach it exactly when that owner has entered its own credential.
+    [PostgreSqlFact]
+    public async Task SubagentChildrenGetAPerAccountServersToolsOnlyWithTheirOwnersOwnCredential()
+    {
+        await WithStore(async f =>
+        {
+            var owner = f.Parent.OwnerUserId;
+            var store = new McpStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"),
+                new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
+            await McpTestServices.RemoveServerAsync(f.ConnectionString, "subagent-own");
+            try
+            {
+                var server = await store.CreateServerAsync(owner, new("subagent-own", "https://mcp.example/mcp", null, McpAuthKinds.Bearer, null, null, true,
+                    null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), f.Token);
+                var id = server.Config.Id;
+                await store.ReconcileToolsAsync(id, server.Config.Revision, [new McpAdvertisedTool("echo", null, "Echo.",
+                    JsonSerializer.SerializeToElement(new { type = "object", properties = new { text = new { type = "string" } } }), null, null)], f.Token);
+                await store.UpdateToolAsync(id, "echo", true, null, f.Token);
+                await f.Execute("""
+                INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled) VALUES(@conversation, @owner, @server, TRUE);
+                INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                    VALUES(@conversation, @owner, @server, 'echo', TRUE);
+                """, ("server", id));
+                var child = await f.Create();
+                var selections = new McpSelectionStore(store);
+                async Task<(bool Own, int Offered, string Snapshot)> ChildAsync()
+                {
+                    var entry = (await selections.GetAsync(owner, child.Conversation, (_, _) => (McpStatus.Unknown, null), f.Token))!
+                        .Servers.Single(candidate => candidate.ServerId == id);
+                    Assert.True(entry.PerAccount && entry.Enabled);
+                    return (entry.OwnCredential, entry.EnabledToolCount,
+                        (string)(await f.Scalar("SELECT harness_mcp_run_tools(@owner, @child)::text", ("child", child.Conversation)))!);
+                }
+
+                var without = await ChildAsync();
+                Assert.Equal((false, 0), (without.Own, without.Offered));
+                Assert.DoesNotContain("subagent-own__echo", without.Snapshot, StringComparison.Ordinal);
+                await store.SaveAccountCredentialAsync(owner, id, null, "owner-token-0001", f.Token);
+                var with = await ChildAsync();
+                Assert.Equal((true, 1), (with.Own, with.Offered));
+                Assert.Contains("subagent-own__echo", with.Snapshot, StringComparison.Ordinal);
+                Assert.True(await store.RemoveAccountCredentialAsync(owner, id, f.Token));
+                Assert.DoesNotContain("subagent-own__echo", (await ChildAsync()).Snapshot, StringComparison.Ordinal);
+            }
+            finally { await McpTestServices.RemoveServerAsync(f.ConnectionString, "subagent-own"); }
+        });
+    }
 }

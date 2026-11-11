@@ -48,9 +48,12 @@ public sealed class McpPerAccountPostgreSqlTests
         return (T)(await command.ExecuteScalarAsync(Token))!;
     }
 
-    private static DatabaseApplicationFactory Host(params CurrentUser[] accounts) =>
+    private static DatabaseApplicationFactory Host(params CurrentUser[] accounts) => Host(accounts, null);
+
+    private static DatabaseApplicationFactory Host(CurrentUser[] accounts, Action<IServiceCollection>? more) =>
         ApiFactory(Cs, accounts[0], configureServices: services =>
         {
+            more?.Invoke(services);
             var byId = accounts.ToDictionary(account => account.Id);
             services.RemoveAll<CurrentIdentity>();
             services.AddScoped(provider =>
@@ -401,6 +404,214 @@ public sealed class McpPerAccountPostgreSqlTests
         var started = await JsonAsync(await client.PostAsJsonAsync($"{Credentials}/{id}/oauth/start", new { }), HttpStatusCode.OK);
         McpWireContract.AccountServer(started.GetProperty("server"));
         return await McpOAuthAuthorizationServer.BrowseAsync(new Uri(started.GetProperty("authorizationUrl").GetString()!), Token);
+    }
+
+    // The paths beside a run's tool call: an account's cached session, the absence of a discovery session and of list-change
+    // listening, prompts, resources and completions, the run snapshot's one identity, and an account that is disabled or deleted.
+    [PostgreSqlFact]
+    public async Task NoOtherPathCarriesAnotherAccountsCredentialAndADisabledOrDeletedAccountsIsNeverUsed()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var (alice, bob, carol) = (await AccountAsync("pa-alice", AccountRoles.User), await AccountAsync("pa-bob", AccountRoles.User),
+            await AccountAsync("pa-carol", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true, resources: true, completions: true);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        reference.Prompts = [McpReferenceServer.Prompt("greet", ("name", true))];
+        reference.Resources = [new() { Uri = "file:///notes/a.txt", Name = "a" }];
+        await using var factory = Host([admin, alice, bob, carol], services =>
+            services.AddSingleton(new WorkspaceSettings(Path.Combine(Path.GetTempPath(), "harness-mcp-tests-unused"))));
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        using var bobClient = ClientOf(factory, bob);
+        using var carolClient = ClientOf(factory, carol);
+        var id = await ServerAsync(adminClient, reference.Url, "notes", "bearer");
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        var lifecycle = factory.Services.GetRequiredService<AccountLifecycle>();
+        await SaveTokenAsync(adminClient, id, "admin-token-0001");
+        await SaveTokenAsync(aliceClient, id, "alice-token-0001");
+        await SaveTokenAsync(bobClient, id, "bob-token-0001");
+        Assert.Equal(JsonValueKind.Null, (await TestAsync(adminClient, id)).GetProperty("error").ValueKind);
+        var config = (await store.GetConfigAsync(id, Token))!;
+        int Initializations() => reference.Methods.Count(method => method == "initialize");
+        Task<long> RowsOfAsync(CurrentUser owner) =>
+            ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id AND owner_user_id=@owner", ("id", id), ("owner", owner.Id));
+        async Task CallsAsAsync(CurrentUser owner, string token)
+        {
+            Received(reference);
+            Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
+            AssertOnly(reference, "Bearer " + token);
+        }
+        // The Administrator's test made one connection and closed it.
+        var opened = Initializations();
+
+        // Cached sessions: one per account, and a call right after another account's reuses nothing of it.
+        await CallsAsAsync(alice, "alice-token-0001");
+        await CallsAsAsync(bob, "bob-token-0001");
+        await CallsAsAsync(alice, "alice-token-0001");
+        await CallsAsAsync(bob, "bob-token-0001");
+        Assert.Equal(opened + 2, Initializations());
+
+        // No discovery session opens beside the accounts' sessions and nobody listens for list changes: a changed tool
+        // list causes no request with anyone's credential and reaches the registry only through an Administrator's Refresh.
+        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("added")];
+        await reference.NotifyToolsChangedAsync();
+        await Task.Delay(TimeSpan.FromMilliseconds(750), Token);
+        Assert.Empty(Received(reference));
+        Assert.Equal(opened + 2, Initializations());
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_server_tools WHERE server_id=@id AND tool_name='added'", ("id", id)));
+
+        // Prompts, resources and completions run on the account's own session (McpPromptCommands, McpResourceService).
+        var arguments = new Dictionary<string, string> { ["name"] = "x" };
+        var timeout = TimeSpan.FromSeconds(10);
+        Func<IMcpSession, CancellationToken, Task<bool>>[] requests =
+        [
+            async (session, linked) => await session.GetPromptAsync("greet", arguments, linked) is not null,
+            async (session, linked) => await session.ListResourcesAsync(null, linked) is not null,
+            async (session, linked) => await session.ReadResourceAsync("file:///notes/a.txt", linked) is not null,
+            async (session, linked) => await session.CompleteAsync(new("ref/prompt", "greet"), "name", "x", null, linked) is not null,
+        ];
+        foreach (var (owner, token) in new[] { (alice, "alice-token-0001"), (bob, "bob-token-0001") })
+            foreach (var request in requests)
+            {
+                Received(reference);
+                Assert.True(await connections.RequestAsync(config, owner.Id, request, timeout, Token));
+                AssertOnly(reference, "Bearer " + token);
+            }
+        Assert.Equal(opened + 2, Initializations());
+        Received(reference);
+        foreach (var request in requests)
+            Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() => connections.RequestAsync(config, carol.Id, request, timeout, Token))).Code);
+        Assert.Empty(Received(reference));
+
+        // The run snapshot has one identity, the run's owner (RunWorker's claim passes the run's owner and conversation):
+        // another account's credential offers nothing for a conversation that is not its own, and an owner without a
+        // credential is offered nothing however many other accounts have one. A channel conversation's other speakers
+        // and a Cron occurrence have no identity here but that owner.
+        var aliceConversation = await PostgresTestSupport.CreateConversation(aliceClient);
+        var carolConversation = await PostgresTestSupport.CreateConversation(carolClient);
+        await SelectAsync(aliceClient, aliceConversation.Id, id, "echo");
+        await SelectAsync(carolClient, carolConversation.Id, id, "echo");
+        Assert.Contains("notes__echo", await RunToolsAsync(alice, aliceConversation.Id), StringComparison.Ordinal);
+        Assert.Equal("[]", await RunToolsAsync(bob, aliceConversation.Id));
+        Assert.Equal("[]", await RunToolsAsync(carol, aliceConversation.Id));
+        Assert.Equal("[]", await RunToolsAsync(carol, carolConversation.Id));
+        Assert.Equal("[]", await RunToolsAsync(bob, carolConversation.Id));
+
+        // Disabled: the account's session closes, its credential stays stored and unusable, and nothing is sent with it.
+        await ExecuteAsync("UPDATE users SET state='disabled' WHERE id=@id", ("id", alice.Id));
+        await lifecycle.AfterDisabledAsync(alice.Id);
+        Received(reference);
+        Assert.Equal("account_inactive", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token))).Code);
+        Assert.Equal("account_inactive", (await Assert.ThrowsAsync<McpException>(() => connections.RequestAsync(config, alice.Id, requests[0], timeout, Token))).Code);
+        Assert.Empty(Received(reference));
+        Assert.Equal(1L, await RowsOfAsync(alice));
+        await CallsAsAsync(bob, "bob-token-0001");
+        Assert.Equal(opened + 2, Initializations());
+        // Enabled again, it connects anew with its own.
+        await ExecuteAsync("UPDATE users SET state='active' WHERE id=@id", ("id", alice.Id));
+        await CallsAsAsync(alice, "alice-token-0001");
+        Assert.Equal(opened + 3, Initializations());
+
+        // Deleted: settlement closes the session, and the account's row goes with the account.
+        await ExecuteAsync("UPDATE users SET state='deleting' WHERE id=@id", ("id", bob.Id));
+        await lifecycle.SettleOnceAsync(bob.Id, deleting: true, Token);
+        Received(reference);
+        Assert.Equal("account_inactive", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, bob.Id, "echo", Echo, null, null, Token))).Code);
+        Assert.Empty(Received(reference));
+        await ExecuteAsync("DELETE FROM users WHERE id=@id", ("id", bob.Id));
+        Assert.Equal(0L, await RowsOfAsync(bob));
+        await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, bob.Id, "echo", Echo, null, null, Token));
+        Assert.Empty(Received(reference));
+        Assert.Equal(2, (await ServerViewAsync(adminClient, id)).GetProperty("accountCredentials").GetProperty("count").GetInt32());
+        await CallsAsAsync(alice, "alice-token-0001");
+    }
+
+    [PostgreSqlFact]
+    public async Task AnOAuthServersModeSwitchOrClientChangeDeletesTheOtherModesTokensAndNothingIsSentWithThem()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var (alice, bob) = (await AccountAsync("pa-alice", AccountRoles.User), await AccountAsync("pa-bob", AccountRoles.User));
+        await using var fixture = await Protected.StartAsync();
+        await using var factory = Host(admin, alice, bob);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        using var bobClient = ClientOf(factory, bob);
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        Task<long> SharedTokenRowsAsync(Guid server) => ScalarAsync<long>("SELECT count(*) FROM mcp_credentials WHERE server_id=@id AND has_token", ("id", server));
+        Task<long> AccountRowsAsync(Guid server) => ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id", ("id", server));
+        async Task NothingSentAsync(McpServerConfig server, Guid owner)
+        {
+            Received(fixture.Server);
+            await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(server, owner, "echo", Echo, null, null, Token));
+            Assert.Empty(Received(fixture.Server));
+        }
+
+        // Shared: an Administrator signs in once and every account's calls carry those tokens.
+        var id = await ServerAsync(adminClient, fixture.Server.Url, "calendar", "oauth", "shared");
+        var started = await JsonAsync(await adminClient.PostAsJsonAsync($"/api/mcp/servers/{id}/oauth/start",
+            new { expectedRevision = (await ServerViewAsync(adminClient, id)).GetProperty("revision").GetInt64() }), HttpStatusCode.OK);
+        var location = await McpOAuthAuthorizationServer.BrowseAsync(new Uri(started.GetProperty("authorizationUrl").GetString()!), Token);
+        using (var page = await adminClient.GetAsync("/api/mcp/oauth/callback" + location.Query, Token))
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        var sharedTokens = (await store.ReadOAuthAsync(id, null, Token))!.Credential.Tokens!;
+        var shared = (await store.GetConfigAsync(id, Token))!;
+        Received(fixture.Server);
+        Assert.False((await connections.CallAsync(shared, alice.Id, "echo", Echo, null, null, Token)).IsError);
+        AssertOnly(fixture.Server, "Bearer " + sharedTokens.AccessToken);
+        // An account's own routes do not exist for a shared server.
+        Assert.Equal(HttpStatusCode.NotFound, (await aliceClient.PostAsJsonAsync($"{Credentials}/{id}/oauth/start", new { }, Token)).StatusCode);
+
+        // To per-account: the shared sign-in is deleted with the save, and no account (the Administrator who signed in
+        // included) is connected with it, by the new configuration or by one read before the switch.
+        await UpdateAsync(adminClient, id, new { credentialMode = "per_account" });
+        Assert.Equal(0L, await SharedTokenRowsAsync(id));
+        Assert.Null((await store.ReadOAuthAsync(id, null, Token))?.Credential.Tokens);
+        var perAccount = (await store.GetConfigAsync(id, Token))!;
+        Assert.True(perAccount.PerAccount && perAccount.CredentialGeneration > shared.CredentialGeneration);
+        await NothingSentAsync(perAccount, alice.Id);
+        await NothingSentAsync(perAccount, admin.Id);
+        await NothingSentAsync(shared, alice.Id);
+        // Nothing can store shared tokens again while it is per-account (a refresh or a sign-in that outlived the switch),
+        // and nobody's sign-in is stored as another account's.
+        Assert.False(await store.ReplaceOAuthTokensAsync(id, null, perAccount.CredentialGeneration, null, sharedTokens, Token));
+        Assert.Null(await store.InstallSignInAsync(id, null, perAccount.Revision, perAccount.CredentialGeneration, admin.Id, sharedTokens, Token));
+        Assert.Null(await store.InstallSignInAsync(id, alice.Id, perAccount.Revision, 0, admin.Id, sharedTokens, Token));
+        Assert.Equal((0L, 0L), (await SharedTokenRowsAsync(id), await AccountRowsAsync(id)));
+
+        // Alice signs in for herself; another account's removal reaches only its own (absent) credential.
+        async Task SignInAsync(HttpClient client)
+        {
+            var arrived = await StartAsync(client, id);
+            using var page = await client.GetAsync("/api/mcp/oauth/callback" + arrived.Query, Token);
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        }
+        await SignInAsync(aliceClient);
+        Assert.Equal(HttpStatusCode.NoContent, (await bobClient.DeleteAsync($"{Credentials}/{id}", Token)).StatusCode);
+        Assert.Equal(1L, await AccountRowsAsync(id));
+        var aliceTokens = (await store.ReadOAuthAsync(id, alice.Id, Token))!.Credential.Tokens!;
+        Received(fixture.Server);
+        Assert.False((await connections.CallAsync(perAccount, alice.Id, "echo", Echo, null, null, Token)).IsError);
+        AssertOnly(fixture.Server, "Bearer " + aliceTokens.AccessToken);
+
+        // While per-account, a new OAuth client deletes every account's tokens: they were issued to another client.
+        await UpdateAsync(adminClient, id, new { credential = new { action = "replace", clientId = "pre-registered-client" } });
+        Assert.Equal(0L, await AccountRowsAsync(id));
+        await NothingSentAsync((await store.GetConfigAsync(id, Token))!, alice.Id);
+        await NothingSentAsync(perAccount, alice.Id);
+        await UpdateAsync(adminClient, id, new { credential = new { action = "remove" } });
+
+        // Back to shared: each account's own sign-in is deleted and is never used as, or instead of, the shared one.
+        await SignInAsync(aliceClient);
+        Assert.Equal(1L, await AccountRowsAsync(id));
+        var beforeShared = (await store.GetConfigAsync(id, Token))!;
+        await UpdateAsync(adminClient, id, new { credentialMode = "shared" });
+        Assert.Equal((0L, 0L), (await SharedTokenRowsAsync(id), await AccountRowsAsync(id)));
+        Assert.Null(await store.ReadOAuthAsync(id, alice.Id, Token));
+        await NothingSentAsync((await store.GetConfigAsync(id, Token))!, alice.Id);
+        await NothingSentAsync(beforeShared, alice.Id);
+        Assert.Equal("sign_in_required", (await ServerViewAsync(adminClient, id)).GetProperty("status").GetString());
     }
 
     [PostgreSqlFact]
