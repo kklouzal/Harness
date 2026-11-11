@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { decodeMemoryIndexStatus, memoryIndexFailureLabel, memoryIndexPath, retryMemoryIndexJobs, type MemoryIndexStatus } from './memoryIndex.ts'
-import { formatWhen } from './memoryStatus.ts'
+import { formatDateTime } from './dateTime.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
@@ -124,7 +124,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
                   : previous.filter((id) => id !== failure.sourceMessageId))
               }} type="checkbox" />
                 <span>{failure.conversationTitle !== undefined
-                  ? <>{failure.role === 'user' ? 'Your message' : 'Reply'} in “{failure.conversationTitle || 'Untitled conversation'}”, {formatWhen(failure.messageCreatedAt!)}</>
+                  ? <>{failure.role === 'user' ? 'Your message' : 'Reply'} in “{failure.conversationTitle || 'Untitled conversation'}”, {formatDateTime(failure.messageCreatedAt!)}</>
                   : <>Message <code>{failure.sourceMessageId}</code></>}</span></label>
               <small>{memoryIndexFailureLabel(failure.errorCode)}: {failure.error} {attemptCount(failure.attempts, 'failed')}{failure.historicalAttempts === undefined || failure.historicalAttempts === failure.attempts ? '' : `, ${failure.historicalAttempts.toLocaleString()} in total`}.
                 {openConversation && failure.conversationId !== undefined && <> <button className="memory-conversation-link" onClick={() => openConversation(failure.conversationId!)} type="button">Open conversation</button></>}</small>

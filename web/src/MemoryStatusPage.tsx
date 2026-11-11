@@ -1,5 +1,6 @@
 // The Memory Wiki's status page: what Dreaming, the request queue, consolidation and the
 // conversation index are doing for one agent, when each runs next and what needs the owner.
+import { formatDateTime } from './dateTime.ts'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { WorkspaceBody, WorkspaceEmptyState, WorkspaceHeader, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { CurationRecoveryControl } from './CurationRecoveryControl.tsx'
@@ -11,7 +12,7 @@ import {
 } from './memoryEdits.ts'
 import {
   curationQueueLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle,
-  describeRoutine, formatWhen, relativeWhen, sortDreamTranscripts, requeueableFailed,
+  describeRoutine, relativeWhen, sortDreamTranscripts, requeueableFailed,
 } from './memoryStatus.ts'
 import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -38,7 +39,8 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const current = memoryEditActions.find((item) => item.action === action)!
-  const checked = validateMemoryEdit(text)
+  // The limit is on what is sent, the page's name included.
+  const checked = validateMemoryEdit(text, prefix)
 
   async function send() {
     if (sendingRef.current || 'error' in checked) return
@@ -46,7 +48,7 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
     let accepted = false
     setSending(true); setError(null); setNotice(null)
     try {
-      await submitMemoryEdit(request, agentId, action, prefix + checked.content, () => { accepted = true })
+      await submitMemoryEdit(request, agentId, action, checked.content, () => { accepted = true })
       setNotice(action === 'remember'
         ? 'Saved. The agent can find it now. The curator decides how it goes into the Wiki; Recent requests shows the result.'
         : 'Queued. The Wiki changes once the curator has applied it; Memory status shows the result.')
@@ -105,7 +107,7 @@ function MemoryRequestList({ agentId, request, revision, openPage }: {
     {edits.map((edit) => <li key={edit.id}>
       <div><span className={`status-chip ${edit.status === 'failed' ? 'unavailable' : edit.status === 'curated' ? 'reachable' : 'checking'}`}>{memoryEditStatusLabel(edit)}</span>
         <strong>{memoryEditActions.find((item) => item.action === edit.action)!.label}</strong>
-        <time dateTime={edit.createdAt} title={formatWhen(edit.createdAt)}>{relativeWhen(edit.createdAt, Date.now())}</time></div>
+        <time dateTime={edit.createdAt} title={formatDateTime(edit.createdAt)}>{relativeWhen(edit.createdAt, Date.now())}</time></div>
       <p>{edit.snippet}{edit.truncated ? '…' : ''}</p>
       {memoryEditPages(edit).length > 0 && <p className="memory-request-pages">{edit.outcome === 'already_represented' ? 'Found on' : 'Changed'}{' '}
         {memoryEditPages(edit).map((path) => <button key={path} onClick={() => openPage(path)} type="button">{path}</button>)}</p>}
@@ -146,7 +148,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         <dl className="memory-status-facts">
           {nextCycle && <div><dt>Next run</dt><dd>{nextCycle}</dd></div>}
           <div><dt>Latest run</dt><dd>{describeRoutine(status.dream, now)}</dd></div>
-          <div><dt>Last finished</dt><dd>{status.dream?.lastSucceededAt ? `${formatWhen(status.dream.lastSucceededAt)} (${relativeWhen(status.dream.lastSucceededAt, now)})` : 'Never'}</dd></div>
+          <div><dt>Last finished</dt><dd>{status.dream?.lastSucceededAt ? `${formatDateTime(status.dream.lastSucceededAt)} (${relativeWhen(status.dream.lastSucceededAt, now)})` : 'Never'}</dd></div>
           <div><dt>Waiting</dt><dd>{plural(status.dreamBacklog, 'message')} in {plural(status.transcripts.length, 'conversation')}{status.transcriptsTruncated ? ' or more' : ''}</dd></div>
         </dl>
         {status.dream?.status === 'failed' && <p className="error" role="alert">
@@ -169,7 +171,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
                 <td data-label="Waiting">{describeDreamBacklog(transcript)}</td>
                 <td data-label="Next review">{wait
                   ? <span className={wait.tone === 'problem' ? 'memory-wait-problem' : wait.tone === 'active' ? 'memory-wait-active' : undefined}>{wait.when}</span>
-                  : transcript.activeStatus ? (transcript.activeStatus === 'processing' ? 'Now' : 'Queued') : transcript.nextEligibleAt ? formatWhen(transcript.nextEligibleAt) : '—'}</td>
+                  : transcript.activeStatus ? (transcript.activeStatus === 'processing' ? 'Now' : 'Queued') : transcript.nextEligibleAt ? formatDateTime(transcript.nextEligibleAt) : '—'}</td>
                 <td data-label="Why then">{wait?.why ?? '—'}</td>
               </tr>
             })}</tbody>
@@ -222,7 +224,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         <dl className="memory-status-facts">
           {status.consolidation && <div><dt>Next run</dt><dd>{describeConsolidationNext(status, now)}</dd></div>}
           <div><dt>Latest run</dt><dd>{describeRoutine(status.consolidation, now)}</dd></div>
-          <div><dt>Last finished</dt><dd>{status.consolidation?.lastSucceededAt ? `${formatWhen(status.consolidation.lastSucceededAt)} (${relativeWhen(status.consolidation.lastSucceededAt, now)})` : 'Never'}</dd></div>
+          <div><dt>Last finished</dt><dd>{status.consolidation?.lastSucceededAt ? `${formatDateTime(status.consolidation.lastSucceededAt)} (${relativeWhen(status.consolidation.lastSucceededAt, now)})` : 'Never'}</dd></div>
           <div><dt>Pages</dt><dd>{plural(status.pageCount, 'page')}{progress ? ` · ${progress.pendingReviewPages.toLocaleString()} waiting for a check` : ''}</dd></div>
         </dl>
         {status.consolidation?.status === 'failed' && <p className="error" role="alert">
@@ -234,7 +236,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider was unavailable for the latest run, so related pages were found by wording only.</p>}
         <details className="memory-status-details">
           <summary>Details</summary>
-          {progress && <p>Wiki revision {progress.currentRevision.toLocaleString()}, consolidated through {progress.lastConsolidatedRevision.toLocaleString()} · {progress.dirtyIndexPages.toLocaleString()} pages to re-index · {progress.embeddedPages.toLocaleString()} embedded{progress.lastFullSweepAt ? ` · every page last checked by ${formatWhen(progress.lastFullSweepAt)}` : ''} · unchanged pages are rechecked every {status.consolidationAssuranceDays} days.</p>}
+          {progress && <p>Wiki revision {progress.currentRevision.toLocaleString()}, consolidated through {progress.lastConsolidatedRevision.toLocaleString()} · {progress.dirtyIndexPages.toLocaleString()} pages to re-index · {progress.embeddedPages.toLocaleString()} embedded{progress.lastFullSweepAt ? ` · every page last checked by ${formatDateTime(progress.lastFullSweepAt)}` : ''} · unchanged pages are rechecked every {status.consolidationAssuranceDays} days.</p>}
           {status.consolidation && <p>Latest run: {plural(status.consolidation.processedCount, 'page')} checked · {status.consolidation.databasePages.toLocaleString()} of {(status.consolidation.databasePageLimit ?? 0).toLocaleString()} pages compared without a model · {plural(status.consolidation.candidateCount, 'candidate')} · {status.consolidation.ambiguousCount.toLocaleString()} kept unchanged because the plan was uncertain · {plural(status.consolidation.attempts, 'failed attempt')} · {status.consolidation.consolidationComplete ? 'this pass is complete' : 'this pass continues tomorrow'}.</p>}
         </details>
       </section>}

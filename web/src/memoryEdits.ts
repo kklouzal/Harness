@@ -50,13 +50,15 @@ export function decodeMemoryEdits(value: unknown): MemoryEdit[] {
 }
 
 /** The request text as the server will store it, or why it cannot be sent. */
-export function validateMemoryEdit(content: string): { content: string } | { error: string } {
+export function validateMemoryEdit(content: string, prefix = ''): { content: string } | { error: string } {
   const trimmed = content.trim()
   if (!trimmed) return { error: 'Write what to remember, correct or forget.' }
-  let length = 0
+  let length = 0, prefixLength = 0
   for (const _ of trimmed) length += 1
-  if (length > MEMORY_EDIT_MAX_LENGTH) return { error: `Shorten the request to ${MEMORY_EDIT_MAX_LENGTH.toLocaleString()} characters (it has ${length.toLocaleString()}).` }
-  return { content: trimmed }
+  for (const _ of prefix) prefixLength += 1
+  const limit = MEMORY_EDIT_MAX_LENGTH - prefixLength
+  if (length > limit) return { error: `Shorten the request to ${limit.toLocaleString()} characters (it has ${length.toLocaleString()}).` }
+  return { content: prefix + trimmed }
 }
 
 /** Queues one request. `acknowledged` runs once the server accepted it, before the reply is checked, so a
