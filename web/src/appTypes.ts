@@ -189,6 +189,8 @@ type MemoryMaintenanceRoutine = {
   nextDueAt: string
 }
 
+export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'message_age' | 'next_midnight' | 'next_stage' | 'none'
+
 export type MemoryMaintenanceStatus = {
   curation?: {
     readyExplicit: number; readyDream: number; delayed: number; processing: number; failed: number;
@@ -199,8 +201,6 @@ export type MemoryMaintenanceStatus = {
   }
   pageCount: number
   dreamBacklog: number
-export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'message_age' | 'next_midnight' | 'next_stage' | 'none'
-
   pendingDreamPages: number
   delayedDreamPages: number
   stageOnePages: number
@@ -239,16 +239,6 @@ export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'me
     nextEligibleAt: string | null
     lastDreamedAt: string | null
     activeStatus: 'pending' | 'processing' | null
-  }>
-  dream: MemoryMaintenanceRoutine | null
-  consolidation: MemoryMaintenanceRoutine | null
-}
-
-export type Conversation = {
-  id: string
-  ownerUserId: string
-  agentId: string
-  title: string
     /** Finished messages no review holds yet, and when the first of them is old enough. Absent from older servers, like the fields below. */
     newMessages?: number
     newMessagesEligibleAt?: string | null
@@ -259,7 +249,7 @@ export type Conversation = {
     /** Why the next Dream run is when it is (server: MemoryDreamForecast); nextRunAt is null while running, queued, due or none. */
     nextRunState?: DreamRunState
     nextRunAt?: string | null
-  providerId: string
+  }>
   /** More conversations have Dream work than the list shows. */
   transcriptsTruncated?: boolean
   /** The next local midnight of the server, when the next daily cycle starts. */
@@ -269,6 +259,16 @@ export type Conversation = {
   dreamCandidateHoldLimit?: number
   /** Conversation-index sources waiting for explicit recovery. */
   quarantinedIndexSources?: number
+  dream: MemoryMaintenanceRoutine | null
+  consolidation: MemoryMaintenanceRoutine | null
+}
+
+export type Conversation = {
+  id: string
+  ownerUserId: string
+  agentId: string
+  title: string
+  providerId: string
   providerName: string
   selectedModel: string
   reasoningEffort: string | null
