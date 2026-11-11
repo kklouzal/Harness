@@ -4424,7 +4424,14 @@ internal sealed class RunWorker(
         catch (OwnerRuntimeUnavailableException failure)
         {
             // Raised at admission, before anything was sent: the model is told plainly, and nothing ran anywhere else.
-            var content = JsonSerializer.Serialize(new { status = "execution_failed", code = failure.Code, error = failure.Message, executed = false });
+            var content = JsonSerializer.Serialize(new
+            {
+                status = "execution_failed",
+                code = failure.Code,
+                error = failure.Message,
+                executed = false,
+                next = RuntimeUnavailableNextStep(failure.Code)
+            });
             EnsureProviderToolResultBound(content);
             await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                 call.ExecutionId, content, "execution_failed", TextBounds.BoundDiagnostic(failure.Message, ExecTool.MaxErrorLength), cancellationToken);
@@ -4804,6 +4811,29 @@ internal sealed class RunWorker(
         HarnessMessage.ToolResult(providerCallId, content);
 
     // Model-facing JSON: keep quotes and Unicode in corrective text readable.
+    /// <summary>
+    /// What the model does after its owner's execution environment refused work (OwnerRuntimeCoordinator): whether a
+    /// retry can help, and who acts when it cannot. The refusal text itself is the one the web shows the user.
+    /// </summary>
+    internal static string RuntimeUnavailableNextStep(string code) => code switch
+    {
+        OwnerRuntimeUnavailableException.Quarantined =>
+            "Do not retry: commands, the browser and background jobs stay unavailable until the earlier execution environment " +
+            "is proved stopped. Harness keeps trying by itself. Tell the user; if it lasts, an Administrator must open the " +
+            "Runtime inspector (System status) and remove the Pod that will not stop.",
+        OwnerRuntimeUnavailableException.Capacity =>
+            "Temporary: every slot is busy. Continue with work that needs no command, or try once more later; do not loop.",
+        OwnerRuntimeUnavailableException.AccountInactive =>
+            "Do not retry: this account is disabled. Tell the user an Administrator must enable it.",
+        OwnerRuntimeUnavailableException.NoRuntime =>
+            "Do not retry: this installation runs no commands. Tell the user.",
+        OwnerRuntimeUnavailableException.Stopped =>
+            "The environment was stopped while idle; calling the tool again starts it.",
+        _ =>
+            "Try once more. If it fails again, stop and tell the user an Administrator must check the execution environment " +
+            "(Runtime inspector under System status, and the execution Pod's events)."
+    };
+
     private static string MalformedToolResultContent(string error) =>
         ModelInputJson.Serialize(new
         {
@@ -5730,6 +5760,8 @@ internal sealed class RunWorker(
             claim.Id, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
+        var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
+            claim.IsSubagent, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -5745,7 +5777,7 @@ internal sealed class RunWorker(
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, claim.MemberDelegates);
+            multiUserChannel, claim.MemberDelegates, voiceChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);

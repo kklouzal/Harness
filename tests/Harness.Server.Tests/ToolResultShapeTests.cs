@@ -270,4 +270,19 @@ public sealed class ToolResultShapeTests : IDisposable
         Assert.DoesNotContain("Searched", SkillLookupTool.EmptyQueryNoSearchNote);
         Assert.Contains("{}", SkillLookupTool.EmptyQueryNoSearchNote);
     }
+
+    [Fact]
+    public void RuntimeRefusalsTellTheModelWhetherToRetryAndWhoActs()
+    {
+        var quarantined = RunWorker.RuntimeUnavailableNextStep(OwnerRuntimeUnavailableException.Quarantined);
+        Assert.StartsWith("Do not retry", quarantined);
+        Assert.Contains("Administrator", quarantined);
+        Assert.Contains("Tell the user", quarantined);
+        Assert.StartsWith("Do not retry", RunWorker.RuntimeUnavailableNextStep(OwnerRuntimeUnavailableException.AccountInactive));
+        Assert.Contains("do not loop", RunWorker.RuntimeUnavailableNextStep(OwnerRuntimeUnavailableException.Capacity));
+        Assert.Contains("starts it", RunWorker.RuntimeUnavailableNextStep(OwnerRuntimeUnavailableException.Stopped));
+        foreach (var code in new[] { OwnerRuntimeUnavailableException.StartFailed, OwnerRuntimeUnavailableException.StorageUnavailable,
+            OwnerRuntimeUnavailableException.NetworkPolicy })
+            Assert.Contains("Administrator", RunWorker.RuntimeUnavailableNextStep(code));
+    }
 }

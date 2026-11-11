@@ -263,3 +263,29 @@ internal static class MultiUserChannel
         return await command.ExecuteScalarAsync(token) is true;
     }
 }
+
+/// <summary>
+/// The system-prompt block of a conversation bound to a Cloak voice channel: the reply is synthesized and what people
+/// say is transcribed, which nothing else told the model (only removeAsterisks edits the text before synthesis, so
+/// headings, list numbers, backticks, tables and emoji were read out). Wording measured on gemma4 with thinking off
+/// over 24 voice prompts (review/feature-audit-20261111/tools.md, round 2): text replies with markup the listener
+/// hears fell from 15 of 21 to 2 of 15, and reply length from 303 to 72 words. Decided from the binding at each
+/// prompt assembly, like the voice tools: a subagent member has no binding and gets no block.
+/// </summary>
+internal static class VoiceChannel
+{
+    internal const string BlockOpen = "[Harness voice channel]";
+
+    internal const string PromptBlock = BlockOpen + "\n" +
+        "This is a voice channel. Everything you write is read aloud by text-to-speech, and what people say reaches " +
+        "you as transcribed speech that may contain recognition errors. Answer in plain spoken sentences, usually one to four. Say steps and " +
+        "items in sentences (first, then, after that), and say code or commands in words. Never write asterisks, bullets, numbered lists, " +
+        "headings, tables, code blocks, emoji or links: they are read out as noise. If the full answer is long, give the short version and " +
+        "offer to go on.\n[/Harness voice channel]";
+
+    /// <summary>Whether the conversation is bound to an enabled, available Cloak voice channel (the scope that offers cloak_music).</summary>
+    internal static async Task<bool> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
+        bool isSubagent, CancellationToken token) =>
+        !isSubagent && CloakToolService.Scope(await CloakToolService.ReadBindingsAsync(connection, transaction!, owner, conversation, token))
+            == CloakToolScope.Voice;
+}

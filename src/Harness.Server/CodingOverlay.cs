@@ -22,16 +22,17 @@ internal static class CodingOverlay
     private const string BlockClose = "[/Harness coding mode]";
 
     /// <summary>
-    /// The single system-prompt derivation: agent prompt, subagent block, multi-user channel block,
-    /// coding block, MCP server instructions.
+    /// The single system-prompt derivation: agent prompt, subagent block, voice channel block, multi-user channel
+    /// block, coding block, MCP server instructions.
     /// </summary>
     // mcpInstructions is the run's framed MCP server instructions (McpRunCatalog), from its snapshot;
     // multiUserChannel is the run's multi-user channel decision (MultiUserChannel.LoadAsync).
     // delegates: a member whose depth allows it to create members (its member block says so).
     internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
-        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false)
+        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
+        prompt = voiceChannel ? prompt + "\n\n" + VoiceChannel.PromptBlock : prompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
         prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;

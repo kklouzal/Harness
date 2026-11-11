@@ -2,7 +2,7 @@
 
 ## Explicit memory tools
 
-The model-facing contract uses neutral `memory:<uuid>` references, content and actual edit receipts; it does not expose database tiers or provider/index internals. Every operation is scoped by the server-derived owner and agent. The owner-wide Skill Library shares procedures, not these factual pages, requests, evidence or workspaces.
+The model-facing contract uses neutral `memory:<uuid>` references, content and actual edit receipts; it does not expose database tiers or provider/index internals. A curated memory's result also carries its page `title` and `path`, the same header its search snippet shows: they identify the memory as the owner sees it in the Wiki and name no tier (`memory_get` and `memory_list` results contain no source kind, and `curation_status` already says whether an entry is curated or pending). Every operation is scoped by the server-derived owner and agent. The owner-wide Skill Library shares procedures, not these factual pages, requests, evidence or workspaces.
 
 | Tool | Behavior |
 |---|---|
