@@ -359,12 +359,18 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
     }
   }, [account, area, request])
   // Also when a filter changes: `read` is new then, and the list starts again from the newest matching event.
+  // An older page still on its way belongs to the filters it was asked with, so a filter change ends it too.
+  const older = useRef<AbortController | null>(null)
   useEffect(() => {
     if (!opened) return
     const abort = new AbortController()
     void read(null, abort.signal)
-    return () => abort.abort()
+    return () => { abort.abort(); older.current?.abort() }
   }, [opened, read])
+  const readOlder = (before: number) => {
+    older.current = new AbortController()
+    void read(before, older.current.signal)
+  }
   // An account the list names reads as its username; any other (removed, or the list not loaded) by its ID.
   const usernames = new Map(accounts?.flatMap((account) => 'removed' in account ? [] : [[account.id, account.username] as const]))
   const who = (id: string | null, none: string) => id === null ? none : usernames.get(id) ?? <code>{id}</code>
@@ -398,7 +404,7 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
         <td data-label="Target">{who(entry.targetUserId, 'none')}</td>
       </tr>)}</tbody>
     </table>}
-    {more && entries && <div className="form-actions"><button disabled={busy} onClick={() => void read(entries.at(-1)!.id)} type="button">{busy ? 'Loading…' : 'Show older events'}</button></div>}
+    {more && entries && <div className="form-actions"><button disabled={busy} onClick={() => readOlder(entries.at(-1)!.id)} type="button">{busy ? 'Loading…' : 'Show older events'}</button></div>}
   </details>
 }
 

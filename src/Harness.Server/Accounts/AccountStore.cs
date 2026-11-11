@@ -74,15 +74,6 @@ internal sealed class AccountStore(
         public string State => AccountStates.Deleting;
     }
 
-    internal async Task<AccountSummary?> GetAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand($"{SummarySelect} WHERE u.id=@id", connection);
-        command.Parameters.AddWithValue("id", id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ReadSummary(reader) : null;
-    }
-
     private const string SummarySelect = """
         SELECT u.id, u.username, u.display_name, u.role, u.state, u.created_at, u.activated_at, u.recovery_email_confirmed,
                ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(u.network_allowlist) AS c),
