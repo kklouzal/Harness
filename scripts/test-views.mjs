@@ -1768,7 +1768,7 @@ try {
       assert.deepEqual(links, sections.map((id) => '#' + id))
     })
     await check('the scrolling Help article is a named keyboard stop; launch blocks are while they overflow', async () => {
-      const article = page.getByRole('article', { name: 'Run providers with full Harness support' })
+      const article = page.getByRole('article', { name: 'Using Harness' })
       assert.equal(await article.getAttribute('tabindex'), '0')
       const blocks = () => page.locator('.help-content pre').evaluateAll((elements) => elements.map((element) => ({
         overflows: element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight,

@@ -92,7 +92,11 @@ import { FeedbackProvider } from './FeedbackDialog.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LazyView } from './ViewLoading.tsx'
+import { Dialog } from './AppPrimitives.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
+import type { PaletteDestination } from './CommandPalette.tsx'
+import { isApplePlatform, isPaletteShortcut, paletteShortcutLabel } from './commandPalette.ts'
+import { workspaceViews } from './viewArchitecture.ts'
 
 // Views without state that must outlive a view switch load on first use.
 const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({ default: module.CronJobsView })))
@@ -100,8 +104,27 @@ const AccountView = lazy(() => import('./AccountView.tsx').then((module) => ({ d
 const HelpView = lazy(() => import('./HelpView.tsx').then((module) => ({ default: module.HelpView })))
 const DevicesView = lazy(() => import('./DevicesView.tsx').then((module) => ({ default: module.DevicesView })))
 const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((module) => ({ default: module.SkillLibraryView })))
+// Off the first load; fetched once the shell is idle so that the first Ctrl+K opens at once.
+const loadCommandPalette = () => import('./CommandPalette.tsx').then((module) => ({ default: module.CommandPalette }))
+const CommandPalette = lazy(loadCommandPalette)
 
 type SettingsSection = SettingsSectionId
+
+/** Settings destinations in the "Go to" palette, in the order of the Settings rail. */
+const paletteSettingsSections: readonly { section: SettingsSectionId; label: string; keywords: string }[] = [
+  { section: 'connections', label: 'Connections', keywords: 'providers https certificate' },
+  { section: 'accounts', label: 'Accounts', keywords: 'users sign-ins roles audit invitations mail' },
+  { section: 'runtime', label: 'Runtime', keywords: 'context headroom timeouts goal ledger subagents limits' },
+  { section: 'web-search', label: 'Web Search', keywords: 'brave api key' },
+  { section: 'rules', label: 'Rules', keywords: 'deny tool shell path guardrails' },
+  { section: 'commands', label: 'Commands', keywords: 'slash templates' },
+  { section: 'language-packs', label: 'Language packs', keywords: 'language servers toolchains diagnostics' },
+  { section: 'storage', label: 'Storage', keywords: 'retention housekeeping database usage' },
+  { section: 'feedback', label: 'Feedback', keywords: 'review triage overview' },
+  { section: 'channels', label: 'Channel accounts', keywords: 'cloak adapter bot' },
+  { section: 'mcp', label: 'MCP servers', keywords: 'tools remote model context protocol' },
+]
+const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
 type SettingsRegistry = SettingsRegistryId
 
 function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
@@ -252,6 +275,9 @@ export function App({ session }: { session: AccountSession }) {
   const composerSessionRef = useRef<ComposerSessionState>(composerSession)
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  // Cron's own agent choice (its rail selector), like the Wiki's: it starts as Chat's agent and never changes it.
+  const [cronAgentId, setCronAgentId] = useState<string | null>(null)
+  const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
   const latestToast = toasts.at(-1)
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const unsentWork = summarizeUnsentWork(
@@ -534,12 +560,11 @@ export function App({ session }: { session: AccountSession }) {
 
   // Questions waiting for an answer and device calls waiting for an approval, together.
   const attentionNeeded = useMemo(() => attentionSummary(attentionPage), [attentionPage])
+  // The tab, the history list and a screen reader's page announcement name the view; never anything private.
   useEffect(() => {
-    document.title = attentionNeeded.count > 0
-      ? `(${attentionNeeded.count}) Harness`
-      : 'Harness'
+    document.title = `${attentionNeeded.count > 0 ? `(${attentionNeeded.count}) ` : ''}${workspaceViews[activeView].label} · Harness`
     return () => { document.title = 'Harness' }
-  }, [attentionNeeded.count])
+  }, [attentionNeeded.count, activeView])
   const invalidateAttention = useCallback(() => setAttentionRevision((current) => current + 1), [])
   const attention = useMemo<AttentionView>(() => ({
     page: attentionPage, stale: attentionStale, cursor: attentionCursor,
@@ -819,6 +844,56 @@ export function App({ session }: { session: AccountSession }) {
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
+
+  // "Go to" (CommandPalette): Ctrl+K / ⌘K or the header button. A terminal keeps the key (Ctrl+K is readline's),
+  // and it does not open over another dialog.
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const openPalette = useCallback(() => setPaletteOpen(true), [])
+  const closePalette = useCallback(() => setPaletteOpen(false), [])
+  useEffect(() => {
+    const preload = window.setTimeout(() => { void loadCommandPalette().catch(() => {}) }, 3000)
+    return () => window.clearTimeout(preload)
+  }, [])
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isPaletteShortcut(event, applePlatform) || (event.target instanceof Element && event.target.closest('.xterm'))) return
+      const dialog = document.querySelector('dialog[open]')
+      if (dialog && !dialog.classList.contains('command-palette')) return
+      event.preventDefault()
+      setPaletteOpen((open) => !open)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+  const paletteDestinations = useMemo((): PaletteDestination[] => {
+    if (!paletteOpen) return []
+    // Once the dialog has returned focus to its opener, focus follows the navigation to the workspace.
+    const then = (run: () => void) => () => { run(); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) }
+    return [
+      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: then(() => stableSelectView(view)) })),
+      ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
+        id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
+        keywords: conversation.projectId ? 'coding' : 'chat',
+        run: then(() => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
+      })),
+      ...agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: agent.id === selectedAgentId ? 'Current agent' : 'Switch Chat to this agent',
+        run: then(() => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
+      ...(administrator ? paletteSettingsSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
+        run: then(() => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
+      { id: 'help:shortcuts', group: 'Help', label: 'Keyboard shortcuts', detail: 'Help', keywords: 'keys hotkeys',
+        run: then(() => {
+          stableSelectView('help')
+          // Help loads on first use: wait (about two seconds at most) for the section before scrolling to it.
+          let frames = 0
+          const reveal = () => {
+            const section = document.getElementById('help-keyboard')
+            if (section) section.scrollIntoView()
+            else if (++frames < 120) window.requestAnimationFrame(reveal)
+          }
+          window.requestAnimationFrame(reveal)
+        }) },
+    ]
+  }, [paletteOpen, views, conversations, agents, selectedAgent?.name, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent])
   const openToast = useCallback((notification: HarnessNotification) => {
     stableOpenChannelConversation(notification.agentId, notification.conversationId)
     setToasts((current) => current.filter((item) => item.id !== notification.id))
@@ -856,8 +931,13 @@ export function App({ session }: { session: AccountSession }) {
         refreshProviderOutages={refreshProviderOutages}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
+        openPalette={openPalette}
+        paletteShortcut={paletteShortcutLabel(applePlatform)}
         views={views}
       />
+      {paletteOpen && <LazyView label="Go to" wrap={(content) => <Dialog onClose={closePalette} size="small" title="Go to">{content}</Dialog>}>
+        <CommandPalette destinations={paletteDestinations} onClose={closePalette} shortcut={paletteShortcutLabel(applePlatform)} />
+      </LazyView>}
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
         {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
       </div>
@@ -887,8 +967,11 @@ export function App({ session }: { session: AccountSession }) {
           <LazyView label="Cron">
             <CronJobsView
               administrator={administrator}
-              agent={selectedAgent}
+              agent={cronAgent}
+              agents={agents}
+              loadingAgents={loadingAgents}
               onOpenAgents={openAgents}
+              onSelectAgent={setCronAgentId}
               providerPlugins={providerPlugins}
               providers={providers}
               request={api}

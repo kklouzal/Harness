@@ -781,6 +781,14 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .agent-field-hint, .agent-required { color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; }
 .agent-required { color: var(--color-label); }
 .agent-danger-zone { flex: none; }
+/* Phones: the delete panel follows the form instead of staying pinned over a fifth of the screen; the header
+   with Save stays in view while the whole editor scrolls. */
+@media (max-width: 720px) {
+  [data-view="agents"] .workspace-content { overflow-y: auto; }
+  [data-view="agents"] .workspace-content > .content-form { overflow: visible; flex: none; }
+  [data-view="agents"] .content-form > .workspace-header { position: sticky; top: 0; z-index: 1; background: var(--color-frame); }
+  [data-view="agents"] .content-form > .workspace-body { overflow: visible; flex: none; }
+}
 
 /* Settings registries, provider data, and reserve conversion content. */
 .settings-navigation { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; padding: var(--space-2) 0.375rem; border-bottom: 1px solid var(--color-divider); }
@@ -2013,13 +2021,13 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .subagent-link ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .subagent-link [role="alert"] { color: var(--color-error-text); }
 
-@media (max-width: 1599px) {
+@media (max-width: 1679px) {
   .brand span { display: none; }
   .primary-navigation button { padding-inline: 0.5rem; }
 }
 
 /* Every section keeps its name in the bar as long as the names alone fit. */
-@media (min-width: 1280px) and (max-width: 1359px) {
+@media (min-width: 1280px) and (max-width: 1407px) {
   .primary-navigation button .icon { display: none; }
 }
 
@@ -2188,6 +2196,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 @media (pointer: coarse) {
   button, .workspace-row, .settings-navigation button { min-height: 2.75rem; }
   .manual-compaction, .attachment-controls button, .provider-row-actions button, .message-submit { min-height: 2.5rem; }
+  /* A name in a table cell that opens its row's detail: taller than its text, without stretching the row. */
+  .devices-name { min-height: 2rem; }
 }
 
 @media (max-width: 380px) {
@@ -2331,7 +2341,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .node-select-field label { margin: 0; }
 .node-select-note { color: var(--color-warning); }
 .node-select-warning { margin: var(--space-1) 0 0; font-size: var(--text-xs); line-height: 1.5; }
-@media (max-width: 720px) {
+/* Beside the rail a content pane is narrower than a table of six or seven columns needs until about 1024px, so
+   the shared table stacks each row as labelled lines below that (not only on phones). */
+@media (max-width: 1023px) {
   .devices-table, .devices-table tbody, .devices-table tr, .devices-table td { display: block; width: auto; }
   .devices-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .devices-table tr { padding: var(--space-2) 0; border-bottom: 1px solid var(--color-divider); }
@@ -2369,7 +2381,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .feedback-button .icon { color: var(--color-accent); font-size: 1rem; }
 .feedback-draft-dot { position: absolute; top: 0.2rem; right: 0.3rem; width: 0.45rem; height: 0.45rem; border-radius: 50%; background: var(--color-attention); }
 /* The label shows while the navigation's names still fit beside it; below that only the icon, named by aria-label. */
-@media (max-width: 1599px) {
+@media (max-width: 1679px) {
   .feedback-button { width: 2rem; justify-content: center; padding: 0; }
   .feedback-button-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
@@ -2467,3 +2479,56 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .feedback-categories { grid-template-columns: minmax(0, 1fr); }
   .feedback-context dl > div, .feedback-context-view dl > div { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* "Go to" palette (CommandPalette.tsx) and its header button. */
+.palette-button { margin-left: auto; border-color: var(--color-border); border-radius: var(--radius-pill); color: var(--color-text-soft); background: var(--color-chrome); }
+.palette-button .icon { font-size: 1rem; }
+.palette-button + .system-status { margin-left: 0; }
+.command-palette .app-dialog-body { display: flex; min-height: 0; padding-bottom: var(--space-3); flex-direction: column; gap: var(--space-2); overflow: hidden; }
+.command-palette input { flex: none; margin: 0; }
+.command-palette-list { min-height: 0; overflow-y: auto; flex: 1 1 auto; overscroll-behavior: contain; }
+.command-palette-list .eyebrow { margin: var(--space-2) 0 0.25rem; padding-inline: var(--space-2); }
+.command-palette-option { display: flex; align-items: baseline; justify-content: space-between; min-height: 2.25rem; gap: var(--space-3); padding: 0.4375rem var(--space-2); border: 1px solid transparent; border-radius: var(--radius-control); color: var(--color-text-soft); cursor: pointer; }
+.command-palette-option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-palette-option > small { flex: none; color: var(--color-muted); font-size: var(--text-xs); }
+.command-palette-option[aria-selected="true"] { border-color: var(--color-selected-border); color: var(--color-text); background: var(--color-surface-selected); }
+.command-palette-empty { margin: 0; }
+.command-palette-empty:empty { display: none; }
+@media (min-width: 721px) {
+  .command-palette { margin-top: min(12dvh, 6rem); }
+  .command-palette-list { max-height: min(26rem, 55dvh); }
+}
+/* The status pill gives up its provider, then its model, before anything in the bar overlaps; below 1024px, where
+   the bar also holds ten view icons, it is its dot alone (the label stays its accessible name). */
+.system-status > summary > .health-dot { flex: none; }
+.system-status > summary > :is(.health-dot, span:not(.status-provider)) { flex: none; }
+.system-status > summary > :is(.status-provider, strong) { min-width: 0; }
+.system-status > summary > .status-provider { flex: 0 1000 auto; }
+.system-status > summary > strong { flex: 0 100 auto; }
+@media (min-width: 1024px) {
+  /* Never narrower than its dot, label and arrow (about 150px with the gaps of its two collapsed parts): past that
+     the view names scroll instead. */
+  .topbar > .system-status { min-width: 9.5rem; }
+}
+@media (min-width: 721px) and (max-width: 1023px) {
+  .system-status > summary { width: 2rem; justify-content: center; padding: 0; }
+  .system-status > summary > span:not(.health-dot), .system-status > summary > strong { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .system-status > summary::after { display: none; }
+  .topbar > .system-status { min-width: 2rem; flex: none; }
+}
+@media (max-width: 720px) {
+  .palette-button { width: 2.5rem; min-height: 2.5rem; }
+}
+@media (pointer: coarse) {
+  .command-palette-option { min-height: 2.75rem; align-items: center; }
+}
+@media (forced-colors: active) {
+  .command-palette-option[aria-selected="true"] { border-color: Highlight; outline: 2px solid Highlight; outline-offset: -2px; }
+}
+
+/* Help: the guide's group labels in the rail, plain-text terms (view names, keys) and key caps. */
+.help-navigation-group { margin: var(--space-3) 0 var(--space-1); padding-inline: var(--space-3); font-size: var(--text-2xs); line-height: 1.4; }
+.help-navigation-group:first-child { margin-top: var(--space-1); }
+.help-term-list dt { color: var(--color-text); font-family: inherit; font-size: var(--text-sm); font-weight: 600; }
+.help-term-list dt small { margin-left: 0.375rem; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; }
+.help-content kbd { display: inline-block; min-width: 1.5em; padding: 0.05em 0.4em; border: 1px solid var(--color-border-strong); border-bottom-width: 2px; border-radius: 0.3rem; color: var(--color-text); background: var(--color-surface-raised); font-size: 0.85em; line-height: 1.5; text-align: center; white-space: nowrap; }

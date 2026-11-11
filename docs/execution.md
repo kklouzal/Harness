@@ -388,6 +388,8 @@ A new job first runs after its configured interval. Changing cadence schedules f
 
 For `cron_edit`, copy `job_id` and the listed `revision` (as `expected_revision`) from `cron_list`. Rejections name the missing or extra fields. `remove` stays strict: extra definition fields are rejected rather than dropped, because they may mean an edit was intended.
 
+The Cron view has its own **Agent** dropdown, like Memory Wiki's: it starts on the Chat agent and then stays on your choice for the tab's session, and choosing an agent there does not change Chat's.
+
 The Cron editor retains an acknowledged saved identity/revision or confirmed removal before refreshing the list. A failed follow-up read is reported separately from the successful change; it is not a reason to create the schedule again. Stale refresh failures cannot overwrite a newer list, and cancelling a one-shot does not create a recurring cadence.
 
 A one-shot admits once and automatically removes its schedule/private conversation

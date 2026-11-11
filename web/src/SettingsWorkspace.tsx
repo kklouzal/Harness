@@ -99,6 +99,8 @@ export type SettingsWorkspaceHandle = {
   open(): void
   /** Show Settings → Rules limited to the global rules and one project's rules. */
   openProjectRules(project: RulesProjectFilter): void
+  /** Show one Settings section, closing any open provider (the "Go to" palette). */
+  openSection(section: SettingsSection): void
 }
 
 export type RulesProjectFilter = { id: string; name: string }
@@ -145,7 +147,11 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
     void settings.loadStorageStatus()
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
-  useImperativeHandle(props.ref, () => ({ open, openProjectRules }), [open, openProjectRules])
+  const openSection = useStableCallback((section: SettingsSection) => {
+    if (section === 'channels' || section === 'mcp') settings.openSettingsRegistry(section)
+    else settings.openSettingsSection(section)
+  })
+  useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection }), [open, openProjectRules, openSection])
   useEffect(() => {
     // A direct/restored Settings route has no navigation click to call open().
     // Normal navigation already initializes synchronously through that handle.

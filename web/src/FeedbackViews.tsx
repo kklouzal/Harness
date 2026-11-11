@@ -207,12 +207,12 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
     {list.items && list.items.length > 0 && <table className="devices-table feedback-table">
       <thead><tr><th scope="col">Sent</th><th scope="col">From</th><th scope="col">Category</th><th scope="col">Feedback</th><th scope="col">Curator</th></tr></thead>
       <tbody>{list.items.map((item) => <tr aria-selected={selected === item.id} key={item.id}>
-        <td>{formatLocalDateTime(item.createdAt)}</td>
-        <td>{item.submitter?.displayName ?? '—'}</td>
-        <td>{feedbackCategoryLabel(item.category)}</td>
-        <td><button className="link-button" onClick={() => onOpen(item.id)} type="button">{item.curation?.summary ?? item.excerpt ?? '(empty)'}</button>
+        <td data-label="Sent">{formatLocalDateTime(item.createdAt)}</td>
+        <td data-label="From">{item.submitter?.displayName ?? '—'}</td>
+        <td data-label="Category">{feedbackCategoryLabel(item.category)}</td>
+        <td data-label="Feedback"><button className="link-button" onClick={() => onOpen(item.id)} type="button">{item.curation?.summary ?? item.excerpt ?? '(empty)'}</button>
           {item.screenshotCount > 0 && <small> · {item.screenshotCount} screenshot{item.screenshotCount === 1 ? '' : 's'}</small>}</td>
-        <td>{item.curation?.verdict && <span className={`status-chip feedback-verdict-${item.curation.verdict}`}>{VERDICT_LABELS[item.curation.verdict] ?? item.curation.verdict}</span>}
+        <td data-label="Curator">{item.curation?.verdict && <span className={`status-chip feedback-verdict-${item.curation.verdict}`}>{VERDICT_LABELS[item.curation.verdict] ?? item.curation.verdict}</span>}
           {item.curation?.jobState && <small> {item.curation.jobKind} {JOB_STATE_LABELS[item.curation.jobState] ?? item.curation.jobState}</small>}</td>
       </tr>)}</tbody>
     </table>}

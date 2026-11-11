@@ -1639,7 +1639,7 @@ try {
       await inspector.getByRole('tab', { name: /^Problems/ }).click()
       const freshness = pane.locator('.problems-freshness')
       await freshness.getByText('Stale — 1 check is not current').waitFor()
-      assert.match(await freshness.textContent(), /^Analysed cccccccccc with uncommitted changes .+ ago \(10\/26\/2026, .+\)Stale — 1 check is not current$/)
+      assert.match(await freshness.textContent(), /^Analysed cccccccccc with uncommitted changes .+ ago \(Oct 26, 2026, .+\)Stale — 1 check is not current$/)
       assert.equal(await freshness.locator('time').getAttribute('datetime'), stamp(29))
       assert.equal(await pane.locator('.diff-summary').textContent(), '2 errors · 200 warnings · 1 hintin 3 files')
       assert.equal(reads()[0].search, '?severity=all&limit=200')

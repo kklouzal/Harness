@@ -35,6 +35,7 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import {
+  AgentSelector,
   ConfirmButton,
   CountBadge,
   WorkspaceBody,
@@ -48,6 +49,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
 // Poll often only while an occurrence is queued or running; otherwise re-read
 // shortly after the earliest scheduled run, and at least once a minute.
@@ -72,6 +74,10 @@ type Props = {
   /** Where a missing chat provider can come from depends on the role (spec 17.1). */
   administrator: boolean
   agent: AgentSummary | null
+  /** With `onSelectAgent`, the agents the rail's selector offers; Cron keeps its own choice of agent. */
+  agents?: readonly AgentSummary[]
+  loadingAgents?: boolean
+  onSelectAgent?: (agentId: string) => void
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
   request: ApiRequest
@@ -105,6 +111,9 @@ function DurationFields({
 export function CronJobsView({
   administrator,
   agent,
+  agents,
+  loadingAgents = false,
+  onSelectAgent,
   providers,
   providerPlugins,
   request,
@@ -617,15 +626,17 @@ export function CronJobsView({
     <WorkspaceFrame
       labelledBy="cron-title"
       railLabel="Cron jobs"
+      selectionEmpty={formMode === 'closed'}
       view="cron"
       rail={(
       <WorkspaceRail label="Cron jobs">
         <WorkspaceHeader
           actions={<CountBadge count={jobs.length} label={`${jobs.length} cron ${jobs.length === 1 ? 'job' : 'jobs'}`} />}
-          eyebrow={agent ? `Agent · ${agent.name}` : 'No agent selected'}
+          eyebrow={agents && onSelectAgent ? 'Scheduled prompts' : agent ? `Agent · ${agent.name}` : 'No agent selected'}
           title="Cron jobs"
           titleId="cron-title"
         />
+        {agents && onSelectAgent && <AgentSelector agents={agents} id="cron-agent" loading={loadingAgents} onSelect={onSelectAgent} selectedAgentId={agent?.id ?? null} />}
         <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={openCreate} type="button">
           <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
@@ -655,7 +666,7 @@ export function CronJobsView({
           <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
-            description={agent ? 'Choose a job or add one from the list.' : 'Create an agent in the Agents tab first; choose an existing agent from Chat.'}
+            description={agent ? 'Choose a job or add one from the list.' : 'Create an agent in Agents first.'}
             title={agent ? 'No cron job selected' : 'No agent selected'}
           />
         ) : (
@@ -666,7 +677,7 @@ export function CronJobsView({
                 <button aria-describedby={selectedJob && cronJobIsActive(selectedJob) ? 'cron-active-note' : undefined} disabled={saving || unconfirmedWrite || Boolean(selectedJob && cronJobIsActive(selectedJob))} type="submit">{saving ? 'Saving…' : 'Save job'}</button>
               </>}
               eyebrow={formMode === 'create' ? 'New schedule' : selectedJob ? cronJobStatus(selectedJob) : 'Schedule unavailable'}
-              meta={selectedJob ? <>Next run {new Date(selectedJob.nextRunAt).toLocaleString()}{selectedJob.pending ? ' · one occurrence waiting' : ''}</> : undefined}
+              meta={selectedJob ? <>Next run {formatDateTime(selectedJob.nextRunAt)}{selectedJob.pending ? ' · one occurrence waiting' : ''}</> : undefined}
               title={formMode === 'create' ? 'Add cron job' : 'Edit cron job'}
             />
             <WorkspaceBody className="cron-editor-body">
@@ -708,11 +719,11 @@ export function CronJobsView({
               {selectedJob?.lastRun && <section aria-labelledby="cron-last-run-title" className={`${workspaceClasses.surface} cron-last-run`}>
                 <WorkspaceSurfaceHeader
                   actions={<span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.status === 'running' && selectedJob.lastRun.timedOutAt ? 'timing out' : selectedJob.lastRun.status === 'running' && selectedJob.lastRun.cancellationRequestedAt ? 'cancelling' : selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span>}
-                  description={<>Scheduled {new Date(selectedJob.lastRun.scheduledFor).toLocaleString()}</>}
+                  description={<>Scheduled {formatDateTime(selectedJob.lastRun.scheduledFor)}</>}
                   title="Latest run"
                   titleId="cron-last-run-title"
                 />
-                <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? new Date(selectedJob.lastRun.startedAt).toLocaleString() : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? new Date(selectedJob.lastRun.completedAt).toLocaleString() : 'Not yet'}</dd></div></dl>
+                <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? formatDateTime(selectedJob.lastRun.startedAt) : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? formatDateTime(selectedJob.lastRun.completedAt) : 'Not yet'}</dd></div></dl>
                 {selectedJob.lastRun.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
               </section>}
               {selectedJob && <section className="danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton key={selectedJob.id} className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}

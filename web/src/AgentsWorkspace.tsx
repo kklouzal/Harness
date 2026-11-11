@@ -291,6 +291,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       <WorkspaceFrame
       labelledBy="agents-title"
       railLabel="Agents"
+      selectionEmpty={!editingAgent && !loadingAgents}
       view="agents"
       rail={(
       <WorkspaceRail label="Agent directory">

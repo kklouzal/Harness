@@ -212,6 +212,17 @@ The suite runs test classes in parallel (`tests/Harness.Server.Tests/xunit.runne
 
 Test fresh bootstrap and repeat upgrades, active-run exclusion, request/attachment identity, scope isolation, source/version races, cancellation/settlement, summary input/admission, and role-specific providers. Use deterministic barriers instead of sleeps for lock races, controlled clocks for retention, and real saved output for outcome checks. A mock response proves only the mocked contract.
 
+### Web shell conventions
+
+Shared behaviour lives in the shell and its primitives, not in each view:
+
+- **Navigation.** The active view is a hash route (`viewRoute.ts`); selection inside a view is session state. **Go to** (`CommandPalette.tsx`, `commandPalette.ts`; Ctrl+K, ⌘K on Apple platforms, or the header's magnifier) searches the views, the current agent's conversations, the agents and, for an Administrator, the Settings sections. The key is left to a focused terminal and does not open over another dialog. A new destination is one entry in the list `App.tsx` builds.
+- **One pane on phones.** `WorkspaceFrame` shows the content pane with a back control for the rail. A view whose content pane can say "nothing selected" passes `selectionEmpty`; the phone then shows the rail, where the choice is (choosing a rail item shows the content, as always).
+- **Dates and times.** Format a timestamp with `formatDateTime` (`dateTime.ts`): the browser's locale and time zone, a spelled month, no seconds. Do not call `toLocaleString()` on a date. Server-scheduled work follows the node's time zone, so a view that shows such a schedule names that zone.
+- **Tables.** `.devices-table` is the shared table; it stacks each row as labelled lines below 1024px, so every cell needs its `data-label`.
+- **Confirmation and unsaved changes.** Destructive actions use `ConfirmButton`; an editor that can lose a draft on a switch uses `useDiscardConfirmation`.
+- **Help.** `HelpView.tsx` is the in-app guide: a section per view plus the model-server reference. Update it with any change a user would notice.
+
 ### Browser and provider checks
 
 The provider-telemetry browser smoke uses isolated HTTP/SSE fixtures and blocks

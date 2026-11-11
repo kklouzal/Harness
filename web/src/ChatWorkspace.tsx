@@ -3230,6 +3230,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
       railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
       contentRevision={codingContentRevision}
+      selectionEmpty={chatMode !== 'coding' && !selectedConversation && !loadingConversations && !loadingAgents}
       view="chat"
       rail={chatMode === 'coding' ? <LazyView label="Projects" wrap={content => <WorkspaceRail className="project-rail" labelledBy="projects-title">
         <WorkspaceHeader title="Projects" titleId="projects-title" />{chatModeSwitch}{content}</WorkspaceRail>}><ProjectRail

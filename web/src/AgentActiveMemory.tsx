@@ -24,8 +24,9 @@ import {
 } from './activeMemory.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 
-const date = (value: string) => new Date(value).toLocaleString()
+const date = (value: string) => formatDateTime(value)
 
 const settingRows: { key: keyof ActiveMemorySettingsValues; label: string; help: string }[] = [
   { key: 'enabled', label: 'Active memory', help: 'Off by default. Web conversations follow this setting; each channel binding sets its own.' },
@@ -38,7 +39,7 @@ function ThresholdTable({ thresholds, caption }: { thresholds: ActiveMemoryThres
     <caption className="visually-hidden">{caption}</caption>
     <thead><tr><th scope="col">Mode</th>{THRESHOLD_FIELDS.map(({ field, label }) => <th key={field} scope="col">{label}</th>)}</tr></thead>
     <tbody>{THRESHOLD_MODES.map(({ mode, label }) => <tr key={mode}><th scope="row">{label}</th>
-      {THRESHOLD_FIELDS.map(({ field }) => <td key={field}>{formatThreshold(thresholds[mode][field])}</td>)}</tr>)}</tbody>
+      {THRESHOLD_FIELDS.map(({ field, label: fieldLabel }) => <td data-label={fieldLabel} key={field}>{formatThreshold(thresholds[mode][field])}</td>)}</tr>)}</tbody>
   </table>
 }
 
@@ -180,11 +181,11 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
             <caption className="visually-hidden">Threshold versions for {agentName}</caption>
             <thead><tr><th scope="col">Version</th><th scope="col">Source</th><th scope="col">Thresholds (score / margin / bypass)</th><th scope="col">Saved</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
             <tbody>{profile.history.map((entry) => <tr key={entry.version}>
-              <td>{entry.version}{entry.pinned && <span className="status-chip checking">Pinned</span>}</td>
-              <td>{profileSourceLabels[entry.source]}</td>
-              <td>{THRESHOLD_MODES.map(({ mode, label }) => <small key={mode}>{label}: {THRESHOLD_FIELDS.map(({ field }) => formatThreshold(entry.thresholds[mode][field])).join(' / ')}</small>)}</td>
-              <td>{date(entry.createdAt)}</td>
-              <td className="devices-actions">{entry.version === profile.version
+              <td data-label="Version">{entry.version}{entry.pinned && <span className="status-chip checking">Pinned</span>}</td>
+              <td data-label="Source">{profileSourceLabels[entry.source]}</td>
+              <td data-label="Thresholds">{THRESHOLD_MODES.map(({ mode, label }) => <small key={mode}>{label}: {THRESHOLD_FIELDS.map(({ field }) => formatThreshold(entry.thresholds[mode][field])).join(' / ')}</small>)}</td>
+              <td data-label="Saved">{date(entry.createdAt)}</td>
+              <td className="devices-actions" data-label="Actions">{entry.version === profile.version
                 ? <span className="muted">Current</span>
                 : <button aria-label={`Revert to version ${entry.version}`} disabled={busy} type="button"
                   onClick={() => void mutate('/revert', jsonRequest({ version: entry.version }), `Reverted to version ${entry.version}.`)}>Revert</button>}</td>
