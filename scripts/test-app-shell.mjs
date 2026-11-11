@@ -353,6 +353,8 @@ try {
             details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         if (tail === 'context-reset') return json({ status: 'reset' })
+        if (tail === 'pending-wake') return json({ wake: state.pendingWake ?? null })
+        if (tail === `pending-wake/${state.pendingWake?.id}` && request.method() === 'DELETE') { state.cancelledWake = state.pendingWake.id; state.pendingWake = null; return route.fulfill({ status: 204 }) }
         if (tail === 'context-injections') {
           if (state.contextInjectionsFail) return json({ error: 'Controlled injection failure' }, 503)
           const page = state.contextInjections ?? { injections: [], inputSpans: [], nextSequence: null }
@@ -969,6 +971,30 @@ try {
     })
 
     await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // yield_until: the conversation resumes by itself; Chat says until when and why, and lets the user cancel the timer.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    state.pendingWake = { id: uuid(951), wakeAt: new Date(Date.now() + 2 * 3_600_000).toISOString(), reason: 'Check the deployment.' }
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('a conversation waiting on a timer says until when and why; Cancel, by keyboard, removes the timer and the notice', async () => {
+      const notice = page.locator('.run-status.pending-wake')
+      await notice.waitFor()
+      assert.match(await notice.textContent(), /^Paused until .*\d{1,2}:\d{2}.* · Check the deployment\.Cancel$/)
+      assert.equal(await notice.getAttribute('role'), 'status')
+      // One line beside its button, at the width of the transcript.
+      assert.ok((await notice.boundingBox()).height < 48)
+      const cancel = notice.getByRole('button', { name: 'Cancel', exact: true })
+      await cancel.focus()
+      await page.keyboard.press('Enter')
+      await notice.waitFor({ state: 'detached' })
+      assert.equal(state.cancelledWake, uuid(951))
+      assert.equal(state.requests.filter((request) => request.method === 'DELETE' && /\/pending-wake\//.test(request.path)).length, 1)
+    })
+    await check('no page errors in the timer session', async () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 

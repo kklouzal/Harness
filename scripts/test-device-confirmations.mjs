@@ -177,6 +177,7 @@ async function route(state, request) {
     if (tail === 'messages') return json(snapshot([]).messages)
     if (['runs', 'tool-executions', 'compactions', 'exec-jobs', 'attachments', 'reasoning-messages'].includes(tail)) return json([])
     if (tail === 'subagents') return json({ items: [] })
+    if (tail === 'pending-wake') return json({ wake: null })
     if (tail === 'mcp') return json({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 262044 })

@@ -24,6 +24,7 @@ import {
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import type { AccountSession } from './accountSession.ts'
+import { setCronHistoryOpener } from './cronHistoryLink.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
   attentionPagePath,
@@ -826,6 +827,27 @@ export function App({ session }: { session: AccountSession }) {
       setActiveView('cron')
     }).catch(() => { /* Not a scheduled job's conversation, or unreadable: Chat stays as it is. */ })
   }
+
+  // "Open run history" under a scheduled job's result in Chat: the job belongs to the agent whose conversation shows it.
+  useEffect(() => {
+    setCronHistoryOpener(async (jobId) => {
+      const agentId = selectedAgentIdRef.current
+      if (!agentId) return false
+      const navigation = explicitNavigationGenerationRef.current
+      try {
+        const value = await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
+        if (!Array.isArray(value) || !value.some((item) => isRecord(item) && item.id === jobId)) return false
+        if (selectedAgentIdRef.current !== agentId || explicitNavigationGenerationRef.current !== navigation) return true
+        setCronAgentId(agentId)
+        setCronHistory({ jobId, token: Date.now() })
+        setActiveView('cron')
+        return true
+      } catch {
+        return false
+      }
+    })
+    return () => setCronHistoryOpener(null)
+  }, [])
 
   function openChannelConversation(agentId: string, conversationId: string) {
     if (!agentsRef.current.some((agent) => agent.id === agentId)) {

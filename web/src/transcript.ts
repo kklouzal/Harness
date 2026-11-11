@@ -195,6 +195,7 @@ export function insertCompactionBoundaries<
 
 // Turn inputs Harness writes itself (ConversationWakes, YieldUntilTool, SubagentStore): a wake turn is stored as a user
 // message, since that is what the model receives, but nobody typed it. Each opens with one of these headers.
+const CRON_RESULT_HEADER = '[Harness scheduled job result]'
 const harnessNotices: readonly (readonly [string, string])[] = [
   ['[Harness timer elapsed]', 'Timer elapsed'],
   ['[Harness background job completed]', 'Background job finished'],
@@ -203,6 +204,7 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   ['[Harness agent message]', 'Agent message'],
   ['[Harness team wait]', 'Team wait ended'],
   ['[Harness execution runtime started]', 'Execution runtime restarted'],
+  [CRON_RESULT_HEADER, 'Scheduled job result'],
 ]
 
 /** What a turn-opening user message is when Harness wrote it (a wake notice), or null for the user's own text. The
@@ -210,4 +212,10 @@ const harnessNotices: readonly (readonly [string, string])[] = [
 export function harnessNoticeLabel(message: { role: string; runSequence: number | null; content: string }): string | null {
   if (message.role !== 'user' || message.runSequence !== 0) return null
   return harnessNotices.find(([header]) => message.content.startsWith(header))?.[1] ?? null
+}
+
+/** The job a "Scheduled job result" notice reports (CronDelivery writes "Job ID: <uuid>" on its second line), or null. */
+export function cronResultJobId(message: { role: string; runSequence: number | null; content: string }): string | null {
+  if (message.role !== 'user' || message.runSequence !== 0 || !message.content.startsWith(CRON_RESULT_HEADER)) return null
+  return /^\[Harness scheduled job result\]\nJob ID: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\n/.exec(message.content)?.[1] ?? null
 }

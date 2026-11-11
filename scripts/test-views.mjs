@@ -1210,7 +1210,16 @@ try {
     completedAt: status === 'succeeded' || status === 'failed' ? '2026-10-01T16:03:00Z' : null, error: status === 'failed' ? 'Provider call failed.' : null,
     scheduledFor: '2026-10-01T16:00:00Z', cancellationRequestedAt: null, timedOutAt: null, ...overrides })
   const cronRuns = { jobs: [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
-    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') })], posts: [] }
+    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') }),
+    cronJob(5, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'conversation', title: 'Planning', available: true }, instanceTimeZone: 'America/Phoenix',
+      lastRun: cronRun('succeeded', { delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' }) })], posts: [] }
+  const cronRunList = [
+    { id: '55555555-5555-4555-8555-555555555503', status: 'succeeded', scheduledFor: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, timedOut: false,
+      delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' },
+    { id: '55555555-5555-4555-8555-555555555502', status: 'succeeded', scheduledFor: '2026-09-30T16:00:00Z', startedAt: '2026-09-30T16:00:02Z', completedAt: '2026-09-30T16:01:00Z', error: null, timedOut: false,
+      delivery: 'nothing', deliveryDetail: 'The run had nothing to report.', deliveredAt: '2026-09-30T16:01:02Z' },
+    { id: '55555555-5555-4555-8555-555555555501', status: 'failed', scheduledFor: '2026-09-29T16:00:00Z', startedAt: '2026-09-29T16:00:02Z', completedAt: '2026-09-29T16:00:09Z', error: 'Provider call failed.', timedOut: false,
+      delivery: 'unavailable', deliveryDetail: 'The channel message was not sent: the reply was older than the reply age limit.', deliveredAt: '2026-09-29T16:00:10Z' }]
   const cronConversation = cronRuns.jobs[0].conversationId
   const cronRunId = cronRuns.jobs[0].lastRun.id
   const cronSnapshot = { conversationId: cronConversation, agentId, messages: [
@@ -1245,6 +1254,13 @@ try {
       return { status: 202, json: {} }
     }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(request.path)) return { json: { items: request.path.includes(cronRuns.jobs[4]?.id) ? cronRunList : [] } }
+    if (request.method === 'POST' && /\/(pause|resume)$/.test(request.path)) {
+      cronRuns.posts.push(request.path)
+      const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
+      job.pausedAt = request.path.endsWith('/pause') ? '2026-10-01T18:00:00Z' : null
+      return { status: 204, body: '' }
+    }
     if (request.method === 'POST' && request.path.endsWith('/run')) {
       cronRuns.posts.push(request.path)
       const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
@@ -1254,7 +1270,9 @@ try {
     if (request.method === 'PUT' && request.path.startsWith('/api/cron-jobs/')) {
       const body = raw.postDataJSON(), job = cronRuns.jobs.find((item) => request.path.endsWith(item.id))
       cronRuns.posts.push(body)
-      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}) })
+      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}),
+        ...(body.schedule === 'calendar' ? { localTime: body.localTime, weekdays: body.weekdays } : { localTime: null, weekdays: null }),
+        ...(typeof body.deliverToOrigin === 'boolean' ? { deliverToOrigin: body.deliverToOrigin } : {}) })
       return { json: job }
     }
     return null
@@ -1380,6 +1398,79 @@ try {
         await page.getByText('No further runs: this one-shot job is removed once its work settles', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
         assert.equal(await page.getByLabel('Next run').isDisabled(), true)
+      })
+      await check('a calendar job shows its time of day and days, where its results go, and what became of the last one', async () => {
+        const next = await page.evaluate(() => new Date('2026-10-02T16:00:00Z').toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+        assert.deepEqual(await row(5).locator('small').allTextContents(), ['Last run succeeded', `Weekdays at 9:00 · next ${next} · continuous`])
+        await row(5).click()
+        assert.equal(await page.getByRole('radio', { name: 'At a time of day' }).isChecked(), true)
+        assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')
+        assert.match(await page.locator('#cron-local-time-help').textContent(), /The instance’s time zone \(America\/Phoenix\), where the agent reads its clock/)
+        const days = page.getByRole('group', { name: 'Days' })
+        assert.deepEqual(await days.getByRole('checkbox').evaluateAll((boxes) => boxes.map((box) => `${box.getAttribute('aria-label')}:${box.checked}`)),
+          ['Monday:true', 'Tuesday:true', 'Wednesday:true', 'Thursday:true', 'Friday:true', 'Saturday:false', 'Sunday:false'])
+        // A calendar sets its own next run: there is no cadence and no Next run field.
+        assert.equal(await page.getByLabel('Next run').count(), 0)
+        assert.equal(await page.getByRole('group', { name: 'Run every' }).count(), 0)
+        assert.equal(await page.getByRole('checkbox', { name: 'Send results to the conversation “Planning”' }).isChecked(), true)
+        await page.locator('.cron-delivery').filter({ hasText: 'Shown in the conversation that created this job.' }).waitFor()
+        await shot('cron-desktop-calendar')
+      })
+      await check('days are chosen with the keyboard; no day is an error; the save sends the calendar and the delivery choice', async () => {
+        const days = page.getByRole('group', { name: 'Days' })
+        for (const day of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']) { await days.getByRole('checkbox', { name: day }).focus(); await page.keyboard.press('Space') }
+        await page.getByText('Choose at least one day.', { exact: true }).waitFor()
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('alert').filter({ hasText: 'Choose at least one day.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [])
+        await days.getByRole('button', { name: 'Every day', exact: true }).click()
+        await page.locator('#cron-local-time').fill('18:30')
+        await page.getByRole('checkbox', { name: /^Send results to/ }).uncheck()
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.deepEqual([cronRuns.posts[0].schedule, cronRuns.posts[0].localTime, cronRuns.posts[0].weekdays, cronRuns.posts[0].deliverToOrigin, 'nextRunAt' in cronRuns.posts[0]],
+          ['calendar', '18:30', 127, false, false])
+        assert.match(await row(5).textContent(), /Every day at 18:30/)
+      })
+      await check('Pause stops the schedule and says so; Resume starts it again', async () => {
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Pause', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Job paused. Nothing runs until it is resumed; a run in progress finishes.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [`/api/cron-jobs/${cronRuns.jobs[4].id}/pause`])
+        await page.getByText('Paused: no runs until it is resumed', { exact: true }).waitFor()
+        assert.deepEqual(await row(5).locator('small').allTextContents(), ['Paused', 'Every day at 18:30 · continuous'])
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        const resume = page.getByRole('button', { name: 'Resume', exact: true })
+        assert.equal(await resume.getAttribute('aria-pressed'), 'true')
+        await shot('cron-desktop-paused')
+        await resume.click()
+        await page.getByRole('status').filter({ hasText: 'Job resumed. Runs missed while it was paused are skipped.' }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Pause', exact: true }).getAttribute('aria-pressed'), 'false')
+        assert.equal(cronRuns.posts[1], `/api/cron-jobs/${cronRuns.jobs[4].id}/resume`)
+      })
+      await check('Run history lists each run with where its result went, or why it went nowhere', async () => {
+        cronRuns.jobs[4].deliverToOrigin = true
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        const runs = page.getByRole('list', { name: 'Runs, newest first' })
+        await runs.waitFor()
+        assert.deepEqual(await runs.getByRole('listitem').locator('small').allTextContents(), [
+          'Shown in the conversation that created this job.',
+          'Not delivered: the run had nothing to report.',
+          'Provider call failed. · Could not be delivered: the channel message was not sent: the reply was older than the reply age limit.'])
+        await shot('cron-desktop-run-list')
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      })
+      await check('a new job chooses between a cadence and a time of day; a time of day needs no next run', async () => {
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        assert.equal(await page.getByRole('radio', { name: 'Every so often' }).isChecked(), true)
+        await page.getByText('A job added here keeps its results in Run history.', { exact: false }).waitFor()
+        await page.getByRole('radio', { name: 'At a time of day' }).check()
+        assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')
+        assert.equal(await page.getByLabel('Next run').count(), 0)
+        await page.getByRole('radio', { name: 'Every so often' }).check()
+        assert.equal(await page.getByLabel('Next run').count(), 1)
       })
     }, { eventStreams: true })
   // Unsaved edits: a switch inside the view asks first; leaving the view or the agent keeps the draft for the return.

@@ -7,7 +7,8 @@ import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
+import { cronResultJobId, harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
+import { openCronHistory } from './cronHistoryLink.ts'
 import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
@@ -182,6 +183,20 @@ export const ChatTranscript = memo(function ChatTranscript({
   )
 })
 
+/** Under a scheduled job's result: its Run history in Cron (every run's full transcript). */
+function CronHistoryLink({ jobId }: { jobId: string }) {
+  const [state, setState] = useState<'idle' | 'opening' | 'gone'>('idle')
+  return (
+    <div className="subagent-link">
+      <button className="secondary-button" disabled={state === 'opening'} type="button" onClick={() => {
+        setState('opening')
+        void openCronHistory(jobId).then((opened) => setState(opened ? 'idle' : 'gone'))
+      }}>Open run history</button>
+      {state === 'gone' && <small role="status">This job no longer exists, or its history could not be opened.</small>}
+    </div>
+  )
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
@@ -201,6 +216,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     [message.content, message.role, subagentLinks])
   // A wake turn's input is Harness's own notice, not something the user typed: labelled as such, without Edit.
   const notice = harnessNoticeLabel(message)
+  const cronJobId = cronResultJobId(message)
   const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
     !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
   return (
@@ -216,6 +232,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />
+      {cronJobId && <CronHistoryLink jobId={cronJobId} />}
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
       {attachments.length > 0 && (

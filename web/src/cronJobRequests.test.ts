@@ -31,17 +31,20 @@ const names = [
   'setPromptEdited', 'setSaveAttempted',
   'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryJobId',
   'validateCronNextRun', 'localDateTimeInputValue', 'setDirty',
+  'calendar', 'calendarError', 'scheduleKind', 'localTime', 'weekdays', 'deliver',
+  'setScheduleKind', 'setLocalTime', 'setWeekdays', 'setDeliver', 'CRON_WEEKDAYS',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
 ${source.slice(editStart, editEnd)}
 ${source.slice(start, end)}
-return { save, cancel, remove, refreshJobs, runNow };
+return { save, cancel, remove, refreshJobs, runNow, setPaused };
 }`, { mode: 'strip' })
 const create = new Function(js + '\nreturn create;')() as (env: Record<string, unknown>) => {
   save(event: { preventDefault(): void }): Promise<void>
   cancel(job: Record<string, unknown>): Promise<void>
   remove(job: Record<string, unknown>): Promise<void>
   refreshJobs(agent: string, generation: number): Promise<boolean>
+  setPaused(job: Record<string, unknown>, paused: boolean): Promise<void>
 }
 
 const job = (id: string, revision = 1, oneShot = false) => ({
@@ -51,6 +54,7 @@ const job = (id: string, revision = 1, oneShot = false) => ({
   maxRunDurationSeconds: 600, isolated: false, providerId: 'provider', selectedModel: 'model',
   reasoningEffort: null,
 })
+const calendarEnv = (view: { env: Record<string, unknown>; state: Record<string, unknown> }) => ({ ...view.env, ...view.state })
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
   const pending: Array<{ path: string; init?: RequestInit | undefined; acknowledgement: ApiResponseAcknowledgement; resolve(value: unknown): void; reject(error: Error): void }> = []
@@ -69,10 +73,12 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
     isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
     promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyJobId: null, dirty: false,
+    scheduleKind: 'interval', localTime: '09:00', weekdays: 31, deliver: false,
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,
     maximumDurationError: null, nextRunError: null, selectionErrorTarget: 'cron-provider',
+    calendar: false, calendarError: null, CRON_WEEKDAYS: 31,
     validateCronNextRun, localDateTimeInputValue,
     selectedJob: mode === 'edit' ? job(selected) : null, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
@@ -95,7 +101,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     state[key] = typeof value === 'function' ? value(state[key]) : value
     if (key === 'selectedJobId') refs.selectedJobIdRef.current = state[key]
   }
-  return { pending, events, refs, state, handlers: create(env), render: () => create({ ...env, ...state }) }
+  return { pending, events, refs, state, env, handlers: create(env), render: () => create({ ...env, ...state }) }
 }
 
 test('cron node: a write names the node only when it changed, and an edit reopens on the saved node', async () => {
@@ -460,4 +466,44 @@ test('cron next run: sent as an instant only after the user changed the field; R
   run.pending[1].resolve([{ ...job('job-a'), pending: true }])
   await requested
   assert.deepEqual([run.state.jobs[0].pending, run.state.mutatingJobId, run.state.error], [true, null, null])
+})
+
+test('a calendar schedule is sent as a time of day and weekdays, without a chosen next run; delivery only for a job with an origin', async () => {
+  const interval = fixture('create')
+  void interval.handlers.save({ preventDefault() {} })
+  const intervalBody = JSON.parse(String(interval.pending[0]!.init!.body))
+  assert.equal(intervalBody.schedule, 'interval')
+  assert.equal('localTime' in intervalBody || 'weekdays' in intervalBody || 'deliverToOrigin' in intervalBody, false)
+
+  const calendar = fixture('edit')
+  // The user had also typed a next run before switching to a time of day: it is not sent.
+  const handlers = calendar.render()
+  void create({ ...calendarEnv(calendar), calendar: true, scheduleKind: 'calendar', localTime: '18:30', weekdays: 96, deliver: true,
+    nextRun: '2099-01-01T09:00', nextRunEdited: true, selectedJob: { ...job('job-a'), origin: { kind: 'conversation', title: 'Planning', available: true } } })
+    .save({ preventDefault() {} })
+  void handlers
+  const body = JSON.parse(String(calendar.pending[0]!.init!.body))
+  assert.deepEqual([body.schedule, body.localTime, body.weekdays, body.deliverToOrigin, 'nextRunAt' in body], ['calendar', '18:30', 96, true, false])
+})
+
+test('pause and resume post to the job and re-read the list; a refusal is shown and nothing is re-read', async () => {
+  const view = fixture('edit')
+  const pausing = view.handlers.setPaused(job('job-a'), true)
+  assert.deepEqual([view.pending[0]!.path, view.pending[0]!.init?.method], ['/api/cron-jobs/job-a/pause', 'POST'])
+  view.pending[0]!.resolve(undefined)
+  await flush()
+  assert.equal(view.pending[1]!.path, '/api/agents/agent-a/cron-jobs')
+  view.pending[1]!.resolve([{ ...job('job-a'), pausedAt: '2026-11-11T12:00:00Z' }])
+  await pausing
+  assert.match(view.state.notice, /^Job paused\./)
+  assert.equal(view.state.jobs[0].pausedAt, '2026-11-11T12:00:00Z')
+  assert.equal(view.state.mutatingJobId, null)
+
+  const refused = fixture('edit')
+  const resuming = refused.handlers.setPaused(job('job-a'), false)
+  assert.equal(refused.pending[0]!.path, '/api/cron-jobs/job-a/resume')
+  refused.pending[0]!.reject(new ApiError('This scheduled job is not paused.', 409))
+  await resuming
+  assert.equal(refused.state.error, 'This scheduled job is not paused.')
+  assert.equal(refused.pending.length, 1)
 })

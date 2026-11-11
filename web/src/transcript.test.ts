@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { insertCompactionBoundaries, orderedTranscriptItemsWithReasoning } from './transcript.ts'
+import { cronResultJobId, harnessNoticeLabel, insertCompactionBoundaries, orderedTranscriptItemsWithReasoning } from './transcript.ts'
 
 test('orders durable reasoning independently in its run sequence', () => {
   const items = orderedTranscriptItemsWithReasoning(
@@ -218,4 +218,14 @@ test('a wake turn input written by Harness is a notice, not the user’s message
   assert.equal(harnessNoticeLabel(opening('What does [Harness timer elapsed] mean?')), null)
   assert.equal(harnessNoticeLabel({ role: 'assistant', runSequence: 0, content: '[Harness timer elapsed]' }), null)
   assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 3, content: '[Harness timer elapsed]' }), null)
+})
+
+test('a scheduled job result is a Harness notice that names its job', () => {
+  const content = '[Harness scheduled job result]\nJob ID: 44444444-4444-4444-8444-444444444401\nPrompt: Check the build.\nRan: 2026-11-11 09:00:04 UTC\n\nGreen.'
+  assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 0, content }), 'Scheduled job result')
+  assert.equal(cronResultJobId({ role: 'user', runSequence: 0, content }), '44444444-4444-4444-8444-444444444401')
+  // Only Harness's own turn-opening message: the same text typed later, or by the assistant, is not a notice.
+  assert.equal(cronResultJobId({ role: 'user', runSequence: 2, content }), null)
+  assert.equal(cronResultJobId({ role: 'assistant', runSequence: 0, content }), null)
+  assert.equal(cronResultJobId({ role: 'user', runSequence: 0, content: '[Harness scheduled job result]\nJob ID: not-a-job\n\nGreen.' }), null)
 })

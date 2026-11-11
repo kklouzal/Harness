@@ -416,6 +416,8 @@ async function route(state, request) {
   const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
   if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
   if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
+  // The timer a conversation waits on after yield_until (Chat's "Paused until …" notice): none here.
+  if (/^\/api\/conversations\/[^/]+\/pending-wake$/.test(p)) return json({ wake: null })
 
 
   // Coding projects.

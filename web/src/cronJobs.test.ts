@@ -5,6 +5,9 @@ import {
   CRON_MAXIMUM_INTERVAL_SECONDS,
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
+  cronCadenceText,
+  cronDaysText,
+  cronDeliveryText,
   cronJobIsActive,
   cronJobIsSettling,
   cronJobStatus,
@@ -13,6 +16,7 @@ import {
   cronScheduleSummary,
   decodeCronJob,
   decodeCronJobs,
+  decodeCronRuns,
   durationParts,
   durationSeconds,
   formatCronDuration,
@@ -214,4 +218,52 @@ test('a viewer in another zone than the instance also sees the time the agent re
   assert.equal(formatCronTimeWithInstance(at, 'America/Phoenix', 'en-US', 'America/Phoenix'), 'Nov 11, 2026, 9:00 AM MST')
   assert.equal(formatCronTimeWithInstance(at, null, 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
   assert.equal(formatCronTimeWithInstance(at, 'Not/AZone', 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
+})
+
+test('a paused job says so in place of its next run and is not polled as about to start', () => {
+  const paused = { ...scheduled, pausedAt: '2026-11-11T08:00:00Z' }
+  assert.equal(cronJobStatus(paused), 'Paused')
+  assert.equal(cronJobStatus({ ...paused, lastRun: ended }), 'Paused')
+  assert.equal(cronJobStatus({ ...paused, lastRun: { ...ended, status: 'running', completedAt: null } }), 'Running')
+  assert.equal(cronNextRunText(paused, () => 'never shown'), 'Paused: no runs until it is resumed')
+  assert.equal(cronScheduleSummary(paused, () => 'never shown'), 'Every 1d · continuous')
+  assert.equal(cronJobIsSettling({ ...paused, pending: true }), false)
+})
+
+test('a calendar schedule reads as days and a time of day', () => {
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '09:00', weekdays: 31 }), 'Weekdays at 9:00')
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '18:30', weekdays: 127 }), 'Every day at 18:30')
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '07:05', weekdays: 21 }), 'Mon, Wed, Fri at 7:05')
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '09:00', weekdays: 31, oneShot: true }), 'One-shot')
+  assert.equal(cronDaysText(96), 'Weekends')
+  assert.equal(cronDaysText(64), 'Sun')
+  assert.equal(cronScheduleSummary({ ...scheduled, localTime: '09:00', weekdays: 31 }, () => 'Nov 12, 9:00 AM'), 'Weekdays at 9:00 · next Nov 12, 9:00 AM · continuous')
+})
+
+test('delivery is stated per run: where it went, why not, or that it is pending', () => {
+  assert.equal(cronDeliveryText({ status: 'succeeded', delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.' }, true), 'Shown in the conversation that created this job.')
+  assert.equal(cronDeliveryText({ status: 'succeeded', delivery: 'nothing', deliveryDetail: 'The run had nothing to report.' }, true), 'Not delivered: the run had nothing to report.')
+  assert.equal(cronDeliveryText({ status: 'succeeded', delivery: 'unavailable', deliveryDetail: 'The conversation that created this job no longer exists.' }, false),
+    'Could not be delivered: the conversation that created this job no longer exists.')
+  assert.equal(cronDeliveryText({ status: 'succeeded', delivery: null }, true), 'Delivery pending.')
+  assert.equal(cronDeliveryText({ status: 'running', delivery: null }, true), null)
+  assert.equal(cronDeliveryText({ status: 'succeeded', delivery: null }, false), null)
+  // An ended run awaiting its delivery keeps the list fresh.
+  assert.equal(cronJobIsSettling({ ...scheduled, deliverToOrigin: true, lastRun: ended }), true)
+  assert.equal(cronJobIsSettling({ ...scheduled, deliverToOrigin: true, lastRun: { ...ended, delivery: 'delivered' } }), false)
+})
+
+test('the decoders accept schedule, origin and delivery fields and refuse malformed ones', () => {
+  const wire = { ...scheduled, pausedAt: null, localTime: '09:00', weekdays: 31, deliverToOrigin: true,
+    origin: { kind: 'channel', title: 'Build room', available: true }, lastRun: { ...ended, delivery: 'delivered', deliveryDetail: 'Posted.', deliveredAt: '2026-11-11T09:00:05Z' } }
+  assert.equal(decodeCronJob(wire, 'agent').origin?.title, 'Build room')
+  assert.equal(decodeCronJob({ ...wire, localTime: null, weekdays: null, origin: null }, 'agent').localTime, null)
+  for (const bad of [{ localTime: '9:00' }, { localTime: '25:00' }, { weekdays: 0 }, { weekdays: 128 }, { weekdays: null }, { pausedAt: 'yesterday' },
+    { deliverToOrigin: 'yes' }, { origin: { kind: 'email', title: null, available: true } }, { lastRun: { ...ended, delivery: 'sent' } }])
+    assert.throws(() => decodeCronJob({ ...wire, ...bad }, 'agent'), /invalid/)
+  const run = { id: '44444444-4444-4444-8444-444444444402', status: 'succeeded', scheduledFor: '2026-11-11T09:00:00Z', startedAt: '2026-11-11T09:00:01Z',
+    completedAt: '2026-11-11T09:00:04Z', error: null, timedOut: false, delivery: 'nothing', deliveryDetail: 'The run had nothing to report.', deliveredAt: '2026-11-11T09:00:05Z' }
+  assert.equal(decodeCronRuns({ items: [run] })[0]!.delivery, 'nothing')
+  for (const bad of [null, { items: null }, { items: [{ ...run, id: 'run' }] }, { items: [{ ...run, status: 'done' }] }, { items: [{ ...run, timedOut: null }] }])
+    assert.throws(() => decodeCronRuns(bad), /invalid/)
 })

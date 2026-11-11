@@ -6,8 +6,12 @@ import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
   CRON_MAXIMUM_INTERVAL_SECONDS,
+  CRON_DAY_NAMES,
+  CRON_EVERY_DAY,
+  CRON_WEEKDAYS,
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
+  cronDeliveryText,
   cronJobIsActive,
   cronJobIsSettling,
   cronJobStatus,
@@ -16,6 +20,7 @@ import {
   cronScheduleSummary,
   decodeCronJob,
   decodeCronJobs,
+  decodeCronRuns,
   durationParts,
   durationSeconds,
   formatCronTime,
@@ -25,6 +30,7 @@ import {
   validateCronDuration,
   validateCronNextRun,
   type CronJob,
+  type CronRunSummary,
   type DurationParts,
 } from './cronJobs.ts'
 import {
@@ -68,12 +74,17 @@ type KeptCronDraft = {
   mode: 'create' | 'edit'; jobId: string | null; revision: number | null
   prompt: string; cadence: DurationParts; maximumDuration: DurationParts; isolated: boolean; oneShot: boolean
   nodeId: string | null; nextRun: string; nextRunEdited: boolean; selection: ConversationProviderSelection | null
+  scheduleKind: ScheduleKind; localTime: string; weekdays: number; deliver: boolean
 }
+type ScheduleKind = 'interval' | 'calendar'
 const keptCronDrafts = new Map<string, KeptCronDraft>()
 
 /** The job's private conversation, shown read-only as SubagentTranscript shows a subagent's. */
 const RUN_HISTORY: TranscriptSubject = { noun: 'scheduled job', viewing: 'Run history:', bannerLabel: 'Run history', backLabel: 'Back to schedule',
   transcriptLabel: 'Scheduled job transcript', answers: true }
+const cronOriginName = (job: CronJob) => job.origin?.title
+  ? `${job.origin.kind === 'conversation' ? 'the conversation' : 'the channel'} “${job.origin.title}”`
+  : job.origin?.kind === 'conversation' ? 'the conversation that created it' : 'the channel that created it'
 const rowNextRun = (value: string) => new Date(value).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 
 // Poll often only while an occurrence is queued, running or about to be admitted; otherwise re-read
@@ -112,6 +123,46 @@ type Props = {
   showHistory?: { jobId: string; token: number } | null
   /** The request was honoured, so the owner can drop it (a later visit to Cron then opens as usual). */
   onHistoryShown?: () => void
+}
+
+const FULL_DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const
+
+/** The newest runs of a job with what became of each reply, above its transcript in Run history. */
+function CronRunList({ job, request }: { job: CronJob; request: ApiRequest }) {
+  const [runs, setRuns] = useState<CronRunSummary[] | null>(null)
+  const [failed, setFailed] = useState<string | null>(null)
+  // Read again when the latest run starts, ends or has its delivery decided.
+  const latest = `${job.lastRun?.id ?? ''}:${job.lastRun?.status ?? ''}:${job.lastRun?.delivery ?? ''}`
+  useEffect(() => {
+    const controller = new AbortController()
+    void request<unknown>(`/api/cron-jobs/${encodeURIComponent(job.id)}/runs`, { signal: controller.signal }).then((value) => {
+      if (controller.signal.aborted) return
+      setRuns(decodeCronRuns(value))
+      setFailed(null)
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setFailed(reason instanceof Error ? reason.message : 'The run list could not be loaded.')
+    })
+    return () => controller.abort()
+  }, [job.id, latest, request])
+  if (failed) return <p className="error workspace-feedback" role="alert">{failed}</p>
+  if (!runs || runs.length === 0) return null
+  return (
+    <details className="cron-run-list" open={runs.length <= 3}>
+      <summary>{runs.length === 50 ? 'Latest 50 runs' : runs.length === 1 ? '1 run' : `${runs.length} runs`}{job.deliverToOrigin ? ' and where each result went' : ''}</summary>
+      <ol aria-label="Runs, newest first">
+        {runs.map((run) => {
+          const delivery = cronDeliveryText(run, Boolean(job.deliverToOrigin))
+          return (
+            <li key={run.id}>
+              <span className={`job-status ${run.status}`}>{run.timedOut ? 'timed out' : run.status}</span>
+              <span>{formatCronTime(run.startedAt ?? run.scheduledFor)}</span>
+              {(delivery || run.error) && <small>{[run.error, delivery].filter(Boolean).join(' · ')}</small>}
+            </li>
+          )
+        })}
+      </ol>
+    </details>
+  )
 }
 
 function DurationFields({
@@ -165,6 +216,12 @@ export function CronJobsView({
   // The next run as a datetime-local value; sent only after the user changed it (empty: the server's rule).
   const [nextRun, setNextRun] = useState('')
   const [nextRunEdited, setNextRunEdited] = useState(false)
+  // A calendar schedule (time of day on chosen weekdays, in the instance's time zone) in place of the cadence.
+  const [scheduleKind, setScheduleKind] = useState<ScheduleKind>('interval')
+  const [localTime, setLocalTime] = useState('09:00')
+  const [weekdays, setWeekdays] = useState(CRON_WEEKDAYS)
+  // Whether each run's reply goes to where the job was created (only a job with such a place offers it).
+  const [deliver, setDeliver] = useState(false)
   // The job whose run history is shown in the editor's place (the editor's own state, a draft included, stays as it is).
   const [historyJobId, setHistoryJobId] = useState<string | null>(null)
   // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
@@ -202,6 +259,7 @@ export function CronJobsView({
   keptDraftRef.current = dirty && formMode !== 'closed' && (formMode === 'create' || editRevision !== null) ? {
     mode: formMode, jobId: formMode === 'edit' ? editRevision!.id : null, revision: formMode === 'edit' ? editRevision!.revision : null,
     prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
+    scheduleKind, localTime, weekdays, deliver,
   } : null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
@@ -242,11 +300,19 @@ export function CronJobsView({
       ? 'Prompt must not exceed 20,000 characters.'
       : null
   const shownPromptError = promptEdited || saveAttempted ? promptError : null
-  const nextRunError = nextRunEdited ? validateCronNextRun(nextRun, Date.now()).error : null
+  const calendar = scheduleKind === 'calendar'
+  // Every job carries the instance's zone; a new job borrows it from any listed one.
+  const instanceZone = selectedJob?.instanceTimeZone ?? jobs.find((job) => job.instanceTimeZone)?.instanceTimeZone ?? null
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const calendarError = !calendar ? null
+    : !/^([01]\d|2[0-3]):[0-5]\d$/.test(localTime) ? 'Enter a time of day.'
+      : weekdays === 0 ? 'Choose at least one day.' : null
+  // A calendar schedule sets its own next run.
+  const nextRunError = nextRunEdited && !calendar ? validateCronNextRun(nextRun, Date.now()).error : null
   // Until the user edits it, the field follows the saved job (a run while the editor is open moves its next run).
   const shownNextRun = nextRunEdited || formMode !== 'edit' || !selectedJob || selectedJob.oneShotAdmitted ? nextRun
     : localDateTimeInputValue(selectedJob.nextRunAt)
-  const formError = promptError ?? cadenceError ?? nextRunError ?? maximumDurationError
+  const formError = promptError ?? cadenceError ?? calendarError ?? nextRunError ?? maximumDurationError
     ?? (selectionLoading ? 'Provider models are still loading.' : selectionError)
 
   useEffect(() => {
@@ -400,6 +466,10 @@ export function CronJobsView({
     setNodeId(draft.nodeId)
     setNextRun(draft.nextRun)
     setNextRunEdited(draft.nextRunEdited)
+    setScheduleKind(draft.scheduleKind)
+    setLocalTime(draft.localTime)
+    setWeekdays(draft.weekdays)
+    setDeliver(draft.deliver)
     setPromptEdited(true)
     setSaveAttempted(false)
     setSelection(draft.selection)
@@ -451,6 +521,10 @@ export function CronJobsView({
     setNodeId(null)
     setNextRun('')
     setNextRunEdited(false)
+    setScheduleKind('interval')
+    setLocalTime('09:00')
+    setWeekdays(CRON_WEEKDAYS)
+    setDeliver(false)
     setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
@@ -475,6 +549,10 @@ export function CronJobsView({
     setNodeId(job.nodeId ?? null)
     setNextRun('')
     setNextRunEdited(false)
+    setScheduleKind(job.localTime && job.weekdays ? 'calendar' : 'interval')
+    setLocalTime(job.localTime ?? '09:00')
+    setWeekdays(job.weekdays ?? CRON_WEEKDAYS)
+    setDeliver(Boolean(job.deliverToOrigin))
     setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
@@ -567,6 +645,8 @@ export function CronJobsView({
         ? 'cron-prompt'
         : cadenceError
           ? 'cron-cadence-days'
+          : calendarError
+            ? 'cron-local-time'
           : nextRunError
             ? 'cron-next-run'
           : maximumDurationError
@@ -582,7 +662,7 @@ export function CronJobsView({
     const intervalSeconds = durationSeconds(cadence)!
     const maxRunDurationSeconds = durationSeconds(maximumDuration)!
     // Checked against the clock of this click: the render's check may be older than the minute the time names.
-    const chosenNextRun = nextRunEdited ? validateCronNextRun(nextRun, Date.now()) : null
+    const chosenNextRun = nextRunEdited && !calendar ? validateCronNextRun(nextRun, Date.now()) : null
     if (chosenNextRun?.error) {
       setSaveAttempted(true)
       setError(chosenNextRun.error)
@@ -602,6 +682,10 @@ export function CronJobsView({
       reasoningEffort: selection.reasoningEffort,
       expectedRevision: formMode === 'edit' ? editRevision!.revision : null,
       ...(nextRunAt ? { nextRunAt } : {}),
+      schedule: scheduleKind,
+      ...(calendar ? { localTime, weekdays } : {}),
+      // Only a job with a place to report to has the setting.
+      ...(formMode === 'edit' && selectedJob?.origin ? { deliverToOrigin: deliver } : {}),
     }
     loadGenerationRef.current += 1
     setSaving(true)
@@ -743,6 +827,37 @@ export function CronJobsView({
     }
   }
 
+  async function setPaused(job: CronJob, paused: boolean) {
+    if (mutatingJobId || !agent) return
+    const agentId = agent.id
+    const agentGeneration = currentAgentGenerationRef.current
+    loadGenerationRef.current += 1
+    setMutatingJobId(job.id)
+    setError(null)
+    setNotice(null)
+    try {
+      await request(`/api/cron-jobs/${encodeURIComponent(job.id)}/${paused ? 'pause' : 'resume'}`, { method: 'POST' })
+      if (!cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
+      const success = paused
+        ? 'Job paused. Nothing runs until it is resumed; a run in progress finishes.'
+        : 'Job resumed. Runs missed while it was paused are skipped.'
+      setNotice(success)
+      await refreshAfterMutation(agentId, agentGeneration, success)
+    } catch (reason) {
+      if (cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
+        setError(reason instanceof Error ? reason.message : paused ? 'The job could not be paused.' : 'The job could not be resumed.')
+      }
+    } finally {
+      if (cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
+        setMutatingJobId(null)
+        setLoading(false)
+      }
+    }
+  }
+
   async function cancel(job: CronJob) {
     if (mutatingJobId || !agent) return
     const agentId = agent.id
@@ -855,6 +970,7 @@ export function CronJobsView({
         {discardDialog}
         {historyJob?.conversationId ? (
           <div className="cron-history">
+            <CronRunList job={historyJob} request={request} />
             <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
               conversationId={historyJob.conversationId} details={{ title: cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
               expandReasoningBlocks={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY} />
@@ -884,7 +1000,8 @@ export function CronJobsView({
                 <WorkspaceSurfaceHeader
                   actions={<>
                     {selectedJob.lastRun && <span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.status === 'running' && selectedJob.lastRun.timedOutAt ? 'timing out' : selectedJob.lastRun.status === 'running' && selectedJob.lastRun.cancellationRequestedAt ? 'cancelling' : selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span>}
-                    <button aria-describedby={selectedJob.held === 'provider' ? 'cron-held-note' : undefined} className="secondary-button" disabled={mutatingJobId !== null || cronJobIsActive(selectedJob) || selectedJob.pending || Boolean(selectedJob.oneShotAdmitted) || selectedJob.held === 'provider'} onClick={() => void runNow(selectedJob)} title="Runs the saved job once now; the schedule is unchanged" type="button">Run now</button>
+                    <button aria-describedby={selectedJob.held === 'provider' ? 'cron-held-note' : undefined} className="secondary-button" disabled={mutatingJobId !== null || cronJobIsActive(selectedJob) || selectedJob.pending || Boolean(selectedJob.oneShotAdmitted) || selectedJob.held === 'provider' || Boolean(selectedJob.pausedAt)} onClick={() => void runNow(selectedJob)} title={selectedJob.pausedAt ? 'Resume the job to run it' : 'Runs the saved job once now; the schedule is unchanged'} type="button">Run now</button>
+                    {!selectedJob.oneShotAdmitted && <button aria-pressed={Boolean(selectedJob.pausedAt)} className="secondary-button" disabled={mutatingJobId !== null} id="cron-pause" onClick={() => void setPaused(selectedJob, !selectedJob.pausedAt)} title={selectedJob.pausedAt ? 'Runs start again from the next scheduled time' : 'Stops new runs until the job is resumed; nothing is deleted'} type="button">{selectedJob.pausedAt ? 'Resume' : 'Pause'}</button>}
                     {selectedJob.conversationId && selectedJob.lastRun && <button className="secondary-button" id="cron-run-history" onClick={() => setHistoryJobId(selectedJob.id)} type="button">Run history</button>}
                   </>}
                   description={selectedJob.lastRun ? <>Scheduled {formatCronTime(selectedJob.lastRun.scheduledFor)}</> : 'This job has not run yet.'}
@@ -894,6 +1011,8 @@ export function CronJobsView({
                 {selectedJob.held === 'provider' && <p className="job-error" id="cron-held-note">On hold: this job’s provider is disabled or no longer used for chat. Enable it or choose another provider above; due runs start again then.</p>}
                 {selectedJob.lastRun && <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? formatCronTime(selectedJob.lastRun.startedAt) : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? formatCronTime(selectedJob.lastRun.completedAt) : 'Not yet'}</dd></div></dl>}
                 {selectedJob.lastRun?.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
+                {selectedJob.pausedAt && <p className="muted" id="cron-paused-note">Paused {formatCronTime(selectedJob.pausedAt)}. No runs start until it is resumed.</p>}
+                {selectedJob.lastRun && cronDeliveryText(selectedJob.lastRun, Boolean(selectedJob.deliverToOrigin)) && <p className="muted cron-delivery">{cronDeliveryText(selectedJob.lastRun, Boolean(selectedJob.deliverToOrigin))}</p>}
               </section>}
               <section aria-labelledby="cron-prompt-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Sent as a user turn in this job’s private execution history." meta={`${prompt.length.toLocaleString()} / 20,000`} title="Prompt" titleId="cron-prompt-title" />
@@ -914,15 +1033,42 @@ export function CronJobsView({
                 <NodeSelectField assignment={{ nodeId: selectedJob?.nodeId ?? null, node: selectedJob?.node ?? null }} disabled={saving} id="cron-node" onChange={(value) => { setNodeId(value); draftGenerationRef.current += 1; setNotice(null); setError(null); setDirty(true) }} request={request} value={nodeId} />
               </section>
               <section aria-labelledby="cron-timing-title" className={`${workspaceClasses.surface} cron-timing-controls`}>
-                <WorkspaceSurfaceHeader description="Runs repeat at the cadence, counted from the next run. Without a next run time, the first run is due one cadence after creation or a cadence change." title="Timing" titleId="cron-timing-title" />
-                <DurationFields errorId={cadenceError ? 'cron-cadence-error' : undefined} id="cron-cadence" label="Run every" value={cadence} onChange={(value) => { setCadence(value); setError(null) }} />
-                {cadenceError && <small className="field-error" id="cron-cadence-error">{cadenceError}</small>}
-                <label className="cron-next-run" htmlFor="cron-next-run">Next run
+                <WorkspaceSurfaceHeader description={calendar
+                  ? 'Runs at a time of day on the chosen days, by the instance’s clock; the time stays the same across daylight-saving changes.'
+                  : 'Runs repeat at the cadence, counted from the next run. Without a next run time, the first run is due one cadence after creation or a cadence change.'} title="Timing" titleId="cron-timing-title" />
+                <fieldset className="cron-schedule-kind">
+                  <legend>Schedule</legend>
+                  <label><input checked={!calendar} disabled={saving} name="cron-schedule-kind" onChange={() => { setScheduleKind('interval'); setError(null) }} type="radio" value="interval" /> Every so often</label>
+                  <label><input checked={calendar} disabled={saving} name="cron-schedule-kind" onChange={() => { setScheduleKind('calendar'); setError(null) }} type="radio" value="calendar" /> At a time of day</label>
+                </fieldset>
+                {calendar && <>
+                  <label className="cron-next-run" htmlFor="cron-local-time">Time
+                    <input aria-describedby={calendarError ? 'cron-calendar-error cron-local-time-help' : 'cron-local-time-help'} aria-invalid={Boolean(calendarError) && weekdays !== 0} disabled={saving} id="cron-local-time" required type="time" value={localTime}
+                      onChange={(event) => { setLocalTime(event.target.value); setError(null) }} />
+                    <small id="cron-local-time-help">{instanceZone ? `The instance’s time zone (${instanceZone})` : 'The instance’s time zone'}, where the agent reads its clock{instanceZone && browserZone !== instanceZone ? `; your browser is in ${browserZone}` : ''}.</small>
+                  </label>
+                  <fieldset aria-describedby={calendarError && weekdays === 0 ? 'cron-calendar-error' : undefined} aria-invalid={weekdays === 0} className="cron-weekdays">
+                    <legend>Days</legend>
+                    <div className="cron-weekday-toggles">
+                      {CRON_DAY_NAMES.map((name, index) => (
+                        <label key={name}><input aria-label={FULL_DAY_NAMES[index]} checked={(weekdays & (1 << index)) !== 0} disabled={saving} onChange={(event) => { setWeekdays(event.target.checked ? weekdays | (1 << index) : weekdays & ~(1 << index)); setError(null) }} type="checkbox" /><span aria-hidden="true">{name}</span></label>
+                      ))}
+                    </div>
+                    <div className="cron-weekday-shortcuts">
+                      <button className="secondary-button" disabled={saving || weekdays === CRON_WEEKDAYS} onClick={() => { setWeekdays(CRON_WEEKDAYS); draftGenerationRef.current += 1; setNotice(null); setError(null); setDirty(true) }} type="button">Weekdays</button>
+                      <button className="secondary-button" disabled={saving || weekdays === CRON_EVERY_DAY} onClick={() => { setWeekdays(CRON_EVERY_DAY); draftGenerationRef.current += 1; setNotice(null); setError(null); setDirty(true) }} type="button">Every day</button>
+                    </div>
+                  </fieldset>
+                  {calendarError && <small className="field-error" id="cron-calendar-error">{calendarError}</small>}
+                </>}
+                {!calendar && <DurationFields errorId={cadenceError ? 'cron-cadence-error' : undefined} id="cron-cadence" label="Run every" value={cadence} onChange={(value) => { setCadence(value); setError(null) }} />}
+                {!calendar && cadenceError && <small className="field-error" id="cron-cadence-error">{cadenceError}</small>}
+                {!calendar && <label className="cron-next-run" htmlFor="cron-next-run">Next run
                   <input aria-describedby={nextRunError ? 'cron-next-run-error cron-next-run-help' : 'cron-next-run-help'} aria-invalid={Boolean(nextRunError)} disabled={saving || Boolean(selectedJob?.oneShotAdmitted)} id="cron-next-run" type="datetime-local" value={shownNextRun}
                     onChange={(event) => { setNextRun(event.target.value); setNextRunEdited(true); setError(null) }} />
                   <small id="cron-next-run-help">{selectedJob?.oneShotAdmitted ? 'This one-shot job has already run.'
                     : `Your browser’s time zone (${Intl.DateTimeFormat().resolvedOptions().timeZone}). For a daily job at 9:00, set a 1-day cadence and the next 9:00 here.${formMode === 'create' ? ' Empty: one cadence from now.' : ' Changing only the cadence moves it to one cadence from now.'}`}</small>
-                </label>
+                </label>}
                 {nextRunError && <small className="field-error" id="cron-next-run-error">{nextRunError}</small>}
                 <DurationFields errorId={maximumDurationError ? 'cron-duration-error' : undefined} id="cron-duration" label="Maximum run duration" value={maximumDuration} onChange={(value) => { setMaximumDuration(value); setError(null) }} />
                 {maximumDurationError && <small className="field-error" id="cron-duration-error">{maximumDurationError}</small>}
@@ -932,9 +1078,27 @@ export function CronJobsView({
                 </label>
                 <label className="cron-option-control" htmlFor="cron-one-shot">
                   <input aria-describedby="cron-one-shot-help" aria-labelledby="cron-one-shot-label" checked={oneShot} disabled={saving} id="cron-one-shot" onChange={(event) => setOneShot(event.target.checked)} type="checkbox" />
-                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time, then remove this job and its private execution history.</small></span>
+                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time, then remove this job and its private execution history{selectedJob?.deliverToOrigin ? ' (after its result is delivered)' : ''}.</small></span>
                 </label>
-                <p className="muted">{oneShot ? 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
+                <p className="muted">{oneShot ? calendar ? 'Runs once, at the next chosen day and time.' : 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
+              </section>
+              <section aria-labelledby="cron-results-title" className={workspaceClasses.surface}>
+                <WorkspaceSurfaceHeader description="Where each run’s reply goes. Every run stays in this job’s Run history either way." title="Results" titleId="cron-results-title" />
+                {formMode === 'edit' && selectedJob?.origin ? <>
+                  <label className="cron-option-control" htmlFor="cron-deliver">
+                    <input aria-describedby="cron-deliver-help" aria-labelledby="cron-deliver-label" checked={deliver} disabled={saving || selectedJob.origin.kind === 'voice'} id="cron-deliver" onChange={(event) => setDeliver(event.target.checked)} type="checkbox" />
+                    <span><strong id="cron-deliver-label">Send results to {cronOriginName(selectedJob)}</strong><small id="cron-deliver-help">{selectedJob.origin.kind === 'voice'
+                      ? 'This job was created in a voice session, which scheduled results are never spoken into.'
+                      : selectedJob.origin.kind === 'channel'
+                        ? 'The reply is posted in the channel where the job was created. A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.'
+                        : 'The reply appears in the conversation where the job was created, as a scheduled-job notice. A run that fails repeatedly reports once; a reply of exactly NO_REPLY adds nothing.'}</small></span>
+                  </label>
+                  {!selectedJob.origin.available && selectedJob.origin.kind !== 'voice' && <p className="job-error">{selectedJob.origin.kind === 'channel'
+                    ? 'That channel can no longer be reached (its binding was removed, disabled or moved), so results stay in Run history.'
+                    : 'That conversation no longer exists, so results stay in Run history.'}</p>}
+                </> : <p className="muted">{formMode === 'create'
+                  ? 'A job added here keeps its results in Run history. A job an agent creates in a conversation or a channel sends its results back there.'
+                  : 'This job was not created in a conversation, so its results stay in Run history.'}</p>}
               </section>
               {selectedJob && <section className="danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton key={selectedJob.id} className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}
                 message="Delete this scheduled job and its execution history? This cannot be undone."

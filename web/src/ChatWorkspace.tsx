@@ -198,6 +198,7 @@ import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
+import { PendingWakeNotice } from './PendingWakeNotice.tsx'
 import type { SubagentLinks } from './SubagentLink.tsx'
 import { decodeLinkedSubagents, mainStatus, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
 import { Icon } from './icons.tsx'
@@ -3620,6 +3621,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             {conciseLatestRunStatus}
           </p>
         )}
+        {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
+          conversationId={selectedConversation.id} revision={`${latestRun.id}:${latestRun.status}`} />}
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} showInjections={showInjections} />
