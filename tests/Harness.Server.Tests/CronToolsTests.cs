@@ -43,7 +43,7 @@ public sealed class CronToolsTests
         // A clock-time schedule, where results go, and the actions that take only the job's identity.
         Assert.Contains("at (+ days) for a clock time",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
-        Assert.Contains("final reply is posted to this conversation",
+        Assert.Contains("final reply is posted here while this text channel or web conversation exists; otherwise it stays in the Cron view",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
         Assert.Contains("remove, pause, resume, run_now send nothing else",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);

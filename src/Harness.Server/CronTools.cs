@@ -33,7 +33,8 @@ internal static class CronTools
         "Schedule requested recurring work (\"remind us every hour\", \"every weekday at 9 post ...\"), or a separate " +
         "one-shot job; nothing is scheduled, changed or cancelled unless you call this. create: prompt + " +
         "interval_seconds (first run after one interval, or at first_run_at) or at (+ days) for a clock time; " +
-        "no job_id/revision. Each run's final reply is posted to this conversation. Inherits " +
+        "no job_id/revision. Each run's final reply is posted here while this text channel or web conversation " +
+        "exists; otherwise it stays in the Cron view. Inherits " +
         "provider/model/thinking. Other actions: copy job_id + revision (as expected_revision) from cron_list, " +
         "re-read conflicts. edit sends changes only; remove, pause, resume, run_now send nothing else. isolated " +
         "separates occurrences; one_shot removes job/history after terminal work, execution " +

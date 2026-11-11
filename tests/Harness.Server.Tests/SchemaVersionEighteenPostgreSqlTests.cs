@@ -42,6 +42,25 @@ public sealed class SchemaVersionEighteenPostgreSqlTests
                  WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
                 FALSE)
         $body$;
+        CREATE OR REPLACE FUNCTION harness_run_disabled_tools(p_owner uuid, p_conversation uuid)
+            RETURNS text[] LANGUAGE plpgsql STABLE AS $body$
+        DECLARE
+            result text[];
+        BEGIN
+            SELECT parent.disabled_tools INTO result
+            FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
+            WHERE task.child_conversation_id = p_conversation AND task.owner_user_id = p_owner
+            ORDER BY task.created_at DESC, task.id DESC LIMIT 1;
+            IF FOUND THEN RETURN COALESCE(result, '{}'); END IF;
+            SELECT b.disabled_tools INTO result FROM channel_bindings b
+            WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;
+            IF FOUND THEN RETURN result; END IF;
+            SELECT b.disabled_tools INTO result FROM channel_binding_subconversations sc
+            JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
+            WHERE sc.conversation_id = p_conversation AND sc.owner_user_id = p_owner;
+            IF FOUND THEN RETURN result; END IF;
+            RETURN '{}';
+        END $body$;
         -- Stored owner-discovery functions embed the one-shot retirement rule (CronJobStore.FinishedOneShotSql); its schema-18
         -- part names the columns dropped below, so it is cut out of them (the schema-17 image's migration job rewrites them).
         DO $restore_one_shot_rule$ DECLARE f record; BEGIN

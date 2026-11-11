@@ -4634,6 +4634,8 @@ internal sealed class RunWorker(
     internal const string CronVoiceNote = "Each occurrence runs in a conversation of its own, shown in the Cron view; " +
         "results are never spoken into a voice conversation. Say so when confirming the schedule.";
 
+    internal const string CronVoiceDeliveryError = "This job was created in a voice conversation; results are never spoken, " +
+        "so delivery cannot be turned on. Its results are in the Cron view.";
     private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
         "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
 
@@ -4745,6 +4747,8 @@ internal sealed class RunWorker(
         if (FirstRunError(arguments.FirstRunAt, now) is { } editFirstRunError) return Failure(editFirstRunError);
         if (arguments.FirstRunAt is not null && arguments.At is null && arguments.IntervalSeconds is null && current.LocalTime is not null)
             return Failure("first_run_at belongs to an interval schedule; this job runs at a clock time. Change at or days instead.");
+        if (arguments.Deliver == true && current.Origin is { Kind: "voice" })
+            return Failure(CronVoiceDeliveryError);
         if (arguments.Deliver == true && current.Origin is null)
             return Failure("This job was not created from a conversation, so it has nowhere to deliver; its results are in the Cron view.");
         var updated = await context.CronJobStore.UpdateAsync(

@@ -334,6 +334,20 @@ public sealed class CronDeliveryPostgreSqlTests
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET allow_memory_lookups=TRUE WHERE id=@binding", ("binding", binding));
             Assert.False(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
 
+            // And it runs under the binding's tool switches, following later changes; a job that does not deliver does not.
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec','web_search'] WHERE id=@binding", ("binding", binding));
+            Assert.Equal(["exec", "web_search"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_disabled_tools(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            Assert.Equal(["exec", "web_search"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            var switched = await f.RunAsync(nested.Id, "succeeded", "NO_REPLY");
+            await ExecuteAsync(f.Cs, "UPDATE runs SET status='queued', completed_at=NULL, started_at=NULL WHERE id=@run", ("run", switched));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec'] WHERE id=@binding", ("binding", binding));
+            Assert.Equal(["exec"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE runs SET status='succeeded', started_at=created_at, completed_at=clock_timestamp() WHERE id=@run", ("run", switched));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            var keepsToItself = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Quiet.", originRun: creating, deliver: false), DateTime.UtcNow, token)).Job!;
+            Assert.Empty(await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_disabled_tools(@owner, @conversation)", ("owner", f.Owner), ("conversation", keepsToItself.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools='{}' WHERE id=@binding", ("binding", binding));
+
             // A disabled binding, and one pointed at another channel, end delivery; the job says so before it runs.
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET enabled=FALSE WHERE id=@binding", ("binding", binding));
             Assert.Equal(new CronOrigin("channel", "Build room", false), (await f.Store.GetAsync(f.Owner, nested.Id, token))!.Origin);
@@ -352,11 +366,13 @@ public sealed class CronDeliveryPostgreSqlTests
             Assert.Equal("voice", spoken.Origin!.Kind);
             Assert.False(spoken.Origin.Available);
             Assert.False(spoken.DeliverToOrigin);
-            // Turned on regardless, the result still stays in Run history.
+            // Delivery cannot be turned on for it by an edit either: the run is told nothing and nothing waits on a decision.
             spoken = (await f.Store.UpdateAsync(f.Owner, spoken.Id, spoken.Revision, f.Input(spoken.Prompt, deliver: true), DateTime.UtcNow, token)).Job!;
+            Assert.False(spoken.DeliverToOrigin);
             var reminder = await f.RunAsync(spoken.Id, "succeeded", "Time to stretch.");
-            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
-            Assert.Equal("unavailable", (await f.DecisionAsync(reminder)).Delivery);
+            Assert.Equal(spoken.Prompt, await ScalarAsync<string>(f.Cs, "SELECT content FROM messages WHERE run_id=@run AND role='user'", ("run", reminder)));
+            Assert.Equal(CronDelivery.Outcome.None, await f.DeliverAsync());
+            Assert.Null((await f.DecisionAsync(reminder)).Delivery);
 
             Task<bool> FinishedAsync() => ScalarAsync<bool>(f.Cs,
                 $"SELECT {CronJobStore.FinishedOneShotSql} FROM cron_jobs j WHERE j.id=@job", ("job", job.Id));

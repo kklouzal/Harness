@@ -6296,7 +6296,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     }
 
                     var jobs = await store.ListAsync(fixture.UserId, fixture.AgentId, default);
-                    var job = jobs?.SingleOrDefault();
+                    var job = providerCalls > 5 ? null : jobs?.SingleOrDefault();
                     if (job is not null) jobId = job.Id;
                     if (providerCalls == 2)
                     {
@@ -6317,6 +6317,13 @@ public sealed partial class RunWorkerPostgreSqlTests
                         return Sse(HttpStatusCode.OK, ToolStream(
                             "cron-list", CronTools.ListName,
                             JsonSerializer.Serialize(new { job_id = job.Id })));
+                    }
+                    if (providerCalls == 5)
+                    {
+                        // A second job that keeps its results to itself.
+                        return Sse(HttpStatusCode.OK, ToolStream(
+                            "cron-create-quiet", CronTools.EditName,
+                            "{\"action\":\"create\",\"prompt\":\"Tidy quietly.\",\"interval_seconds\":3600,\"deliver\":false}"));
                     }
                     if (providerCalls == 4)
                     {
@@ -6347,18 +6354,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                     cronJobWakeSignal: wakeSignal);
 
                 Assert.NotEqual(Guid.Empty, jobId);
-                Assert.Empty((await store.ListAsync(
-                    fixture.UserId, fixture.AgentId, default))!);
+                // The first job was removed; the second, which does not deliver, remains.
+                var quiet = Assert.Single((await store.ListAsync(fixture.UserId, fixture.AgentId, default))!);
+                Assert.False(quiet.DeliverToOrigin);
+                Assert.Equal("conversation", quiet.Origin!.Kind);
                 var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
-                Assert.Equal(4, executions.Length);
+                Assert.Equal(5, executions.Length);
                 Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
                 using var createReceipt = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 var createdJob = createReceipt.RootElement.GetProperty("job");
                 Assert.True(createdJob.GetProperty("isolated").GetBoolean());
                 Assert.True(createdJob.GetProperty("one_shot").GetBoolean());
                 Assert.Equal("test-model", createdJob.GetProperty("model").GetString());
-                // Only the create receipt says where occurrences run: the job's own conversation, not this one.
-                Assert.Equal(RunWorker.CronCreatedNote, createReceipt.RootElement.GetProperty("note").GetString());
+                // Only the create receipt says where results go. A job created in a conversation posts them back there...
+                Assert.Equal(RunWorker.CronDeliversNote, createReceipt.RootElement.GetProperty("note").GetString());
+                Assert.Equal("the conversation that created it", createdJob.GetProperty("delivers_to").GetString());
+                // ...and one created with deliver false keeps them in its own conversation, which the receipt says.
+                using var quietReceipt = JsonDocument.Parse(executions[4].ProviderResultContent!);
+                Assert.Equal(RunWorker.CronCreatedNote, quietReceipt.RootElement.GetProperty("note").GetString());
+                Assert.False(quietReceipt.RootElement.GetProperty("job").TryGetProperty("delivers_to", out _));
                 using var editReceipt = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.Equal("updated", editReceipt.RootElement.GetProperty("status").GetString());
                 Assert.False(editReceipt.RootElement.TryGetProperty("note", out _));

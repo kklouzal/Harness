@@ -126,9 +126,12 @@ internal static class CronJobEndpoints
         if (validation.Error is not null) return validation.Error;
         var now = timeProvider.GetUtcNow().UtcDateTime;
         if (!TryNextRunAt(request.NextRunAt, now, out var nextRunAt, out var nextRunError)) return nextRunError!;
+        var existing = request.NodeId.Set || request.DeliverToOrigin == true
+            ? await store.GetAsync(currentIdentity.User.Id, jobId, cancellationToken) : null;
+        if (request.DeliverToOrigin == true && existing?.Origin is { Kind: "voice" })
+            return Results.BadRequest(new { error = RunWorker.CronVoiceDeliveryError, code = "voice_origin" });
         if (request.NodeId.Set)
         {
-            var existing = await store.GetAsync(currentIdentity.User.Id, jobId, cancellationToken);
             if (await nodes.ValidateSelectionAsync(currentIdentity.User.Id, request.NodeId.Id, existing?.NodeId, cancellationToken) is { } nodeRefused)
                 return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
         }

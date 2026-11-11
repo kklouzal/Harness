@@ -361,8 +361,11 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             UPDATE cron_job_runs SET delivery='nothing', delivery_detail='Delivery was off when this run ended.', delivered_at=clock_timestamp()
             WHERE cron_job_id=@id AND delivery IS NULL AND @deliver_set AND @deliver
               AND NOT (SELECT deliver_to_origin FROM cron_jobs WHERE id=@id);
-            UPDATE cron_jobs SET deliver_to_origin=@deliver AND origin_conversation_id IS NOT NULL
-            WHERE id=@id AND owner_user_id=@owner_user_id AND @deliver_set;
+            -- Never on without an origin, nor for a job created in a voice conversation (results are never spoken); the tool
+            -- and the API refuse those with the reason before this.
+            UPDATE cron_jobs j SET deliver_to_origin=@deliver AND j.origin_conversation_id IS NOT NULL
+                AND COALESCE((SELECT e.channel_mode FROM channel_inbound_events e WHERE e.id=j.origin_event_id), 'text') <> 'voice'
+            WHERE j.id=@id AND j.owner_user_id=@owner_user_id AND @deliver_set;
             """, connection, transaction))
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);
