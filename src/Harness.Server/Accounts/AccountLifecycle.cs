@@ -300,6 +300,20 @@ internal sealed class AccountLifecycle(
                 children.Parameters.AddWithValue("runs", runs.ToArray());
                 await children.ExecuteNonQueryAsync(cancellationToken);
             }
+            // What waits to be sent (the message queue, also one held for a question, and steering not yet delivered)
+            // would become the next turn in the commit that ends the run before it, and that turn the next pass's to
+            // cancel: a queue of twenty, twenty cancelled turns. It is discarded with the cancellations instead, as
+            // these queue no wake: nothing is left that would start work later, so a reactivated account sends nothing
+            // stale. After the cancellations, whose row locks keep a request in flight from adding to these runs; every
+            // pass repeats it, the last one with no run left. The files such messages held stay staged.
+            await using (var waiting = new NpgsqlCommand("""
+                DELETE FROM run_steering_requests
+                WHERE owner_user_id=@owner AND delivery_status='pending' AND disposition IN ('queued', 'boundary')
+                """, ownerDb.Connection, ownerDb.Transaction))
+            {
+                waiting.Parameters.AddWithValue("owner", owner);
+                await waiting.ExecuteNonQueryAsync(cancellationToken);
+            }
             await ownerDb.CommitAsync(cancellationToken);
         }
         foreach (var mutation in cancelled)
