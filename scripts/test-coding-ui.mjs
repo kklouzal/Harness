@@ -482,7 +482,7 @@ async function route(state, request) {
     }
     if (tail === 'storage') return json({ location: location(state, current), measurement: { historyBytes: 1_200_000_000, worktreeBytes: 8_900_000_000, dependencyBytes: 6_100_000_000,
       cacheBytes: 1_100_000_000, worktrees: 3, truncated: false, measuredAt: stamp(4) }, measuredAt: stamp(4),
-    refreshRequested: url.searchParams.get('refresh') === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
+    refreshRequested: (url.searchParams.get('measure') ?? url.searchParams.get('refresh')) === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
     disk: current.storage ? null : { totalBytes: 238_000_000_000, freeBytes: 132_000_000_000 }, warnings: [] })
     // Every route that needs the tree of an offline project is refused with the storage code.
     if (['files', 'file'].includes(tail) && shareOffline(state, id)) return offlineRefusal(state, id)
@@ -1942,9 +1942,13 @@ try {
         'no edit form for the location')
       assert.equal(await dialog.getByText('Workspace disk free').count(), 0, 'a share has no workspace disk figure')
       await share.getByRole('button', { name: 'Check now' }).click()
-      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'); attempt++)
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true&measure=false'); attempt++)
         await page.waitForTimeout(50)
-      assert.ok(state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true&measure=false'), 'Check now re-probes and schedules no measurement')
+      assert.equal(await dialog.getByText(/A new measurement is scheduled/).count(), 0, 'a share check does not announce a measurement')
+      await dialog.getByRole('button', { name: 'Measure now' }).click()
+      await dialog.getByText(/A new measurement is scheduled/).waitFor()
+      assert.equal(state.requests.at(-1).search, '?refresh=true', 'Measure now asks for the measurement')
       await shot('desktop-settings-storage-smb')
     })
     await check('settings → Storage: Replace credential is write-only and maps a refused field to its input', async () => {
@@ -2011,9 +2015,9 @@ try {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await shot('desktop-storage-offline')
       await bar.getByRole('button', { name: 'Check now' }).click()
-      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'); attempt++)
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true&measure=false'); attempt++)
         await page.waitForTimeout(50)
-      assert.ok(state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true&measure=false'), 'Check now re-probes and schedules no measurement')
     })
     await check('recovery: the bounded poll sees the share answer, the views read again, and polling stops', async () => {
       const before = plainReads().length

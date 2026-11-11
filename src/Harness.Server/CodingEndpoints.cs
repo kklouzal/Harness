@@ -994,24 +994,29 @@ internal static class CodingEndpoints
         return Results.Ok(new { commit, path = relative, size, binary, content, truncated = size > MaxFileBytes });
     }
 
-    private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, CodingService service, WorkspaceSettings workspaces,
-        ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
+    /// <summary>
+    /// <c>refresh</c> checks a remote share now; <c>measure</c> schedules a storage measurement now and defaults to
+    /// <c>refresh</c>, so <c>refresh=true&amp;measure=false</c> (the web's Check now) only checks the share.
+    /// </summary>
+    private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, bool? measure, CodingService service,
+        WorkspaceSettings workspaces, ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return ProjectNotFound();
+        var measureNow = measure ?? refresh == true;
         var location = await LocationAsync(project, refresh == true, projectStorage, credentials, cancellationToken);
         await using var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET due_at = LEAST(due_at, clock_timestamp())
-            WHERE @refresh AND project_id = @project AND task = 'measure';
+            WHERE @measure AND project_id = @project AND task = 'measure';
             SELECT m.result::text, m.last_completed_at FROM coding_maintenance m WHERE m.project_id = @project AND m.task = 'measure';
             SELECT count(*) FROM coding_checkpoints k JOIN project_branches b ON b.conversation_id = k.conversation_id
             WHERE b.project_id = @project AND k.kind = 'snapshot' AND k.ref_deleted_at IS NULL;
             """, connection);
         command.Parameters.AddWithValue("project", projectId);
-        command.Parameters.AddWithValue("refresh", refresh == true);
+        command.Parameters.AddWithValue("measure", measureNow);
         string? measured = null;
         DateTime? measuredAt = null;
         long snapshots;
@@ -1037,7 +1042,8 @@ internal static class CodingEndpoints
             location,
             measurement,
             measuredAt,
-            refreshRequested = refresh == true,
+            // Whether a measurement was scheduled (the settings' "A new measurement is scheduled").
+            refreshRequested = measureNow,
             snapshotCount = snapshots,
             softQuotaBytes = project.SoftQuotaBytes,
             disk = disk is { } value ? new { totalBytes = value.Total, freeBytes = value.Free } : null,

@@ -843,16 +843,17 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   observed: (location: StorageLocation) => void
 }) {
   const [report, setReport] = useState<Loadable<StorageReport>>({ status: 'loading' })
-  const [refresh, setRefresh] = useState<{ attempt: number; measure: boolean }>({ attempt: 0, measure: false })
-  /** A refresh read (re-probe and measure) is in flight. */
+  /** `check` re-probes the share (Check now), `measure` also schedules a measurement (Measure now), null only reads. */
+  const [refresh, setRefresh] = useState<{ attempt: number; kind: 'check' | 'measure' | null }>({ attempt: 0, kind: null })
+  /** A read that re-probes the share is in flight. */
   const [probing, setProbing] = useState(false)
   const observedRef = useRef(observed)
   observedRef.current = observed
   useEffect(() => {
     const controller = new AbortController()
     setReport(current => current.status === 'loaded' ? current : { status: 'loading' })
-    setProbing(refresh.measure)
-    api<unknown>(codingPaths.storage(project.id, refresh.measure), { signal: controller.signal })
+    setProbing(refresh.kind !== null)
+    api<unknown>(codingPaths.storage(project.id, refresh.kind), { signal: controller.signal })
       .then(value => {
         const decoded = decodeStorageReport(value)
         setReport({ status: 'loaded', value: decoded })
@@ -865,14 +866,14 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   const value = report.status === 'loaded' ? report.value : null
   const usage = value ? storageUsage(value) : null
   const measurement = value?.measurement ?? null
-  const reread = (measure: boolean) => setRefresh(current => ({ attempt: current.attempt + 1, measure }))
+  const reread = (kind: 'check' | 'measure' | null) => setRefresh(current => ({ attempt: current.attempt + 1, kind }))
   return <div className="dialog-form plain storage-settings">
     {project.storageKind === 'local'
       ? <div className="dialog-facts"><p><Icon name="folder" /><span>Location: {storageKindLabel.local} (the existing workspace volume).</span></p></div>
-      : value && <ShareLocation checking={probing} check={() => reread(true)}
-        location={value.location} project={project} reread={() => reread(false)} saved={saved} />}
+      : value && <ShareLocation checking={probing} check={() => reread('check')}
+        location={value.location} project={project} reread={() => reread(null)} saved={saved} />}
     {report.status === 'loading' && <p className="muted" role="status">Reading storage…</p>}
-    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(false)} />}
+    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(null)} />}
     {value && <>
       <h3 className="storage-subheading">Usage</h3>
       {usage?.usedBytes !== null && usage && <div className={`quota-meter${usage.overQuota ? ' over' : usage.ratio !== null && usage.ratio > 0.8 ? ' near' : ''}`}>
@@ -901,8 +902,8 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
         : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}
         {project.storageKind !== 'local' && ' The share’s free space is the file server’s; Harness does not read it.'}</p>
       <div className="dialog-actions">
-        <button className="secondary-button" onClick={() => reread(true)} type="button"><Icon name="refresh" />Measure now</button>
-        <button className="ghost-button" onClick={() => reread(false)} type="button">Refresh</button>
+        <button className="secondary-button" onClick={() => reread('measure')} type="button"><Icon name="refresh" />Measure now</button>
+        <button className="ghost-button" onClick={() => reread(null)} type="button">Refresh</button>
       </div>
     </>}
     <label>Soft quota (GiB)

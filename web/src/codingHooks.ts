@@ -93,8 +93,8 @@ export function useCodingProjects(enabled: boolean) {
   }, [observe])
 
   /**
-   * Reads the share's state; `refresh` (Check now) also asks the server to probe it now (and
-   * schedules a measurement) and is shown as `checking`. A read already in flight is joined, except
+   * Reads the share's state; `refresh` (Check now) also asks the server to probe it now (no
+   * measurement is scheduled) and is shown as `checking`. A read already in flight is joined, except
    * that a refresh replaces a plain read.
    */
   const checkStorage = useCallback((projectId: string, refresh = false): Promise<void> => {
@@ -103,7 +103,7 @@ export function useCodingProjects(enabled: boolean) {
     running?.controller.abort()
     const controller = new AbortController()
     if (refresh) observe(projectId, { type: 'checking' })
-    const done = api<unknown>(codingPaths.storage(projectId, refresh), { signal: controller.signal })
+    const done = api<unknown>(codingPaths.storage(projectId, refresh ? 'check' : null), { signal: controller.signal })
       .then(value => { if (!controller.signal.aborted) storageObserved(projectId, decodeStorageReport(value).location) })
       .catch(failure => {
         if (!controller.signal.aborted)

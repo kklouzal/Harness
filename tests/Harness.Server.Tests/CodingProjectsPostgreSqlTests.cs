@@ -1808,6 +1808,26 @@ public sealed class CodingProjectsPostgreSqlTests
             var body = await Json(storage);
             Assert.True(body.GetProperty("measurement").GetProperty("historyBytes").GetInt64() > 0);
             Assert.NotEqual(JsonValueKind.Null, body.GetProperty("disk").ValueKind);
+            Assert.False(body.GetProperty("refreshRequested").GetBoolean());
+
+            // Check now (refresh without measure) leaves the measurement's schedule alone; refresh alone, or measure, brings it forward.
+            async Task<bool> MeasureIsDueAsync(bool postpone)
+            {
+                await using var connection = new NpgsqlConnection(harness.ConnectionString);
+                await connection.OpenAsync(Token);
+                await using var command = new NpgsqlCommand((postpone
+                    ? "UPDATE coding_maintenance SET due_at = clock_timestamp() + interval '1 hour' WHERE project_id = @project AND task = 'measure';"
+                    : "") + "SELECT due_at <= clock_timestamp() FROM coding_maintenance WHERE project_id = @project AND task = 'measure';", connection);
+                command.Parameters.AddWithValue("project", project);
+                return (bool)(await command.ExecuteScalarAsync(Token))!;
+            }
+            foreach (var (query, scheduled) in new[] { ("refresh=true&measure=false", false), ("refresh=true", true), ("measure=true", true) })
+            {
+                Assert.False(await MeasureIsDueAsync(postpone: true));
+                using var read = await harness.Client.GetAsync($"/api/projects/{project}/storage?{query}", Token);
+                Assert.Equal(scheduled, (await Json(read)).GetProperty("refreshRequested").GetBoolean());
+                Assert.Equal(scheduled, await MeasureIsDueAsync(postpone: false));
+            }
         }
 
         [PostgreSqlFact]

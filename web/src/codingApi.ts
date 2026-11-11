@@ -1390,7 +1390,9 @@ export const codingPaths = {
   file: (projectId: string, path: string, source: FileSource) =>
     `/api/projects/${segment(projectId)}/file?path=${segment(path)}&${sourceQuery(source)}`,
   defaultBranch: (projectId: string) => `/api/projects/${segment(projectId)}/default-branch`,
-  storage: (projectId: string, refresh = false) => `/api/projects/${segment(projectId)}/storage${refresh ? '?refresh=true' : ''}`,
+  /** `check` probes a remote share now (Check now); `measure` also schedules a storage measurement (Measure now). */
+  storage: (projectId: string, refresh: 'check' | 'measure' | null = null) =>
+    `/api/projects/${segment(projectId)}/storage${refresh === null ? '' : refresh === 'check' ? '?refresh=true&measure=false' : '?refresh=true'}`,
   upstream: (projectId: string) => `/api/projects/${segment(projectId)}/upstream`,
   upstreamSync: (projectId: string) => `/api/projects/${segment(projectId)}/upstream/sync`,
   coding: (conversationId: string) => `/api/conversations/${segment(conversationId)}/coding`,

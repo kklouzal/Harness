@@ -463,6 +463,10 @@ test('paths encode their parameters', () => {
     assert.throws(() => defaultBranchBody(name, 4), /simple branch/, name)
   assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
   assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
+  // Check now probes the share only; Measure now also schedules the measurement (the server's default for refresh).
+  assert.equal(codingPaths.storage(id(1)), `/api/projects/${id(1)}/storage`)
+  assert.equal(codingPaths.storage(id(1), 'check'), `/api/projects/${id(1)}/storage?refresh=true&measure=false`)
+  assert.equal(codingPaths.storage(id(1), 'measure'), `/api/projects/${id(1)}/storage?refresh=true`)
 })
 
 const totals = (overrides: Record<string, unknown> = {}) => ({ error: 1, warning: 1, information: 0, hint: 0, ...overrides })
