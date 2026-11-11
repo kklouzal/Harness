@@ -3219,7 +3219,7 @@ try {
       await page.waitForTimeout(400)
       assert.equal(requested(/\/(turns|queue)$/).length, 0, 'sent before run state was observed')
       release()
-      await page.waitForFunction(([key, id]) => !(JSON.parse(sessionStorage.getItem(key) ?? '{}').queues ?? {})[id], [COMPOSER_SESSION_KEY, alpha])
+      await page.waitForFunction(([key, id]) => !(JSON.parse(sessionStorage.getItem(key) ?? '{}').queues ?? {})[id]?.length, [COMPOSER_SESSION_KEY, alpha])
       // Sent once, to the queue, under the turn's own request ID; never as a turn while the run is running.
       assert.deepEqual(server.posts, [{ content: 'Queued work', requestId: 'queued-turn-1' }])
       assert.equal(requested(/\/turns$/).length, 0, 'sent as a turn while a run is running')
@@ -3304,7 +3304,7 @@ try {
       assert.deepEqual(mutations(second), [])
       assert.equal(await first.page.locator('#message').inputValue(), '')
       // The server holds it: the tab keeps no copy that a closed page would lose.
-      assert.equal((JSON.parse(await first.page.evaluate((key) => sessionStorage.getItem(key), COMPOSER_SESSION_KEY) ?? '{}').queues ?? {})[alpha], undefined)
+      assert.deepEqual((JSON.parse(await first.page.evaluate((key) => sessionStorage.getItem(key), COMPOSER_SESSION_KEY) ?? '{}').queues ?? {})[alpha] ?? [], [])
       // What Queue does, and how Steer differs, is said beside the list in both tabs.
       for (const tab of [first, second]) {
         const note = await tab.page.locator('.queue-explanation').textContent()
