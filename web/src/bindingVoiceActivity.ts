@@ -13,27 +13,41 @@ export type VoiceActivity = {
   transcriptionMs: number | null
   quietWaitMs: number | null
   synthesisMs: number | null
+  /** A reply's speech parts played, the longest silence between two of them, and how many such silences were audible. */
+  parts: number | null
+  longestPauseMs: number | null
+  audiblePauses: number | null
 }
+
+/** Of the room's replies spoken in more than one part (within the retention), how many had an audible pause. */
+export type VoicePauseSummary = { spokenInParts: number; withAudiblePause: number; audibleMs: number }
 
 const text = (value: unknown, maximum: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= maximum
 const optionalText = (value: unknown, maximum: number): value is string | null => value === null || text(value, maximum)
-const optionalCount = (value: unknown): value is number | null => value === null || typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const optionalCount = (value: unknown): value is number | null => value === null || count(value)
 const time = (value: unknown): value is string => text(value, 100) && !Number.isNaN(Date.parse(value))
 
-export function decodeVoiceActivity(value: unknown): { activity: VoiceActivity[]; retentionDays: number } {
+export function decodeVoiceActivity(value: unknown): { activity: VoiceActivity[]; retentionDays: number; pauses: VoicePauseSummary } {
   const body = typeof value === 'object' && value !== null ? value as Record<string, unknown> : null
+  const pauses = body && typeof body.pauses === 'object' && body.pauses !== null ? body.pauses as Record<string, unknown> : null
   if (!body || !Array.isArray(body.activity) || body.activity.length > 200 || typeof body.retentionDays !== 'number'
-      || !Number.isSafeInteger(body.retentionDays) || body.retentionDays < 1)
+      || !Number.isSafeInteger(body.retentionDays) || body.retentionDays < 1 || !pauses || !count(pauses.spokenInParts)
+      || !count(pauses.withAudiblePause) || pauses.withAudiblePause > pauses.spokenInParts || !count(pauses.audibleMs))
     throw new Error('Voice activity is invalid.')
-  return { retentionDays: body.retentionDays, activity: body.activity.map((entry): VoiceActivity => {
+  return { retentionDays: body.retentionDays,
+    pauses: { spokenInParts: pauses.spokenInParts, withAudiblePause: pauses.withAudiblePause, audibleMs: pauses.audibleMs },
+    activity: body.activity.map((entry): VoiceActivity => {
     const item = entry as Record<string, unknown> | null
     if (!item || !text(item.id, 100) || (item.kind !== 'utterance' && item.kind !== 'agent_speech') || !time(item.at)
         || !(item.endedAt === null || time(item.endedAt)) || !optionalText(item.speaker, 500) || !text(item.outcome, 100)
         || !optionalText(item.reason, 100) || !optionalCount(item.transcriptionMs) || !optionalCount(item.quietWaitMs)
-        || !optionalCount(item.synthesisMs))
+        || !optionalCount(item.synthesisMs) || !optionalCount(item.parts) || !optionalCount(item.longestPauseMs)
+        || !optionalCount(item.audiblePauses))
       throw new Error('Voice activity is invalid.')
     return { id: item.id, kind: item.kind, at: item.at, endedAt: item.endedAt, speaker: item.speaker, outcome: item.outcome,
-      reason: item.reason, transcriptionMs: item.transcriptionMs, quietWaitMs: item.quietWaitMs, synthesisMs: item.synthesisMs }
+      reason: item.reason, transcriptionMs: item.transcriptionMs, quietWaitMs: item.quietWaitMs, synthesisMs: item.synthesisMs,
+      parts: item.parts, longestPauseMs: item.longestPauseMs, audiblePauses: item.audiblePauses }
   }) }
 }
 
@@ -47,11 +61,21 @@ const notSpoken: Record<string, string> = {
   settled_elsewhere: 'the reply was already settled',
 }
 
+// "spoken in 4 parts, longest pause 0.3 s" for a reply spoken while it was written; nothing for one spoken whole.
+const spokenInParts = (entry: VoiceActivity) => entry.parts !== null && entry.parts > 1
+  ? `, spoken in ${entry.parts} parts${entry.longestPauseMs !== null ? `, longest pause ${seconds(entry.longestPauseMs)}` : ''}` : ''
+
+/** "N of M replies spoken in parts had an audible pause", or null when no reply was spoken in parts. */
+export function voicePauseSummary(pauses: VoicePauseSummary, retentionDays: number): string | null {
+  if (pauses.spokenInParts === 0) return null
+  return `${pauses.withAudiblePause} of ${pauses.spokenInParts} ${pauses.spokenInParts === 1 ? 'reply' : 'replies'} spoken in parts in the last ${retentionDays} days had an audible pause (more than ${seconds(pauses.audibleMs)} of silence between two parts)`
+}
+
 /** What happened, in a sentence: who was heard and what became of it, or what became of a reply. */
 export function voiceActivitySummary(entry: VoiceActivity, agentName: string): string {
   if (entry.kind === 'agent_speech') {
     switch (entry.outcome) {
-      case 'spoken': return `${agentName} answered aloud${entry.quietWaitMs !== null && entry.quietWaitMs >= 1000 ? ` after waiting ${seconds(entry.quietWaitMs)} for the room to fall quiet` : ''}`
+      case 'spoken': return `${agentName} answered aloud${entry.quietWaitMs !== null && entry.quietWaitMs >= 1000 ? ` after waiting ${seconds(entry.quietWaitMs)} for the room to fall quiet` : ''}${spokenInParts(entry)}`
       case 'stopped': return `${agentName}’s reply was stopped by the stop word`
       case 'not_spoken': return `${agentName}’s reply was not spoken: ${notSpoken[entry.reason ?? ''] ?? words(entry.reason ?? 'unknown reason')}`
       case 'interrupted': return `${agentName}’s reply was cut off: ${notSpoken[entry.reason ?? ''] ?? words(entry.reason ?? 'unknown reason')}`

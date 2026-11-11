@@ -142,10 +142,41 @@ internal static class ChannelInsightEndpoints
                 reason,
                 transcriptionMs = kind == "utterance" ? Number("sttMs") : null,
                 quietWaitMs = kind == "agent_speech" ? Number("deadAirWaitMs") : null,
-                synthesisMs = kind == "agent_speech" ? Number("synthesisMs") : null
+                synthesisMs = kind == "agent_speech" ? Number("synthesisMs") : null,
+                // A reply spoken in parts (docs/channels.md#incremental-speech): how many, and the silence between them.
+                parts = kind == "agent_speech" ? Number("chunksPlayed") : null,
+                longestPauseMs = kind == "agent_speech" ? Number("pauseMaxMs") : null,
+                audiblePauses = kind == "agent_speech" ? Number("audiblePauses") : null
             });
         }
-        return Results.Ok(new { activity, limit = MaximumVoiceActivity, retentionDays = ChannelVoiceActivityLog.RetentionDays });
+        await reader.DisposeAsync();
+        // Over the whole log of the room (its retention): of the replies spoken in more than one part, how many had a
+        // pause between two of them long enough to hear (ChannelVoiceOutboxWorker.AudiblePauseMs).
+        await using var pauses = new NpgsqlCommand("""
+            SELECT count(*) FILTER (WHERE parts > 1), count(*) FILTER (WHERE parts > 1 AND audible > 0)
+            FROM (
+                SELECT CASE WHEN jsonb_typeof(v.detail->'chunksPlayed')='number' THEN (v.detail->>'chunksPlayed')::numeric END AS parts,
+                       CASE WHEN jsonb_typeof(v.detail->'audiblePauses')='number' THEN (v.detail->>'audiblePauses')::numeric END AS audible
+                FROM channel_bindings b
+                JOIN channel_voice_activity v
+                  ON v.account_id=b.account_id AND v.owner_user_id=b.owner_user_id
+                 AND v.native_scope_id IS NOT DISTINCT FROM b.native_scope_id
+                 AND v.native_conversation_id=b.native_conversation_id
+                WHERE b.id=@binding AND b.owner_user_id=@owner AND v.kind='agent_speech'
+            ) replies
+            """, ownerDb.Connection);
+        pauses.Parameters.AddWithValue("binding", bindingId);
+        pauses.Parameters.AddWithValue("owner", identity.User.Id);
+        long spokenInParts = 0, withAudiblePause = 0;
+        await using (var counts = await pauses.ExecuteReaderAsync(cancellationToken))
+            if (await counts.ReadAsync(cancellationToken)) (spokenInParts, withAudiblePause) = (counts.GetInt64(0), counts.GetInt64(1));
+        return Results.Ok(new
+        {
+            activity,
+            limit = MaximumVoiceActivity,
+            retentionDays = ChannelVoiceActivityLog.RetentionDays,
+            pauses = new { spokenInParts, withAudiblePause, audibleMs = ChannelVoiceOutboxWorker.AudiblePauseMs }
+        });
     }
 
     // The caller's own failed work on this connection that has not been dismissed, newest first: messages that could

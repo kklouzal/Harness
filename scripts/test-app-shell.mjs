@@ -545,7 +545,7 @@ try {
           channels.bindings = channels.bindings.map(item => item.id === saved.id ? saved : item)
           return json(saved)
         }
-        if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30 }).catch(() => {})
+        if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } }).catch(() => {})
         if (participantRead) return json(participantRead).catch(() => {})
         const match = /^\/api\/channel-bindings(?:\/([^/]+)(?:\/(voice)(?:\/(join|leave))?)?)?$/.exec(p)
         if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
