@@ -226,7 +226,7 @@ internal static class CronJobEndpoints
         CronJobWakeSignal wakeSignal, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         var result = await store.SetPausedAsync(currentIdentity.User.Id, jobId, paused, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
-        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
         if (result == CronMutationStatus.Conflict)
             return Results.Conflict(new { error = paused ? "This scheduled job is already paused." : "This scheduled job is not paused." });
         wakeSignal.Signal();
@@ -237,7 +237,7 @@ internal static class CronJobEndpoints
     private static async Task<IResult> ListRunsAsync(Guid jobId, CronJobStore store, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var runs = await store.ListRunsAsync(currentIdentity.User.Id, jobId, cancellationToken);
-        return runs is null ? Results.NotFound() : Results.Ok(new { items = runs });
+        return runs is null ? ApiErrors.NotFound("scheduled job") : Results.Ok(new { items = runs });
     }
 
     private static async Task<CronValidationResult> ValidateAsync(

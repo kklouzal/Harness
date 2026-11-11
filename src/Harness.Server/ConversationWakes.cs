@@ -1371,7 +1371,7 @@ internal static class ConversationWakeEndpoints
     {
         context.Response.Headers.CacheControl = "no-store";
         var (found, wake) = await ReadPendingAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, conversationId, cancellationToken);
-        return found ? Results.Ok(new { wake }) : Results.NotFound();
+        return found ? Results.Ok(new { wake }) : ApiErrors.NotFound("conversation");
     }
 
     private static async Task<IResult> CancelAsync(Guid conversationId, Guid wakeId, IConfiguration configuration, CurrentIdentity currentIdentity,

@@ -99,7 +99,7 @@ internal static class ChannelInsightEndpoints
         {
             exists.Parameters.AddWithValue("binding", bindingId);
             exists.Parameters.AddWithValue("owner", identity.User.Id);
-            if (await exists.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            if (await exists.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("channel binding");
         }
         await using var command = new NpgsqlCommand($"""
             SELECT v.id, v.kind, v.occurred_at, v.ended_at, v.detail::text, e.status, e.disposition, e.run_id IS NOT NULL,
