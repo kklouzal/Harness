@@ -235,7 +235,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("id", providerId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return (Results.NotFound(), null);
+        if (!await reader.ReadAsync(cancellationToken)) return (ApiErrors.ProviderNotFound(), null);
         if (!reader.IsDBNull(0)) return (null, reader.GetGuid(0));
         return (IsAdministrator(identity) ? null : AdministratorRequired(), null);
     }
@@ -352,7 +352,7 @@ internal static class FeatureEndpoints
             state.Parameters.AddWithValue("id", providerId);
             state.Parameters.Add(scope.OwnerParameter());
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             oldOrder = reader.GetInt32(0);
             existingType = reader.GetString(1);
             isDefaultChat = reader.GetBoolean(2);
@@ -509,7 +509,7 @@ internal static class FeatureEndpoints
             await reader.ReadAsync(cancellationToken);
             var total = reader.GetInt64(0);
             var ownedRequested = reader.GetInt64(1);
-            if (ownedRequested != request.ProviderIds.Count) return Results.NotFound();
+            if (ownedRequested != request.ProviderIds.Count) return ApiErrors.ProviderNotFound();
             if (total != request.ProviderIds.Count) return Invalid("Provider ids must contain the complete provider set.");
         }
         const string sql = "UPDATE providers p SET display_order=x.ord-1 FROM unnest(@ids::uuid[]) WITH ORDINALITY x(id,ord) WHERE p.id=x.id AND p.owner_user_id IS NOT DISTINCT FROM @owner";
@@ -527,7 +527,7 @@ internal static class FeatureEndpoints
             state.Parameters.AddWithValue("id", providerId);
             state.Parameters.Add(scope.OwnerParameter());
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
             if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(2) ? null : reader.GetString(2))))
@@ -589,7 +589,7 @@ internal static class FeatureEndpoints
         {
             state.Parameters.AddWithValue("id", providerId);
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             var provider = ProviderConfig.Read(reader);
             if (!provider.Enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
             if (purpose == ProviderPurpose.Embedding)
@@ -684,7 +684,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
-        if (provider is null) return Results.NotFound();
+        if (provider is null) return ApiErrors.ProviderNotFound();
         // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
         if (ProviderScope.IsNative(provider.Type))
         {
@@ -743,7 +743,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
-        if (provider is null) return Results.NotFound();
+        if (provider is null) return ApiErrors.ProviderNotFound();
 
         var discoveryProvider = provider;
         if (request.Query.TryGetValue("model", out var requestedModels))
@@ -868,7 +868,7 @@ internal static class FeatureEndpoints
     {
         var provider = await store.GetAsync(
             currentIdentity.User.Id, providerId, cancellationToken);
-        if (provider is null) return Results.NotFound();
+        if (provider is null) return ApiErrors.ProviderNotFound();
 
         var plugin = providerAdapters.ResolvePlugin(provider.Type);
         var declared = providerAdapters.GetDescriptor(provider.Type).Capabilities;
@@ -995,7 +995,7 @@ internal static class FeatureEndpoints
         {
             conversation.Parameters.AddWithValue("conversation", conversationId);
             conversation.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("conversation");
         }
         await using (var active = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'))", connection, transaction))
         {
@@ -1010,7 +1010,7 @@ internal static class FeatureEndpoints
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await provider.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
@@ -1066,7 +1066,7 @@ internal static class FeatureEndpoints
 
         var discoveredProvider = await providerStore.GetAsync(
             currentIdentity.User.Id, request.ProviderId, cancellationToken);
-        if (discoveredProvider is null) return Results.NotFound();
+        if (discoveredProvider is null) return ApiErrors.ProviderNotFound();
         if (!discoveredProvider.Enabled)
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
@@ -1110,7 +1110,7 @@ internal static class FeatureEndpoints
         {
             conversation.Parameters.AddWithValue("conversation", conversationId);
             conversation.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("conversation");
         }
         await using (var active = new NpgsqlCommand(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'))",
@@ -1128,7 +1128,7 @@ internal static class FeatureEndpoints
             provider.Parameters.AddWithValue("provider", request.ProviderId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await provider.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             if (!reader.GetBoolean(0))
                 return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             var baseUrl = reader.IsDBNull(2) ? null : reader.GetString(2);
@@ -1163,7 +1163,7 @@ internal static class FeatureEndpoints
                 (object?)reasoningEffort ?? DBNull.Value;
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
             response = ReadConversationResponse(reader);
         }
         await transaction.CommitAsync(cancellationToken);
@@ -1338,7 +1338,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("agent");
         }
 
         var response = ReadAgentResponse(reader);
@@ -1382,7 +1382,7 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("agent");
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -1460,7 +1460,7 @@ internal static class FeatureEndpoints
                     refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
-        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
+        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome, "agent");
         cronJobWakeSignal.Signal();
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -1511,7 +1511,7 @@ internal static class FeatureEndpoints
         {
             command.Parameters.AddWithValue("agent_id", agentId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            if (await command.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("agent");
         }
         var conversations = new List<Guid>();
         await using (var command = new NpgsqlCommand(lockConversationsSql, connection, transaction))
@@ -1565,6 +1565,7 @@ internal static class FeatureEndpoints
         CreateConversationRequest request,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        ProviderPluginDescriptorCatalog providerPlugins,
         CancellationToken cancellationToken)
     {
         var title = request.Title?.Trim();
@@ -1585,6 +1586,11 @@ internal static class FeatureEndpoints
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
+        // The new conversation takes the person's own Chat preference: refused here, with the fix, when that provider
+        // cannot serve it (its first turn would be refused otherwise). A disable that lands after this is told there.
+        if (await RefusedConversationProvider.UnusablePersonalDefaultAsync(
+                connection, ownerDb.Transaction, currentIdentity.User.Id, providerPlugins, cancellationToken) is { } unusable)
+            return Results.Conflict(new { error = unusable, code = "default_provider_unusable" });
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
@@ -1595,7 +1601,7 @@ internal static class FeatureEndpoints
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
             {
-                return Results.NotFound();
+                return ApiErrors.NotFound("agent");
             }
 
             return Results.Json(ReadConversationResponse(reader), statusCode: StatusCodes.Status201Created);
@@ -1664,7 +1670,7 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("conversation");
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -1868,7 +1874,7 @@ internal static class FeatureEndpoints
             window.AddParameters(command);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            if (!reader.GetBoolean(0)) return Results.NotFound();
+            if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
             await reader.NextResultAsync(cancellationToken);
             long items = 0;
             var runs = 0;
@@ -2015,7 +2021,7 @@ internal static class FeatureEndpoints
         if (window.Narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         if (withContent)
         {
@@ -2068,7 +2074,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("ids", requested);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             contents.Add(new ReasoningContentResponse(reader.GetGuid(0), reader.GetString(1)));
@@ -2154,7 +2160,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             compactions.Add(ConversationCompactionResponse.Read(reader));
@@ -2172,7 +2178,7 @@ internal static class FeatureEndpoints
                 configuration.GetConnectionString("Postgres")!, manualCompaction,
                 currentIdentity.User.Id, conversationId, cancellationToken) switch
         {
-            ManualCompactionStartStatus.NotFound => Results.NotFound(),
+            ManualCompactionStartStatus.NotFound => ApiErrors.NotFound("conversation"),
             ManualCompactionStartStatus.ProviderDisabled =>
                 Results.Conflict(new { error = "The conversation provider is disabled." }),
             ManualCompactionStartStatus.Busy =>
@@ -2236,7 +2242,7 @@ internal static class FeatureEndpoints
         read.Parameters.AddWithValue("conversation", conversationId);
         read.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
         if (reader.GetBoolean(9)) return Results.Conflict(new { error = "Conversation has queued or running work." });
         if (reader.GetBoolean(10)) return Results.Conflict(new { error = "Conversation compaction is already in progress." });
         if (reader.IsDBNull(11)) return Results.Ok(new { status = "not_needed" });
@@ -2360,7 +2366,7 @@ internal static class FeatureEndpoints
                 currentIdentity.User.Id,
                 request.CandidateMessage,
                 cancellationToken, request.ResumeRunId);
-            return estimate is null ? Results.NotFound() : Results.Ok(estimate);
+            return estimate is null ? ApiErrors.NotFound("conversation") : Results.Ok(estimate);
         }
         catch (Exception exception) when (
             exception is ProviderContextUnavailableException
@@ -2414,7 +2420,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("conversation");
         }
 
         var response = ReadConversationResponse(reader);
@@ -2443,7 +2449,7 @@ internal static class FeatureEndpoints
                     refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
-        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
+        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome, "conversation");
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -2504,7 +2510,7 @@ internal static class FeatureEndpoints
             connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken)], cancellationToken);
         var admission = await deletion.LockRootAsync(
             connection, transaction, currentIdentity.User.Id, conversationId, cancellationToken);
-        if (admission.Status == ConversationDeletionStatus.NotFound) return Results.NotFound();
+        if (admission.Status == ConversationDeletionStatus.NotFound) return ApiErrors.NotFound("conversation");
         if (admission.Status != ConversationDeletionStatus.Confirmed || admission.AgentId != expectedAgent)
             return Results.Conflict(new { error = "The conversation's agent changed before deletion was admitted. Reload before deleting again." });
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
@@ -2541,9 +2547,9 @@ internal static class FeatureEndpoints
         return null;
     }
 
-    private static IResult DeletionFailure(ConversationDeletionStatus status) => status switch
+    private static IResult DeletionFailure(ConversationDeletionStatus status, string what) => status switch
     {
-        ConversationDeletionStatus.NotFound => Results.NotFound(),
+        ConversationDeletionStatus.NotFound => ApiErrors.NotFound(what),
         ConversationDeletionStatus.Active => Results.Conflict(new { error = "Cannot delete while foreground execution cleanup remains owned. Wait for confirmed cleanup or recover the execution runtime." }),
         ConversationDeletionStatus.Conflict => Results.Conflict(new { error = "The deletion target changed. Refresh before retrying." }),
         _ => BrowserDeletionUnavailable()
@@ -2602,7 +2608,7 @@ internal static class FeatureEndpoints
             lockCommand.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if (await lockCommand.ExecuteScalarAsync(cancellationToken) is null)
             {
-                return Results.NotFound();
+                return ApiErrors.NotFound("conversation");
             }
         }
 
@@ -2688,7 +2694,7 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("conversation");
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -2859,7 +2865,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? Results.Ok(RunResponse.Read(reader)) : Results.NotFound();
+        return await reader.ReadAsync(cancellationToken) ? Results.Ok(RunResponse.Read(reader)) : ApiErrors.NotFound("run");
     }
 
     private static async Task<IResult> ListToolExecutionsAsync(
@@ -2895,7 +2901,7 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
         {
-            return Results.NotFound();
+            return ApiErrors.NotFound("run");
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -2969,7 +2975,7 @@ internal static class FeatureEndpoints
         if (window.Narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -3016,7 +3022,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("ids", requested);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             outputs.Add(new ToolOutputResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
@@ -3055,7 +3061,7 @@ internal static class FeatureEndpoints
             before = new(parsed, id);
         }
         var page = await subagents.ReadTeamMessagesAsync(currentIdentity.User.Id, conversationId, before, cancellationToken);
-        return page is null ? Results.NotFound() : Results.Ok(page);
+        return page is null ? ApiErrors.NotFound("conversation") : Results.Ok(page);
     }
 
     // The children a parent transcript row refers to (SubagentStore.ReadLinkedAsync); the live list is in the snapshot.
@@ -3084,7 +3090,7 @@ internal static class FeatureEndpoints
             || query.Keys.Any(key => key is not ("subagent" or "toolExecutionId")))
             return Invalid("Give exactly one of subagent (a UUID or handle) or toolExecutionId (a UUID).");
         var items = await subagents.ReadLinkedAsync(currentIdentity.User.Id, conversationId, subagent, toolExecutionId, cancellationToken);
-        return items is null ? Results.NotFound() : Results.Ok(new { items });
+        return items is null ? ApiErrors.NotFound("conversation") : Results.Ok(new { items });
     }
 
     private static async Task<IResult> CancelRunAsync(
@@ -3116,7 +3122,7 @@ internal static class FeatureEndpoints
             existing.Parameters.AddWithValue("id", runId);
             existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("run");
             return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 
@@ -3176,7 +3182,7 @@ internal static class FeatureEndpoints
                 $"/api/runs/{outcome.NextRunId}", new { disposition = "next_turn", runId = outcome.NextRunId }),
             RunSteeringRequestStatus.Restart => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "restart" }),
-            RunSteeringRequestStatus.NotFound => Results.NotFound(),
+            RunSteeringRequestStatus.NotFound => ApiErrors.NotFound("run"),
             RunSteeringRequestStatus.Terminal => Results.Conflict(new
             {
                 error = "This run is already terminal; send the queued message as a new turn.",
@@ -3221,7 +3227,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadExecJob(reader, conversationId, capacity));
         return Results.Ok(rows);
@@ -3248,7 +3254,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("owner", identity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("background command");
             response = ReadExecJob(reader, conversationId, capacity);
             agentId = reader.GetGuid(12);
         }
@@ -3280,7 +3286,7 @@ internal static class FeatureEndpoints
     {
         var result = await execJobStore.CancelAsync(
             identity.User.Id, conversationId, jobId, cancellationToken);
-        if (!result.Found) return Results.NotFound();
+        if (!result.Found) return ApiErrors.NotFound("background command");
         if (!result.Cancelled)
             return Results.Conflict(new
             {
@@ -3304,7 +3310,7 @@ internal static class FeatureEndpoints
         ExecJobStore store, CancellationToken token)
     {
         var result = await store.SettleAsync(identity.User.Id, conversationId, jobId, token);
-        if (!result.Found) return Results.NotFound();
+        if (!result.Found) return ApiErrors.NotFound("background command");
         if (!result.Confirmed) return Results.Conflict(new
         { code = "background_execution_settlement_unconfirmed", error = result.Error, jobId, settlementConfirmed = false });
         return Results.Ok(new { jobId, settlementConfirmed = true });

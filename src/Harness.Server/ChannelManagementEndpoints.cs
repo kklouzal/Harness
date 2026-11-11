@@ -98,7 +98,7 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("account_id", accountId);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("channel account");
         return Results.Ok(new
         {
             accountId = reader.GetGuid(0),
@@ -254,7 +254,7 @@ internal static partial class ChannelManagementEndpoints
 
         var current = await ReadAccountContextAsync(
             configuration, identity.User.Id, accountId, cancellationToken);
-        if (current is null) return Results.NotFound();
+        if (current is null) return ApiErrors.NotFound("channel account");
         if (current.Revision != request.ExpectedRevision)
             return Conflict("Channel account changed since it was loaded. Refresh and try again.");
         if (!adapters.TryGetDescriptor(current.Type, out var descriptor))
@@ -284,7 +284,7 @@ internal static partial class ChannelManagementEndpoints
                     var transaction = ownerDb.Transaction;
                     var locked = await ReadAccountContextAsync(
                     connection, transaction, accountId, true, cancellationToken);
-                    if (locked is null) return Results.NotFound();
+                    if (locked is null) return ApiErrors.NotFound("channel account");
                     if (locked.Revision != request.ExpectedRevision)
                         return Conflict("Channel account changed since it was loaded. Refresh and try again.");
                     current = locked;
@@ -382,7 +382,7 @@ internal static partial class ChannelManagementEndpoints
         var connection = ownerDb.Connection;
         var current = await ReadAccountContextAsync(
             connection, ownerDb.Transaction, accountId, false, cancellationToken);
-        if (current is null) return Results.NotFound();
+        if (current is null) return ApiErrors.NotFound("channel account");
         if (current.Type != CloakChannelAdapter.Type)
             return Invalid("Voice following is available only for Cloak accounts.");
 
@@ -427,7 +427,7 @@ internal static partial class ChannelManagementEndpoints
     {
         var current = await ReadAccountContextAsync(
             configuration, identity.User.Id, accountId, cancellationToken);
-        if (current is null) return Results.NotFound();
+        if (current is null) return ApiErrors.NotFound("channel account");
         try
         {
             return await WithAuthenticationSuspensionAsync(adapters, current.Context, async () =>
@@ -502,7 +502,7 @@ internal static partial class ChannelManagementEndpoints
         PreventCaching(httpContext);
         var account = await ReadAccountContextAsync(
             configuration, identity.User.Id, accountId, cancellationToken);
-        if (account is null) return Results.NotFound();
+        if (account is null) return ApiErrors.NotFound("channel account");
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
         {
@@ -543,7 +543,7 @@ internal static partial class ChannelManagementEndpoints
         PreventCaching(httpContext);
         var account = await ReadAccountContextAsync(
             configuration, identity.User.Id, accountId, cancellationToken);
-        if (account is null) return Results.NotFound();
+        if (account is null) return ApiErrors.NotFound("channel account");
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
             return UnsupportedAuthentication();
@@ -561,7 +561,7 @@ internal static partial class ChannelManagementEndpoints
             {
                 var current = await ReadAccountContextAsync(
                     configuration, identity.User.Id, accountId, cancellationToken);
-                if (current is null) return Results.NotFound();
+                if (current is null) return ApiErrors.NotFound("channel account");
                 if (current.Enabled || current.Revision != account.Revision)
                     return Conflict("Channel account changed before authentication could start. Refresh and disable it before replacing credentials.");
                 var status = ChannelAuthenticationContract.Validate(
@@ -595,7 +595,7 @@ internal static partial class ChannelManagementEndpoints
         PreventCaching(httpContext);
         var account = await ReadAccountContextAsync(
             configuration, identity.User.Id, accountId, cancellationToken);
-        if (account is null) return Results.NotFound();
+        if (account is null) return ApiErrors.NotFound("channel account");
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
             return UnsupportedAuthentication();
@@ -622,7 +622,7 @@ internal static partial class ChannelManagementEndpoints
                 {
                     command.Parameters.AddWithValue("id", accountId);
                     if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
-                        return Results.NotFound();
+                        return ApiErrors.NotFound("channel account");
                 }
                 lifecycle.Signal();
                 await authentication!.ClearAuthenticationAsync(account.Context, cancellationToken);
@@ -685,7 +685,7 @@ internal static partial class ChannelManagementEndpoints
 
         var observedAccount = await ReadAccountContextAsync(
             configuration, identity.User.Id, request.AccountId, cancellationToken);
-        if (observedAccount is null) return Results.NotFound();
+        if (observedAccount is null) return ApiErrors.NotFound("channel account");
         if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
             return Conflict("Enable and authenticate the channel account before adding a binding.");
         if (!adapters.TryGetDescriptor(observedAccount.Type, out var descriptor))
@@ -705,16 +705,16 @@ internal static partial class ChannelManagementEndpoints
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
-            return Results.NotFound();
+            return ApiErrors.NotFound("channel binding");
         var account = await ReadAccountContextAsync(
             connection, transaction, request.AccountId, true,
             cancellationToken);
-        if (account is null) return Results.NotFound();
+        if (account is null) return ApiErrors.NotFound("channel account");
         if (account.Revision != observedAccount.Revision)
             return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
         if (await AgentNameAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken) is not { } agentName)
-            return Results.NotFound();
+            return ApiErrors.NotFound("agent");
         if (StopPhraseNamingAgent(request.VoiceStopPhrases, agentName) is { } stopPhraseError) return stopPhraseError;
         var project = input.ProjectId is { } projectId
             ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
@@ -792,7 +792,7 @@ internal static partial class ChannelManagementEndpoints
 
         var observedAccount = await ReadAccountContextAsync(
             configuration, identity.User.Id, request.AccountId, cancellationToken);
-        if (observedAccount is null) return Results.NotFound();
+        if (observedAccount is null) return ApiErrors.NotFound("channel account");
         if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
             return Conflict("The channel account is not enabled and authenticated.");
         if (!adapters.TryGetDescriptor(observedAccount.Type, out var descriptor))
@@ -881,12 +881,12 @@ internal static partial class ChannelManagementEndpoints
         // Native fact writers and routing use account→binding ordering. Pin the
         // same account before the binding row, including permission recovery.
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
-            return Results.NotFound();
+            return ApiErrors.NotFound("channel binding");
         await using (var accountFence = new NpgsqlCommand(
             "SELECT id FROM channel_accounts WHERE id=@account AND retired_at IS NULL FOR UPDATE", connection, transaction))
         {
             accountFence.Parameters.AddWithValue("account", request.AccountId);
-            if (await accountFence.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
+            if (await accountFence.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("channel account");
         }
         const string lockSql = """
             SELECT b.account_id, b.agent_id, b.conversation_id, b.revision,
@@ -918,7 +918,7 @@ internal static partial class ChannelManagementEndpoints
             command.Parameters.AddWithValue("id", bindingId);
             command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("channel binding");
             if (reader.GetGuid(0) != request.AccountId)
                 return Invalid("A binding cannot move to a different channel account.");
             currentAgentId = reader.GetGuid(1);
@@ -945,7 +945,7 @@ internal static partial class ChannelManagementEndpoints
         }
         if (await AgentNameAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken) is not { } agentName)
-            return Results.NotFound();
+            return ApiErrors.NotFound("agent");
         // A kept list is checked again against a new agent's name.
         if (StopPhraseNamingAgent(request.VoiceStopPhrases
                 ?? (currentAgentId != request.AgentId && input.ChannelMode == "voice" ? currentStopPhrases : null), agentName)
@@ -991,7 +991,7 @@ internal static partial class ChannelManagementEndpoints
             if (!await ChannelConversationControl.LockConversationAsync(
                     connection, transaction, identity.User.Id,
                     currentConversationId, cancellationToken))
-                return Results.NotFound();
+                return ApiErrors.NotFound("conversation");
             if (await ChannelConversationControl.HasActiveWorkAsync(
                     connection, transaction, identity.User.Id,
                     currentConversationId, cancellationToken))
@@ -1021,7 +1021,7 @@ internal static partial class ChannelManagementEndpoints
             var currentSelection = await LockConversationProviderSelectionAsync(
                 connection, transaction, identity.User.Id, currentConversationId,
                 cancellationToken);
-            if (currentSelection is null) return Results.NotFound();
+            if (currentSelection is null) return ApiErrors.NotFound("conversation");
             if (!currentSelection.Matches(providerValidation.Selection))
             {
                 if (await ChannelConversationControl.HasActiveWorkAsync(
@@ -1064,7 +1064,7 @@ internal static partial class ChannelManagementEndpoints
             string[] storedDisabledTools;
             await using (var reader = await eligibility.ExecuteReaderAsync(cancellationToken))
             {
-                if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+                if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("channel binding");
                 (storedMultiUser, storedLookups, storedDisabledTools) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetFieldValue<string[]>(2));
             }
             var multiUser = input.ConversationKind == "group" && (input.MultiUser ?? storedMultiUser);
@@ -1205,7 +1205,7 @@ internal static partial class ChannelManagementEndpoints
                 RotationResponse(outcome.Rotation!, replayed: false)),
             ChannelConversationRotationStatus.Replayed => Results.Ok(
                 RotationResponse(outcome.Rotation!, replayed: true)),
-            ChannelConversationRotationStatus.DeniedOrNotFound => Results.NotFound(),
+            ChannelConversationRotationStatus.DeniedOrNotFound => ApiErrors.NotFound("channel binding"),
             ChannelConversationRotationStatus.RevisionConflict => Conflict(
                 "Channel binding changed since it was loaded. Refresh and try again."),
             ChannelConversationRotationStatus.RequestConflict => Conflict(
@@ -1253,7 +1253,7 @@ internal static partial class ChannelManagementEndpoints
         PreventCaching(httpContext);
         var binding = await ReadVoiceBindingAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        if (binding is null) return Results.NotFound();
+        if (binding is null) return ApiErrors.NotFound("channel binding");
         if (binding.ChannelMode != "voice")
             return Invalid("This binding is not a voice channel.");
         if (binding.Account.Type != CloakChannelAdapter.Type)
@@ -1289,7 +1289,7 @@ internal static partial class ChannelManagementEndpoints
     {
         var binding = await ReadVoiceBindingAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        if (binding is null) return Results.NotFound();
+        if (binding is null) return ApiErrors.NotFound("channel binding");
         if (binding.ChannelMode != "voice")
             return Invalid("This binding is not a voice channel.");
         if (!adapters.TryResolveCapability<IChannelVoiceControlCapability>(
@@ -1445,7 +1445,7 @@ internal static partial class ChannelManagementEndpoints
         // Claim, work, revalidate: the session is left with no locks held (spec 8.3), and the deletion
         // goes on only while the binding still names the channel that was left.
         var binding = await ReadVoiceBindingAsync(configuration, identity.User.Id, bindingId, cancellationToken);
-        if (binding is null) return Results.NotFound();
+        if (binding is null) return ApiErrors.NotFound("channel binding");
         if (binding.ChannelMode == "voice"
             && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
                 binding.Account.Type, out var voice)
@@ -1468,7 +1468,7 @@ internal static partial class ChannelManagementEndpoints
             read.Parameters.AddWithValue("binding_id", bindingId);
             read.Parameters.AddWithValue("owner_user_id", identity.User.Id);
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("channel binding");
             if (reader.GetString(0) != binding.ChannelMode
                 || (reader.IsDBNull(1) ? null : reader.GetString(1)) != binding.ScopeId
                 || reader.GetString(2) != binding.ConversationId)
@@ -1481,7 +1481,7 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("id", bindingId);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
-            return Results.NotFound();
+            return ApiErrors.NotFound("channel binding");
         await transaction.CommitAsync(cancellationToken);
         await lifecycle.SettleOwnerAsync(identity.User.Id, cancellationToken);
         return Results.NoContent();
@@ -1823,7 +1823,7 @@ internal static partial class ChannelManagementEndpoints
 
         var provider = await providerRegistry.GetAsync(
             ownerUserId, providerId, cancellationToken);
-        if (provider is null) return new(null, Results.NotFound());
+        if (provider is null) return new(null, ApiErrors.ProviderNotFound());
         if (!provider.Enabled)
             return SelectionInvalid(
                 "A disabled provider cannot be selected for a channel conversation.",

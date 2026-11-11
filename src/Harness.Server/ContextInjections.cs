@@ -435,7 +435,7 @@ internal static class ContextInjectionStore
             var connectionString = configuration.GetConnectionString("Postgres")
                 ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
             var page = await ReadAsync(connectionString, currentIdentity.User.Id, conversationId, Math.Max(0, after ?? 0), cancellationToken);
-            return page is null ? Results.NotFound() : Results.Ok(page);
+            return page is null ? ApiErrors.NotFound("conversation") : Results.Ok(page);
         });
 }
 

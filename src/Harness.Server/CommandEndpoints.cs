@@ -28,7 +28,7 @@ internal static class CommandEndpoints
         CommandRoute? route;
         await using (var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
             route = await authority.ReadAsync(ownerDb.Connection, ownerDb.Transaction, false, cancellationToken);
-        if (route is null) return Results.NotFound();
+        if (route is null) return ApiErrors.NotFound("conversation");
         var listing = await registry.ListAsync(route, CommandSurface.Web, cancellationToken);
         return Results.Ok(new CommandListResponse(
             listing.Commands.Select(definition => new CommandResponse(
@@ -78,7 +78,7 @@ internal static class CommandEndpoints
         switch (execution.Status)
         {
             case CommandExecutionStatus.Denied:
-                return Results.NotFound();
+                return ApiErrors.NotFound("conversation");
             case CommandExecutionStatus.Unknown:
                 return Results.NotFound(new { error = $"/{name} is not a command in this conversation.", code = "unknown_command" });
             case CommandExecutionStatus.Unavailable:
@@ -88,7 +88,7 @@ internal static class CommandEndpoints
         }
         var definition = execution.Definition!;
         var result = execution.Result!;
-        if (result.Status == CommandStatus.Denied) return Results.NotFound();
+        if (result.Status == CommandStatus.Denied) return ApiErrors.NotFound("conversation");
         if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(new(contention))!;
         if (result.Turn is { } turn)
             return await AdmitAsync(configuration, turnAdmission, staging, loggerFactory, owner, conversationId,
@@ -148,7 +148,7 @@ internal static class CommandEndpoints
                             {
                                 error = "The conversation's agent changed before the command's files were staged. Reload and run it again."
                             }),
-                            _ => Results.NotFound()
+                            _ => ApiErrors.NotFound("conversation")
                         };
                     }
                     staged.Add(result.Attachment!.Id);

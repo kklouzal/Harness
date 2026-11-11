@@ -447,13 +447,22 @@ internal static class CodingEndpoints
     }
 
     private static Task<IResult> CreateConversationAsync(Guid projectId, CreateConversationRequest request, CodingService service,
-        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+        CurrentIdentity identity, ProviderPluginDescriptorCatalog providerPlugins, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         var title = request.Title?.Trim() is { Length: > 0 } value ? value : "New coding conversation";
         if (title.Length > MaxTitleLength || !TextBounds.IsPersistable(title))
             return Invalid($"title must contain at most {MaxTitleLength} characters after trimming.");
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return ProjectNotFound();
+        // A project without its own provider takes the person's Chat preference, as a chat conversation does: refused
+        // with the fix when that provider cannot serve it, before a branch and worktree are made for it.
+        if (project.DefaultProviderId is null)
+        {
+            await using var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken);
+            if (await RefusedConversationProvider.UnusablePersonalDefaultAsync(
+                    ownerDb.Connection, ownerDb.Transaction, identity.User.Id, providerPlugins, cancellationToken) is { } unusable)
+                return Results.Conflict(new { error = unusable, code = "default_provider_unusable" });
+        }
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
             request.ForkFromCheckpointId, cancellationToken);
         return Results.Created($"/api/conversations/{created.Branch.ConversationId}/coding",

@@ -217,6 +217,74 @@ public sealed class Automatic1111ProviderAdapterTests
             (await adapter.GetHealthAsync(Provider(), CancellationToken.None)).State);
     }
 
+    // Settings shows why an image provider is unavailable: which party failed and what to check, from fixed wording and
+    // the HTTP status only (nothing the server sent).
+    [Fact]
+    public async Task HealthSaysWhyTheServerIsUnavailable()
+    {
+        static Automatic1111ProviderAdapter Health(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) =>
+            Adapter(handler, serveCatalog: false);
+        static HttpResponseMessage Status(HttpStatusCode status) => new(status) { Content = new StringContent("sensitive body") };
+        var token = TestContext.Current.CancellationToken;
+
+        var requests = new List<(HttpMethod, string)>();
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable), await Health((request, _) =>
+        {
+            requests.Add((request.Method, request.RequestUri!.AbsoluteUri));
+            return Task.FromResult(Json("""[{"title":"checkpoint.safetensors"}]"""));
+        }).GetHealthAsync(Provider(), token));
+        Assert.Equal([(HttpMethod.Get, "https://images.invalid/root/sdapi/v1/sd-models")], requests);
+
+        foreach (var status in new[] { HttpStatusCode.InternalServerError, HttpStatusCode.ServiceUnavailable })
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                    $"The server answered GET /sdapi/v1/sd-models with HTTP {(int)status}: it is running but answers with an error. "
+                    + "Its model may not be loaded, or it is starting or overloaded; check the server."),
+                await Health((_, _) => Task.FromResult(Status(status))).GetHealthAsync(Provider(), token));
+        foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                    $"The server answered GET /sdapi/v1/sd-models with HTTP {(int)status}. It requires authentication: check the provider's credential in Settings → Providers."),
+                await Health((_, _) => Task.FromResult(Status(status))).GetHealthAsync(Provider(), token));
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                "The server answered GET /sdapi/v1/sd-models with HTTP 404. The address answers but has no AUTOMATIC1111 API: "
+                + "check the Base URL and that the server runs with its API enabled (--api)."),
+            await Health((_, _) => Task.FromResult(Status(HttpStatusCode.NotFound))).GetHealthAsync(Provider(), token));
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                "The server answered GET /sdapi/v1/sd-models with HTTP 400. Check the Base URL and the server's own log."),
+            await Health((_, _) => Task.FromResult(Status(HttpStatusCode.BadRequest))).GetHealthAsync(Provider(), token));
+        // Another kind of server at the address.
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                "The server answered GET /sdapi/v1/sd-models, but not with an AUTOMATIC1111 checkpoint list. Check that the Base URL is the A1111 server's API root."),
+            await Health((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html>sensitive</html>") }))
+                .GetHealthAsync(Provider(), token));
+
+        foreach (var (error, reason) in new (HttpRequestError, string)[]
+                 {
+                     (HttpRequestError.NameResolutionError, "its host name did not resolve"),
+                     (HttpRequestError.ConnectionError, "the connection was refused or timed out"),
+                     (HttpRequestError.SecureConnectionError, "the TLS connection failed; check the https address and the server's certificate"),
+                 })
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                    $"The server could not be reached: {reason}. Check that it is running and the Base URL in Settings → Providers."),
+                await Health((_, _) => throw new HttpRequestException(error, "sensitive images.invalid text")).GetHealthAsync(Provider(), token));
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                "The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server."),
+            await Health((_, _) => throw new ProviderCredentialUnavailableException(
+                "The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers.")).GetHealthAsync(Provider(), token));
+
+        // The wait is two seconds, or the provider's own timeout when that is shorter; the caller's cancellation is not a health answer.
+        static async Task<HttpResponseMessage> Hang(HttpRequestMessage request, CancellationToken cancellation)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            return new(HttpStatusCode.OK);
+        }
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                "The server did not answer GET /sdapi/v1/sd-models within 0.05 s. It may be starting, overloaded or unreachable at this address."),
+            await Health(Hang).GetHealthAsync(Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(50) }, token));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Health(Hang).GetHealthAsync(Provider(), cancelled.Token));
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("[{}]")]

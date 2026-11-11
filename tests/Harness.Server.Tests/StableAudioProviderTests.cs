@@ -239,6 +239,89 @@ public sealed class StableAudioProviderTests
         Assert.Equal(ProviderHealthState.Unavailable, (await ready.Transport.GetHealthAsync(Provider(), StableAudioServer.SoundEffects, default)).State);
     }
 
+    // Settings shows why an audio provider is unavailable: the step that failed and what to check, and which Stable
+    // Audio server the address is when it is the other one. Fixed wording and the HTTP status only.
+    [Fact]
+    public async Task HealthSaysWhyTheServerIsUnavailable()
+    {
+        var token = TestContext.Current.CancellationToken;
+        static ProviderHealthStatus Unavailable(string detail) => new(ProviderHealthState.Unavailable, detail);
+        Task<ProviderHealthStatus> Music(FakeGradio server) => server.Transport.GetHealthAsync(Provider(), StableAudioServer.Music, token);
+        Task<ProviderHealthStatus> SoundEffects(FakeGradio server) => server.Transport.GetHealthAsync(Provider(), StableAudioServer.SoundEffects, token);
+
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable), await Music(new FakeGradio(MusicConfig, Wave(2))));
+        Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable),
+            await SoundEffects(new FakeGradio(SoundEffectConfig, Wave(2)) { Health = (HttpStatusCode.NotFound, "") }));
+
+        // The music server answers 503 when its model failed to load, and "loading" while it loads.
+        Assert.Equal(Unavailable("The server answered GET /health with HTTP 503: it is running but answers with an error. "
+                + "Its model may not be loaded, or it is starting or overloaded; check the server."),
+            await Music(new FakeGradio(MusicConfig, Wave(2)) { Health = (HttpStatusCode.ServiceUnavailable, """{"status":"failed"}""") }));
+        Assert.Equal(Unavailable("The server answered GET /health, but reports that it is not ready: its model may still be loading, or failed to load. Check the server."),
+            await Music(new FakeGradio(MusicConfig, Wave(2)) { Health = (HttpStatusCode.OK, """{"status":"sensitive loading"}""") }));
+        foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
+            Assert.Equal(Unavailable($"The server answered GET /health with HTTP {(int)status}. It requires authentication: check the provider's credential in Settings → Providers."),
+                await Music(new FakeGradio(MusicConfig, Wave(2)) { Health = (status, "sensitive") }));
+
+        // Each type pointed at the other type's server.
+        Assert.Equal(Unavailable("This address is the Stable Audio music server, not the sound-effect server. Enter the sound-effect server's address as the Base URL; "
+                + "a Stable Audio music provider can make sound effects at this address."),
+            await SoundEffects(new FakeGradio(MusicConfig, Wave(2))));
+        Assert.Equal(Unavailable("This address is the Stable Audio sound-effect server, not the music server. Enter the music server's address as the Base URL, "
+                + "or give this address to a provider of the type Stable Audio sound effects."),
+            await Music(new FakeGradio(SoundEffectConfig, Wave(2)) { Health = (HttpStatusCode.NotFound, "") }));
+
+        // Another Gradio application, an older protocol, something that is not Gradio, and an answer that is not JSON.
+        var otherApplication = MusicConfig.Replace("\"api_name\":\"generate\"", "\"api_name\":\"make\"", StringComparison.Ordinal);
+        Assert.Equal(Unavailable("The server answered GET /config, but not as the Stable Audio music server does. Check that the Base URL is that server's root."),
+            await Music(new FakeGradio(otherApplication, Wave(2)) { Health = (HttpStatusCode.NotFound, "") }));
+        Assert.Equal(Unavailable("The server answered GET /config, but not as the Stable Audio sound-effect server does. Check that the Base URL is that server's root."),
+            await SoundEffects(new FakeGradio(SoundEffectConfig.Replace("sse_v3", "sse_v1", StringComparison.Ordinal), Wave(2)) { Health = (HttpStatusCode.NotFound, "") }));
+        Assert.Equal(Unavailable("The server answered GET /health, but not as the Stable Audio music server does. Check that the Base URL is that server's root."),
+            await Music(new FakeGradio(MusicConfig, Wave(2)) { Health = (HttpStatusCode.OK, "<html>sensitive</html>") }));
+        var elsewhere = Provider() with { BaseUrl = new Uri("http://192.168.1.50:7862/wrong/") };
+        Assert.Equal(Unavailable("The server answered GET /config with HTTP 404. The address answers but is not a Gradio server: check the Base URL (the Stable Audio server's root)."),
+            await new FakeGradio(MusicConfig, Wave(2)).Transport.GetHealthAsync(elsewhere, StableAudioServer.Music, token));
+
+        static GradioAudioTransport Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) =>
+            new(new StubFactory(new DelegateHandler(handler)), NullLogger<GradioAudioTransport>.Instance);
+        foreach (var (error, reason) in new (HttpRequestError, string)[]
+                 {
+                     (HttpRequestError.NameResolutionError, "its host name did not resolve"),
+                     (HttpRequestError.ConnectionError, "the connection was refused or timed out"),
+                     (HttpRequestError.SecureConnectionError, "the TLS connection failed; check the https address and the server's certificate"),
+                 })
+            Assert.Equal(Unavailable($"The server could not be reached: {reason}. Check that it is running and the Base URL in Settings → Providers."),
+                await Transport((_, _) => throw new HttpRequestException(error, "sensitive text")).GetHealthAsync(Provider(), StableAudioServer.Music, token));
+        Assert.Equal(Unavailable("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server."),
+            await Transport((_, _) => throw new ProviderCredentialUnavailableException(
+                    "The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers."))
+                .GetHealthAsync(Provider(), StableAudioServer.SoundEffects, token));
+
+        // Three seconds for the whole check, or the provider's own timeout when shorter; the step that did not answer is
+        // named, and the caller's cancellation is not a health answer.
+        static async Task<HttpResponseMessage> Hang(HttpRequestMessage request, CancellationToken cancellation)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            return new(HttpStatusCode.OK);
+        }
+        var brief = Provider(TimeSpan.FromMilliseconds(50));
+        Assert.Equal(Unavailable("The server did not answer its health check (GET /health) within 0.05 s. It may be starting, overloaded or unreachable at this address."),
+            await Transport(Hang).GetHealthAsync(brief, StableAudioServer.Music, token));
+        Assert.Equal(Unavailable("The server did not answer its health check (GET /config) within 0.05 s. It may be starting, overloaded or unreachable at this address."),
+            await Transport((request, cancellation) => request.RequestUri!.AbsolutePath == "/health"
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)) : Hang(request, cancellation))
+                .GetHealthAsync(brief, StableAudioServer.SoundEffects, token));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Transport(Hang).GetHealthAsync(Provider(), StableAudioServer.Music, cancelled.Token));
+    }
+
+    private sealed class DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handler(request, cancellationToken);
+    }
+
     [Fact]
     public async Task ConfigurationFailuresSayWhatAnAdministratorCanCheck()
     {

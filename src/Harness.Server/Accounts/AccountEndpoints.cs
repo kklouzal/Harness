@@ -327,7 +327,7 @@ internal static class AccountEndpoints
     }
 
     private static async Task<IResult> RevokeSessionAsync(Guid sessionId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
-        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, null, cancellationToken) ? Results.NoContent() : Results.NotFound();
+        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, null, cancellationToken) ? Results.NoContent() : ApiErrors.NotFound("session");
 
     private static async Task<IResult> RevokeOtherSessionsAsync(HttpContext context, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken)
     {
@@ -388,7 +388,7 @@ internal static class AccountEndpoints
         {
             AccountChange.Applied => Results.Ok(await InvitationViewAsync(issued!, links, cancellationToken)),
             AccountChange.NotEligible => Results.Conflict(new { error = "Only an account that was never activated can get a new link.", code = "not_eligible" }),
-            _ => Results.NotFound()
+            _ => ApiErrors.Missing("account")
         };
     }
 
@@ -437,7 +437,7 @@ internal static class AccountEndpoints
     private static IResult ChangeResult(AccountChange change) => change switch
     {
         AccountChange.Applied or AccountChange.Unchanged => Results.NoContent(),
-        AccountChange.NotFound => Results.NotFound(),
+        AccountChange.NotFound => ApiErrors.Missing("account"),
         AccountChange.LastAdministrator => Results.Conflict(new { error = "This would leave no usable Administrator.", code = "last_administrator" }),
         AccountChange.NotEligible => Results.Conflict(new { error = "This account's state does not allow that.", code = "not_eligible" }),
         AccountChange.Invalid => Results.BadRequest(new { error = "Use public or private CIDR ranges: not 0.0.0.0/0, ::/0, loopback, link-local or multicast." }),

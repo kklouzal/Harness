@@ -64,7 +64,7 @@ internal static class ChannelDirectoryEndpoints
         catch (ChannelManagementValidationException exception)
         { return Results.BadRequest(new { error = exception.Message }); }
         var account = await ReadAccountAsync(configuration, accountId, token);
-        if (account is null) return Results.NotFound();
+        if (account is null) return ApiErrors.NotFound("channel account");
         if (!account.Enabled || !account.Authentication.IsReady())
             return Results.Conflict(new { error = "Enable and authenticate this channel account before discovering its directory." });
         if (!adapters.TryResolveCapability<IChannelDirectoryDiscoveryCapability>(account.Context.Type, out var discovery))

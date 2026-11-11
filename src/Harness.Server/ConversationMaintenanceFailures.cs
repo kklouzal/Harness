@@ -188,7 +188,7 @@ internal static class ConversationMaintenanceFailures
             exists.Parameters.AddWithValue("owner", identity.User.Id);
             exists.Parameters.AddWithValue("conversation", conversationId);
             exists.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)runId ?? DBNull.Value;
-            if (await exists.ExecuteScalarAsync(token) is not true) return Results.NotFound();
+            if (await exists.ExecuteScalarAsync(token) is not true) return ApiErrors.NotFound("conversation");
             return Results.Ok(await ReadAsync(connection, null, identity.User.Id, conversationId, runId, token));
         });
 }

@@ -20,7 +20,7 @@ internal static partial class ChannelManagementEndpoints
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
-            return Results.NotFound();
+            return ApiErrors.NotFound("channel binding");
 
         Guid accountId;
         await using (var address = new NpgsqlCommand("""
@@ -29,14 +29,14 @@ internal static partial class ChannelManagementEndpoints
         {
             address.Parameters.AddWithValue("binding", bindingId);
             address.Parameters.AddWithValue("owner", identity.User.Id);
-            if (await address.ExecuteScalarAsync(cancellationToken) is not Guid account) return Results.NotFound();
+            if (await address.ExecuteScalarAsync(cancellationToken) is not Guid account) return ApiErrors.NotFound("channel binding");
             accountId = account;
         }
         // Match canonical management/native-fact writers: owner, account, binding.
         // No account readiness or discovery is required to configure its ACL.
         if (await ReadAccountContextAsync(connection, transaction, accountId,
                 true, cancellationToken) is null)
-            return Results.NotFound();
+            return ApiErrors.NotFound("channel account");
 
         long revision;
         await using (var binding = new NpgsqlCommand("""
@@ -47,7 +47,7 @@ internal static partial class ChannelManagementEndpoints
             binding.Parameters.AddWithValue("binding", bindingId);
             binding.Parameters.AddWithValue("owner", identity.User.Id);
             binding.Parameters.AddWithValue("account", accountId);
-            if (await binding.ExecuteScalarAsync(cancellationToken) is not long current) return Results.NotFound();
+            if (await binding.ExecuteScalarAsync(cancellationToken) is not long current) return ApiErrors.NotFound("channel binding");
             revision = current;
         }
         if (revision != request.ExpectedRevision) return Conflict("This channel binding changed. Refresh it before updating access.");
@@ -77,7 +77,7 @@ internal static partial class ChannelManagementEndpoints
     {
         PreventCaching(httpContext);
         var binding = await ReadVoiceBindingAsync(configuration, identity.User.Id, bindingId, cancellationToken);
-        if (binding is null) return Results.NotFound();
+        if (binding is null) return ApiErrors.NotFound("channel binding");
         if (binding.ChannelMode != "voice") return Invalid("This binding is not a voice channel.");
         if (binding.Account.Type != CloakChannelAdapter.Type)
             return Invalid("Live voice participants are available only for Cloak bindings.");

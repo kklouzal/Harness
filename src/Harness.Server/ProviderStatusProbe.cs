@@ -44,12 +44,28 @@ internal sealed class ProviderStatusProbe
             exception is TimeoutException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            return new(ProviderHealthState.Unavailable,
-                $"The server did not answer its health check within {limit.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} s. It may be starting, overloaded or unreachable at this address.");
+            return Unanswered("its health check", limit);
         }
     }
 
-    // Shared with the other adapters whose health check is one request (OpenAiSpeechTransport).
+    // Shared with the other adapters' health checks (speech, AUTOMATIC1111, Stable Audio).
+    internal static ProviderHealthStatus Unanswered(string request, TimeSpan limit) => new(ProviderHealthState.Unavailable,
+        $"The server did not answer {request} within {limit.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} s. It may be starting, overloaded or unreachable at this address.");
+
+    /// <summary>
+    /// A generation server's refusal of a health request: its credential (401, 403), an error of its own (5xx, where
+    /// these servers answer when their model failed to load), or <paramref name="otherwise"/> for any other status.
+    /// </summary>
+    internal static ProviderHealthStatus GenerationServerRefused(string request, System.Net.HttpStatusCode status, string otherwise) =>
+        new(ProviderHealthState.Unavailable, $"The server answered {request} with HTTP {(int)status}" + status switch
+        {
+            System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden =>
+                $". It requires authentication: check the provider's credential in {GenerationProviderFailures.Settings}.",
+            >= System.Net.HttpStatusCode.InternalServerError =>
+                ": it is running but answers with an error. Its model may not be loaded, or it is starting or overloaded; check the server.",
+            _ => $". {otherwise}"
+        });
+
     internal static ProviderHealthStatus CredentialUnreadable(ProviderCredentialUnavailableException unusable) =>
         new(ProviderHealthState.Unavailable, Bounded($"{unusable.StatusDetail} Nothing was sent to the server."));
 

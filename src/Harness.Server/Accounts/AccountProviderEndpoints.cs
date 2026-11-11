@@ -100,6 +100,9 @@ internal static class AccountProviderEndpoints
         };
     }
 
+    private static IResult UnknownKind() =>
+        Results.NotFound(new { error = "There is no personal provider of this kind. The kinds are the ones Account → Providers lists." });
+
     private static ProviderAuthenticationActor Actor(HttpContext context, CurrentIdentity identity) => new(
         identity.User.Id, (context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) ? item as SessionAuthority : null)?.SessionId);
 
@@ -109,7 +112,7 @@ internal static class AccountProviderEndpoints
         string kind, IConfiguration configuration, CurrentIdentity identity, IEnumerable<NativeWorkerProviderAdapter> natives,
         ProviderAuthenticationReconcilerCatalog reconcilers, ProviderPluginDescriptorCatalog plugins, CancellationToken cancellationToken)
     {
-        if (natives.FirstOrDefault(native => native.ProviderType == kind) is not { } adapter) return Results.NotFound();
+        if (natives.FirstOrDefault(native => native.ProviderType == kind) is not { } adapter) return UnknownKind();
         var owner = identity.User.Id;
         try
         {
@@ -132,7 +135,7 @@ internal static class AccountProviderEndpoints
         string kind, HttpContext context, IConfiguration configuration, CurrentIdentity identity, IEnumerable<NativeWorkerProviderAdapter> natives,
         ProviderPluginDescriptorCatalog plugins, CancellationToken cancellationToken)
     {
-        if (natives.FirstOrDefault(native => native.ProviderType == kind) is not { } adapter) return Results.NotFound();
+        if (natives.FirstOrDefault(native => native.ProviderType == kind) is not { } adapter) return UnknownKind();
         try { await adapter.EraseAccountAsync(Actor(context, identity), cancellationToken); }
         catch (ProviderAuthenticationCapacityException)
         {
