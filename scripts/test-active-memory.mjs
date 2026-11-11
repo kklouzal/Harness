@@ -137,7 +137,7 @@ const toolCatalog = { tools: [...bindingToolCatalog.tools, { name: 'memory_searc
 const groupBinding = { id: bindingId, accountId, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Alpha agent',
   conversationId: 'conversation-1', providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
   displayName: 'Team room', conversationKind: 'group', nativeScopeId: 'server-1', nativeConversationId: 'text-1', nativeThreadId: null,
-  routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true,
+  routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true,
   projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true,
   nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp,
   allowedUsers: [{ id: 'allowed-0', nativeUserId: 'member', displayName: null, enabled: true, createdAt: stamp, updatedAt: stamp }],

@@ -44,7 +44,7 @@ const initialBinding = { id: ids.binding, accountId: ids.account, accountName: '
   agentId: ids.agent, agentName: 'Fixture agent', conversationId: ids.conversation, providerId: ids.provider,
   providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Original binding',
   conversationKind: 'group', nativeScopeId: 'server-1', nativeConversationId: 'channel-1', nativeThreadId: null,
-  routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false,
+  routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, projectId: null, projectName: null, attachDiff: false,
   showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1,
   createdAt: stamp, updatedAt: stamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, allowedUsers: [{ id: 'access-entry-1', nativeUserId: 'user-1', displayName: null,
     enabled: true, createdAt: stamp, updatedAt: stamp }] }
