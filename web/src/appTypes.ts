@@ -198,6 +198,8 @@ export type MemoryMaintenanceStatus = {
     completed: number; applied: number; alreadyRepresented: number; notRetained: number;
     // Coarse persisted categories (null: unrecognized); optional for older servers.
     headLastError?: string | null; failedErrors?: CurationFailureCount[];
+    /** Of `failed`, the requests a requeue would schedule; the rest were replaced by a later request. Absent from older servers. */
+    requeueableFailed?: number;
   }
   pageCount: number
   dreamBacklog: number

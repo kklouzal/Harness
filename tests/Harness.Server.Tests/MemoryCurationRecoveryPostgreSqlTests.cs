@@ -186,6 +186,10 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             using (var missing = await client.PostAsync($"/api/agents/{Guid.NewGuid()}/memory-wiki/curation/retry", null, f.Token))
                 Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
             Assert.Equal("failed", (await f.Row(retained)).Status);
+            // The status says how many of the failed requests a requeue would schedule: here 3 of 6.
+            using (var before = await client.GetFromJsonAsync<JsonDocument>($"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token))
+                Assert.Equal((6, 3), (before!.RootElement.GetProperty("curation").GetProperty("failed").GetInt64(),
+                    before.RootElement.GetProperty("curation").GetProperty("requeueableFailed").GetInt64()));
 
             using (var accepted = await client.PostAsync(route, null, f.Token))
             {
@@ -211,6 +215,8 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
                 $"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token);
             var curation = maintenance!.RootElement.GetProperty("curation");
             Assert.Equal(3, curation.GetProperty("failed").GetInt64());
+            // What stays failed was superseded: nothing is left for the owner to requeue.
+            Assert.Equal(0, curation.GetProperty("requeueableFailed").GetInt64());
             Assert.Equal("provider_unavailable", curation.GetProperty("headLastError").GetString());
             var failedError = Assert.Single(curation.GetProperty("failedErrors").EnumerateArray());
             Assert.Equal("provider_unavailable", failedError.GetProperty("error").GetString());

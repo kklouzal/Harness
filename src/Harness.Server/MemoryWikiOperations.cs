@@ -50,7 +50,7 @@ internal sealed partial class MemoryEditQueue
     {
         // Expose only the coarse category prefix of persisted errors: a bounded
         // diagnostic suffix may quote model output and is kept for the database.
-        const string sql = """
+        const string sql = $$"""
             WITH scoped AS (
                 SELECT id,status,origin,created_at,effective_at,available_at,locked_at,
                        curation_outcome->>'status' AS outcome,
@@ -78,7 +78,9 @@ internal sealed partial class MemoryEditQueue
                    count(*) FILTER(WHERE status='curated' AND outcome='not_retained'),
                    (SELECT error FROM head),
                    ARRAY(SELECT error FROM failures ORDER BY failed DESC,error NULLS LAST),
-                   ARRAY(SELECT failed FROM failures ORDER BY failed DESC,error NULLS LAST)
+                   ARRAY(SELECT failed FROM failures ORDER BY failed DESC,error NULLS LAST),
+                   (SELECT count(*) FROM ({{RequeueEligibleSql}}) eligible
+                    WHERE eligible.origin='dream' OR eligible.duplicate_rank=1)
             FROM scoped;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
@@ -95,7 +97,7 @@ internal sealed partial class MemoryEditQueue
             reader.GetInt64(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6),
             reader.IsDBNull(7) ? "idle" : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11),
             reader.IsDBNull(12) ? null : reader.GetString(12),
-            errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray());
+            errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray(), reader.GetInt64(15));
     }
 
     internal async Task<bool> AgentExistsAsync(Guid owner, Guid agent, CancellationToken token)
@@ -151,10 +153,33 @@ internal sealed partial class MemoryEditQueue
     internal sealed record MemoryQueueStatus(long ReadyExplicit, long ReadyDream, long Delayed,
         long Processing, long Failed, DateTime? OldestReadyAt, DateTime? NextRetryAt, string State,
         long Completed, long Applied, long AlreadyRepresented, long NotRetained,
-        string? HeadLastError, IReadOnlyList<FailedCategoryCount> FailedErrors);
+        string? HeadLastError, IReadOnlyList<FailedCategoryCount> FailedErrors,
+        // Of Failed, those an explicit requeue would schedule; the rest were superseded and need nothing.
+        long RequeueableFailed);
 
     // Null means a persisted error without a recognizable coarse category.
     internal sealed record FailedCategoryCount(string? Error, long Count);
+
+    // The failed requests an explicit requeue may schedule (RequeueFailedAsync), also counted by the queue status:
+    // not a remember whose recall a later revise/forget suppressed, not an explicit request whose identical
+    // action/content is active again, and of identical explicit failures only the oldest (duplicate_rank 1).
+    private const string RequeueEligibleSql = """
+        SELECT failed.id, failed.origin, failed.created_at, failed.effective_at,
+               row_number() OVER (PARTITION BY failed.origin, failed.action, failed.content_hash
+                   ORDER BY failed.created_at, failed.id) AS duplicate_rank
+        FROM memory_write_candidates failed
+        WHERE failed.owner_user_id=@owner AND failed.agent_id=@agent AND failed.status='failed'
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_memory_recall_suppressions suppression
+              WHERE suppression.owner_user_id=failed.owner_user_id
+                AND suppression.agent_id=failed.agent_id AND suppression.memory_id=failed.id)
+          AND NOT (failed.origin='explicit' AND EXISTS (
+              SELECT 1 FROM memory_write_candidates active
+              WHERE active.owner_user_id=failed.owner_user_id AND active.agent_id=failed.agent_id
+                AND active.origin='explicit' AND active.action=failed.action
+                AND active.content_hash=failed.content_hash
+                AND active.status IN ('pending','processing')))
+        """;
 
     internal const int MaxCurationRequeueBatch = 100;
     internal enum CurationRequeueOutcome { Requeued, NotFound, Conflict }
@@ -182,23 +207,9 @@ internal sealed partial class MemoryEditQueue
         int requeued;
         try
         {
-            await using var update = new NpgsqlCommand("""
+            await using var update = new NpgsqlCommand($"""
                 WITH eligible AS (
-                    SELECT failed.id, failed.origin, failed.created_at, failed.effective_at,
-                           row_number() OVER (PARTITION BY failed.origin, failed.action, failed.content_hash
-                               ORDER BY failed.created_at, failed.id) AS duplicate_rank
-                    FROM memory_write_candidates failed
-                    WHERE failed.owner_user_id=@owner AND failed.agent_id=@agent AND failed.status='failed'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM agent_memory_recall_suppressions suppression
-                          WHERE suppression.owner_user_id=failed.owner_user_id
-                            AND suppression.agent_id=failed.agent_id AND suppression.memory_id=failed.id)
-                      AND NOT (failed.origin='explicit' AND EXISTS (
-                          SELECT 1 FROM memory_write_candidates active
-                          WHERE active.owner_user_id=failed.owner_user_id AND active.agent_id=failed.agent_id
-                            AND active.origin='explicit' AND active.action=failed.action
-                            AND active.content_hash=failed.content_hash
-                            AND active.status IN ('pending','processing')))
+                    {RequeueEligibleSql}
                 ), selected AS (
                     SELECT candidate.id
                     FROM memory_write_candidates candidate JOIN eligible ON eligible.id=candidate.id

@@ -44,13 +44,13 @@ try {
       transcript('Broken',{lastRunStatus:'failed',lastRunError:'provider_timeout',lastRunAt:hours(-9),nextRunState:'after_failure',nextRunAt:hours(14)})],
     dream:routine({conversationId}),consolidation:routine({callLimit:6,providerCalls:2,databasePageLimit:2048})})
   let edits=[]
-  let repeatCursor=false, failSearchTest=false, searchRevision=1
+  let repeatCursor=false, failSearchTest=false, searchRevision=1, noAgents=false
   let search={settings:{revision:'10000000-0000-0000-0000-000000000001',enabled:false,keyConfigured:false,safeSearch:'moderate',country:'US',language:'en',countries:['US','GB'],languages:['en','de']},availability:{state:'disabled',checkedAt:null,detail:null,retryAt:null}}
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (url.origin !== origin) { errors.push('Unexpected external request: ' + url.origin); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
-    if (pathname==='/api/agents') return route.fulfill({json:[{id:agentId,ownerUserId:'fixture-user',name:'Fixture agent',systemPrompt:''}]})
+    if (pathname==='/api/agents') return route.fulfill({json:noAgents?[]:[{id:agentId,ownerUserId:'fixture-user',name:'Fixture agent',systemPrompt:''}]})
     if (pathname==='/api/agents/'+agentId+'/conversations') return route.fulfill({json:[]})
     if (pathname==='/api/agents/'+agentId+'/memory-index') return route.fulfill({json:{pending:0,running:0,retrying:0,quarantined:0,maxAttempts:8,failures:[]}})
     if (pathname.startsWith(wikiBase)) {
@@ -211,6 +211,17 @@ try {
   assert.equal(await page.getByLabel('Default result country').inputValue(),'US')
   assert.equal(await key.inputValue(),'')
   checks.push('Confirmed key removal disables search using saved defaults, excluding unrelated unsaved changes')
+  // Without any agent the Wiki says one thing: there are no agents (not "select an agent", not "choose a page").
+  noAgents=true
+  await page.reload({waitUntil:'domcontentloaded'})
+  await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
+  await page.getByRole('heading',{name:'No agents yet',exact:true}).waitFor()
+  await page.getByText('Each agent has its own Wiki. Create an agent in Agents first.',{exact:true}).waitFor()
+  await page.getByRole('navigation',{name:'Wiki topics'}).getByText('No agents yet.',{exact:true}).waitFor()
+  const emptyText=await page.locator('[data-view="memory-wiki"]').innerText()
+  assert.doesNotMatch(emptyText,/Select an agent|Choose a page|No wiki page selected/)
+  assert.equal(await page.getByRole('button',{name:/^Memory status/}).count(),0)
+  checks.push('With no agents the Wiki rail and content agree: there are no agents yet')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({environment:{node:process.version,chromium:browser.version(),productionBuild:true,mockedHttp:true},checks},null,2))
 } catch (error) { failures.push(error) }

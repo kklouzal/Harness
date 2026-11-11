@@ -24,6 +24,7 @@ import {
 export type MemoryWikiPanelProps = {
   agents: Agent[]
   loadingAgents: boolean
+  openConversation: (agentId: string, conversationId: string) => void
   selectAgent: (agentId: string) => void
   selectedAgent: Agent | null
   selectedWikiPage: MemoryWikiPage | null
@@ -56,7 +57,7 @@ export type MemoryWikiPanelProps = {
 
 /** Lazily loaded Memory Wiki view; all request state is owned by MemoryWikiWorkspace. */
 export function MemoryWikiPanel({
-  agents, loadingAgents, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, statusShown, setStatusShown, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
+  agents, loadingAgents, openConversation, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, statusShown, setStatusShown, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
   wikiLoading, wikiMaintenance, wikiMaintenanceUnavailable, wikiNext, wikiPageLoading, wikiPageNavigationPending,
   wikiPages, wikiQuery, wikiQueryInput, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
   setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh,
@@ -120,7 +121,7 @@ export function MemoryWikiPanel({
     >
       <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory wiki page'}>
         {statusShown && selectedAgent
-          ? <MemoryStatusPage agent={selectedAgent} openPage={navigateWikiLink} refresh={refreshMaintenance} request={api}
+          ? <MemoryStatusPage agent={selectedAgent} openConversation={openConversation} openPage={navigateWikiLink} refresh={refreshMaintenance} request={api}
             status={wikiMaintenance} unavailable={wikiMaintenanceUnavailable} />
           : <>
         {wikiError && <p className="error wiki-error" role="alert">{wikiError}</p>}

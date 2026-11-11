@@ -10,7 +10,11 @@ const attemptCount = (count: number, kind: string) => `${count.toLocaleString()}
 
 /** The agent's conversation-index status and the recovery of sources that were set aside. `onSettled` runs after a
  * retry request settles, so the owner of the page's other status can re-read it. */
-export function MemoryIndexPanel({ agentId, request, onSettled }: { agentId: string; request: Request; onSettled?: () => void }) {
+export function MemoryIndexPanel({ agentId, request, onSettled, openConversation }: {
+  agentId: string; request: Request; onSettled?: () => void
+  /** Shows a failure's conversation in Chat; without it the conversation is named only. */
+  openConversation?: (conversationId: string) => void
+}) {
   const [status, setStatus] = useState<{ agentId: string; value: MemoryIndexStatus } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -122,7 +126,8 @@ export function MemoryIndexPanel({ agentId, request, onSettled }: { agentId: str
                 <span>{failure.conversationTitle !== undefined
                   ? <>{failure.role === 'user' ? 'Your message' : 'Reply'} in “{failure.conversationTitle || 'Untitled conversation'}”, {formatWhen(failure.messageCreatedAt!)}</>
                   : <>Message <code>{failure.sourceMessageId}</code></>}</span></label>
-              <small>{memoryIndexFailureLabel(failure.errorCode)}: {failure.error} {attemptCount(failure.attempts, 'failed')}{failure.historicalAttempts === undefined || failure.historicalAttempts === failure.attempts ? '' : `, ${failure.historicalAttempts.toLocaleString()} in total`}.</small>
+              <small>{memoryIndexFailureLabel(failure.errorCode)}: {failure.error} {attemptCount(failure.attempts, 'failed')}{failure.historicalAttempts === undefined || failure.historicalAttempts === failure.attempts ? '' : `, ${failure.historicalAttempts.toLocaleString()} in total`}.
+                {openConversation && failure.conversationId !== undefined && <> <button className="memory-conversation-link" onClick={() => openConversation(failure.conversationId!)} type="button">Open conversation</button></>}</small>
             </li>)}
           </ul>
           {visible.quarantined > failures.length && <p className="muted">Showing {failures.length} of {visible.quarantined.toLocaleString()}. Retry these, then refresh to see the rest.</p>}

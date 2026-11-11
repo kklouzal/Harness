@@ -945,6 +945,7 @@ export function App({ session }: { session: AccountSession }) {
         agents={agents}
         chatAgentId={selectedAgentId}
         loadingAgents={loadingAgents}
+        openConversation={stableOpenChannelConversation}
         rememberWikiPage={rememberWikiPage}
         setWikiAgentId={setWikiAgentId}
         wikiAgentId={wikiAgentId}

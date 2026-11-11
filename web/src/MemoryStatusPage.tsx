@@ -10,7 +10,8 @@ import {
   type MemoryEdit, type MemoryEditAction,
 } from './memoryEdits.ts'
 import {
-  curationStateLabel, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, formatWhen, relativeWhen, sortDreamTranscripts,
+  curationQueueLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle,
+  describeRoutine, formatWhen, relativeWhen, sortDreamTranscripts, requeueableFailed,
 } from './memoryStatus.ts'
 import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -47,7 +48,7 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
     try {
       await submitMemoryEdit(request, agentId, action, prefix + checked.content, () => { accepted = true })
       setNotice(action === 'remember'
-        ? 'Saved. The agent can find it now; the curator adds it to the Wiki shortly.'
+        ? 'Saved. The agent can find it now. The curator decides how it goes into the Wiki; Recent requests shows the result.'
         : 'Queued. The Wiki changes once the curator has applied it; Memory status shows the result.')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : accepted
@@ -112,7 +113,7 @@ function MemoryRequestList({ agentId, request, revision, openPage }: {
   </ul>
 }
 
-export function MemoryStatusPage({ agent, status, unavailable, refresh, request, openPage }: {
+export function MemoryStatusPage({ agent, status, unavailable, refresh, request, openPage, openConversation }: {
   agent: Agent
   status: MemoryMaintenanceStatus | null
   unavailable: boolean
@@ -120,7 +121,10 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
   request: Request
   /** Opens a Wiki page by path. */
   openPage: (path: string) => void
+  /** Shows a conversation in Chat. */
+  openConversation: (agentId: string, conversationId: string) => void
 }) {
+  const showConversation = useCallback((conversationId: string) => openConversation(agent.id, conversationId), [agent.id, openConversation])
   const [requestsRevision, setRequestsRevision] = useState(0)
   const reload = useCallback(() => { refresh(); setRequestsRevision((value) => value + 1) }, [refresh])
   const now = Date.now()
@@ -149,7 +153,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           The latest run failed{status.dream.lastError ? `: ${maintenanceFailureLabel(status.dream.lastError)}` : ''}. Dreaming tries that conversation again at the next midnight; nothing was lost.
         </p>}
         {status.dreamHeldForCuration && <p className="memory-status-notice" role="status">
-          Dreaming is paused: {status.dreamCandidateHoldLimit ?? 100} or more memory requests are waiting for the curator. It continues by itself once the request queue below drains.
+          Dreaming is paused: {status.dreamCandidateHoldLimit ?? 100} or more requests and Dreaming findings are waiting for the curator. It continues by itself once the request queue below falls under that number.
         </p>}
         {status.transcripts.length === 0
           ? <p className="muted">{status.dreamBacklog === 0 ? 'Every finished message has been reviewed.' : 'No conversation has review work right now.'}</p>
@@ -159,7 +163,8 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
             <tbody>{sortDreamTranscripts(status.transcripts).map((transcript) => {
               const wait = describeDreamWait(transcript, status.messageAgeHours, now)
               return <tr key={transcript.conversationId}>
-                <th scope="row">{transcript.title || 'Untitled conversation'}
+                <th scope="row"><button className="memory-conversation-link" onClick={() => showConversation(transcript.conversationId)}
+                  title="Open this conversation in Chat" type="button">{transcript.title || 'Untitled conversation'}</button>
                   <small>{transcript.lastDreamedAt ? `Last reviewed ${relativeWhen(transcript.lastDreamedAt, now)}` : 'Never reviewed'}</small></th>
                 <td data-label="Waiting">{describeDreamBacklog(transcript)}</td>
                 <td data-label="Next review">{wait
@@ -188,24 +193,22 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         {curation
           ? <>
             <dl className="memory-status-facts">
-              <div><dt>Queue</dt><dd>{curationStateLabel(curation.state)}</dd></div>
+              <div><dt>Queue</dt><dd>{curationQueueLabel(curation)}</dd></div>
               <div><dt>Waiting</dt><dd>{plural(curation.readyExplicit, 'request')} · {plural(curation.readyDream, 'Dreaming finding')}</dd></div>
               <div><dt>In progress</dt><dd>{curation.processing.toLocaleString()}</dd></div>
-              <div><dt>Retrying later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${relativeWhen(curation.nextRetryAt, now)}` : ''}</dd></div>
+              <div><dt>Held until later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${relativeWhen(curation.nextRetryAt, now)}` : ''}</dd></div>
               <div><dt>Failed</dt><dd>{curation.failed.toLocaleString()}</dd></div>
               <div><dt>Done</dt><dd>{curation.applied.toLocaleString()} applied · {curation.alreadyRepresented.toLocaleString()} already in the Wiki · {curation.notRetained.toLocaleString()} not kept</dd></div>
             </dl>
             {curation.state === 'ordered_head_backoff' && <p className="memory-status-notice" role="status">
-              {curation.headLastError === 'provider_unavailable'
-                ? 'The curator model is unavailable. Requests stay queued and are tried again at most every 15 minutes until it is back; none is lost and no attempt is used up.'
-                : `The oldest request failed${curation.headLastError ? ` (${maintenanceFailureLabel(curation.headLastError)})` : ''} and is waiting to be tried again${curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` at ${formatWhen(curation.nextRetryAt)}` : ''}. Requests are applied in order, so the others wait behind it.`}
+              {describeCurationWait(curation, now)}
             </p>}
-            {curation.failed > 0 && <p className="error" role="alert">
-              {plural(curation.failed, 'request')} failed after five attempts{describeCurationFailures(curation.failedErrors) ? `: ${describeCurationFailures(curation.failedErrors)}` : ''}. They are not tried again by themselves. Fix the cause (for a provider failure, the curator provider in Settings), then requeue them.
+            {curation.failed > 0 && <p className={requeueableFailed(curation) > 0 ? 'error' : 'muted'} role={requeueableFailed(curation) > 0 ? 'alert' : undefined}>
+              {describeCurationFailed(curation.failed, describeCurationFailures(curation.failedErrors), requeueableFailed(curation))}
             </p>}
           </>
           : status && <p className="muted">This server does not report the request queue.</p>}
-        <CurationRecoveryControl agentId={agent.id} failed={curation?.failed ?? 0} key={`recovery-${agent.id}`} onSettled={reload} request={request} />
+        <CurationRecoveryControl agentId={agent.id} failed={requeueableFailed(curation)} key={`recovery-${agent.id}`} onSettled={reload} request={request} />
         <h4>Send a request</h4>
         <MemoryRequestForm agentId={agent.id} key={`form-${agent.id}`} onQueued={reload} request={request} />
         <h4>Recent requests</h4>
@@ -217,7 +220,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           description="After midnight Harness also tidies the Wiki: it compares related pages, removes duplicates and rewrites overlapping ones, a limited number of model calls per night. Changed pages come first; unchanged pages are rechecked in rotation."
           title="Wiki consolidation" titleId="memory-status-consolidation" />
         <dl className="memory-status-facts">
-          {status.consolidation && <div><dt>Next run</dt><dd>{status.consolidation.status === 'pending' || status.consolidation.status === 'processing' ? 'Running or queued now' : `${formatWhen(status.consolidation.nextDueAt)} (${relativeWhen(status.consolidation.nextDueAt, now)})`}</dd></div>}
+          {status.consolidation && <div><dt>Next run</dt><dd>{describeConsolidationNext(status, now)}</dd></div>}
           <div><dt>Latest run</dt><dd>{describeRoutine(status.consolidation, now)}</dd></div>
           <div><dt>Last finished</dt><dd>{status.consolidation?.lastSucceededAt ? `${formatWhen(status.consolidation.lastSucceededAt)} (${relativeWhen(status.consolidation.lastSucceededAt, now)})` : 'Never'}</dd></div>
           <div><dt>Pages</dt><dd>{plural(status.pageCount, 'page')}{progress ? ` · ${progress.pendingReviewPages.toLocaleString()} waiting for a check` : ''}</dd></div>
@@ -236,7 +239,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         </details>
       </section>}
 
-      <MemoryIndexPanel agentId={agent.id} key={agent.id} onSettled={refresh} request={request} />
+      <MemoryIndexPanel agentId={agent.id} key={agent.id} onSettled={refresh} openConversation={showConversation} request={request} />
     </WorkspaceBody>
   </>
 }

@@ -131,7 +131,7 @@ test('local removal description reports counts and ambiguous delivery without me
     pendingFileCount: 0,
     pendingFileBytes: 0,
   })
-  assert.equal(description, 'Draft present; 1 queued turn. Delivery may be unknown for 1 queued turn.')
+  assert.equal(description, '1 draft and 1 queued turn. Delivery may be unknown for 1 queued turn.')
   assert.equal(description.includes('secret'), false)
 })
 
@@ -195,7 +195,7 @@ test('modeled successful deletion counts failed and ambiguous work, then removes
     pendingFileBytes: 0,
   })
   assert.equal(describeLocalUnsentWork(summary),
-    'Draft present; 2 queued turns. Delivery may be unknown for 1 queued turn.')
+    '1 draft and 2 queued turns. Delivery may be unknown for 1 queued turn.')
 
   const cleaned = removeConversationsFromComposerSession(deletionState, ['target'])
   assert.equal(cleaned.drafts.target, undefined)
@@ -213,7 +213,11 @@ test('pending upload metadata prevents deletion warnings from claiming no local 
   assert.equal(summary.conversationCount, 1)
   assert.equal(summary.pendingFileCount, 2)
   assert.equal(summary.pendingFileBytes, 25)
-  assert.match(describeLocalUnsentWork(summary), /2 selected files are awaiting upload or verification \(25 bytes\)/)
+  // Sizes read as sizes, and nothing is said about drafts or turns that do not exist.
+  assert.match(describeLocalUnsentWork(summary), /2 selected files \(25 B\) are still uploading or being checked\./)
+  assert.doesNotMatch(describeLocalUnsentWork(summary), /No draft|bytes\)/)
+  assert.equal(describeLocalUnsentWork({ ...summary, draftCount: 0, queuedTurnCount: 0, deliveryUnknownCount: 0, pendingFileCount: 1, pendingFileBytes: 26_214_400 }),
+    '1 selected file (25.0 MiB) is still uploading or being checked.')
   assert.equal(summarizeAgentUnsentWork(empty, 'b', [], pending).pendingFileCount, 0)
   assert.equal(summarizeConversationUnsentWork(empty, 'other', pending).pendingFileCount, 0)
   assert.deepEqual(empty, decodeComposerSession(null))

@@ -644,6 +644,8 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .memory-dream-table th[scope="row"] { min-width: 10rem; color: var(--color-text-item); font-size: var(--text-sm); font-weight: 550; white-space: normal; vertical-align: top; overflow-wrap: anywhere; }
 .memory-dream-table th[scope="row"] small { color: var(--color-muted); font-size: var(--text-2xs); font-weight: 450; }
 .memory-dream-table td { font-size: var(--text-sm); }
+.memory-conversation-link { display: inline; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; text-align: left; text-decoration: underline; text-decoration-color: var(--color-border-strong); text-underline-offset: 0.18em; white-space: normal; overflow-wrap: anywhere; }
+.memory-conversation-link:hover:not(:disabled) { color: var(--color-accent-hover); background: transparent; text-decoration-color: currentColor; }
 .memory-wait-active { color: var(--color-success); font-weight: 550; }
 .memory-wait-problem { color: var(--color-error-text); font-weight: 550; }
 .memory-status-details { color: var(--color-muted); font-size: var(--text-xs); }

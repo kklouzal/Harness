@@ -137,10 +137,23 @@ export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 
 }
 
 /** What failed requests mean and what to do about them. `breakdown` is describeCurationFailures' text. */
-export function describeCurationFailed(failed: number, breakdown: string): string {
-  return `${plural(failed, 'request')} failed${breakdown ? `: ${breakdown}` : ''}. ${failed === 1 ? 'It is' : 'They are'} not tried again by ${failed === 1 ? 'itself' : 'themselves'}. `
+export function describeCurationFailed(failed: number, breakdown: string, requeueable: number = failed): string {
+  const replaced = failed - requeueable
+  // A failed request that a later request replaced (the same request sent again, or a correction that withdrew it)
+  // is never requeued: there is nothing left to do for it.
+  const superseded = replaced > 0
+    ? ` ${replaced === failed ? (failed === 1 ? 'It was' : 'All were') : `${replaced.toLocaleString()} of them ${replaced === 1 ? 'was' : 'were'}`} replaced by a later request and ${replaced === 1 ? 'needs' : 'need'} nothing more.`
+    : ''
+  if (requeueable === 0) return `${plural(failed, 'request')} failed${breakdown ? `: ${breakdown}` : ''}.${superseded}`
+  const rest = replaced === 0 ? (failed === 1 ? 'It is' : 'They are') : requeueable === 1 ? 'The other one is' : `The other ${requeueable.toLocaleString()} are`
+  return `${plural(failed, 'request')} failed${breakdown ? `: ${breakdown}` : ''}.${superseded} ${rest} not tried again by ${requeueable === 1 ? 'itself' : 'themselves'}. `
     + 'A failed Remember stays findable by the agent’s memory search but is not in the Wiki; a failed Correct or Forget changed nothing. '
     + 'Fix the cause (for a provider failure, the memory curator provider in Settings), then requeue.'
+}
+
+/** The failed requests a requeue would schedule: the server's count, or (an older server) every failed one. */
+export function requeueableFailed(curation: MemoryMaintenanceStatus['curation']): number {
+  return curation ? curation.requeueableFailed ?? curation.failed : 0
 }
 
 /**
@@ -161,7 +174,7 @@ export function describeConsolidationNext(status: MemoryMaintenanceStatus, now: 
 
 /** How many things on the status page need the owner to act (failed requests, quarantined index sources, failed routines). */
 export function memoryAttentionCount(status: MemoryMaintenanceStatus | null): number {
-  return (status?.curation?.failed ?? 0) + (status?.quarantinedIndexSources ?? 0)
+  return requeueableFailed(status?.curation) + (status?.quarantinedIndexSources ?? 0)
     + (status?.dream?.status === 'failed' ? 1 : 0) + (status?.consolidation?.status === 'failed' ? 1 : 0)
 }
 

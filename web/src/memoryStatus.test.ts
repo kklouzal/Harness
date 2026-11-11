@@ -4,7 +4,7 @@ import test from 'node:test'
 import type { MemoryMaintenanceStatus } from './appTypes.ts'
 import {
   curationQueueLabel, curationStateLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, memoryAttentionCount, memoryStatusSummary, relativeWhen,
-  sortDreamTranscripts,
+  requeueableFailed, sortDreamTranscripts,
 } from './memoryStatus.ts'
 
 type Transcript = MemoryMaintenanceStatus['transcripts'][number]
@@ -143,7 +143,16 @@ test('failed requests say what each kind left behind and never claim five attemp
   assert.match(text, /^2 requests failed: 2 the check of the proposed Wiki change found a problem the curator did not resolve\. They are not tried again by themselves\./)
   assert.match(text, /A failed Remember stays findable by the agent’s memory search but is not in the Wiki; a failed Correct or Forget changed nothing\./)
   assert.doesNotMatch(text, /five attempts/)
-  assert.match(describeCurationFailed(1, ''), /^1 request failed\. It is not tried again by itself\./)
+  assert.match(describeCurationFailed(1, ''), /^1 request failed\. It is not tried again by itself\./)  // A failed request that a later one replaced can never be requeued: it is said to need nothing, and it is not
+  // counted as needing attention nor offered to the requeue button.
+  assert.match(describeCurationFailed(3, '', 1), /^3 requests failed\. 2 of them were replaced by a later request and need nothing more\. The other one is not tried again by itself\./)
+  assert.equal(describeCurationFailed(2, '', 0), '2 requests failed. All were replaced by a later request and need nothing more.')
+  assert.equal(describeCurationFailed(1, '', 0), '1 request failed. It was replaced by a later request and needs nothing more.')
+  const curation = { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 3, oldestReadyAt: null, nextRetryAt: null, state: 'idle',
+    completed: 0, applied: 0, alreadyRepresented: 0, notRetained: 0 }
+  assert.equal(requeueableFailed({ ...curation, requeueableFailed: 1 }), 1)
+  assert.equal(requeueableFailed(curation), 3) // an older server: every failed request
+  assert.equal(memoryAttentionCount(status({ curation: { ...curation, requeueableFailed: 0 } })), 0)
 })
 
 test('a queued consolidation says what it waits for', () => {
