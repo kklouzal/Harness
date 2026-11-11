@@ -52,9 +52,10 @@ internal sealed partial class MemoryMaintenanceStore
                 OR ({message}.role='assistant' AND {run}.status='succeeded')))))
         """;
     private readonly string _connectionString;
-    // Dreaming and consolidation follow local days of this clock's zone, the server
-    // process's local time zone in production (docs/memory.md#dreaming).
+    // Dreaming and consolidation follow local days of the instance's time zone in production (InstanceTimeZone: the
+    // zone the status snapshot and commands use; docs/memory.md#dreaming), and of a test clock's own zone.
     private readonly TimeProvider _clock;
+    private readonly TimeZoneInfo _zone;
 
     internal MemoryMaintenanceStore(IConfiguration configuration, TimeProvider clock)
         : this(configuration.GetConnectionString("Postgres")
@@ -67,13 +68,14 @@ internal sealed partial class MemoryMaintenanceStore
     {
         _connectionString = connectionString;
         _clock = clock;
+        _zone = ReferenceEquals(clock, TimeProvider.System) ? InstanceTimeZone.Current.Zone : clock.LocalTimeZone;
     }
 
     // The start of the next local day after the instant: when a daily cycle that
     // last ran (or failed) at that instant is next due.
-    internal DateTime NextDayStart(DateTime instantUtc) => LocalDays.NextDayStart(instantUtc, _clock.LocalTimeZone);
+    internal DateTime NextDayStart(DateTime instantUtc) => LocalDays.NextDayStart(instantUtc, _zone);
 
-    internal string TimeZoneName => ServerTimeZoneName.Describe(_clock.LocalTimeZone, _clock.GetUtcNow().UtcDateTime);
+    internal string TimeZoneName => ServerTimeZoneName.Describe(_zone, _clock.GetUtcNow().UtcDateTime);
 
     private readonly OwnerRotation _claimRotation = new();
     private readonly OwnerRotation _scheduleRotation = new();
@@ -83,7 +85,7 @@ internal sealed partial class MemoryMaintenanceStore
     // (or after downtime) starts it; one day start serves the whole scan.
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)
     {
-        var dayStart = LocalDays.DayStart(_clock.GetUtcNow().UtcDateTime, _clock.LocalTimeZone);
+        var dayStart = LocalDays.DayStart(_clock.GetUtcNow().UtcDateTime, _zone);
         foreach (var owner in _scheduleRotation.Order(
                      await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken)))
         {
@@ -435,7 +437,7 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("agent_id", run.AgentId);
         command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
         command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
-        command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _clock.LocalTimeZone));
+        command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _zone));
         command.Parameters.AddWithValue("legacy_stage_one", legacyStageOne);
         command.Parameters.AddWithValue("after_created_at", NpgsqlDbType.TimestampTz,
             (object?)afterCreatedAt ?? DBNull.Value);
@@ -2143,7 +2145,7 @@ internal sealed partial class MemoryMaintenanceStore
             command.Parameters.AddWithValue("agent_id", run.AgentId);
             command.Parameters.AddWithValue("conversation_id", run.ConversationId!.Value);
             command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
-            command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _clock.LocalTimeZone));
+            command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _zone));
             command.Parameters.AddWithValue("initial_stage", initialStage);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
