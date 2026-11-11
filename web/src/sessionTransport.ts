@@ -14,6 +14,7 @@ const contextFreeRoutes = new Set([
   '/api/auth/login',
   '/api/auth/logout',
   '/api/auth/activate',
+  '/api/auth/activate/check',
   '/api/auth/password-reset/request',
   '/api/auth/password-reset/complete',
   '/api/auth/recovery-email/verify',

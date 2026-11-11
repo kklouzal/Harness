@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountSessionController } from './accountSession.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
@@ -116,7 +116,9 @@ const capabilityScreens = {
   'verify-email': { title: 'Confirm your recovery address', action: 'Confirm address', path: '/api/auth/recovery-email/verify', done: 'Your recovery address is confirmed.' },
 } as const
 
-/** Redeems a link's capability, held only in memory since the fragment was removed. Only an explicit submit sends it. */
+/** Redeems a link's capability, held only in memory since the fragment was removed. An explicit submit redeems it; an
+ * activation link is first asked about once on arrival (POST /api/auth/activate/check, which changes nothing), so a used,
+ * replaced or expired link says so instead of showing a form that can only be refused. */
 export function CapabilityScreen({ link, controller }: { link: CapabilityLink; controller: AccountSessionController }) {
   const screen = capabilityScreens[link.kind]
   const needsPassword = link.kind !== 'verify-email'
@@ -130,6 +132,18 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   const [redeemedDisabled, setRedeemedDisabled] = useState(false)
   const [error, setError] = useState<string | null>(link.capability === null ? 'This link is invalid or has expired.' : null)
   const continueButton = useRef<HTMLButtonElement>(null)
+  // 'unknown' (the check failed or is not offered for this kind of link) shows the form: the submit then decides, as before.
+  const [validity, setValidity] = useState<'checking' | 'valid' | 'invalid' | 'unknown'>(link.kind === 'activate' && link.capability !== null ? 'checking' : 'unknown')
+  useEffect(() => {
+    if (link.kind !== 'activate' || link.capability === null) return
+    const controller = new AbortController()
+    api<unknown>('/api/auth/activate/check', { ...jsonRequest({ capability: link.capability }), signal: controller.signal })
+      .then(answer => setValidity(isRecord(answer) && typeof answer.valid === 'boolean' ? (answer.valid ? 'valid' : 'invalid') : 'unknown'))
+      .catch(() => { if (!controller.signal.aborted) setValidity('unknown') })
+    return () => controller.abort()
+  }, [link.kind, link.capability])
+  // The form is gone: Continue to Harness is what remains for the keyboard.
+  useEffect(() => { if (validity === 'invalid') continueButton.current?.focus() }, [validity])
   async function submit(event: FormEvent) {
     event.preventDefault()
     // A password the page itself refuses: the cursor goes back to it.
@@ -167,6 +181,11 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       : <p className="workspace-success" role="status">{screen.done}{redeemedUsername && <> Your username is <strong>{redeemedUsername}</strong>.</>}</p>}{leave}
   </AuthScreenFrame>
   if (link.capability === null) return <AuthScreenFrame title={screen.title}><p className="error" role="alert">{error}</p>{leave}</AuthScreenFrame>
+  if (validity === 'checking') return <AuthScreenFrame title={screen.title}><p className="muted" role="status">Checking this link…</p>{leave}</AuthScreenFrame>
+  if (validity === 'invalid') return <AuthScreenFrame title={screen.title}>
+    <p className="error" role="alert">This activation link was already used, was replaced by a newer one, or has expired. If you have set your password,
+      sign in with it; otherwise ask an Administrator for a new link.</p>{leave}
+  </AuthScreenFrame>
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>
       {needsPassword && <>

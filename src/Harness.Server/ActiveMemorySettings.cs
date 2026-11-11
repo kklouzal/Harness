@@ -193,27 +193,56 @@ internal static class ActiveMemoryEndpoints
                 return Results.Conflict(new { error = "No embedding provider is configured, so there is nothing to calibrate." });
             await using (var ownerDb = await OwnerDb.ScopeAsync(Connection(configuration), identity.User.Id, token))
             {
+                // One request at a time per agent: the row lock of the agent decides between two requests, and a request
+                // that is already waiting, or a run in progress, is answered with what is happening instead of accepted again.
                 await using var command = new NpgsqlCommand("""
-                    SELECT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=@agent
-                        AND c.status='running' AND c.lease_until>=clock_timestamp());
-                    UPDATE agents SET active_memory_calibration_requested_at=COALESCE(active_memory_calibration_requested_at, clock_timestamp())
-                    WHERE id=@agent AND owner_user_id=@owner
-                      AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=@agent
-                          AND c.status='running' AND c.lease_until>=clock_timestamp())
-                    RETURNING id;
+                    WITH agent AS MATERIALIZED (
+                        SELECT a.id, a.active_memory_calibration_requested_at IS NOT NULL AS waiting,
+                            EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=a.id
+                                AND c.status='running' AND c.lease_until>=clock_timestamp()) AS running
+                        FROM agents a WHERE a.id=@agent AND a.owner_user_id=@owner FOR UPDATE),
+                    marked AS (
+                        UPDATE agents SET active_memory_calibration_requested_at=clock_timestamp()
+                        FROM agent WHERE agents.id=agent.id AND NOT agent.waiting AND NOT agent.running)
+                    SELECT waiting, running FROM agent;
                     """, ownerDb.Connection);
                 command.Parameters.AddWithValue("agent", agentId);
                 command.Parameters.AddWithValue("owner", identity.User.Id);
                 await using var reader = await command.ExecuteReaderAsync(token);
-                await reader.ReadAsync(token);
-                var running = reader.GetBoolean(0);
-                await reader.NextResultAsync(token);
-                var marked = await reader.ReadAsync(token);
-                if (running) return Results.Conflict(new { error = "A calibration of this agent is already running." });
-                if (!marked) return NotFound();
+                if (!await reader.ReadAsync(token)) return NotFound();
+                if (reader.GetBoolean(1)) return Results.Conflict(new { code = "calibration_running", error = "A calibration of this agent is already running. Its result appears among the calibrations when it finishes." });
+                if (reader.GetBoolean(0))
+                    return Results.Conflict(new { code = "calibration_requested", error = "A calibration of this agent is already requested. It starts as soon as the compaction model is idle; withdraw the request to cancel it." });
             }
             wake.Signal();
             return await ReadAsync(configuration, registry, identity.User.Id, agentId, token) is { } view ? Results.Accepted(value: view) : NotFound();
+        });
+        // Withdraws a request that has not started. A run in progress is not stopped here: it finishes by itself.
+        app.MapDelete("/api/agents/{agentId:guid}/active-memory/calibrate", async (Guid agentId, IConfiguration configuration,
+            IProviderRegistryReader registry, CurrentIdentity identity, CancellationToken token) =>
+        {
+            await using (var ownerDb = await OwnerDb.ScopeAsync(Connection(configuration), identity.User.Id, token))
+            {
+                await using var command = new NpgsqlCommand("""
+                    WITH agent AS MATERIALIZED (
+                        SELECT a.id, a.active_memory_calibration_requested_at IS NOT NULL AS waiting,
+                            EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=a.id
+                                AND c.status='running' AND c.lease_until>=clock_timestamp()) AS running
+                        FROM agents a WHERE a.id=@agent AND a.owner_user_id=@owner FOR UPDATE),
+                    withdrawn AS (
+                        UPDATE agents SET active_memory_calibration_requested_at=NULL FROM agent WHERE agents.id=agent.id AND agent.waiting)
+                    SELECT waiting, running FROM agent;
+                    """, ownerDb.Connection);
+                command.Parameters.AddWithValue("agent", agentId);
+                command.Parameters.AddWithValue("owner", identity.User.Id);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token)) return NotFound();
+                if (!reader.GetBoolean(0))
+                    return Results.Conflict(reader.GetBoolean(1)
+                        ? new { code = "calibration_running", error = "The calibration has already started, so there is no request to withdraw. It finishes by itself." }
+                        : new { code = "no_calibration_request", error = "No calibration request is waiting for this agent." });
+            }
+            return await ReadAsync(configuration, registry, identity.User.Id, agentId, token) is { } view ? Results.Ok(view) : NotFound();
         });
         // A dry run for one message with the agent's saved settings: nothing is recorded.
         app.MapPost("/api/agents/{agentId:guid}/active-memory/preview", async (Guid agentId, PreviewRequest request,

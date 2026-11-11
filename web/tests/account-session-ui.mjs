@@ -80,7 +80,7 @@ function createServer() {
   }
 }
 
-const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
+const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate', '/api/auth/activate/check',
   '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
 const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], lastSignInAt: null, ...overrides })
 
@@ -120,6 +120,9 @@ async function handle(server, route, labels) {
     server.signIn(account)
     return reply(server.state())
   }
+  // The activation page asks on arrival. 'bad-capability' still passes here: a link that becomes invalid before the submit.
+  if (pathname === '/api/auth/activate/check')
+    return reply({ valid: ['good-capability', 'disabled-capability', 'bad-capability'].includes(request.postDataJSON().capability) })
   if (pathname === '/api/auth/activate' || pathname === '/api/auth/password-reset/complete' || pathname === '/api/auth/recovery-email/verify') {
     const body = request.postDataJSON()
     // An activation answers with the account's username; the other two with nothing.
@@ -1004,7 +1007,10 @@ try {
       await link.getByRole('heading', { name: heading }).waitFor()
       assert.equal(new URL(link.url()).hash, '')
       assert.equal(await link.evaluate(() => location.hash + location.search), '')
-      assert.deepEqual(server.log.slice(start).filter((entry) => JSON.stringify(entry).includes('bad-capability')), [], 'Not sent on load')
+      // A reset link is not sent on load. An activation link is asked about once, in a POST body, never in an address.
+      await link.getByLabel('New password', { exact: true }).waitFor()
+      const onLoad = server.log.slice(start).filter((entry) => JSON.stringify(entry).includes('bad-capability'))
+      assert.deepEqual(onLoad.map((entry) => [entry.method, entry.pathname, entry.search]), route === 'activate' ? [['POST', '/api/auth/activate/check', '']] : [])
       // A password shorter than the rule is refused on the page, with the server's wording, before anything is sent.
       await link.getByLabel('New password', { exact: true }).fill('too short')
       await link.getByLabel('Repeat it').fill('too short')
@@ -1041,6 +1047,21 @@ try {
     await link.getByRole('heading', { name: 'Sign in' }).waitFor()
     assert.equal(await link.getByLabel('Username').inputValue(), 'bob')
     assert.equal(await link.evaluate(() => document.activeElement?.getAttribute('name')), 'password', 'the password is the next thing to type')
+    await link.close()
+  })
+
+  await check('a used or expired activation link says so on arrival, without a form to fill in', async () => {
+    const link = await tab(context, 'used-link')
+    const start = server.log.length
+    await link.goto(`${origin}/#/activate/used-capability`)
+    await link.getByRole('alert').filter({ hasText: 'This activation link was already used, was replaced by a newer one, or has expired.' }).waitFor()
+    assert.equal(await link.getByLabel('New password', { exact: true }).count(), 0)
+    assert.equal(new URL(link.url()).hash, '')
+    await focusOn(link, 'Continue to Harness')
+    assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname.startsWith('/api/auth/activate')).map((entry) => [entry.method, entry.pathname, entry.search]),
+      [['POST', '/api/auth/activate/check', '']])
+    await link.getByRole('button', { name: 'Continue to Harness' }).click()
+    await link.getByRole('heading', { name: 'Sign in' }).waitFor()
     await link.close()
   })
 
