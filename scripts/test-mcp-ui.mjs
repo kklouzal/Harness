@@ -1670,6 +1670,8 @@ try {
         const frame = page.locator('[data-view="settings"]')
         await frame.getByRole('button', { name: 'Settings', exact: true }).click()
         await frame.locator('.workspace-rail').getByRole('button', { name: /linear/ }).click()
+        // The new-server form above was left with a changed method: leaving it asks, once.
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
         const section = frame.locator('.workspace-content').getByRole('region', { name: 'Sign-in', exact: true })
         await section.getByRole('button', { name: 'Sign in', exact: true }).click()
         await section.getByText('Waiting for sign-in in the other tab.').waitFor()
