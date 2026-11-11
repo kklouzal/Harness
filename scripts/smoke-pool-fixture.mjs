@@ -5,6 +5,8 @@
 // HARNESS_SMOKE_SECTIONS (development only: "21,23") runs just those sections, numbered from 1 in the order they are added.
 const configured = process.env.HARNESS_SMOKE_CONCURRENCY ?? '3'
 const only = process.env.HARNESS_SMOKE_SECTIONS ? new Set(process.env.HARNESS_SMOKE_SECTIONS.split(',').map(Number)) : null
+// A partial run passes with the other sections unrun: say so, so it is never taken for a gate.
+if (only) console.warn(`HARNESS_SMOKE_SECTIONS=${process.env.HARNESS_SMOKE_SECTIONS}: only these sections run (development only, not a gate).`)
 export const smokeConcurrency = Number(configured)
 if (!Number.isInteger(smokeConcurrency) || smokeConcurrency < 1) throw new Error(`HARNESS_SMOKE_CONCURRENCY must be a positive integer, not ${configured}`)
 
