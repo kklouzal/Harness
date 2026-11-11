@@ -1403,6 +1403,14 @@ public sealed class CodingProjectsPostgreSqlTests
             var open = await OpenAsync();
             Assert.Equal((turn2.Id, "files_and_conversation"), (open?.CheckpointId, open?.Scope));
 
+            // Undo again from there and redo that step: the first undo is open once more (the redone step in between is skipped).
+            await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
+            await harness.Service.RedoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal("two\n", await File.ReadAllTextAsync(file, Token));
+            open = await OpenAsync();
+            Assert.Equal((turn2.Id, "files_and_conversation"), (open?.CheckpointId, open?.Scope));
+
             // A second redo returns everything and leaves no rewind open.
             await harness.Service.RedoAsync(harness.Owner.Id, conversation, Token);
             Assert.Equal("three\n", await File.ReadAllTextAsync(file, Token));
@@ -2127,7 +2135,7 @@ public sealed class CodingProjectsPostgreSqlTests
             AssertRefused(HttpStatusCode.Conflict, "Switch to Build first", await rig.PostAsync("coding/sync"));
             await rig.SetModeAsync("build");
             await File.WriteAllTextAsync(rig.File, "dirty\n", Token);
-            AssertRefused(HttpStatusCode.Conflict, "Send a message so the turn commits them, then sync", await rig.PostAsync("coding/sync"));
+            AssertRefused(HttpStatusCode.Conflict, "Save a milestone in the Checkpoints pane (or send a message so the turn commits them), then sync", await rig.PostAsync("coding/sync"));
             await File.WriteAllTextAsync(rig.File, "two\n", Token);
             Assert.Equal(turn2.CommitSha, await rig.HeadAsync());
 

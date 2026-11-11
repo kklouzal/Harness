@@ -1625,7 +1625,7 @@ internal sealed partial class CodingService(
             catch (CodingUncommittedChangesException)
             {
                 throw new CodingConflictException(
-                    "This conversation has uncommitted changes. Send a message so the turn commits them, then sync.");
+                    "This conversation has uncommitted changes. Save a milestone in the Checkpoints pane (or send a message so the turn commits them), then sync.");
             }
             if (outcome.Status == "conflicts")
             {

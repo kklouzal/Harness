@@ -1628,9 +1628,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// Marks the rewind redone and re-opens the user's rewind it had superseded, if any: the files are back at that
     /// earlier rewind's checkpoint (the redone one's safety point), so its transcript part must be in effect again,
-    /// and a further redo returns it too (rewinds redo as a stack, newest first). The superseded rewind is the one
-    /// created immediately before: a rewind is superseded only by the next one's insert, and only while no turn was
-    /// admitted since (a pending one would have been applied instead).
+    /// and a further redo returns it too (rewinds redo as a stack, newest first). The superseded rewind is the newest
+    /// earlier one that was not itself redone (a rewind is superseded only by a later one's insert; a redone one in
+    /// between is a step already returned, so after undo, undo, redo, undo, redo the first undo is open again). A
+    /// pending rewind is never left superseded across a turn: admission applies it. A files-only one may be, and
+    /// re-opening it is harmless (it is no longer redoable once a turn followed it).
     /// </summary>
     internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
         CancellationToken cancellationToken)
@@ -1646,6 +1648,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 FROM redone
                 WHERE w.id = (SELECT earlier.id FROM coding_rewinds earlier
                               WHERE earlier.conversation_id = redone.conversation_id AND earlier.created_at < redone.created_at
+                                AND earlier.state <> 'redone'
                               ORDER BY earlier.created_at DESC LIMIT 1)
                   AND w.state = 'superseded' AND w.origin = 'user'
             )
