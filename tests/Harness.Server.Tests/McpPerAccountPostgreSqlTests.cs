@@ -670,6 +670,90 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id", ("id", id)));
     }
 
+    // The routes that change an account's credential close its session afterwards. If that close does not happen (the
+    // request ended between the two), the session opened with the earlier credential must still never be used again:
+    // every use is checked against the generation of the credential stored now. Here the store is changed directly,
+    // so no close runs at all.
+    [PostgreSqlFact]
+    public async Task ARemovedOrReplacedCredentialIsNeverUsedAgainEvenWhenItsSessionWasNotClosed()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var (alice, bob) = (await AccountAsync("pa-alice", AccountRoles.User), await AccountAsync("pa-bob", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("slow")];
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        reference.Call = async (request, _, cancellation) =>
+        {
+            if (request.Name == "slow")
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(cancellation);
+            }
+            return new ModelContextProtocol.Protocol.CallToolResult { Content = [new ModelContextProtocol.Protocol.TextContentBlock { Text = "ok" }] };
+        };
+        await using var factory = Host(admin, alice, bob);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        using var bobClient = ClientOf(factory, bob);
+        var id = await ServerAsync(adminClient, reference.Url, "rotating", "bearer");
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        await SaveTokenAsync(aliceClient, id, "alice-token-0001");
+        await SaveTokenAsync(bobClient, id, "bob-token-0001");
+        var config = (await store.GetConfigAsync(id, Token))!;
+        async Task CallsAsAsync(CurrentUser owner, string token)
+        {
+            Received(reference);
+            Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
+            AssertOnly(reference, "Bearer " + token);
+        }
+        await CallsAsAsync(alice, "alice-token-0001");
+        await CallsAsAsync(bob, "bob-token-0001");
+
+        // After a change the earlier session is ended at the server, as every closed session is, with the token it was
+        // opened with: one request, whenever it arrives. Every other request, the calls included, carries the
+        // credential stored now, and the second call reuses the new session.
+        async Task CallsWithNewAsync(string token, string earlier)
+        {
+            Received(reference);
+            var initialized = reference.Methods.Count(method => method == "initialize");
+            Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);
+            Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);
+            Assert.Equal(initialized + 1, reference.Methods.Count(method => method == "initialize"));
+            var seen = Received(reference);
+            Assert.True(seen.Count(header => header == "Bearer " + token) >= 3, string.Join(", ", seen));
+            Assert.True(seen.Count(header => header == "Bearer " + earlier) <= 1, string.Join(", ", seen));
+            Assert.All(seen, header => Assert.True(header.Length == 0 || header == "Bearer " + token || header == "Bearer " + earlier, $"a request carried '{header}'"));
+        }
+
+        // Replaced without the close: the next call carries the new token, not the open session's.
+        await store.SaveAccountCredentialAsync(alice.Id, id, config.Revision, null, "alice-token-0002", Token);
+        await CallsWithNewAsync("alice-token-0002", "alice-token-0001");
+        await CallsAsAsync(bob, "bob-token-0001");
+
+        // Removed while one of its calls is in flight, again without the close: the next call sends nothing, with the
+        // removed token or any other, and says the account needs its credential.
+        var inFlight = connections.CallAsync(config, alice.Id, "slow", Echo, null, null, Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        Assert.True(await store.RemoveAccountCredentialAsync(alice.Id, id, Token));
+        var echoes = reference.CalledTools.Count(name => name == "echo");
+        Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token))).Code);
+        // Nothing ran for her (the old session is ended at the server, as every closed session is, and that is all).
+        Assert.Equal(echoes, reference.CalledTools.Count(name => name == "echo"));
+        release.TrySetResult();
+        // The call that was in flight ended with its session (its outcome is uncertain, as for any closed connection).
+        await Assert.ThrowsAnyAsync<Exception>(() => inFlight);
+        Received(reference);
+        Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token))).Code);
+        Assert.Empty(Received(reference));
+
+        // Entered again without the close: the refusal remembered for the missing credential does not outlive it.
+        await store.SaveAccountCredentialAsync(alice.Id, id, config.Revision, null, "alice-token-0003", Token);
+        await CallsAsAsync(alice, "alice-token-0003");
+        await CallsAsAsync(bob, "bob-token-0001");
+    }
+
     [PostgreSqlFact]
     public async Task AnOAuthServersModeSwitchOrClientChangeDeletesTheOtherModesTokensAndNothingIsSentWithThem()
     {

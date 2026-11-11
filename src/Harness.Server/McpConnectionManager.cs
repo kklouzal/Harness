@@ -46,6 +46,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         internal CancellationTokenSource Lifetime = new();
         internal long Revision;
         internal long CredentialGeneration;
+        // On a per-account server: the generation of the owner's own credential this entry's session and state belong to
+        // (0: none). A removed or replaced credential has another generation, so its session is never used again.
+        internal long AccountGeneration;
         internal string State = McpStatus.Unknown;
         internal string? Error;
         internal DateTimeOffset? RetryAt;
@@ -157,7 +160,11 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         }
         try
         {
-            if (entry.Session is { } open && entry.IsFor(server) && !open.Completion.IsCompleted && !force)
+            // The owner's credential as it is stored now. The routes that change it close this session afterwards, but
+            // a request that ends between the two must not leave a removed or replaced credential in use: every use
+            // checks the generation, which costs one indexed read beside a network call.
+            var ownGeneration = server.PerAccount && consumer is { } holder ? await store.AccountGenerationAsync(server.Id, holder, token) : 0;
+            if (entry.Session is { } open && entry.IsFor(server) && entry.AccountGeneration == ownGeneration && !open.Completion.IsCompleted && !force)
                 return (open, entry);
             // A caller that read the configuration before a change must not replace the newer connection.
             if (entry.IsNewerThan(server)) throw RevisionConflict(server);
@@ -166,7 +173,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             // in that snapshot is closed behind this gate; one added later reads the denial here, so none opens behind it.
             if (consumer is { } owner && !await AccountDirectory.IsActiveAsync(store.ConnectionString, owner, token))
                 throw new McpException("account_inactive", "This account can no longer use MCP servers.");
-            if (!entry.IsFor(server)) Reset(entry, server);
+            // Another credential starts over: the old one's refusal, backoff and failures say nothing about it.
+            if (!entry.IsFor(server) || entry.AccountGeneration != ownGeneration) Reset(entry, server);
+            entry.AccountGeneration = ownGeneration;
             var now = clock.GetUtcNow();
             // Until an Administrator signs in, an OAuth server is not contacted.
             if (entry.State == McpStatus.NeedsAuth && !force)
@@ -488,6 +497,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 throw new McpException("account_inactive", "This account can no longer use MCP servers.");
             await CloseAsync(entry);
             Reset(entry, current);
+            // The sign-in stored the account's tokens as its next generation: this session is that generation's.
+            entry.AccountGeneration = account is { } signedIn ? await store.AccountGenerationAsync(server.Id, signedIn, token) : 0;
             entry.Credential = null;
             entry.Secrets = SecretsOf(entry, current, (await store.ReadOAuthAsync(server.Id, account, token))?.Credential.Secrets());
             entry.Tokens = tokens;
