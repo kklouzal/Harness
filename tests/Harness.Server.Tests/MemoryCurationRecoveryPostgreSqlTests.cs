@@ -127,6 +127,29 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
         Assert.InRange(b.DelaySeconds, 170, 180.5);
     }
 
+    // What Memory status words as "nothing has failed" (web/src/memoryStatus.ts describeCurationWait): a batch put back
+    // for a busy or silent provider waits as the ordered head with no error and no attempt, and holds the requests behind it.
+    [PostgreSqlFact]
+    public async Task ALoadDeferredBatchWaitsAsTheOrderedHeadWithoutAnErrorOrAnAttempt()
+    {
+        await using var f = await Fixture.Create();
+        var first = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Remember, "first", f.Token);
+        var lease = await f.Queue.ClaimBatchAsync(5, f.Token);
+        Assert.Single(lease);
+        Assert.True(await f.Queue.DeferBatchAsync(lease, BackgroundProviderLoadGate.RecheckDelay, f.Token));
+        var later = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Forget, "first", f.Token);
+
+        var row = await f.Row(first.Id);
+        Assert.Equal(("pending", 0, 0, (string?)null), (row.Status, row.Attempts, row.UnavailableAttempts, row.LastError));
+        Assert.InRange(row.DelaySeconds, 20, 30.5);
+        var status = await f.Queue.GetQueueStatusAsync(f.Owner.Id, f.Agent, f.Token);
+        Assert.Equal(("ordered_head_backoff", (string?)null, 1L, 1L, 0L),
+            (status.State, status.HeadLastError, status.Delayed, status.ReadyExplicit, status.Failed));
+        // The later request is ready but may not overtake the waiting head.
+        Assert.Empty(await f.Queue.ClaimBatchAsync(5, f.Token));
+        Assert.Equal("pending", (await f.Row(later.Id)).Status);
+    }
+
     [PostgreSqlFact]
     public async Task ExplicitRequeueSchedulesEligibleFailuresAndLeavesSupersededWorkFailed()
     {
