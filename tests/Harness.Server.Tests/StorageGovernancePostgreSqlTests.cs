@@ -779,6 +779,52 @@ public sealed class StorageGovernancePostgreSqlTests
         }
     }
 
+    // Status says when housekeeping last finished in this process, what it removed, which steps failed and
+    // when the next pass is due; before the first pass finishes those are unknown, not zero.
+    [PostgreSqlFact]
+    public async Task StatusReportsTheLastHousekeepingPassOfThisProcess()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"governance-pass-{Guid.NewGuid():N}", "Governance pass"));
+        try
+        {
+            var time = new HousekeepingClock(new DateTimeOffset(2026, 11, 10, 12, 0, 0, TimeSpan.Zero));
+            var store = new StorageGovernanceStore(connectionString, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), time);
+            var before = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            Assert.Equal(6, before.IntervalHours);
+            Assert.Null(before.LastCompletedAt);
+            Assert.Null(before.LastRemoved);
+            Assert.Null(before.NextRunAt);
+            Assert.Empty(before.LastFailedSteps);
+
+            store.RecordHousekeepingPass(14, [], TimeSpan.FromHours(6));
+            var clean = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            Assert.Equal(time.GetUtcNow().UtcDateTime, clean.LastCompletedAt);
+            Assert.Equal(14, clean.LastRemoved);
+            Assert.Equal(time.GetUtcNow().UtcDateTime.AddHours(6), clean.NextRunAt);
+            Assert.Empty(clean.LastFailedSteps);
+
+            time.Now = time.Now.AddHours(6);
+            store.RecordHousekeepingPass(0, ["staged-file"], TimeSpan.FromMinutes(5));
+            var failed = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            Assert.Equal(time.GetUtcNow().UtcDateTime, failed.LastCompletedAt);
+            Assert.Equal(0, failed.LastRemoved);
+            Assert.Equal(["staged-file"], failed.LastFailedSteps);
+            Assert.Equal(time.GetUtcNow().UtcDateTime.AddMinutes(5), failed.NextRunAt);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private sealed class HousekeepingClock(DateTimeOffset now) : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private static async Task<long> ScalarAsync(NpgsqlConnection connection, string sql, Guid id)
     {
         await using var command = new NpgsqlCommand(sql, connection);

@@ -134,6 +134,16 @@ export type StorageGovernanceStatus = {
   canonicalHistoryAutomaticDeletion: boolean
   pendingManagedCopyRetirements?: number
   blockedManagedCopyRetirements?: number
+  /** The cleanup worker's schedule and last finished pass since the server started; absent from an older server. */
+  housekeeping?: StorageHousekeeping
+}
+
+export type StorageHousekeeping = {
+  intervalHours: number
+  lastCompletedAt: string | null
+  lastRemoved: number | null
+  lastFailedSteps: string[]
+  nextRunAt: string | null
 }
 
 export type Agent = {

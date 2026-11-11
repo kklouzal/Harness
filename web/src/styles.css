@@ -937,6 +937,11 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .storage-metrics > div { min-width: 0; padding: var(--space-3); border: 1px solid var(--color-divider); border-radius: var(--radius-control); background: var(--color-frame); }
 .storage-metrics dt { color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; }
 .storage-metrics dd { margin: 0.25rem 0 0; overflow-wrap: anywhere; color: var(--color-text); font-size: var(--text-md); font-weight: 600; font-variant-numeric: tabular-nums; }
+.storage-governance .storage-metrics { grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); }
+.storage-governance .storage-metrics small { display: block; margin-top: 0.25rem; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.45; }
+.storage-governance .storage-metrics small.storage-due { color: var(--color-text-soft); font-variant-numeric: tabular-nums; }
+.storage-governance > .storage-warning { margin-top: var(--space-2); }
+.storage-governance > p + p { margin-top: var(--space-2); }
 .storage-policy-note { padding-top: var(--space-3); border-top: 1px solid var(--color-divider); }
 .language-pack-progress { display: grid; gap: var(--space-1); margin-bottom: var(--space-3); }
 .language-pack-progress p { margin: 0; color: var(--color-text-soft); font-size: var(--text-sm); }

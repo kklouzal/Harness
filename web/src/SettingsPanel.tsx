@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
@@ -48,6 +49,7 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { describeHousekeeping } from './storageGovernance.ts'
 import { AccountsSettings } from './AccountsSettings.tsx'
 import { FeedbackAdmin } from './FeedbackViews.tsx'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
@@ -645,28 +647,64 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
   )
 }
 
+const storageTime = (time: number) => new Date(time).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+
 function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
-  const { storageError, storageLoading, storageStatus } = settings
+  const { storageError, storageLoading, storageStatus, loadStorageStatus } = settings
+  // Measured when the section is shown (and on Refresh), not with every visit to Settings.
+  useEffect(() => {
+    void loadStorageStatus()
+    // `loadStorageStatus` is a fresh closure per render of its owner; each mount reads once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const housekeeping = storageStatus?.housekeeping ? describeHousekeeping(storageStatus.housekeeping, storageTime) : null
+  const due = (count: number, what: string) => count > 0 ? <small className="storage-due">{count.toLocaleString()} {what}</small> : null
   return (
-    <section aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
-        <WorkspaceSurfaceHeader description="Bounded cleanup without age-only memory loss." meta="Durability" title="Storage governance" titleId="storage-governance-title" />
-        {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
+    <section aria-busy={storageLoading} aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
+        <WorkspaceSurfaceHeader description="What Harness keeps for you, and what it cleans up by itself." title="Storage" titleId="storage-governance-title"
+          actions={<button disabled={storageLoading} onClick={() => void loadStorageStatus()} type="button">{storageLoading ? 'Refreshing…' : 'Refresh'}</button>} />
+        {storageLoading && !storageStatus && <p className="muted" role="status">Measuring storage…</p>}
         {storageError && <p className="error" role="alert">{storageError}</p>}
-        {!storageLoading && storageStatus && <>
-          <p>Age-based housekeeping does not retire anything newer than <strong>{storageStatus.minimumAgeDays} days</strong>. Canonical conversations and attached files are never deleted automatically. Cleanup of an already-retired managed copy can retry sooner.</p>
+        {storageStatus && <>
+          <p>Conversations, their attached files and Memory Wiki pages are never deleted automatically; they go only when you delete them. Housekeeping removes leftovers, and only once they are older than <strong>{storageStatus.minimumAgeDays} days</strong> (from before {new Date(storageStatus.eligibleBefore).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}).</p>
+          {housekeeping && <p>{housekeeping.schedule} {housekeeping.last}</p>}
+          {housekeeping?.failure && <p className="storage-warning" role="status">{housekeeping.failure}</p>}
           <dl className="storage-metrics">
-            <div><dt>Database (all owners)</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd></div>
-            <div><dt>Transcript</dt><dd>{storageStatus.messageCount.toLocaleString()} messages · {compactByteCount(storageStatus.messageBytes)}</dd></div>
+            <div><dt>Messages</dt><dd>{storageStatus.messageCount.toLocaleString()} · {compactByteCount(storageStatus.messageBytes)}</dd></div>
             <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
-            <div><dt>Staged uploads</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd></div>
-            {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined &&
-              <div><dt>Retired managed copies</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()} pending cleanup · {storageStatus.blockedManagedCopyRetirements.toLocaleString()} blocked; canonical retirement is already committed</dd></div>}
-            <div><dt>Memory wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
-            <div><dt>Semantic index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} hot ({compactByteCount(storageStatus.semanticIndexBytes)}) · {storageStatus.retiredSemanticIndexCount.toLocaleString()} retired</dd></div>
-            <div><dt>Dream backlog</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd></div>
-            <div><dt>Channel ingress cache</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} payloads · {compactByteCount(storageStatus.channelPayloadBytes)}</dd></div>
+            <div><dt>Memory Wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
+            <div>
+              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd>
+              <small>Not yet read into the Memory Wiki.</small>
+            </div>
+            <div>
+              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}</dd>
+              <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
+              {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
+              {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+            </div>
+            <div>
+              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd>
+              <small>Uploaded or produced, never sent in a message.</small>
+              {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+            </div>
+            {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined && storageStatus.pendingManagedCopyRetirements > 0 &&
+              <div>
+                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}</dd>
+                <small>Removed unsent files whose copy on disk is still to be deleted.</small>
+                {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+              </div>}
+            <div>
+              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}</dd>
+              <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
+              {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+            </div>
+            <div>
+              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd>
+              <small>The whole server, every account.</small>
+            </div>
           </dl>
-          <p className="storage-policy-note"><strong>Currently eligible:</strong> {storageStatus.eligibleSemanticIndexCount.toLocaleString()} fully dreamed and consolidated semantic indexes; {storageStatus.eligibleStagedFileCount.toLocaleString()} abandoned staged files ({compactByteCount(storageStatus.eligibleStagedFileBytes)}); {storageStatus.eligibleChannelPayloadCount.toLocaleString()} duplicate channel payloads. Eligibility requires both age and lifecycle proof.</p>
+          <p className="storage-policy-note">Learned skills follow their own rule: one nobody has used for {storageStatus.minimumAgeDays} days is removed, and the Skill Library shows each skill’s date. Database backups and volume snapshots are not managed here.</p>
         </>}
     </section>
   )

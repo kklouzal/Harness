@@ -24,7 +24,16 @@ internal sealed record StorageGovernanceStatus(
     long EligibleChannelPayloadCount,
     bool CanonicalHistoryAutomaticDeletion,
     long PendingManagedCopyRetirements,
-    long BlockedManagedCopyRetirements);
+    long BlockedManagedCopyRetirements,
+    StorageHousekeepingStatus Housekeeping);
+
+/// <summary>
+/// The storage worker's schedule and its last finished pass in this server process (all accounts; nothing is
+/// stored). The Last* values and NextRunAt are null until the first pass after a start finishes. LastRemoved
+/// counts the items that pass retired or removed; LastFailedSteps names the cleanup classes that failed in it.
+/// </summary>
+internal sealed record StorageHousekeepingStatus(
+    int IntervalHours, DateTime? LastCompletedAt, long? LastRemoved, IReadOnlyList<string> LastFailedSteps, DateTime? NextRunAt);
 
 internal sealed class StorageGovernanceStore
 {
@@ -110,6 +119,15 @@ internal sealed class StorageGovernanceStore
     private readonly string _connectionString;
     private readonly ExecutionRootResolver _executionRoots;
     private readonly TimeProvider _timeProvider;
+    private StorageHousekeepingStatus _housekeeping = new(StorageGovernanceWorker.IntervalHours, null, null, [], null);
+
+    /// <summary>The worker reports each finished pass and the delay it will now wait.</summary>
+    internal void RecordHousekeepingPass(long removed, IReadOnlyList<string> failedSteps, TimeSpan nextDelay)
+    {
+        var completed = _timeProvider.GetUtcNow().UtcDateTime;
+        Volatile.Write(ref _housekeeping, new StorageHousekeepingStatus(
+            StorageGovernanceWorker.IntervalHours, completed, removed, [.. failedSteps], completed + nextDelay));
+    }
 
     internal StorageGovernanceStore(
         IConfiguration configuration,
@@ -205,7 +223,7 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10),
             reader.GetInt64(11), reader.GetInt64(12), reader.GetInt64(13), reader.GetInt64(14),
             reader.GetInt64(15), reader.GetInt64(16), reader.GetInt64(17),
-            reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20));
+            reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20), Volatile.Read(ref _housekeeping));
     }
 
     private readonly OwnerRotation _rotation = new();
@@ -643,7 +661,8 @@ internal sealed class StorageGovernanceWorker(
     ILogger<StorageGovernanceWorker> logger,
     SkillStore? skills = null) : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromHours(6);
+    internal const int IntervalHours = 6;
+    private static readonly TimeSpan Interval = TimeSpan.FromHours(IntervalHours);
     private static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -652,6 +671,8 @@ internal sealed class StorageGovernanceWorker(
         while (!stoppingToken.IsCancellationRequested)
         {
             var failed = false;
+            var failedSteps = new List<string>();
+            long removed = 0;
             try
             {
                 async Task<int> RunClassAsync(
@@ -669,6 +690,7 @@ internal sealed class StorageGovernanceWorker(
                     catch (Exception exception)
                     {
                         failed = true;
+                        failedSteps.Add(name);
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
                             "Storage governance {MaintenanceClass} maintenance failed; it will be retried",
                             name);
@@ -676,7 +698,7 @@ internal sealed class StorageGovernanceWorker(
                     }
                 }
 
-                if (skills is not null) await RunClassAsync("skills", skills.RetireInactiveAsync);
+                var inactiveSkills = skills is null ? 0 : await RunClassAsync("skills", skills.RetireInactiveAsync);
                 var retired = await RunClassAsync(
                     "semantic-index", store.RetireSemanticIndexesAsync);
                 var staged = await RunClassAsync(
@@ -692,6 +714,7 @@ internal sealed class StorageGovernanceWorker(
                     "channel-receipts", store.RemoveExpiredChannelReceiptsAsync);
                 var maintenanceRuns = await RunClassAsync(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
+                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
                     || mutations > 0 || receipts > 0 || maintenanceRuns > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
@@ -705,9 +728,12 @@ internal sealed class StorageGovernanceWorker(
             catch (Exception exception)
             {
                 failed = true;
+                failedSteps.Add("pass");
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Storage governance pass failed; it will be retried");
             }
-            await Task.Delay(failed ? FailureRetryInterval : Interval, stoppingToken);
+            var delay = failed ? FailureRetryInterval : Interval;
+            store.RecordHousekeepingPass(removed, failedSteps, delay);
+            await Task.Delay(delay, stoppingToken);
         }
     }
 }

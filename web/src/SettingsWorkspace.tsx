@@ -142,7 +142,6 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
     initialized.current = true
     void settings.loadRuntimeSettings()
     void settings.loadHttpsAutomation()
-    void settings.loadStorageStatus()
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
   useImperativeHandle(props.ref, () => ({ open, openProjectRules }), [open, openProjectRules])
