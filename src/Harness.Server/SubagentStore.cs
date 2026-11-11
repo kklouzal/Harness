@@ -523,7 +523,7 @@ internal sealed class SubagentStore(
 
     internal sealed record MemberStatus(Guid Id, string Handle, string Title, string State, long PromptTokens,
         long CompletionTokens, DateTime LastActivity, string? Summary, string? Error, Guid[] PendingReports,
-        string? Branch = null, string? Unmerged = null, string? BranchStatus = null);
+        string? Branch = null, string? Unmerged = null, string? BranchStatus = null, string? Parent = null);
 
     internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, IReadOnlyList<string>? handles,
         CancellationToken token)
@@ -534,7 +534,14 @@ internal sealed class SubagentStore(
         await LockParentAsync(connection, transaction, parent, token);
         var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
         var items = new List<MemberStatus>();
+        // A listing shows the caller's own members; a named handle may also be one of theirs, at any depth below the caller
+        // (handles are unique in the team). Only the caller's own members' reports are delivered by status.
         await using (var command = new NpgsqlCommand($"""
+            WITH RECURSIVE below(id,level) AS (
+                SELECT m.id,1 FROM team_members m WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation
+                UNION ALL
+                SELECT m.id,below.level+1 FROM team_members m JOIN below ON m.parent_member_id=below.id
+                WHERE @handles::text[] IS NOT NULL AND below.level < 8)
             SELECT m.id,m.handle,m.title,{StateSql("m")},{UsageSql("m")},{LastActivitySql("m")},
                 -- The latest report as delivered (with its job hand-off), else its retained summary.
                 (SELECT COALESCE(w.content,t.summary) FROM subagent_tasks t
@@ -546,9 +553,11 @@ internal sealed class SubagentStore(
                 ARRAY(SELECT w.id FROM conversation_wakes w JOIN subagent_tasks report ON report.id=w.source_id
                     WHERE w.kind='subagent' AND report.member_id=m.id AND w.conversation_id=@conversation
                       AND w.delivered_at IS NULL AND w.steering_run_id IS NULL),
-                member_branch.branch_name,member_branch.unmerged::text,member_branch.status
+                member_branch.branch_name,member_branch.unmerged::text,member_branch.status,
+                CASE WHEN m.parent_conversation_id<>@conversation
+                    THEN (SELECT nested_parent.handle FROM team_members nested_parent WHERE nested_parent.id=m.parent_member_id) END
             FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
-            WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation
+            WHERE m.owner_user_id=@owner AND m.id IN (SELECT id FROM below)
               AND (CASE WHEN @handles::text[] IS NULL THEN m.retired_at IS NULL ELSE m.handle=ANY(@handles) END)
             ORDER BY (m.retired_at IS NULL) DESC,{OccupiesSlotSql("m")} DESC,m.created_at DESC,m.id DESC LIMIT {MaximumStatusItems};
             """, connection, transaction))
@@ -561,7 +570,7 @@ internal sealed class SubagentStore(
                     reader.GetInt64(5), reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetString(7),
                     reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetFieldValue<Guid[]>(9),
                     reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
-                    reader.IsDBNull(12) ? null : reader.GetString(12)));
+                    reader.IsDBNull(12) ? null : reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetString(13)));
         }
         // A listing delivers a report not yet delivered (and that wake then wakes nobody); a named member's latest report is
         // always included. Wake operations lock the run before its wakes; the parent run is locked above, so observation and
@@ -584,6 +593,8 @@ internal sealed class SubagentStore(
         var listed = items.Select(item => new Dictionary<string, object?>
         {
             ["handle"] = item.Handle,
+            // A member of one of the caller's members: its parent manages it (cancel and retire take the caller's own).
+            ["parent"] = item.Parent,
             ["state"] = item.State,
             ["title"] = item.Title,
             ["tokens"] = TokenPair(item.PromptTokens, item.CompletionTokens),
@@ -1342,31 +1353,47 @@ internal sealed class SubagentStore(
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, waiter, token);
         var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
-        bool steered, outstanding, children;
+        bool steered, outstanding, children, exchanged;
         string[] waitingOnMe;
+        // exchanged: in this run the agent sent a message or post (it may await the answer), or was given a message other
+        // than its task (one that may announce another to come).
         await using (var check = new NpgsqlCommand($"""
             SELECT EXISTS(SELECT 1 FROM conversation_wakes WHERE steering_run_id=@run),
                 EXISTS(SELECT 1 FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {OutstandingSql("m")}),
                 EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.conversation_id=@conversation AND w.kind IN ('subagent','agent_message')
                     AND w.delivered_at IS NULL),
-                {WaitingOnSql("@conversation")};
+                {WaitingOnSql("@conversation")},
+                EXISTS(SELECT 1 FROM team_messages sent JOIN runs sending ON sending.id=@run
+                    WHERE sent.sender_conversation_id=@conversation AND sent.created_at>=sending.created_at)
+                OR EXISTS(SELECT 1 FROM conversation_wakes received
+                    JOIN team_message_deliveries delivery ON delivery.id=received.source_id
+                    JOIN team_messages message ON message.id=delivery.message_id
+                    WHERE received.conversation_id=@conversation AND received.kind='agent_message'
+                      AND received.delivered_run_id=@run AND message.kind<>'task');
             """, connection, transaction))
         {
             AddParent(check, waiter);
             await using var reader = await check.ExecuteReaderAsync(token);
             await reader.ReadAsync(token);
-            (steered, children, outstanding, waitingOnMe) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2),
-                reader.GetFieldValue<string[]>(3));
+            (steered, children, outstanding, waitingOnMe, exchanged) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2),
+                reader.GetFieldValue<string[]>(3), reader.GetBoolean(4));
             outstanding |= children;
         }
         if (steered)
             throw new InvalidOperationException("Events were steered into this run. Process them and finish normally; " +
                 "reports and messages will still resume you. Do not call team wait again in this run.");
         var member = waiter.ParentConversationId is not null;
-        if (!member && !outstanding)
+        // A member that has asked nobody would sit out the whole default timeout for nothing: a message to it starts it again
+        // after it has ended, so ending with its report loses nothing (measured on gemma4: it then reports, or asks first). A
+        // wait given its own timeout is deliberate (a sibling's board post is never pushed, so its timeout is how a member
+        // waits for one) and stands.
+        if (!outstanding && (!member || (!exchanged && arguments.TimeoutMinutes is null)))
             throw new InvalidOperationException(waitingOnMe.Length > 0
                 ? $"Nothing to wait for: {string.Join(", ", waitingOnMe)} wait for your reply. Answer with team send."
-                : "Nothing to wait for: no child is active and no report or message is pending. Continue or give your final answer.");
+                : member
+                    ? "Nothing to wait for: you have sent no message in this run and none is pending. To need an answer first, team " +
+                        "send your question, then wait; otherwise finish with your report (a later message starts you again)."
+                    : "Nothing to wait for: no child is active and no report or message is pending. Continue or give your final answer.");
         // A member always waits with a timeout (its parent may never answer); a root may wait for reports alone.
         int? minutes = arguments.TimeoutMinutes is { } requested ? Math.Min(requested, settings.WaitTimeoutMinutes)
             : member ? settings.WaitTimeoutMinutes : null;

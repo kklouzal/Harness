@@ -164,11 +164,12 @@ internal static class CodingOverlay
     /// messages, a milestone commits what was uncommitted and moves no file); and, once,
     /// where a forked conversation started (its files come from another conversation's checkpoint
     /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
-    /// report the plan to its parent, the user's liaison; the root's text is unchanged.
+    /// report the plan to its parent, the user's liaison; the root's text is unchanged. A shared member (shared: it works
+    /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false,
-        IReadOnlyList<UserCheckpointNote>? checkpoints = null)
+        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false)
     {
         checkpoints ??= [];
         var current = CodingModes.Name(mode);
@@ -176,15 +177,26 @@ internal static class CodingOverlay
         if (!modeDue && rewinds.Count == 0 && checkpoints.Count == 0 && fork is null) return null;
         var builder = new StringBuilder();
         if (modeDue && mode == CodingMode.Plan)
+        {
             builder.Append("[Harness coding notice: Plan mode]\n")
                 .Append("This conversation is in Plan mode: investigate and plan, but do not change the project. ")
-                .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append("/; write the plan to ")
-                .Append(PlanPath(codingConversationId)).Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
-                .Append("read-only (only .harness/plans, .home and .tmp are writable). ")
-                .Append(member
-                    ? "When the plan is ready, tell your parent (team send to: parent, or your report); only the user switches to Build mode.\n"
-                    : "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to Build mode (they " +
-                        "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
+                .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append('/');
+            // A shared member works in its parent's worktree: the plan file there is its parent's, and it has git_inspect
+            // only. An isolated member has its own worktree, plan file and git tools, as the root does.
+            if (shared)
+                builder.Append("; ").Append(PlanPath(codingConversationId)).Append(" is your parent's plan (change it only if your ")
+                    .Append("task says so). exec runs with the worktree read-only (only .harness/plans, .home and .tmp are writable). ")
+                    .Append("Put your findings in your report or tell your parent (team send to: parent); only the user switches to ")
+                    .Append("Build mode.\n");
+            else
+                builder.Append("; write the plan to ").Append(PlanPath(codingConversationId))
+                    .Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
+                    .Append("read-only (only .harness/plans, .home and .tmp are writable). ")
+                    .Append(member
+                        ? "When the plan is ready, tell your parent (team send to: parent, or your report); only the user switches to Build mode.\n"
+                        : "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to Build mode (they " +
+                            "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
+        }
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
                 // A member sharing its parent's worktree has git_inspect only; the notice names no tool it may lack.

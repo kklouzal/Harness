@@ -228,6 +228,13 @@ public sealed class CodingContractTests
         Assert.DoesNotContain("ask_user", member, StringComparison.Ordinal);
         Assert.EndsWith("writable). When the plan is ready, tell your parent (team send to: parent, or your report); only the user " +
             "switches to Build mode.\n[/Harness coding notice]", member);
+        // A shared member works in its parent's worktree: the plan file is its parent's and it has git_inspect only.
+        Assert.Equal("[Harness coding notice: Plan mode]\nThis conversation is in Plan mode: investigate and plan, but do not change the " +
+            $"project. file_edit and file_create work only under .harness/plans/; {CodingOverlay.PlanPath(Conversation)} is your parent's " +
+            "plan (change it only if your task says so). exec runs with the worktree read-only (only .harness/plans, .home and .tmp are " +
+            "writable). Put your findings in your report or tell your parent (team send to: parent); only the user switches to Build " +
+            "mode.\n[/Harness coding notice]",
+            CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], member: true, shared: true));
         Assert.Equal("git_checkpoint was not run: this conversation is in Plan mode, which does not change the branch or files. Ask the user " +
             "to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.", Plan(GitTools.CheckpointName).Refusal!.Error);
         foreach (var refusal in new[] { Plan(true, GitTools.SyncName), Plan(true, FileTools.EditName, "src/app.cs") })
