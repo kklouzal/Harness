@@ -29,6 +29,7 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
   const key = `${binding.id}\n${binding.accountId}\n${account.revision}\n${binding.nativeScopeId}\n${binding.nativeConversationId}`
   const enabled = active && binding.channelMode === 'voice' && account.type === 'cloak'
     && account.enabled && accountAuthenticationReady(account) && binding.enabled && binding.nativeAvailable
+  const joined = bindingVoiceJoined(voiceSession, binding)
   useEffect(() => {
     setRosterError(null)
     setRoster(null)
@@ -50,7 +51,8 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
     }
     pollWhileVisible(read, () => pollMilliseconds, controller.signal)
     return () => controller.abort()
-  }, [enabled, key, request, pollMilliseconds, refresh])
+    // joined: a join or leave reads the roster at once, so the names appear with it instead of at the next poll.
+  }, [enabled, key, request, pollMilliseconds, refresh, joined])
   const exactVoiceSession = enabled && !rosterError && roster?.key === key && roster.value === null
     && bindingVoiceJoined(voiceSession, binding) ? voiceSession : null
   const current = enabled && roster?.key === key ? roster.value ?? (exactVoiceSession ? {
@@ -73,12 +75,12 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
   const addMember = (user: ChannelDirectoryUser) => saveUserAccess(user.nativeUserId,
     channelMemberLabel(user), true)
   return <section className={`${workspaceClasses.surface} binding-access-panel`} aria-label="Binding access">
-    <WorkspaceSurfaceHeader headingLevel="h3" title="Who can interact" description="Allowed users can trigger agent turns. This does not mute users or remove them from the channel." />
+    <WorkspaceSurfaceHeader headingLevel="h3" title="Who can interact" description="Only allowed users can talk to the agent. Removing someone here does not mute them or remove them from the channel." />
     {editing && <p className="muted">Save or cancel binding edits before changing access here. The manual allowed-users field remains available in the editor.</p>}
     {binding.allowedUsers.length === 0 && <p className="muted">No users are allowed yet.</p>}
     <ul className="binding-user-list" aria-label="Configured access">
       {binding.allowedUsers.map((user) => <li key={user.nativeUserId}>
-        <span><strong>{user.displayName || user.nativeUserId}</strong><small>{user.nativeUserId}</small></span>
+        <span><strong>{user.displayName || user.nativeUserId}</strong>{user.displayName && <small>{user.nativeUserId}</small>}</span>
         <label className="checkbox-label"><input type="checkbox" aria-label={`Allow ${user.displayName || user.nativeUserId}`}
           checked={user.enabled} disabled={accessDisabled} onChange={(event) => void changeAccess(user.nativeUserId, user.displayName, event.target.checked)} /><span>Allowed</span></label>
         <button type="button" disabled={accessDisabled} aria-label={`Remove access entry for ${user.displayName || user.nativeUserId}`}
@@ -99,7 +101,7 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
         <ul className="binding-user-list" aria-label="Current voice participants">{current.participants.map((user) => {
           const allowed = binding.allowedUsers.find((entry) => entry.nativeUserId === user.nativeUserId)
           const name = user.displayName || allowed?.displayName || user.nativeUserId
-          return <li key={user.nativeUserId}><span><strong>{name}</strong><small>{user.nativeUserId}</small>
+          return <li key={user.nativeUserId}><span><strong>{name}</strong>{name !== user.nativeUserId && <small>{user.nativeUserId}</small>}
             <small>{[user.reconnecting ? 'Reconnecting' : 'Connected', user.serverMuted ? 'Server muted' : user.muted ? 'Muted' : 'Microphone on',
               user.serverDeafened ? 'Server deafened' : user.deafened ? 'Deafened' : null].filter(Boolean).join(' · ')}</small></span>
             <label className="checkbox-label"><input type="checkbox" aria-label={`Allow voice participant ${name}`} checked={allowed?.enabled ?? false}

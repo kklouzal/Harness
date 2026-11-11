@@ -665,9 +665,8 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 /* Channel accounts and exact, default-deny external routing. */
 .channel-settings-selected-account { min-width: 0; }
 .channels-body { display: grid; align-content: start; gap: var(--space-3); }
-.channel-auth-card, .channel-voice-follow-card, .channel-runtime-card, .channel-history-policy { display: grid; gap: var(--space-3); }
-.channel-history-policy p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.6; }
-.channel-auth-card > .surface-header, .channel-voice-follow-card > .surface-header, .channel-runtime-card > .surface-header, .channel-history-policy > .surface-header { margin-bottom: 0; }
+.channel-auth-card, .channel-voice-follow-card, .channel-runtime-card { display: grid; gap: var(--space-3); }
+.channel-auth-card > .surface-header, .channel-voice-follow-card > .surface-header, .channel-runtime-card > .surface-header { margin-bottom: 0; }
 .channel-auth-card > .workspace-form, .channel-voice-follow-card > .workspace-form { padding: 0; }
 .channel-runtime-card dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); margin: 0; }
 .channel-runtime-card dl > div { padding: var(--space-2) var(--space-3); border: 1px solid var(--color-divider); border-radius: var(--radius-control); background: var(--color-frame); }

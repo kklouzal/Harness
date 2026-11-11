@@ -301,16 +301,33 @@ public sealed class CloakChannelAdapterTests
     public void InboundAndEditMappersAcceptWhatTheBridgeMayReport(int files, bool accepted)
     {
         var attachments = Enumerable.Range(1, files).Select(index => new
-        { nativeId = $"file-{index}", fileName = $"{index}.txt", kind = "file", mediaType = (string?)null }).ToArray();
+        {
+            nativeId = $"file-{index}",
+            fileName = $"{index}.txt",
+            kind = "file",
+            mediaType = (string?)null
+        }).ToArray();
         var message = JsonSerializer.SerializeToElement(new
         {
-            eventKey = "message:m1", kind = "message", conversationKind = "group", scopeId = "server",
-            conversationId = "channel", userId = "user", messageId = "m1", content = "files", attachments
+            eventKey = "message:m1",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            userId = "user",
+            messageId = "m1",
+            content = "files",
+            attachments
         });
         var edit = JsonSerializer.SerializeToElement(new
         {
-            eventKey = "message_edit:m1:v2", kind = "edit", messageId = "m1", scopeId = "server",
-            conversationId = "channel", content = "files", attachments
+            eventKey = "message_edit:m1:v2",
+            kind = "edit",
+            messageId = "m1",
+            scopeId = "server",
+            conversationId = "channel",
+            content = "files",
+            attachments
         });
         if (accepted)
         {

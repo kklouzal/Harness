@@ -392,6 +392,19 @@ try {
       assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path.endsWith('/authentication')).length, 0)
     })
+    await check('a voice binding says what would leave the room silent, and can be started fresh', async () => {
+      // The fixture's provider is default for neither speech role.
+      await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Providers.' }).waitFor()
+      // Nobody can say /new in a call: the web offers it for a voice binding too.
+      await page.getByRole('button', { name: 'Start fresh conversation for Voice room', exact: true }).waitFor()
+      // The saved binding's details carry no heading card with the form's how-to, and no raw conversation ID.
+      assert.equal(await page.getByText('Fixture routing.', { exact: true }).count(), 0)
+      assert.equal(await page.getByText('conversation-1', { exact: true }).count(), 0)
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+      await page.getByText('Fixture routing.', { exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Edit binding', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
     await check('saved enabled status and edit state use the configured agent name', async () => {
       await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
       await edit()

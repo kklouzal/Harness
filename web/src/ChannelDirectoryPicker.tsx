@@ -88,7 +88,7 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
   if (!active) return null
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} channel-directory-picker`}>
     <WorkspaceSurfaceHeader title="Browse server channels" titleId={`${id}-title`} headingLevel="h4"
-      description="Load the selected server's current channel directory, then choose an eligible channel. Manual address fields remain available."
+      description="Load this server’s channels and choose one, or type the IDs below yourself."
       actions={<button type="button" disabled={disabled || loading || !scopeId.trim() || !accountId}
         onClick={() => { void load() }}>Load channels</button>} />
     {loading && <p role="status">Loading server channels…</p>}
