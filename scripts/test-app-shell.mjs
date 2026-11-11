@@ -346,7 +346,11 @@ try {
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
         if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
           candidateMessageTokens: 0, availableTokens: 262044 })
-        if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
+        if (tail === 'goals') return json({ goals: url.searchParams.get('state') === 'paused' ? [] : [{ id: uuid(401), goalRef: 'g1', outcome: 'Ship the release', state: 'satisfied', details: [] }], nextCursor: null, scopeId: uuid(400) })
+        if (tail === `goals/${uuid(401)}/history`) return json({ scopeId: uuid(400), goalId: uuid(401), nextCursor: null, revisions: [
+          { revision: '1', changedAt: stamp(1), observationId: null, goal: { outcome: 'Ship the release', state: 'active', details: [] } },
+          { revision: '2', changedAt: stamp(2), observationId: null, goal: { outcome: 'Ship the release', state: 'satisfied',
+            details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         if (tail === 'context-reset') return json({ status: 'reset' })
         if (tail === 'context-injections') {
@@ -932,6 +936,22 @@ try {
       assert.equal(requested(/\/assets\/xterm-/).length, 0)
       await page.getByRole('button', { name: /open inspector$/ }).click()
       await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Show live terminal' }).click()
+    await check('goal history filters by state from its first page and reads a goal\'s changes when opened', async () => {
+      const history = page.locator('.goal-history')
+      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
+      assert.equal(await history.getByRole('button', { name: /Previous goals|Next goals/ }).count(), 0)
+      assert.equal(requested(/\/history\?/).length, 0)
+      await history.locator('.goal-changes > summary').click()
+      await history.getByText('State: active → satisfied', { exact: true }).waitFor()
+      assert.deepEqual(await history.locator('.goal-changes > ol > li li').allTextContents(),
+        ['active: Ship the release', 'State: active → satisfied', 'Added progress: Deployed'])
+      assert.equal(requested(/\/history\?/).length, 1)
+      await history.getByRole('combobox', { name: 'Show' }).selectOption('paused')
+      await history.getByText('No paused goals.', { exact: true }).waitFor()
+      const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
+      assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
+    })
+
       await page.waitForFunction(() => document.querySelector('.xterm'))
       assert.ok(requested(/\/assets\/xterm-.*\.js$/).length >= 1)
       assert.ok(requested(/\/assets\/xterm-.*\.css$/).length >= 1)
