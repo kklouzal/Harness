@@ -765,6 +765,9 @@ export const MAX_VOICE_STOP_PHRASE_WORDS = 4
 export const MAX_VOICE_STOP_PHRASE_CHARACTERS = 40
 const STOP_PHRASE_FILLERS = ['hey', 'ok', 'okay', 'please', 'it', 'that', 'now', 'talking', 'playing']
 const stopWordCharacter = /^[\p{L}\p{Nd}\p{Mn}\p{Mc}]$/u
+// .NET's whitespace (Rune.IsWhiteSpace, string.Trim): Unicode White_Space, which has U+0085 and not U+FEFF, unlike JS \s.
+const stopWhiteSpace = /^\p{White_Space}$/u
+const trimStopWhiteSpace = (text: string) => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
 
 /** Lower-case words as the server tokenizes transcripts: letters, digits and marks, apostrophes inside a word (as '). */
 export function voiceStopTokens(text: string): string[] {
@@ -793,12 +796,12 @@ export function normalizeVoiceStopPhrases(entries: readonly string[], agentName:
   const phrases: string[] = []
   entries.forEach((entry, index) => {
     const number = index + 1
-    const text = entry.trim()
+    const text = trimStopWhiteSpace(entry)
     if (!text) throw new Error(`Stop word ${number} is empty.`)
     const tooLong = `Stop word ${number} must be at most ${MAX_VOICE_STOP_PHRASE_CHARACTERS} characters.`
     if (text.length > MAX_VOICE_STOP_PHRASE_CHARACTERS * 4) throw new Error(tooLong)
     for (const character of text.normalize('NFC'))
-      if (!stopWordCharacter.test(character) && !/^\s$/u.test(character) && character !== "'" && character !== '\u2019')
+      if (!stopWordCharacter.test(character) && !stopWhiteSpace.test(character) && character !== "'" && character !== '\u2019')
         throw new Error(`Stop word ${number} may contain only letters, digits, apostrophes and spaces.`)
     const words = voiceStopTokens(text)
     if (words.length === 0) throw new Error(`Stop word ${number} is empty.`)

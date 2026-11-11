@@ -55,6 +55,23 @@ public sealed class ChannelVoiceStopTests
     public void AMultiWordPhraseMatchesOnlyExactly(string transcript) =>
         Assert.False(ChannelVoiceStopWord.IsCommand(transcript, "Claudia", ["be quiet", "cancel"]));
 
+    // A one-word entry also takes one trailing object word, so an everyday verb stops on ordinary speech ("keep playing");
+    // the form says so, and the choice is the Administrator's. A phrase of several words takes none.
+    [Theory]
+    [InlineData("Nova, keep playing", true)]
+    [InlineData("Nova, keep it", true)]
+    [InlineData("Nova keep talking", true)]
+    [InlineData("Nova, keep that.", true)]
+    [InlineData("Nova keep now", true)]
+    [InlineData("Keep playing, Nova", true)]
+    [InlineData("Nova, keep going", false)]
+    [InlineData("Nova, keep playing it", false)]
+    [InlineData("Nova, keep it going", false)]
+    [InlineData("Nova, keep on going", true)]
+    [InlineData("Nova, keep on going playing", false)]
+    public void AOneWordEntryTakesOneTrailingObjectWord(string transcript, bool command) =>
+        Assert.Equal(command, ChannelVoiceStopWord.IsCommand(transcript, "Nova", ["keep", "keep on going"]));
+
     [Fact]
     public void AListIsNormalizedDeduplicatedAndKeptInOrder()
     {

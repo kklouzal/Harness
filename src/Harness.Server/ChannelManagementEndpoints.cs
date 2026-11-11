@@ -714,7 +714,7 @@ internal static partial class ChannelManagementEndpoints
         if (await AgentNameAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken) is not { } agentName)
             return Results.NotFound();
-        if (StopPhraseNamingAgent(request, agentName) is { } stopPhraseError) return stopPhraseError;
+        if (StopPhraseNamingAgent(request.VoiceStopPhrases, agentName) is { } stopPhraseError) return stopPhraseError;
         var project = input.ProjectId is { } projectId
             ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
             : null;
@@ -892,7 +892,8 @@ internal static partial class ChannelManagementEndpoints
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
                    b.native_conversation_id, b.native_thread_id, b.routing_mode,
-                   b.channel_mode, a.configuration::text, a.revision, b.project_id, a.state_namespace
+                   b.channel_mode, a.configuration::text, a.revision, b.project_id, a.state_namespace,
+                   b.voice_stop_phrases
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id
@@ -909,6 +910,7 @@ internal static partial class ChannelManagementEndpoints
         string currentRoutingMode;
         string currentChannelMode;
         Guid? currentProjectId;
+        string[]? currentStopPhrases;
         ChannelAccountContext currentAccount;
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
@@ -938,11 +940,15 @@ internal static partial class ChannelManagementEndpoints
             if (reader.GetInt64(14) != observedAccount.Revision)
                 return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
             currentProjectId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
+            currentStopPhrases = reader.IsDBNull(17) ? null : reader.GetFieldValue<string[]>(17);
         }
         if (await AgentNameAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken) is not { } agentName)
             return Results.NotFound();
-        if (StopPhraseNamingAgent(request, agentName) is { } stopPhraseError) return stopPhraseError;
+        // A kept list is checked again against a new agent's name.
+        if (StopPhraseNamingAgent(request.VoiceStopPhrases
+                ?? (currentAgentId != request.AgentId && input.ChannelMode == "voice" ? currentStopPhrases : null), agentName)
+            is { } stopPhraseError) return stopPhraseError;
         var project = input.ProjectId is { } projectId
             ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
             : null;
@@ -1663,10 +1669,11 @@ internal static partial class ChannelManagementEndpoints
                 ? Invalid("A project can be bound only to a text channel or forum.")
                 : null);
 
-    // A stop word that holds the agent's name would make the name itself part of the command (checked when the list is
-    // given; a later rename of the agent is not rechecked, and the match stays strict either way).
-    private static IResult? StopPhraseNamingAgent(SaveChannelBindingRequest request, string agentName) =>
-        request.VoiceStopPhrases is { } entries && ChannelVoiceStopWord.EntryNamingAgent(entries, agentName) is { } number
+    // A stop word that holds the agent's name would make the name itself part of the command. Checked when a list is given
+    // and when a binding keeping its list changes agent; renaming the agent itself is not rechecked, and the match stays
+    // strict either way.
+    private static IResult? StopPhraseNamingAgent(IReadOnlyList<string?>? entries, string agentName) =>
+        entries is not null && ChannelVoiceStopWord.EntryNamingAgent(entries, agentName) is { } number
             ? Invalid(ChannelVoiceStopWord.AgentNameError(number))
             : null;
 

@@ -276,6 +276,11 @@ test('voice stop words are normalized, de-duplicated in order and refused with t
     assert.throws(() => normalizeVoiceStopPhrases(entries, 'Claudia'), { message })
   assert.throws(() => normalizeVoiceStopPhrases(['claudia voice'], 'Claudia Voice'), { message: 'Stop word 1 must not contain the agent\u2019s name.' })
   assert.deepEqual(normalizeVoiceStopPhrases(['claudia'], 'Claudia Voice'), ['claudia'])
+  // Whitespace is .NET's: U+0085 separates and is trimmed, U+FEFF is neither.
+  assert.deepEqual(normalizeVoiceStopPhrases(['\u0085be\u0085quiet\u0085'], 'Claudia'), ['be quiet'])
+  assert.throws(() => normalizeVoiceStopPhrases(['\u0085'], 'Claudia'), { message: 'Stop word 1 is empty.' })
+  for (const entry of ['\ufeff', '\ufeffstop', 'be\ufeffquiet'])
+    assert.throws(() => normalizeVoiceStopPhrases([entry], 'Claudia'), { message: 'Stop word 1 may contain only letters, digits, apostrophes and spaces.' })
   assert.deepEqual(normalizeVoiceStopPhrases(['claudias stop'], 'Claudia'), ['claudias stop'])
 })
 

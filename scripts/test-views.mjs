@@ -908,7 +908,7 @@ try {
       assert.equal(await entry(2).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Remove stop word 1', exact: true }).isDisabled(), true)
       const help = await page.getByRole('group', { name: 'Stop words', exact: true }).locator('small').textContent()
-      assert.match(help, /Saying “Fixture agent” with one of these stops everything the bot is playing.*The default is “stop”.*up to 4 words/)
+      assert.match(help, /Saying “Fixture agent” with one of these stops everything the bot is playing.*The default is “stop”.*up to 4 words.*followed by one of “it”, “that”, “now”, “please”, “talking” or “playing”, so “keep” would also stop on “keep playing”/)
       await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
       await page.getByRole('button', { name: 'Add stop word', exact: true }).click()
       await entry(2).fill('Cancel')

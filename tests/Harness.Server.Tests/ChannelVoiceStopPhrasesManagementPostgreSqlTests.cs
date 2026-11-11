@@ -90,6 +90,26 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 using (var namedCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", named))
                     Assert.Equal(HttpStatusCode.BadRequest, namedCreate.StatusCode);
 
+                // A new agent is checked against the list the binding keeps: the Administrator edits the list to change agent.
+                var cancelAgent = await CreateAgent(fixture.Client, "Cancel");
+                body.Remove("voiceStopPhrases");
+                body["agentId"] = cancelAgent;
+                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+                using (var keptNamesAgent = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
+                {
+                    Assert.Equal(HttpStatusCode.BadRequest, keptNamesAgent.StatusCode);
+                    Assert.Equal("Stop word 1 must not contain the agent’s name.", (await Json(keptNamesAgent)).GetProperty("error").GetString());
+                }
+                Assert.Equal(["cancel"], (await StoredAsync(bindingId))!);
+                body["voiceStopPhrases"] = new[] { "halt" };
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal(cancelAgent, binding.GetProperty("agentId").GetGuid());
+                Assert.Equal(["halt"], Phrases(binding));
+                // Keeping the agent keeps the list.
+                body.Remove("voiceStopPhrases");
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal(["halt"], Phrases(binding));
+
                 // An ordinary User cannot read or change them.
                 var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!,
                     $"stop-words-user-{Guid.NewGuid():N}", "Ordinary"));
@@ -97,11 +117,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 {
                     await using var userFactory = new DatabaseApplicationFactory(PostgreSqlFactAttribute.ConnectionString!, user with { Role = AccountRoles.User });
                     using var client = userFactory.CreateClient();
-                    body["voiceStopPhrases"] = new[] { "halt" };
+                    body["voiceStopPhrases"] = new[] { "silence" };
                     using var forbidden = await client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body);
                     Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
                     Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/channel-bindings")).StatusCode);
-                    Assert.Equal(["cancel"], (await StoredAsync(bindingId))!);
+                    Assert.Equal(["halt"], (await StoredAsync(bindingId))!);
                 }
                 finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, user.Id); }
 
