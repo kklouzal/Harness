@@ -389,6 +389,9 @@ internal static partial class McpWireContract
             Assert.Contains(mode, CredentialModes);
             var own = Field(server, "ownCredential", path);
             Assert.True(mode == "per_account" ? own.ValueKind is JsonValueKind.True or JsonValueKind.False : own.ValueKind == JsonValueKind.Null, $"{path}.ownCredential");
+            var kind = Field(server, "ownCredentialKind", path);
+            Assert.True(mode == "per_account" ? kind.ValueKind == JsonValueKind.String && kind.GetString() is "sign_in" or "credential"
+                : kind.ValueKind == JsonValueKind.Null, $"{path}.ownCredentialKind");
             var offered = serverEnabled && (mode == "shared" || own.GetBoolean());
             Capabilities(server, path);
             Flag(server, "offerPrompts", path);

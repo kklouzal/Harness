@@ -204,6 +204,7 @@ function selectionView(state, conversationId) {
       status: perAccount ? (own ? null : 'sign_in_required') : item.status,
       lastError: perAccount ? (own ? null : `MCP server '${item.name}' needs your own ${item.authKind === 'oauth' ? 'sign-in' : 'credential'} (Account → MCP servers).`) : item.lastError,
       credentialMode: item.credentialMode, ownCredential: perAccount ? own : null,
+      ownCredentialKind: perAccount ? (item.authKind === 'oauth' ? 'sign_in' : 'credential') : null,
       capabilities: item.capabilities, offerPrompts: item.offerPrompts,
       tools: (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
   })
@@ -1535,21 +1536,24 @@ try {
     const control = page.locator('.conversation-mcp-button'), dialog = page.getByRole('dialog', { name: 'MCP tools' })
     const account = page.locator('[data-view="account"]'), panel = account.getByRole('region', { name: 'Your MCP sign-ins' })
     const own = (name) => panel.getByRole('listitem').filter({ has: page.locator('.mcp-account-heading strong', { hasText: new RegExp(`^${name}$`) }) })
-    await check(`${size}: the conversation names a server that needs the account’s own sign-in, offers none of its tools and leads to Account`, async () => {
-      await control.getByText('Needs your sign-in').waitFor()
-      assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs your own sign-in (Account → MCP servers)')
+    await check(`${size}: the conversation names a server that needs the account’s own credential (a token here, so not “sign-in”), offers none of its tools and leads to Account`, async () => {
+      await control.getByText('Needs your credential').waitFor()
+      assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs your own credential (Account → MCP servers)')
       await control.click()
       await loaded(dialog)
       const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'tickets' })
-      await row.locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
+      await row.locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
       await row.getByText('Not offered yet · 1 of 1 tool checked').waitFor()
-      await row.getByText(/everyone signs in for themselves, and your agents use only yours\. Until you have entered it, none of its tools is offered to your agents/).waitFor()
+      await row.getByText(/everyone enters their own, and your agents use only yours\. Until you have entered it, none of its tools is offered to your agents/).waitFor()
+      // An OAuth server in the same dialog is a sign-in, as in Account.
+      const oauthRow = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'desk' })
+      await oauthRow.locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
       assert.equal(await row.getByRole('button', { name: /^Sign in to tickets$/ }).count(), 0, 'no Administrator sign-in for a per-account server')
       // Only github's two tools count: tickets' checked tool is not offered.
       await dialog.locator('.mcp-dialog-total').getByText('2 tools').waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`${size}-chat-panel-needs-own-sign-in`)
-      await row.getByRole('button', { name: 'Open Account → MCP servers to sign in to tickets' }).click()
+      await row.getByRole('button', { name: 'Open Account → MCP servers to enter your credential for tickets' }).click()
       await dialog.waitFor({ state: 'detached' })
       await own('tickets').locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
       await own('desk').locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()

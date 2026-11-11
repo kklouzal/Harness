@@ -55,6 +55,8 @@ export const MCP_MAX_SUGGESTIONS = 10
 /** Whose credential a server's connections carry: one for everyone, or each account's own. */
 export const mcpCredentialModes = ['shared', 'per_account'] as const
 export type McpCredentialMode = typeof mcpCredentialModes[number]
+export const mcpOwnCredentialKinds = ['sign_in', 'credential'] as const
+export type McpOwnCredentialKind = typeof mcpOwnCredentialKinds[number]
 
 /** What the server advertised at its last connection. */
 export type McpCapabilities = { prompts: boolean; resources: boolean; completions: boolean }
@@ -84,6 +86,9 @@ export type McpConversationServer = {
   /** On a per-account server: this account has entered its own credential (false: none of the server's tools is
    * offered to its runs until it does, in Account → MCP servers). Null on a shared server. */
   ownCredential: boolean | null
+  /** On a per-account server: what the account enters, a browser sign-in (an oauth server) or a credential (a token or
+   * headers), so the page can name it. Null on a shared server. */
+  ownCredentialKind: McpOwnCredentialKind | null
   tools: McpConversationTool[]
 }
 export type McpConversationSelection = {
@@ -222,6 +227,8 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
     // A boolean exactly for a per-account server.
     if ((credentialMode === 'per_account') !== (typeof s.ownCredential === 'boolean') || (credentialMode === 'shared' && s.ownCredential !== null))
       fail(`${path}.ownCredential`)
+    if (credentialMode === 'per_account' ? !isOneOf(mcpOwnCredentialKinds, s.ownCredentialKind) : s.ownCredentialKind != null)
+      fail(`${path}.ownCredentialKind`)
     return {
       serverId: pattern(s.serverId, UUID_PATTERN, `${path}.serverId`),
       name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
@@ -232,6 +239,7 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
       offerPrompts: flag(s.offerPrompts, `${path}.offerPrompts`),
       credentialMode,
       ownCredential: credentialMode === 'per_account' ? s.ownCredential as boolean : null,
+      ownCredentialKind: credentialMode === 'per_account' ? s.ownCredentialKind as McpOwnCredentialKind : null,
       tools,
     }
   })
@@ -382,6 +390,8 @@ export function mcpHeaderSummary(selection: McpConversationSelection): string {
 }
 /** A per-account server this account has not entered its own credential for: its tools are not offered to this account's runs. */
 export const mcpNeedsOwnCredential = (server: McpConversationServer) => server.credentialMode === 'per_account' && server.ownCredential === false
+/** What the account enters for a per-account server, in the words Account → MCP servers uses: "sign-in" or "credential". */
+export const mcpOwnCredentialNoun = (server: McpConversationServer) => server.ownCredentialKind === 'credential' ? 'credential' : 'sign-in'
 /** An enabled server that cannot serve its tools right now. */
 export const mcpServerNeedsAttention = (server: McpConversationServer) =>
   server.enabled && (server.status === 'failed' || server.status === 'sign_in_required' || server.status === 'disabled')

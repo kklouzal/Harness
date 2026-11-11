@@ -20,6 +20,7 @@ import {
   mcpPaths,
   mcpReceiptResourceLinks,
   mcpNeedsOwnCredential,
+  mcpOwnCredentialNoun,
   mcpServerNeedsAttention,
   mcpSuggestionKey,
   readMcpAttachResult,
@@ -1158,7 +1159,7 @@ test('after a save, a per-account server is tested only with the Administrator�
 })
 
 test('a conversation’s per-account server says whether this account signed in; without it nothing of the server counts', () => {
-  const perAccount = (ownCredential: unknown, status: string | null = ownCredential === false ? 'sign_in_required' : null) => ({ ...selection().servers[0], credentialMode: 'per_account', ownCredential, status })
+  const perAccount = (ownCredential: unknown, status: string | null = ownCredential === false ? 'sign_in_required' : null) => ({ ...selection().servers[0], credentialMode: 'per_account', ownCredential, ownCredentialKind: 'credential' as unknown, status })
   const needs = readMcpConversationSelection({ ...selection(), servers: [perAccount(false)], totals: { enabledTools: 0, tokenEstimate: 0 } })
   assert.equal(mcpNeedsOwnCredential(needs.servers[0]!), true)
   assert.equal(mcpServerNeedsAttention(needs.servers[0]!), true)
@@ -1173,6 +1174,16 @@ test('a conversation’s per-account server says whether this account signed in;
   assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [perAccount(null)] }), /ownCredential/)
   assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], ownCredential: false }] }), /ownCredential/)
   assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], credentialMode: 'mine' }] }), /credentialMode/)
+  // What the account enters is named as Account → MCP servers names it: a credential (token or headers) or a sign-in (OAuth).
+  assert.equal(mcpOwnCredentialNoun(needs.servers[0]!), 'credential')
+  const oauth = readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(false), ownCredentialKind: 'sign_in' }], totals: { enabledTools: 0, tokenEstimate: 0 } })
+  assert.equal(mcpOwnCredentialNoun(oauth.servers[0]!), 'sign-in')
+  assert.equal(needs.servers[0]!.ownCredentialKind, 'credential')
+  assert.equal(readMcpConversationSelection(selection()).servers[0]!.ownCredentialKind, null)
+  // One of the two kinds exactly for a per-account server.
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(true), ownCredentialKind: undefined }] }), /ownCredentialKind/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(true), ownCredentialKind: 'bearer' }] }), /ownCredentialKind/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], ownCredentialKind: 'sign_in' }] }), /ownCredentialKind/)
 })
 
 const accountServer = (overrides: Record<string, unknown> = {}) => ({

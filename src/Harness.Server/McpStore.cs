@@ -1496,6 +1496,10 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             JOIN mcp_server_prompts p ON p.server_id=s.id AND p.removed_at IS NULL
             WHERE cs.conversation_id=harness_mcp_selection_conversation(@conversation) AND cs.owner_user_id=@owner AND cs.enabled
               AND s.offer_prompts AND COALESCE((s.capabilities->>'prompts')::boolean, false)
+              -- As for its tools (harness_mcp_run_tools): a per-account server offers its prompts only to an account
+              -- that has entered its own credential; without one prompts/get could only be refused.
+              AND (s.credential_mode='shared' OR EXISTS(SELECT 1 FROM mcp_account_credentials a
+                  WHERE a.server_id=s.id AND a.owner_user_id=@owner))
             ORDER BY p.command_name NULLS LAST, s.name, p.prompt_name
             """, connection);
         command.Parameters.AddWithValue("conversation", conversationId);

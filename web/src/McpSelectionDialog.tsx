@@ -3,7 +3,7 @@ import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import {
   approximateTokens,
-  mcpNeedsOwnCredential,
+  mcpNeedsOwnCredential, mcpOwnCredentialNoun,
   mcpPaths,
   readMcpConversationSelection,
   toolCount,
@@ -149,6 +149,9 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   // A per-account server: this account's own credential, entered in Account by every role, never an Administrator's sign-in here.
   const perAccount = server.credentialMode === 'per_account'
   const needsOwn = mcpNeedsOwnCredential(server)
+  // "sign-in" for an OAuth server, "credential" for a token or headers: the words Account → MCP servers uses.
+  const ownNoun = mcpOwnCredentialNoun(server)
+  const ownSignsIn = ownNoun === 'sign-in'
   const totals = mcpServerTotals(draft, server)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
@@ -164,7 +167,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
         <span><strong id={`${id}-name`}>{server.name}</strong></span>
       </label>
       <span className={`status-chip ${needsOwn && server.status === 'sign_in_required' ? 'checking' : mcpStatusTone(server.status)}`}>{needsOwn && server.status === 'sign_in_required'
-        ? 'Needs your sign-in' : perAccount && server.status === null ? 'Your sign-in is saved' : mcpStatusLabel(server.status)}</span>
+        ? `Needs your ${ownNoun}` : perAccount && server.status === null ? `Your ${ownNoun} is saved` : mcpStatusLabel(server.status)}</span>
       <small className="mcp-panel-summary" id={`${id}-summary`}>
         {enabled && needsOwn ? `Not offered yet · ${totals.checkedTools} of ${toolCount(server.tools.length)} checked`
           : enabled ? `${totals.enabledTools} of ${toolCount(server.tools.length)} · ${approximateTokens(totals.tokenEstimate)}`
@@ -177,10 +180,11 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     {server.status === 'disabled' && <p className="mcp-panel-warning">{server.lastError ?? 'An Administrator disabled this server.'} Its tools cannot be called and nothing of it can be switched on; what is on here is kept.</p>}
     {perAccount && signInRequired && <div className="mcp-panel-signin mcp-panel-own-signin">
       <p className="mcp-panel-warning">{needsOwn
-        ? 'This server uses per-account credentials: everyone signs in for themselves, and your agents use only yours. Until you have entered it, none of its tools is offered to your agents; what you select here is kept.'
-        : `${server.lastError ?? 'Your sign-in to this server needs renewing.'} Its tools cannot be called until then.`}</p>
-      <button className="secondary-button" type="button" aria-label={`Open Account → MCP servers to sign in to ${server.name}`} onClick={onOpenAccount}>
-        {needsOwn ? 'Sign in under Account → MCP servers' : 'Open Account → MCP servers'}</button>
+        ? `This server uses per-account credentials: everyone ${ownSignsIn ? 'signs in for themselves' : 'enters their own'}, and your agents use only yours. Until you have ${ownSignsIn ? 'signed in' : 'entered it'}, none of its tools is offered to your agents; what you select here is kept.`
+        : `${server.lastError ?? (ownSignsIn ? 'Your sign-in to this server needs renewing.' : 'Your credential for this server needs entering again.')} Its tools cannot be called until then.`}</p>
+      <button className="secondary-button" type="button" onClick={onOpenAccount}
+        aria-label={`Open Account → MCP servers to ${ownSignsIn ? 'sign in to' : 'enter your credential for'} ${server.name}`}>
+        {needsOwn ? `${ownSignsIn ? 'Sign in' : 'Enter it'} under Account → MCP servers` : 'Open Account → MCP servers'}</button>
     </div>}
     {!perAccount && (signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>

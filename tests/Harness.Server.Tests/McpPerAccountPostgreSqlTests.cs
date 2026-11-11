@@ -527,6 +527,42 @@ public sealed class McpPerAccountPostgreSqlTests
         await CallsAsAsync(alice, "alice-token-0001");
     }
 
+    // A per-account server's prompts are slash commands only for an account that has its own credential: without one
+    // prompts/get could only be refused, so the command is not offered (as its tools are not).
+    [PostgreSqlFact]
+    public async Task APerAccountServersPromptsAreOfferedOnlyToAnAccountWithItsOwnCredential()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var (alice, carol) = (await AccountAsync("pa-alice", AccountRoles.User), await AccountAsync("pa-carol", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        reference.Prompts = [McpReferenceServer.Prompt("greet", ("name", true))];
+        await using var factory = Host(admin, alice, carol);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        using var carolClient = ClientOf(factory, carol);
+        var id = await ServerAsync(adminClient, reference.Url, "greeter", "bearer");
+        var store = factory.Services.GetRequiredService<McpStore>();
+        await SaveTokenAsync(adminClient, id, "admin-token-0001");
+        Assert.Equal(JsonValueKind.Null, (await TestAsync(adminClient, id)).GetProperty("error").ValueKind);
+        await SaveTokenAsync(aliceClient, id, "alice-token-0001");
+        var aliceConversation = await PostgresTestSupport.CreateConversation(aliceClient);
+        var carolConversation = await PostgresTestSupport.CreateConversation(carolClient);
+        await SelectAsync(aliceClient, aliceConversation.Id, id, "echo");
+        await SelectAsync(carolClient, carolConversation.Id, id, "echo");
+        async Task<string[]> PromptsAsync(CurrentUser owner, Guid conversation) =>
+            [.. (await store.ListConversationPromptsAsync(owner.Id, conversation, Token)).Select(item => item.Prompt.Name)];
+
+        Assert.Equal(["greet"], await PromptsAsync(alice, aliceConversation.Id));
+        Assert.Empty(await PromptsAsync(carol, carolConversation.Id));
+        await SaveTokenAsync(carolClient, id, "carol-token-0001");
+        Assert.Equal(["greet"], await PromptsAsync(carol, carolConversation.Id));
+        Assert.Equal(HttpStatusCode.NoContent, (await aliceClient.DeleteAsync($"{Credentials}/{id}", Token)).StatusCode);
+        Assert.Empty(await PromptsAsync(alice, aliceConversation.Id));
+        // The conversation's view names what the account enters: a credential here (a token), not a sign-in.
+        Assert.Equal("credential", (await SelectionServerAsync(aliceClient, aliceConversation.Id, id)).GetProperty("ownCredentialKind").GetString());
+    }
+
     [PostgreSqlFact]
     public async Task AnOAuthServersModeSwitchOrClientChangeDeletesTheOtherModesTokensAndNothingIsSentWithThem()
     {

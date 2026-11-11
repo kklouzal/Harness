@@ -279,6 +279,105 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
             });
 
+        // A per-account MCP server on a multi-user channel (docs/mcp.md#per-account-credentials): the conversation runs as
+        // the account that owns the binding, whoever speaks. A speaker's message is a run of that owner, claimed as that
+        // owner: the server's tools are in it exactly when the owner has entered its own credential (another account's
+        // does not count, and a speaker is no account at all), the call carries the owner's token, and /mcp says who
+        // has to sign in without calling the speaker "you".
+        [PostgreSqlFact]
+        public async Task AMultiUserChannelRunsAsItsBindingsOwnerOnAPerAccountMcpServerNeverAsTheSpeaker() =>
+            await RunElicitationFixtureAsync("own", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                async Task<object?> SqlAsync(string sql, params (string Name, object Value)[] parameters)
+                {
+                    await using var connection = new NpgsqlConnection(cs);
+                    await connection.OpenAsync(token);
+                    await using var command = new NpgsqlCommand(sql, connection);
+                    foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+                    return await command.ExecuteScalarAsync(token);
+                }
+                var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"channel-mcp-other-{Guid.NewGuid():N}", "Other"));
+                await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+                reference.Tools = [McpReferenceServer.Tool("echo")];
+                await McpTestServices.RemoveServerAsync(cs, "chanown");
+                try
+                {
+                    // The fixture's first run is over; the binding is a shared channel with a second speaker.
+                    await SqlAsync("""
+                        UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+                        UPDATE channel_bindings SET multi_user=TRUE WHERE owner_user_id=@owner;
+                        INSERT INTO channel_allowed_users(id, owner_user_id, binding_id, native_user_id, display_name, enabled)
+                        SELECT gen_random_uuid(), @owner, id, 'guest', 'Guest', TRUE FROM channel_bindings WHERE owner_user_id=@owner;
+                        """, ("run", fixture.RunId), ("owner", fixture.OwnerId));
+                    // A store with a credential key (the fixture's host has none) over the same database.
+                    var mcp = new McpStore(PostgresTestSupport.Configuration(cs, "unused", "unused"),
+                        new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+                    var connections = McpTestServices.Connections(mcp, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
+                    var server = (await mcp.CreateServerAsync(other.Id, new("chanown", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
+                        null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token)).Config;
+                    // Another account has a credential and lists the server's tools with it; the binding's owner has none yet.
+                    await mcp.SaveAccountCredentialAsync(other.Id, server.Id, null, "other-token-0001", token);
+                    await connections.TestAsync(server, other.Id, token);
+                    await SqlAsync("""
+                        INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
+                        VALUES(@conversation, @owner, @server, TRUE) ON CONFLICT (conversation_id, server_id) DO UPDATE SET enabled=TRUE;
+                        INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                        VALUES(@conversation, @owner, @server, 'echo', TRUE) ON CONFLICT (conversation_id, server_id, tool_name) DO UPDATE SET enabled=TRUE;
+                        """, ("conversation", fixture.ConversationId), ("owner", fixture.OwnerId), ("server", server.Id));
+
+                    async Task<Guid> SayAsync(string key, string text, string? command = null)
+                    {
+                        var envelope = Envelope(key, "guest", text);
+                        await ReceiveAndProcessAsync(fixture, command is null ? envelope : envelope with { Kind = "command", CommandName = command }, token);
+                        return (Guid)(await SqlAsync("SELECT id FROM channel_inbound_events WHERE event_key=@key AND owner_user_id=@owner",
+                            ("key", "message:" + key), ("owner", fixture.OwnerId)))!;
+                    }
+                    async Task<(Guid Run, string Tools)> RunOfAsync(string key)
+                    {
+                        var inbound = await SayAsync(key, "What is open?");
+                        var run = (Guid)(await SqlAsync("SELECT run_id FROM channel_inbound_events WHERE id=@id", ("id", inbound)))!;
+                        Assert.Equal(fixture.OwnerId, (Guid)(await SqlAsync("SELECT owner_user_id FROM runs WHERE id=@id", ("id", run)))!);
+                        var claim = (await RunWorker.ClaimForOwnerAsync(cs, fixture.OwnerId, token, null, null, null))!;
+                        Assert.Equal(run, claim.Id);
+                        return (run, (string)(await SqlAsync("SELECT mcp_tools::text FROM runs WHERE id=@id", ("id", run)))!);
+                    }
+
+                    // The speaker asks: the answer names the binding's owner and where that account enters it.
+                    var asked = await SayAsync("status", "status chanown", command: "mcp");
+                    var reply = (string?)await SqlAsync("SELECT content FROM channel_outbox WHERE source_event_id=@id", ("id", asked))
+                        ?? "no reply; event " + (string)(await SqlAsync("SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", ("id", asked)))!;
+                    Assert.Contains("sign-in required", reply, StringComparison.Ordinal);
+                    Assert.Contains("the account that owns its binding", reply, StringComparison.Ordinal);
+                    Assert.Contains("Account → MCP servers", reply, StringComparison.Ordinal);
+                    Assert.DoesNotContain("your", reply, StringComparison.OrdinalIgnoreCase);
+
+                    var without = await RunOfAsync("first-own");
+                    Assert.Equal("[]", without.Tools);
+                    await SqlAsync("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", ("id", without.Run));
+
+                    await mcp.SaveAccountCredentialAsync(fixture.OwnerId, server.Id, null, "owner-token-0001", token);
+                    var with = await RunOfAsync("second-own");
+                    Assert.Contains("chanown__echo", with.Tools, StringComparison.Ordinal);
+                    // The run's call, as RunWorker makes it: with the run's owner.
+                    while (reference.RequestHeaders.TryDequeue(out _)) { }
+                    var executor = McpTestServices.Executor(mcp, connections);
+                    var request = new McpToolExecutor.Request(fixture.OwnerId, fixture.ConversationId, with.Run, Guid.NewGuid(), "/nonexistent",
+                        new(server.Id, "chanown", "echo", new string('a', 64)), """{"text":"x"}""", false, false);
+                    await executor.ExecuteAsync(request, await executor.TargetAsync(fixture.OwnerId, request.Binding, token), token);
+                    var carried = new List<string>();
+                    while (reference.RequestHeaders.TryDequeue(out var headers)) carried.Add(headers.Authorization.ToString());
+                    Assert.NotEmpty(carried);
+                    Assert.All(carried, header => Assert.Equal("Bearer owner-token-0001", header));
+                    await SqlAsync("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", ("id", with.Run));
+                }
+                finally
+                {
+                    await McpTestServices.RemoveServerAsync(cs, "chanown");
+                    await PostgresTestSupport.DeleteUsers(cs, other.Id);
+                }
+            });
+
         [PostgreSqlFact]
         public async Task OtherRequestsAreAWebUiNoticeAndWebRunsPresentNothing() =>
             await RunElicitationFixtureAsync("notice", async (fixture, token) =>

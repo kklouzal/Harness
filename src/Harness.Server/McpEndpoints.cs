@@ -678,6 +678,8 @@ internal static class McpEndpoints
             credentialMode = server.PerAccount ? McpCredentialModes.PerAccount : McpCredentialModes.Shared,
             // On a per-account server: whether this account has entered its own credential (false: sign in under Account).
             ownCredential = server.PerAccount ? server.OwnCredential : (bool?)null,
+            // What the account enters there: "sign_in" (oauth) or "credential" (a token or headers); null on a shared server.
+            ownCredentialKind = server.OwnCredentialKind,
             capabilities = CapabilitiesJson(server.Capabilities),
             offerPrompts = server.OfferPrompts,
             tools = server.Tools.Select(tool => new

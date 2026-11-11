@@ -60,6 +60,92 @@ public sealed partial class CronJobStorePostgreSqlTests
         }
     }
 
+    // A per-account MCP server in a Cron occurrence (docs/mcp.md#per-account-credentials): the occurrence's run belongs
+    // to the job's owner and is claimed as that owner, so the server's tools are in it exactly when the owner has
+    // entered its own credential, whoever else has one, and its call carries the owner's token.
+    [PostgreSqlFact]
+    public async Task ACronOccurrenceUsesAPerAccountMcpServerOnlyWithItsOwnersOwnCredential()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-mcp-own-{Guid.NewGuid():N}", "Cron MCP Owner");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"cron-mcp-other-{Guid.NewGuid():N}", "Cron MCP Other"));
+        var token = TestContext.Current.CancellationToken;
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        await McpTestServices.RemoveServerAsync(connectionString, "cronown");
+        try
+        {
+            var mcp = new McpStore(configuration, new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var connections = McpTestServices.Connections(mcp, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
+            var server = (await mcp.CreateServerAsync(other.Id, new("cronown", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
+                null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token)).Config;
+            // Another account has a credential and lists the server's tools with it; the job's owner has none yet.
+            await mcp.SaveAccountCredentialAsync(other.Id, server.Id, null, "other-token-0001", token);
+            await connections.TestAsync(server, other.Id, token);
+
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            var agentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, agentId);
+            var store = Store(configuration);
+            var now = DateTime.UtcNow;
+            var job = (await store.CreateAsync(owner.Id, agentId,
+                new CronJobInput("Check the tickets.", 3_600, 60, false, false, provider, provider.Model, null), now, token)).Job!;
+
+            async Task<(Guid Run, string Tools)> OccurrenceAsync()
+            {
+                Assert.Equal(CronMutationStatus.Succeeded, await store.RunNowAsync(owner.Id, job.Id, now, token));
+                var queued = await store.ProcessOneAsync(owner.Id, now, token);
+                var run = queued.QueuedRunId!.Value;
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync(token);
+                await using (var select = new NpgsqlCommand("""
+                    INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
+                    VALUES(@conversation, @owner, @server, TRUE) ON CONFLICT (conversation_id, server_id) DO UPDATE SET enabled=TRUE;
+                    INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                    VALUES(@conversation, @owner, @server, 'echo', TRUE) ON CONFLICT (conversation_id, server_id, tool_name) DO UPDATE SET enabled=TRUE;
+                    """, connection))
+                {
+                    select.Parameters.AddWithValue("conversation", queued.ConversationId!.Value);
+                    select.Parameters.AddWithValue("owner", owner.Id);
+                    select.Parameters.AddWithValue("server", server.Id);
+                    await select.ExecuteNonQueryAsync(token);
+                }
+                var claim = (await RunWorker.ClaimForOwnerAsync(connectionString, owner.Id, token, null, null, null))!;
+                Assert.Equal(run, claim.Id);
+                await using var snapshot = new NpgsqlCommand("SELECT owner_user_id::text || ' ' || mcp_tools::text FROM runs WHERE id=@run", connection);
+                snapshot.Parameters.AddWithValue("run", run);
+                var read = (string)(await snapshot.ExecuteScalarAsync(token))!;
+                Assert.StartsWith(owner.Id.ToString("D") + " ", read, StringComparison.Ordinal);
+                return (run, read[37..]);
+            }
+
+            var without = await OccurrenceAsync();
+            Assert.Equal("[]", without.Tools);
+            await SetRunTerminal(connectionString, without.Run);
+
+            await mcp.SaveAccountCredentialAsync(owner.Id, server.Id, null, "owner-token-0001", token);
+            var with = await OccurrenceAsync();
+            Assert.Contains("cronown__echo", with.Tools, StringComparison.Ordinal);
+            // The run's call, as RunWorker makes it: with the run's owner.
+            while (reference.RequestHeaders.TryDequeue(out _)) { }
+            var executor = McpTestServices.Executor(mcp, connections);
+            var request = new McpToolExecutor.Request(owner.Id, job.ConversationId, with.Run, Guid.NewGuid(), "/nonexistent",
+                new(server.Id, "cronown", "echo", new string('a', 64)), """{"text":"x"}""", false, false);
+            await executor.ExecuteAsync(request, await executor.TargetAsync(owner.Id, request.Binding, token), token);
+            var carried = new List<string>();
+            while (reference.RequestHeaders.TryDequeue(out var headers)) carried.Add(headers.Authorization.ToString());
+            Assert.NotEmpty(carried);
+            Assert.All(carried, header => Assert.Equal("Bearer owner-token-0001", header));
+            await SetRunTerminal(connectionString, with.Run);
+        }
+        finally
+        {
+            await McpTestServices.RemoveServerAsync(connectionString, "cronown");
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task RunNowIsRefusedOnHoldAndForAnAdmittedOneShotAndTheListSaysWhy()
     {

@@ -125,9 +125,10 @@ internal sealed class McpSelectionStore(McpStore store)
 
     /// <param name="PerAccount">Each account enters its own credential for this server (docs/mcp.md#per-account-credentials).</param>
     /// <param name="OwnCredential">On such a server: this owner has entered one. Without it none of its tools is offered to this owner's runs.</param>
+    /// <param name="OwnCredentialKind">On such a server: what an account enters, <c>sign_in</c> (oauth) or <c>credential</c> (a token or headers), so a page can name it; no more of the configuration than that.</param>
     internal sealed record ServerView(Guid ServerId, string Name, string Status, string? LastError, bool Enabled,
         IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts,
-        bool PerAccount = false, bool OwnCredential = false);
+        bool PerAccount = false, bool OwnCredential = false, string? OwnCredentialKind = null);
 
     internal sealed record View(Guid ConversationId, Guid? InheritedFrom, bool ReadOnly, bool Locked,
         IReadOnlyList<ServerView> Servers, int EnabledToolCount, int TokenEstimate);
@@ -228,7 +229,8 @@ internal sealed class McpSelectionStore(McpStore store)
             var (liveStatus, liveError) = status(server, ownCredential);
             views.Add(new(server.Config.Id, server.Config.Name, liveStatus, liveError, serverEnabled, toolViews,
                 advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts,
-                server.Config.PerAccount, ownCredential));
+                server.Config.PerAccount, ownCredential,
+                !server.Config.PerAccount ? null : server.Config.AuthKind == McpAuthKinds.OAuth ? "sign_in" : "credential"));
         }
         return new(conversationId, target.Effective == conversationId ? null : target.Effective,
             target.Effective != conversationId, target.Busy, views, views.Sum(view => view.EnabledToolCount),
