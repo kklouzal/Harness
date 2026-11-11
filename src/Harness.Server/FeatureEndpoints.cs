@@ -3202,6 +3202,11 @@ internal static class FeatureEndpoints
                 error = "The current turn cannot accept more steering text; send the queued message as a new turn.",
                 code = "transcript_limit"
             }),
+            RunSteeringRequestStatus.QueuedWithFiles => Results.Conflict(new
+            {
+                error = "This queued message has files, and files are sent with a turn of their own, not as steering. It stays queued.",
+                code = "queued_with_files"
+            }),
             _ => throw new InvalidOperationException(
                 $"Unexpected run steering outcome '{outcome.Status}'.")
         };

@@ -3822,8 +3822,10 @@ internal sealed class DatabaseInitializer(
         await using (var addressedTurns = new NpgsqlCommand(ChannelAddressedTurns.SchemaSql, connection, transaction))
             await addressedTurns.ExecuteNonQueryAsync(cancellationToken);
         // Schema 18, one step after schema 17's: a conversation's creation time and the conversation list notices
-        // (ConversationDirectory.SchemaSql), and the message text index (ConversationMessageSearch.SchemaSql).
-        await using (var schemaEighteen = new NpgsqlCommand(ConversationDirectory.SchemaSql + ConversationMessageSearch.SchemaSql, connection, transaction))
+        // (ConversationDirectory.SchemaSql), the message text index (ConversationMessageSearch.SchemaSql), and the
+        // server-side message queue (RunSteeringStore.QueueSchemaSql).
+        await using (var schemaEighteen = new NpgsqlCommand(
+            ConversationDirectory.SchemaSql + ConversationMessageSearch.SchemaSql + RunSteeringStore.QueueSchemaSql, connection, transaction))
             await schemaEighteen.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))

@@ -883,6 +883,7 @@ internal static class ConversationEvents
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var pendingSteering = await RunSteeringStore.ReadPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var queuedTurns = await ConversationTurnQueueService.ReadAsync(connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -921,6 +922,7 @@ internal static class ConversationEvents
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
             DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
             PendingSteering: pendingSteering,
+            QueuedTurns: queuedTurns.Count == 0 ? null : queuedTurns,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             ServerTime: serverTime,
             Coverage: coverage);
@@ -988,6 +990,9 @@ internal static class ConversationEvents
         // Steering accepted for the active run and not yet delivered (RunSteeringStore.ReadPendingAsync); omitted when none waits.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         RunSteeringStore.PendingSteering? PendingSteering,
+        // Messages waiting for the active run to end, in the order they will be sent (ConversationTurnQueueService); omitted when none waits.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        IReadOnlyList<QueuedTurnView>? QueuedTurns,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
         // The database clock when this state was read, the clock of every timestamp in it. Sent beside the state as

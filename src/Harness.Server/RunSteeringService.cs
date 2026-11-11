@@ -11,7 +11,9 @@ internal enum RunSteeringRequestStatus
     NotFound,
     Terminal,
     ContentConflict,
-    TranscriptLimit
+    TranscriptLimit,
+    // The request is a queued message that holds files; it stays queued and is sent as a turn of its own.
+    QueuedWithFiles
 }
 
 internal sealed record RunSteeringRequestOutcome(
@@ -26,6 +28,10 @@ internal sealed record RunSteeringRequestOutcome(
 // (RunSteeringStore). Every other active state (native Claude Code, whose tool
 // loop runs inside the CLI) is cancelled so the caller can promote the
 // instruction as a normal next turn without provider-specific branching.
+//
+// A request that names a waiting queued message (ConversationTurnQueueService: the same run and request ID, the same
+// text) steers with that message: the queue entry itself becomes the steering request, so it is delivered once. Where
+// the policy is to stop the run, the entry stays queued and the stopped run's commit sends it as the next turn.
 internal sealed class RunSteeringService(
     IConfiguration configuration,
     ProviderPluginDescriptorCatalog providerPlugins,
@@ -91,7 +97,7 @@ internal sealed class RunSteeringService(
         }
 
         const string replaySql = """
-            SELECT content, disposition, delivery_status, promoted_run_id
+            SELECT content, disposition, delivery_status, promoted_run_id, cardinality(attachment_ids)
             FROM run_steering_requests
             WHERE run_id=@run AND request_id=@request_id;
             """;
@@ -110,8 +116,15 @@ internal sealed class RunSteeringService(
                 replayDisposition = reader.GetString(1);
                 replayDeliveryStatus = reader.GetString(2);
                 promotedRunId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
+                // Files are sent with a turn, never with steering.
+                if (replayDisposition == "queued" && reader.GetInt32(4) > 0)
+                    return new(RunSteeringRequestStatus.QueuedWithFiles, conversationId);
             }
         }
+        // A waiting queued message (found under the run lock, so its run is active) is accepted like a new request,
+        // by changing its row instead of inserting one.
+        var queued = replayDisposition == "queued";
+        if (queued) replayDisposition = null;
 
         // Boundary requests replay their recorded outcome, whatever the run's state.
         switch (replayDisposition, replayDeliveryStatus)
@@ -170,9 +183,12 @@ internal sealed class RunSteeringService(
                     : new(RunSteeringRequestStatus.ContentConflict, conversationId);
             if (await ExceedsBudgetAsync(connection, transaction, runId, content, cancellationToken))
                 return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
-            await InsertRequestAsync(
-                connection, transaction, ownerUserId, conversationId, runId,
-                requestId, content, "boundary", "pending", cancellationToken);
+            if (queued)
+                await ConvertQueuedAsync(connection, transaction, runId, requestId, "boundary", cancellationToken);
+            else
+                await InsertRequestAsync(
+                    connection, transaction, ownerUserId, conversationId, runId,
+                    requestId, content, "boundary", "pending", cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             return new(RunSteeringRequestStatus.Pending, conversationId);
@@ -186,7 +202,8 @@ internal sealed class RunSteeringService(
             if (replayDisposition == "steer")
                 await ConvertPendingToRestartAsync(
                     connection, transaction, runId, requestId, cancellationToken);
-            else
+            // A queued message stays queued: this commit ends the run and sends it as the next turn.
+            else if (!queued)
                 await InsertRequestAsync(
                     connection, transaction, ownerUserId, conversationId, runId,
                     requestId, content, "restart", "delivered", cancellationToken);
@@ -203,9 +220,12 @@ internal sealed class RunSteeringService(
         {
             if (await ExceedsBudgetAsync(connection, transaction, runId, content, cancellationToken))
                 return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
-            await InsertRequestAsync(
-                connection, transaction, ownerUserId, conversationId, runId,
-                requestId, content, "steer", "pending", cancellationToken);
+            if (queued)
+                await ConvertQueuedAsync(connection, transaction, runId, requestId, "steer", cancellationToken);
+            else
+                await InsertRequestAsync(
+                    connection, transaction, ownerUserId, conversationId, runId,
+                    requestId, content, "steer", "pending", cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
 
@@ -229,7 +249,7 @@ internal sealed class RunSteeringService(
             using var fallbackCommit =
                 new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await FallbackPendingToRestartAsync(
-                ownerUserId, conversationId, runId, requestId,
+                ownerUserId, conversationId, runId, requestId, queued,
                 fallbackCommit.Token);
             return new(RunSteeringRequestStatus.Restart, conversationId);
         }
@@ -313,6 +333,34 @@ internal sealed class RunSteeringService(
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("delivery_status", deliveryStatus);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // The run row lock is held: the entry is still waiting on this run.
+    private static async Task ConvertQueuedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid runId,
+        string requestId, string disposition, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE run_steering_requests SET disposition=@disposition
+            WHERE run_id=@run AND request_id=@request_id AND disposition='queued' AND delivery_status='pending';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        command.Parameters.AddWithValue("disposition", disposition);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("A queued message changed while it was being steered.");
+    }
+
+    private static async Task RequeueUndeliveredAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid runId,
+        string requestId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE run_steering_requests SET disposition='queued'
+            WHERE run_id=@run AND request_id=@request_id AND disposition='steer' AND delivery_status='pending';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Pending steering request could not return to the queue.");
     }
 
     private async Task<bool> MarkDeliveredAsync(
@@ -411,6 +459,7 @@ internal sealed class RunSteeringService(
         Guid conversationId,
         Guid runId,
         string requestId,
+        bool queued,
         CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
@@ -418,8 +467,14 @@ internal sealed class RunSteeringService(
         var transaction = ownerDb.Transaction;
         var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
             connection, transaction, ownerUserId, runId, cancellationToken);
-        await ConvertPendingToRestartAsync(
-            connection, transaction, runId, requestId, cancellationToken);
+        // A queued message that could not be steered goes back to the queue while its run is still this commit's to
+        // end: the stopped run's promotion then sends it as the next turn. With the run already ended, the receipt
+        // is the restart one and the client sends the message as a new turn.
+        if (queued && cancellation is not null)
+            await RequeueUndeliveredAsync(connection, transaction, runId, requestId, cancellationToken);
+        else
+            await ConvertPendingToRestartAsync(
+                connection, transaction, runId, requestId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         if (cancellation?.StartedAt is not null)
             cancellationCoordinator.Cancel(runId);
