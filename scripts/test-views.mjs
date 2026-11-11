@@ -231,7 +231,7 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: ['stop'], nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
@@ -853,6 +853,102 @@ try {
       assert.equal(retyped.projectId, null)
     })
   })
+
+  // A voice binding's stop words: listed in its details, edited as a list (add, remove), validated with the server's messages.
+  const stopBinding = { ...voiceBinding, displayName: 'Stop room', nativeConversationId: 'voice-stop' }
+  const stopBindings = [stopBinding]
+  const stopSaves = []
+  // The editor's own channel format (the previous scenario left the adapter discovering it).
+  const discoveredBefore = multiUserPlugin.bindingPresentation.discoverTopology
+  multiUserPlugin.bindingPresentation.discoverTopology = false
+  await scenario('Voice stop words', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: stopBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if (stopBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
+    const edited = stopBindings.find((binding) => request.path === `/api/channel-bindings/${binding.id}`)
+    if ((edited && request.method === 'PUT') || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
+      const body = raw.postDataJSON()
+      stopSaves.push(body)
+      const id = request.method === 'POST' ? `stop-binding-${stopSaves.length}` : edited.id
+      const saved = { ...(edited ?? stopBinding), ...body, id, selectedModel: body.model, revision: (body.expectedRevision ?? 0) + 1,
+        voiceStopPhrases: body.channelMode === 'voice' ? body.voiceStopPhrases ?? (edited ?? stopBinding).voiceStopPhrases : [],
+        allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
+      const index = stopBindings.findIndex((binding) => binding.id === id)
+      if (index < 0) stopBindings.push(saved)
+      else stopBindings[index] = saved
+      return { json: saved }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const entry = (number) => page.getByLabel(`Stop word ${number}`, { exact: true })
+    const edit = async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Stop room/ }).click()
+      await page.getByRole('button', { name: 'Edit Stop room', exact: true }).click()
+    }
+    const save = async () => {
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+    }
+    await check('voice binding details list the stop words', async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Stop room/ }).click()
+      await page.getByText('Stop words', { exact: true }).waitFor()
+      await page.getByText('“stop”', { exact: true }).waitFor()
+    })
+    await check('the editor shows the default with its help, adds, removes and saves a normalized list', async () => {
+      await edit()
+      assert.equal(await entry(1).inputValue(), 'stop')
+      assert.equal(await entry(2).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Remove stop word 1', exact: true }).isDisabled(), true)
+      const help = await page.getByRole('group', { name: 'Stop words', exact: true }).locator('small').textContent()
+      assert.match(help, /Saying “Fixture agent” with one of these stops everything the bot is playing.*The default is “stop”.*up to 4 words.*followed by one of “it”, “that”, “now”, “please”, “talking” or “playing”, so “keep” would also stop on “keep playing”/)
+      await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
+      await page.getByRole('button', { name: 'Add stop word', exact: true }).click()
+      await entry(2).fill('Cancel')
+      await page.getByRole('button', { name: 'Add stop word', exact: true }).click()
+      await entry(3).fill('  Be   QUIET ')
+      await page.getByRole('button', { name: 'Remove stop word 1', exact: true }).click()
+      assert.equal(await entry(1).inputValue(), 'Cancel')
+      await save()
+      assert.deepEqual(stopSaves.at(-1).voiceStopPhrases, ['cancel', 'be quiet'])
+      await page.getByText('“cancel”, “be quiet”', { exact: true }).waitFor()
+      await edit()
+      assert.equal(await entry(1).inputValue(), 'cancel')
+      assert.equal(await entry(2).inputValue(), 'be quiet')
+    })
+    await check('an invalid entry is refused with the server\'s message and nothing is saved', async () => {
+      const saves = stopSaves.length
+      for (const [value, message] of [['stop!', 'Stop word 2 may contain only letters, digits, apostrophes and spaces.'],
+        ['please', 'Stop word 2 needs a word other than hey, ok, okay, please, it, that, now, talking and playing.'],
+        ['fixture agent stop', 'Stop word 2 must not contain the agent’s name.'],
+        ['one two three four five', 'Stop word 2 must be at most 4 words.'], ['', 'Stop word 2 is empty.']]) {
+        await entry(2).fill(value)
+        await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+        await page.getByText(message, { exact: true }).waitFor()
+      }
+      assert.equal(stopSaves.length, saves)
+      await page.getByRole('button', { name: 'Remove stop word 2', exact: true }).click()
+      await save()
+      assert.deepEqual(stopSaves.at(-1).voiceStopPhrases, ['cancel'])
+    })
+    await check('a text binding has no stop words and does not submit them', async () => {
+      await edit()
+      await page.getByLabel('Channel format', { exact: true }).selectOption('text')
+      assert.equal(await entry(1).count(), 0)
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await save()
+      assert.equal(Object.hasOwn(stopSaves.at(-1), 'voiceStopPhrases'), false)
+      assert.equal(await page.getByText('Stop words', { exact: true }).count(), 0)
+    })
+  })
+  multiUserPlugin.bindingPresentation.discoverTopology = discoveredBefore
 
   // Switching away from an edited binding draft asks first (Discard unsaved changes?); a clean one switches at once.
   const draftBindings = [{ ...voiceBinding, displayName: 'Existing room' }]

@@ -1,7 +1,10 @@
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed record ChannelVoiceContextAuthority(bool CanCollect, bool CanTrigger, ChannelRoute? Route = null)
+// StopPhrases: the binding's voice stop words (ChannelVoiceStopWord), read with the authority so the stop word's cheap
+// pre-check needs no read of its own.
+internal sealed record ChannelVoiceContextAuthority(bool CanCollect, bool CanTrigger, ChannelRoute? Route = null,
+    IReadOnlyList<string>? StopPhrases = null)
 {
     internal Guid? OwnerUserId => Route?.OwnerUserId;
     internal ChannelVoiceContextRoute? ContextRoute => Route is { } route ? new(route.BindingId, route.Generation) : null;
@@ -34,7 +37,8 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
         SELECT EXISTS (
             SELECT 1 FROM channel_allowed_users u
             WHERE u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
-              AND u.native_user_id=@user_id AND u.enabled)
+              AND u.native_user_id=@user_id AND u.enabled),
+            b.voice_stop_phrases
         FROM channel_accounts a
         INNER JOIN channel_bindings b
           ON b.account_id=a.id
@@ -77,9 +81,13 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
             command.Parameters.AddWithValue("scope_id", target.ScopeId);
             command.Parameters.AddWithValue("conversation_id", target.ConversationId);
             command.Parameters.Add("user_id", NpgsqlDbType.Text).Value = (object?)nativeUserId ?? DBNull.Value;
-            var canTrigger = await command.ExecuteScalarAsync(cancellationToken);
+            ChannelVoiceContextAuthority authority = new(false, false);
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                if (await reader.ReadAsync(cancellationToken))
+                    authority = new(true, reader.GetBoolean(0), route,
+                        reader.IsDBNull(1) ? ChannelVoiceStopWord.DefaultPhrases : reader.GetFieldValue<string[]>(1));
             await scope.CommitAsync(cancellationToken);
-            return canTrigger is bool trigger ? new(true, trigger, route) : new(false, false);
+            return authority;
         }
     }
 }

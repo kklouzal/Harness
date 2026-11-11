@@ -137,6 +137,8 @@ export type ChannelBinding = NodeAssignment & {
   // Voice turn coalescing: rapid utterances before the reply is heard become one combined turn.
   // Voice bindings only.
   voiceCoalescing: boolean
+  // The voice stop words, in the Administrator's order (["stop"] unless the binding has its own); empty for text.
+  voiceStopPhrases: string[]
   // True keeps tools on the binding's node; false makes it only the default.
   nodeRestricted: boolean
   showThinking: boolean
@@ -439,6 +441,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || typeof item.requireAgentName !== 'boolean'
         || typeof item.multiUser !== 'boolean' || item.multiUser && item.conversationKind !== 'group'
         || typeof item.voiceCoalescing !== 'boolean' || item.voiceCoalescing && item.channelMode !== 'voice'
+        || !Array.isArray(item.voiceStopPhrases) || item.voiceStopPhrases.length > MAX_VOICE_STOP_PHRASES
+        || !item.voiceStopPhrases.every((phrase) => string(phrase, MAX_VOICE_STOP_PHRASE_CHARACTERS))
         || typeof item.nodeRestricted !== 'boolean'
         || typeof item.showThinking !== 'boolean'
         || typeof item.showTokenUsage !== 'boolean'
@@ -504,6 +508,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       nodeRestricted: item.nodeRestricted,
       ...decodeNodeAssignment(item),
       voiceCoalescing: item.voiceCoalescing,
+      voiceStopPhrases: item.voiceStopPhrases as string[],
       showThinking: item.showThinking,
       showTokenUsage: item.showTokenUsage,
       projectId: item.projectId,
@@ -751,3 +756,64 @@ export const pluginSupportsInboundKind = (
   && plugin.capabilityNames.includes(kind === 'direct'
     ? 'inboundDirectMessages'
     : 'inboundGroupMessages')
+
+// Voice stop words (docs/channels.md#voice-stop-word). The server validates and normalizes them; this mirrors its rules
+// and messages (ChannelVoiceStopWord) so the form refuses an entry before saving.
+export const DEFAULT_VOICE_STOP_PHRASES: readonly string[] = ['stop']
+export const MAX_VOICE_STOP_PHRASES = 16
+export const MAX_VOICE_STOP_PHRASE_WORDS = 4
+export const MAX_VOICE_STOP_PHRASE_CHARACTERS = 40
+const STOP_PHRASE_FILLERS = ['hey', 'ok', 'okay', 'please', 'it', 'that', 'now', 'talking', 'playing']
+const stopWordCharacter = /^[\p{L}\p{Nd}\p{Mn}\p{Mc}]$/u
+// .NET's whitespace (Rune.IsWhiteSpace, string.Trim): Unicode White_Space, which has U+0085 and not U+FEFF, unlike JS \s.
+const stopWhiteSpace = /^\p{White_Space}$/u
+const trimStopWhiteSpace = (text: string) => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+
+/** Lower-case words as the server tokenizes transcripts: letters, digits and marks, apostrophes inside a word (as '). */
+export function voiceStopTokens(text: string): string[] {
+  const tokens: string[] = []
+  let word = ''
+  for (const character of text.normalize('NFC')) {
+    if (stopWordCharacter.test(character)) word += character.toLowerCase()
+    else if ((character === "'" || character === '\u2019') && word) word += "'"
+    else if (word) {
+      tokens.push(word.replace(/'+$/u, ''))
+      word = ''
+    }
+  }
+  if (word) tokens.push(word.replace(/'+$/u, ''))
+  return tokens
+}
+
+const containsWords = (tokens: string[], words: string[]) => words.length > 0
+  && tokens.some((_, index) => words.every((word, offset) => tokens[index + offset] === word))
+
+/** The list to save, normalized and de-duplicated in order; throws the server's message for the first invalid entry. */
+export function normalizeVoiceStopPhrases(entries: readonly string[], agentName: string): string[] {
+  if (entries.length === 0) throw new Error('A voice binding needs at least one stop word.')
+  if (entries.length > MAX_VOICE_STOP_PHRASES) throw new Error(`At most ${MAX_VOICE_STOP_PHRASES} stop words can be set.`)
+  const name = voiceStopTokens(agentName)
+  const phrases: string[] = []
+  entries.forEach((entry, index) => {
+    const number = index + 1
+    const text = trimStopWhiteSpace(entry)
+    if (!text) throw new Error(`Stop word ${number} is empty.`)
+    const tooLong = `Stop word ${number} must be at most ${MAX_VOICE_STOP_PHRASE_CHARACTERS} characters.`
+    if (text.length > MAX_VOICE_STOP_PHRASE_CHARACTERS * 4) throw new Error(tooLong)
+    for (const character of text.normalize('NFC'))
+      if (!stopWordCharacter.test(character) && !stopWhiteSpace.test(character) && character !== "'" && character !== '\u2019')
+        throw new Error(`Stop word ${number} may contain only letters, digits, apostrophes and spaces.`)
+    const words = voiceStopTokens(text)
+    if (words.length === 0) throw new Error(`Stop word ${number} is empty.`)
+    if (words.length > MAX_VOICE_STOP_PHRASE_WORDS) throw new Error(`Stop word ${number} must be at most ${MAX_VOICE_STOP_PHRASE_WORDS} words.`)
+    if (words.every((word) => STOP_PHRASE_FILLERS.includes(word)))
+      throw new Error(`Stop word ${number} needs a word other than ${STOP_PHRASE_FILLERS.slice(0, -1).join(', ')} and ${STOP_PHRASE_FILLERS.at(-1)}.`)
+    const phrase = words.join(' ')
+    if ([...phrase].length > MAX_VOICE_STOP_PHRASE_CHARACTERS) throw new Error(tooLong)
+    if (!phrases.includes(phrase)) phrases.push(phrase)
+  })
+  // After every entry's own checks, as the server checks the name once it has read the agent.
+  const named = entries.findIndex((entry) => containsWords(voiceStopTokens(entry), name))
+  if (named >= 0) throw new Error(`Stop word ${named + 1} must not contain the agent\u2019s name.`)
+  return phrases
+}

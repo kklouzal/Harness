@@ -60,12 +60,16 @@ public sealed partial class ChannelManagementPostgreSqlTests
         [InlineData("empty_binding_disabled")]
         [InlineData("stop_word")]
         [InlineData("stop_word_context_only")]
+        [InlineData("stop_phrase")]
+        [InlineData("stop_phrase_replaces_stop")]
         public async Task VoiceIngressCollectsContextAndRechecksTurnAuthorityAfterTranscription(string scenario)
         {
             await WithVoiceNameFixtureAsync(async fixture =>
             {
-                using var create = await fixture.Client.PostAsJsonAsync(
-                    "/api/channel-bindings", fixture.Binding("voice-ingress-context"));
+                // The binding's own stop words: "cancel" and "be quiet" stop the audio, and "stop" is then ordinary speech.
+                var body = fixture.Binding("voice-ingress-context");
+                if (scenario.StartsWith("stop_phrase", StringComparison.Ordinal)) body["voiceStopPhrases"] = new[] { "Cancel", "be quiet" };
+                using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
                 Assert.Equal(HttpStatusCode.Created, create.StatusCode);
                 var bindingId = (await Json(create)).GetProperty("id").GetGuid();
                 var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -94,9 +98,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 contexts.Observe(account, 1, sessionId, session);
                 var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
                 var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
-                var stopWord = scenario.StartsWith("stop_word", StringComparison.Ordinal);
-                var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : stopWord ? "Voice name agent, stop."
-                    : "Nova, this came from the recorded speaker.");
+                var stopWord = scenario.StartsWith("stop_word", StringComparison.Ordinal) || scenario == "stop_phrase_replaces_stop";
+                var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : scenario == "stop_phrase" ? "Hey voice name agent, be quiet."
+                    : stopWord ? "Voice name agent, stop." : "Nova, this came from the recorded speaker.");
                 var stopRequests = new List<Guid>();
                 var stops = new ChannelVoicePlaybackStops((id, _) => { lock (stopRequests) stopRequests.Add(id); return Task.CompletedTask; });
                 var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Voice context test STT",
@@ -174,8 +178,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     }
                     var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
                     // The stop word of an allowed speaker stops the bot's audio and is never recorded; anyone else's is room context.
-                    Assert.Equal(scenario == "stop_word" ? [account.Id] : [], stopRequests);
-                    var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked" or "stop_word_context_only";
+                    Assert.Equal(scenario is "stop_word" or "stop_phrase" ? [account.Id] : [], stopRequests);
+                    var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked" or "stop_word_context_only"
+                        or "stop_phrase_replaces_stop";
                     if (retainsHistory)
                     {
                         var transcript = Assert.Single(snapshot.Transcripts);
@@ -202,7 +207,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     inbox.Parameters.AddWithValue("account", account.Id);
                     inbox.Parameters.AddWithValue("event", eventKey);
                     await using var reader = await inbox.ExecuteReaderAsync(deadline.Token);
-                    var shouldTrigger = scenario is "allowed" or "history_rejected" or "departed_expired" or "departed_rejoined";
+                    var shouldTrigger = scenario is "allowed" or "history_rejected" or "departed_expired" or "departed_rejoined"
+                        or "stop_phrase_replaces_stop";
                     Assert.Equal(shouldTrigger, await reader.ReadAsync(deadline.Token));
                     if (shouldTrigger)
                     {

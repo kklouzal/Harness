@@ -4,6 +4,115 @@ namespace Harness.Server.Tests;
 
 public sealed class ChannelVoiceStopTests
 {
+    private static readonly string[] Default = ChannelVoiceStopWord.DefaultPhrases;
+
+    // The owner's case: "Claudia, cancel." with the binding's word "cancel"; "stop" is then no longer a command.
+    [Theory]
+    [InlineData("Claudia, cancel.")]
+    [InlineData("Claudia cancel it")]
+    [InlineData("Hey Claudia, cancel cancel")]
+    [InlineData("Claudia, please cancel.")]
+    [InlineData("Cancel, Claudia.")]
+    [InlineData("Please cancel, Claudia")]
+    public void ABindingsOwnWordReplacesStop(string transcript)
+    {
+        string[] phrases = ["cancel"];
+        Assert.True(ChannelVoiceStopWord.MayBeCommand(transcript, phrases));
+        Assert.True(ChannelVoiceStopWord.IsCommand(transcript, "Claudia", phrases));
+        Assert.False(ChannelVoiceStopWord.IsCommand("Claudia, stop.", "Claudia", phrases));
+        Assert.False(ChannelVoiceStopWord.MayBeCommand("Claudia, stop.", phrases));
+    }
+
+    [Theory]
+    [InlineData("Claudia, cancel.")]
+    [InlineData("Claudia, stop.")]
+    [InlineData("Claudia, be quiet.")]
+    [InlineData("Hey Claudia, please be quiet")]
+    [InlineData("Be quiet, Claudia")]
+    [InlineData("Please be quiet Claudia now")]
+    [InlineData("Claudia, please stop")]
+    [InlineData("Claudia please stop now")]
+    public void AnyEntryOfTheListIsACommand(string transcript)
+    {
+        string[] phrases = ["cancel", "stop", "be quiet", "please stop now"];
+        Assert.True(ChannelVoiceStopWord.MayBeCommand(transcript, phrases));
+        Assert.True(ChannelVoiceStopWord.IsCommand(transcript, "Claudia", phrases));
+    }
+
+    // Several words match only exactly: no repetition and no trailing object.
+    [Theory]
+    [InlineData("Claudia, be quiet please.")]
+    [InlineData("Claudia, be quiet it")]
+    [InlineData("Claudia, be be quiet")]
+    [InlineData("Claudia, be quiet be quiet")]
+    [InlineData("Claudia, be.")]
+    [InlineData("Claudia, quiet.")]
+    [InlineData("Claudia, can you be quiet?")]
+    [InlineData("Be quiet.")]
+    [InlineData("I said be quiet to Claudia")]
+    [InlineData("Claudia, cancel the timer")]
+    [InlineData("Claudia, stop.")]
+    public void AMultiWordPhraseMatchesOnlyExactly(string transcript) =>
+        Assert.False(ChannelVoiceStopWord.IsCommand(transcript, "Claudia", ["be quiet", "cancel"]));
+
+    // A one-word entry also takes one trailing object word, so an everyday verb stops on ordinary speech ("keep playing");
+    // the form says so, and the choice is the Administrator's. A phrase of several words takes none.
+    [Theory]
+    [InlineData("Nova, keep playing", true)]
+    [InlineData("Nova, keep it", true)]
+    [InlineData("Nova keep talking", true)]
+    [InlineData("Nova, keep that.", true)]
+    [InlineData("Nova keep now", true)]
+    [InlineData("Keep playing, Nova", true)]
+    [InlineData("Nova, keep going", false)]
+    [InlineData("Nova, keep playing it", false)]
+    [InlineData("Nova, keep it going", false)]
+    [InlineData("Nova, keep on going", true)]
+    [InlineData("Nova, keep on going playing", false)]
+    public void AOneWordEntryTakesOneTrailingObjectWord(string transcript, bool command) =>
+        Assert.Equal(command, ChannelVoiceStopWord.IsCommand(transcript, "Nova", ["keep", "keep on going"]));
+
+    [Fact]
+    public void AListIsNormalizedDeduplicatedAndKeptInOrder()
+    {
+        Assert.Equal(["be quiet", "cancel", "stop"],
+            ChannelVoiceStopWord.NormalizePhrases(["  Be   QUIET ", "Cancel", "be quiet", "STOP"])!);
+        Assert.Equal(["don't", "zoë"], ChannelVoiceStopWord.NormalizePhrases(["Don’t", "Zoe\u0308"])!);
+        Assert.True(ChannelVoiceStopWord.IsCommand("Nova, don't.", "Nova", ChannelVoiceStopWord.NormalizePhrases(["Don’t"])!));
+        // The default list is stored as null.
+        Assert.Null(ChannelVoiceStopWord.NormalizePhrases(["Stop", "stop"]));
+        Assert.Equal(["stop", "cancel"], ChannelVoiceStopWord.NormalizePhrases(["stop", "cancel"])!);
+    }
+
+    [Theory]
+    [InlineData(new string[0], "A voice binding needs at least one stop word.")]
+    [InlineData(new[] { "stop", "" }, "Stop word 2 is empty.")]
+    [InlineData(new[] { "   " }, "Stop word 1 is empty.")]
+    [InlineData(new[] { "'" }, "Stop word 1 is empty.")]
+    [InlineData(new[] { "stop!" }, "Stop word 1 may contain only letters, digits, apostrophes and spaces.")]
+    [InlineData(new[] { "stop-now" }, "Stop word 1 may contain only letters, digits, apostrophes and spaces.")]
+    [InlineData(new[] { "one two three four five" }, "Stop word 1 must be at most 4 words.")]
+    [InlineData(new[] { "abcdefghij abcdefghij abcdefghij abcdefghij" }, "Stop word 1 must be at most 40 characters.")]
+    [InlineData(new[] { "please" }, "Stop word 1 needs a word other than hey, ok, okay, please, it, that, now, talking and playing.")]
+    [InlineData(new[] { "cancel", "hey now" }, "Stop word 2 needs a word other than hey, ok, okay, please, it, that, now, talking and playing.")]
+    public void InvalidListsAreRefusedWithTheEntryNumber(string[] entries, string message) =>
+        Assert.Equal(message, Assert.Throws<ChannelManagementValidationException>(
+            () => ChannelVoiceStopWord.NormalizePhrases(entries)).Message);
+
+    [Fact]
+    public void ListLengthAndAgentNameAreBounded()
+    {
+        Assert.Equal("At most 16 stop words can be set.", Assert.Throws<ChannelManagementValidationException>(
+            () => ChannelVoiceStopWord.NormalizePhrases(Enumerable.Range(0, 17).Select(index => $"word{index}").ToArray())).Message);
+        Assert.Equal(16, ChannelVoiceStopWord.NormalizePhrases(Enumerable.Range(0, 16).Select(index => $"word{index}").ToArray())!.Length);
+        Assert.Equal(40, ChannelVoiceStopWord.NormalizePhrases(["abcdefghi abcdefghi abcdefghi abcdefghij"])![0].Length);
+        Assert.Equal(2, ChannelVoiceStopWord.EntryNamingAgent(["cancel", "Claudia stop", "claudia"], "Claudia"));
+        Assert.Equal(1, ChannelVoiceStopWord.EntryNamingAgent(["claudia voice"], "Claudia Voice"));
+        Assert.Null(ChannelVoiceStopWord.EntryNamingAgent(["claudia"], "Claudia Voice"));
+        Assert.Null(ChannelVoiceStopWord.EntryNamingAgent(["claudias stop"], "Claudia"));
+        Assert.Equal("Stop word 2 must not contain the agent’s name.", ChannelVoiceStopWord.AgentNameError(2));
+    }
+
     [Theory]
     [InlineData("Nova, stop.")]
     [InlineData("nova stop")]
@@ -21,8 +130,8 @@ public sealed class ChannelVoiceStopTests
     [InlineData("Nova okay stop it")]
     public void TheAgentsNameWithTheStopPhraseIsACommand(string transcript)
     {
-        Assert.True(ChannelVoiceStopWord.MayBeCommand(transcript));
-        Assert.True(ChannelVoiceStopWord.IsCommand(transcript, "Nova"));
+        Assert.True(ChannelVoiceStopWord.MayBeCommand(transcript, Default));
+        Assert.True(ChannelVoiceStopWord.IsCommand(transcript, "Nova", Default));
     }
 
     [Theory]
@@ -40,15 +149,15 @@ public sealed class ChannelVoiceStopTests
     [InlineData("Nova, please please stop")]
     [InlineData("Nova, please don't stop")]
     public void ASentenceThatOnlyContainsStopIsNot(string transcript) =>
-        Assert.False(ChannelVoiceStopWord.IsCommand(transcript, "Nova"));
+        Assert.False(ChannelVoiceStopWord.IsCommand(transcript, "Nova", Default));
 
     [Fact]
     public void MultiWordAndAccentedNamesMatchAsWholeWords()
     {
-        Assert.True(ChannelVoiceStopWord.IsCommand("Claudia Voice, stop.", "Claudia Voice"));
-        Assert.False(ChannelVoiceStopWord.IsCommand("Claudia, stop.", "Claudia Voice"));
-        Assert.True(ChannelVoiceStopWord.IsCommand("Zoë stop", "zoë"));
-        Assert.False(ChannelVoiceStopWord.MayBeCommand("Nova, what's up?"));
+        Assert.True(ChannelVoiceStopWord.IsCommand("Claudia Voice, stop.", "Claudia Voice", Default));
+        Assert.False(ChannelVoiceStopWord.IsCommand("Claudia, stop.", "Claudia Voice", Default));
+        Assert.True(ChannelVoiceStopWord.IsCommand("Zoë stop", "zoë", Default));
+        Assert.False(ChannelVoiceStopWord.MayBeCommand("Nova, what's up?", Default));
     }
 
     // A stop cancels the delivery at once and completes when the bridge has stopped the audio, not before.

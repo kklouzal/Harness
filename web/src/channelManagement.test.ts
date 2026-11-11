@@ -11,6 +11,8 @@ import {
   decodeChannelAccounts,
   decodeChannelAuthentication,
   decodeChannelBindings,
+  normalizeVoiceStopPhrases,
+  voiceStopTokens,
   decodeChannelConversationRotation,
   decodeChannelPlugins,
   decodeChannelProjects,
@@ -159,7 +161,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
-    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true,
+    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true,
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
@@ -191,7 +193,7 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
-    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
@@ -212,7 +214,7 @@ test('memory lookups are a strict boolean flag that only a multi-user binding ca
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
-    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: true,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
@@ -232,7 +234,7 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'voice room', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single',
-    channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, voiceStopPhrases: ['stop'], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
@@ -248,6 +250,55 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     assert.throws(() => decodeChannelBindings([{ ...base, voiceCoalescing: invalid }]), /bindings response is invalid/)
 })
 
+test('voice stop words are normalized, de-duplicated in order and refused with the server\'s messages', () => {
+  assert.deepEqual(normalizeVoiceStopPhrases(['  Be   QUIET ', 'Cancel', 'be quiet', 'STOP'], 'Claudia'), ['be quiet', 'cancel', 'stop'])
+  assert.deepEqual(normalizeVoiceStopPhrases(['Don\u2019t', 'Zoe\u0308'], 'Claudia'), ["don't", 'zo\u00eb'])
+  assert.deepEqual(voiceStopTokens("…Nova — stop it'"), ['nova', 'stop', 'it'])
+  assert.equal(normalizeVoiceStopPhrases(Array.from({ length: 16 }, (_, index) => `word${index}`), 'Claudia').length, 16)
+  assert.deepEqual(normalizeVoiceStopPhrases(['abcdefghi abcdefghi abcdefghi abcdefghij'], 'Claudia'), ['abcdefghi abcdefghi abcdefghi abcdefghij'])
+  const refused: [string[], string][] = [
+    [[], 'A voice binding needs at least one stop word.'],
+    [Array.from({ length: 17 }, (_, index) => `word${index}`), 'At most 16 stop words can be set.'],
+    [['stop', ''], 'Stop word 2 is empty.'],
+    [['   '], 'Stop word 1 is empty.'],
+    [["'"], 'Stop word 1 is empty.'],
+    [['stop!'], 'Stop word 1 may contain only letters, digits, apostrophes and spaces.'],
+    [['stop-now'], 'Stop word 1 may contain only letters, digits, apostrophes and spaces.'],
+    [['one two three four five'], 'Stop word 1 must be at most 4 words.'],
+    [['abcdefghij abcdefghij abcdefghij abcdefghij'], 'Stop word 1 must be at most 40 characters.'],
+    [['please'], 'Stop word 1 needs a word other than hey, ok, okay, please, it, that, now, talking and playing.'],
+    [['cancel', 'hey now'], 'Stop word 2 needs a word other than hey, ok, okay, please, it, that, now, talking and playing.'],
+    [['cancel', 'Claudia stop', 'claudia'], 'Stop word 2 must not contain the agent\u2019s name.'],
+    // Every entry's own checks come first, as on the server.
+    [['claudia stop', 'stop!'], 'Stop word 2 may contain only letters, digits, apostrophes and spaces.'],
+  ]
+  for (const [entries, message] of refused)
+    assert.throws(() => normalizeVoiceStopPhrases(entries, 'Claudia'), { message })
+  assert.throws(() => normalizeVoiceStopPhrases(['claudia voice'], 'Claudia Voice'), { message: 'Stop word 1 must not contain the agent\u2019s name.' })
+  assert.deepEqual(normalizeVoiceStopPhrases(['claudia'], 'Claudia Voice'), ['claudia'])
+  // Whitespace is .NET's: U+0085 separates and is trimmed, U+FEFF is neither.
+  assert.deepEqual(normalizeVoiceStopPhrases(['\u0085be\u0085quiet\u0085'], 'Claudia'), ['be quiet'])
+  assert.throws(() => normalizeVoiceStopPhrases(['\u0085'], 'Claudia'), { message: 'Stop word 1 is empty.' })
+  for (const entry of ['\ufeff', '\ufeffstop', 'be\ufeffquiet'])
+    assert.throws(() => normalizeVoiceStopPhrases([entry], 'Claudia'), { message: 'Stop word 1 may contain only letters, digits, apostrophes and spaces.' })
+  assert.deepEqual(normalizeVoiceStopPhrases(['claudias stop'], 'Claudia'), ['claudias stop'])
+})
+
+test('bindings carry their voice stop words as a bounded list of strings', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak', agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null, displayName: 'voice room', conversationKind: 'group',
+    nativeScopeId: 'server', nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false,
+    multiUser: false, voiceCoalescing: true, voiceStopPhrases: ['cancel', 'be quiet'], nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+    allowMemoryLookups: false,
+  }
+  assert.deepEqual(decodeChannelBindings([base])[0]?.voiceStopPhrases, ['cancel', 'be quiet'])
+  for (const invalid of [undefined, null, 'stop', [1], [''], ['x'.repeat(41)], Array.from({ length: 17 }, () => 'stop')])
+    assert.throws(() => decodeChannelBindings([{ ...base, voiceStopPhrases: invalid }]), /bindings response is invalid/)
+})
+
 test('coding bindings carry their project and diff setting consistently', () => {
   const base = {
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
@@ -255,7 +306,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'builds', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
-    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
@@ -366,7 +417,7 @@ test('bindings carry the tools switched off for them, as strings', () => {
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak', agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null, displayName: 'room', conversationKind: 'group',
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
-    multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
+    multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
     createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
   }])
@@ -381,7 +432,7 @@ test('bindings carry active memory, which is never on for a multi-user binding o
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak', agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null, displayName: 'room', conversationKind: 'group',
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
-    multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
+    multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
     createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: [], activeMemory: true, activeMemorySummarize: 'off', allowMemoryLookups: false,
   }])
