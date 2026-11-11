@@ -7,7 +7,7 @@ import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
+import { harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
 import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
@@ -198,16 +198,18 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
   const reports = useMemo(() => subagentLinks && message.role === 'user' ? subagentReportIds(message.content) : [],
     [message.content, message.role, subagentLinks])
+  // A wake turn's input is Harness's own notice, not something the user typed: labelled as such, without Edit.
+  const notice = harnessNoticeLabel(message)
   const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
     !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
   return (
-    <article data-role={message.role}>
+    <article data-origin={notice ? 'harness' : undefined} data-role={message.role}>
       <div className="message-header">
         <span className="message-label"><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>
-          {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
+          {notice ? `Harness · ${notice}` : message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
         <span className="message-actions">
         <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />
-        {onEdit && <button className="message-edit" onClick={() => onEdit(message)} type="button"
+        {onEdit && !notice && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
         </span>
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>

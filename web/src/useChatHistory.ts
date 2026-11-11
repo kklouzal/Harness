@@ -68,7 +68,15 @@ export function useChatHistory<T extends Row>(
   const [selection, setSelection] = useState<{ key: string; start: string | null } | null>(null)
   const [request, setRequest] = useState<{ key: string; loading: boolean; error: string | null } | null>(null)
   // Whether the view follows the newest rows, for the owner's "Jump to latest" control. Set only when the lock flips.
-  const [following, setFollowing] = useState(true)
+  const [following, publishFollowing] = useState(true)
+  const followingNow = useRef(true)
+  // Called from layout effects and observers on every observation: an update is scheduled only when the lock flips, so
+  // an unchanged observation never asks React for a (synchronous) render that would also flush the owner's pending work.
+  const setFollowing = (value: boolean) => {
+    if (followingNow.current === value) return
+    followingNow.current = value
+    publishFollowing(value)
+  }
   const controller = useRef<AbortController | null>(null)
   const revealing = useRef(false)
   const loadedRows = useRef(false)
