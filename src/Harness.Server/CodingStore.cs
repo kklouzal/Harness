@@ -272,15 +272,32 @@ internal static partial class CodingSchema
 
     /// <summary>
     /// Schema 20: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
-    /// Replaces the check of schemas up to 19, found by its definition because it was never named; a database that
-    /// already has the new check (a fresh one, or a second run) is left as it is.
+    /// Replaces the check of schemas up to 19, <c>CHECK ((kind = 'base') = (run_id IS NULL))</c>. That check was declared
+    /// without a name in the table's CREATE TABLE, so PostgreSQL named it (<c>coding_checkpoints_check</c>, or with a
+    /// number appended where that name was taken in the schema); it is therefore found among the table's checks by
+    /// its definition under any name, compared without whitespace, parentheses, casts and letter case, because the
+    /// text <c>pg_get_constraintdef</c> prints is not a contract across PostgreSQL versions. Idempotent: a database
+    /// that already has the new check and no old one (a fresh one, or a second run) is left as it is. A database
+    /// with neither is not one this step understands, and the migration stops with the table's checks in the error
+    /// instead of leaving it without the rule.
     /// </summary>
     internal const string RunlessCheckpointsSql = """
-        DO $runless_checkpoints$ DECLARE run_check text; BEGIN
-            SELECT conname INTO run_check FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c'
-                AND pg_get_constraintdef(oid) = 'CHECK (((kind = ''base''::text) = (run_id IS NULL)))';
-            IF run_check IS NOT NULL THEN
-                EXECUTE format('ALTER TABLE coding_checkpoints DROP CONSTRAINT %I', run_check);
+        DO $runless_checkpoints$ DECLARE old_check text; found_old boolean := FALSE; BEGIN
+            FOR old_check IN SELECT conname FROM pg_constraint
+                WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c' AND conname <> 'coding_checkpoints_run_check'
+                  AND lower(regexp_replace(pg_get_constraintdef(oid), '::[A-Za-z_"]+( varying)?|[\s()]', '', 'g'))
+                      IN ('checkkind=''base''=run_idisnull', 'checkrun_idisnull=kind=''base''')
+            LOOP
+                EXECUTE format('ALTER TABLE coding_checkpoints DROP CONSTRAINT %I', old_check);
+                found_old := TRUE;
+            END LOOP;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c'
+                AND conname = 'coding_checkpoints_run_check') THEN
+                IF NOT found_old THEN
+                    RAISE EXCEPTION 'Schema 20: coding_checkpoints has neither the check (kind = ''base'') = (run_id IS NULL) nor coding_checkpoints_run_check. Its checks: %',
+                        (SELECT COALESCE(string_agg(conname || ' ' || pg_get_constraintdef(oid), '; ' ORDER BY conname), 'none')
+                         FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c');
+                END IF;
                 ALTER TABLE coding_checkpoints ADD CONSTRAINT coding_checkpoints_run_check
                     CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL));
             END IF;

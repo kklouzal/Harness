@@ -84,4 +84,99 @@ public sealed class SchemaVersionTwentyPostgreSqlTests
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ExecuteAsync(cs, RunlessTurnSql, ("checkpoint", turn)))).SqlState);
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
+
+    private const string RunChecksSql = "SELECT COALESCE(string_agg(conname || ' ' || pg_get_constraintdef(oid), ';' ORDER BY conname), '') FROM pg_constraint " +
+        "WHERE conrelid='coding_checkpoints'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%run_id%'";
+    private const string NewRunCheck = "coding_checkpoints_run_check CHECK ((((kind <> 'base'::text) OR (run_id IS NULL)) AND " +
+        "((kind <> ALL (ARRAY['snapshot'::text, 'turn'::text])) OR (run_id IS NOT NULL))))";
+
+    private static async Task<(PrivatePostgresSchema Fresh, PrivatePostgresSchema Upgraded, Microsoft.Extensions.Configuration.IConfiguration Configuration)> SchemasAsync(string name)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var fresh = new PrivatePostgresSchema();
+        await fresh.InitializeAsync();
+        var upgraded = new PrivatePostgresSchema();
+        await upgraded.InitializeAsync();
+        await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(fresh.ConnectionString, $"schema20-{name}-fresh-{Guid.NewGuid():N}", "Fresh"), token);
+        var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema20-{name}-upgrade-{Guid.NewGuid():N}", "Upgrade");
+        await TestDatabase.InitializeAsync(configuration, token);
+        return (fresh, upgraded, configuration);
+    }
+
+    // The whole chain: a database taken down to the oldest schema this build converts (every down step, so the run
+    // check is schema 4's) and migrated forward through every step ends with the new check and a fresh schema's catalog.
+    [PostgreSqlFact]
+    public async Task TheOldestMigratableSchemaWalksTheWholeChainToTheNewCheck()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var (fresh, upgraded, configuration) = await SchemasAsync("chain");
+        await using var disposeFresh = fresh;
+        await using var disposeUpgraded = upgraded;
+        var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, RestoreSchemaFourSql);
+        Assert.Equal(DatabaseInitializer.OldestMigratableSchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("coding_checkpoints_check CHECK (((kind = 'base'::text) = (run_id IS NULL)))", await ScalarAsync<string>(cs, RunChecksSql));
+
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(NewRunCheck, await ScalarAsync<string>(cs, RunChecksSql));
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+    }
+
+    // The old check was never named in the DDL, so its name is whatever PostgreSQL chose when the table was created
+    // (coding_checkpoints_check unless that name was taken in the schema): the migration finds it by what it says.
+    [PostgreSqlTheory]
+    [InlineData("ALTER TABLE coding_checkpoints RENAME CONSTRAINT coding_checkpoints_check TO coding_checkpoints_check2")]
+    [InlineData("ALTER TABLE coding_checkpoints RENAME CONSTRAINT coding_checkpoints_check TO \"Checkpoints Check 7\"")]
+    [InlineData("ALTER TABLE coding_checkpoints DROP CONSTRAINT coding_checkpoints_check, " +
+        "ADD CONSTRAINT coding_checkpoints_kind_run_id_check CHECK ((run_id IS NULL) = ((kind)::text = 'base'))")]
+    public async Task TheOldCheckIsReplacedUnderAnyNameAndSpelling(string disguise)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var (fresh, upgraded, configuration) = await SchemasAsync("named");
+        await using var disposeFresh = fresh;
+        await using var disposeUpgraded = upgraded;
+        var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, RestoreSchemaNineteenSql);
+        await ExecuteAsync(cs, disguise);
+        Assert.DoesNotContain("coding_checkpoints_check ", await ScalarAsync<string>(cs, RunChecksSql), StringComparison.Ordinal);
+
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(NewRunCheck, await ScalarAsync<string>(cs, RunChecksSql));
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+    }
+
+    // Neither the old check nor the new one: the migration stops and changes nothing, instead of stamping a database
+    // that has no rule about a checkpoint's run. With both (an interrupted hand repair), only the old one goes.
+    [PostgreSqlFact]
+    public async Task AMissingOldCheckStopsTheMigrationAndBothChecksLeaveTheNewOne()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var (fresh, upgraded, configuration) = await SchemasAsync("missing");
+        await using var disposeFresh = fresh;
+        await using var disposeUpgraded = upgraded;
+        var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, RestoreSchemaNineteenSql);
+        await ExecuteAsync(cs, "ALTER TABLE coding_checkpoints DROP CONSTRAINT coding_checkpoints_check");
+
+        var stopped = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => DatabaseInitializer.MigrateAsync(configuration, token));
+        Assert.Equal("P0001", stopped.SqlState);
+        Assert.Contains("coding_checkpoints has neither the check (kind = 'base') = (run_id IS NULL) nor coding_checkpoints_run_check", stopped.MessageText, StringComparison.Ordinal);
+        Assert.Contains("coding_checkpoints_check1 CHECK", stopped.MessageText, StringComparison.Ordinal);
+        Assert.Equal(19, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("", await ScalarAsync<string>(cs, RunChecksSql));
+
+        await ExecuteAsync(cs, """
+            ALTER TABLE coding_checkpoints ADD CONSTRAINT coding_checkpoints_check CHECK ((kind = 'base') = (run_id IS NULL)),
+                ADD CONSTRAINT coding_checkpoints_run_check
+                    CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL));
+            """);
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(NewRunCheck, await ScalarAsync<string>(cs, RunChecksSql));
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+    }
 }
