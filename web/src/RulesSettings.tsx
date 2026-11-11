@@ -172,8 +172,12 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
     {data && (data.canEditGlobal
       ? <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness. An Agent or Project rule applies to one of your own agents or projects. Every account sees the Global rules and adds rules for its own agents and projects under Account → Rules; only an Administrator changes Global rules, and nobody sees another account’s own rules.</p>
       : <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness, yours included; an Administrator manages those. A rule you add applies to one of your own agents or projects and to nobody else’s. Your rules can refuse more, never less: none of them lifts a Global deny.</p>)}
-    <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
+    {/* Folded so the rules themselves are near the top, on a phone above all; the summary still says the limits exist. */}
+    <details className="rules-limits">
+      <summary>What rules do not cover: they are guardrails, not a security boundary</summary>
+    <p className="muted">The sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
     <p className="muted">Shell and path rules apply only to tools running on Harness. On a device only tool rules apply, so a rule such as the seeded force-push refusal does not cover commands run there. Devices have their own protections instead: deletes outside a device’s approved folders, writes to system or protected files and commands that could break the system ask you first (Devices → device → Approved folders).</p>
+    </details>
     {projectFilter && <div className="rules-filter-banner" role="status">
       <p>Showing the global rules and the rules of project <strong>{projectFilter.name}</strong>. Rules of the agent running a
         conversation apply as well.</p>
