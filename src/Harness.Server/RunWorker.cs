@@ -4593,7 +4593,15 @@ internal sealed class RunWorker(
             revision = job.Revision,
             prompt = fullPrompt ? job.Prompt : preview,
             prompt_truncated = !fullPrompt && CronTools.PromptPreviewIsTruncated(job.Prompt),
-            interval_seconds = job.IntervalSeconds,
+            // An interval schedule names its seconds; a clock-time one its days, time and the instance zone.
+            interval_seconds = job.LocalTime is null ? job.IntervalSeconds : (int?)null,
+            schedule = job.LocalTime is { } at && job.Weekdays is { } days
+                ? $"{CronSchedule.DescribeCalendar(at, days)} {InstanceTimeZone.Current.Id ?? "instance time"}" : null,
+            paused = job.PausedAt is null ? (bool?)null : true,
+            // Where each run's final reply is posted, or why it is not.
+            delivers_to = !job.DeliverToOrigin ? null
+                : job.Origin is not { Available: true } ? "unavailable (the creating conversation or channel is gone)"
+                : job.Origin.Kind == "channel" ? "the channel that created it" : "the conversation that created it",
             max_run_duration_seconds = job.MaxRunDurationSeconds,
             isolated = job.Isolated,
             one_shot = job.OneShot,
@@ -4601,7 +4609,7 @@ internal sealed class RunWorker(
             model = job.SelectedModel,
             reasoning_effort = job.ReasoningEffort,
             // An admitted one-shot has started its single run: it has no next run and is removed once that run settles.
-            next_run_at = job.OneShotAdmitted ? (DateTime?)null : job.NextRunAt,
+            next_run_at = job.OneShotAdmitted || job.PausedAt is not null ? (DateTime?)null : job.NextRunAt,
             one_shot_admitted = job.OneShotAdmitted ? true : (bool?)null,
             // Why the scheduler holds due runs (CronJobRecord.Held), in words the model can pass on.
             on_hold = job.Held switch
@@ -4619,6 +4627,12 @@ internal sealed class RunWorker(
     // created; without this the model promises a reminder "here" that the people there never see.
     internal const string CronCreatedNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
         "replies there do not appear in this conversation or its channel. Say so when confirming the schedule.";
+    // The default for a job created from a conversation people read: say where the results go. Each run is told how to
+    // stay quiet (CronDelivery.RunNote).
+    internal const string CronDeliversNote = "Each run's final reply is posted to this conversation (in a channel, as a " +
+        "message there); the runs themselves are in the Cron view.";
+    internal const string CronVoiceNote = "Each occurrence runs in a conversation of its own, shown in the Cron view; " +
+        "results are never spoken into a voice conversation. Say so when confirming the schedule.";
 
     private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
         "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
@@ -4643,18 +4657,24 @@ internal sealed class RunWorker(
                 || !string.Equals(provider.Type, context.Provider.Type, StringComparison.Ordinal)
                 || !ProviderUsage.Allows(provider.UseFor, ProviderPurpose.Chat))
                 return Failure("The executing provider changed or was disabled; the scheduled job was not created.");
+            if (FirstRunError(arguments.FirstRunAt, now) is { } firstRunError) return Failure(firstRunError);
             var result = await context.CronJobStore.CreateAsync(
                 context.Claim.OwnerUserId,
                 context.AgentId,
                 new CronJobInput(
                     arguments.Prompt!,
-                    arguments.IntervalSeconds!.Value,
+                    // A clock-time job keeps a day as its stored interval (the schedule an older build would follow).
+                    arguments.IntervalSeconds ?? CronSchedule.SecondsPerDay,
                     arguments.MaxRunDurationSeconds ?? 3_600,
                     arguments.Isolated ?? false,
                     arguments.OneShot ?? false,
                     provider,
                     context.Claim.ProviderModel,
-                    context.Claim.ProviderReasoningEffort),
+                    context.Claim.ProviderReasoningEffort,
+                    NextRunAt: arguments.FirstRunAt,
+                    LocalTime: arguments.At, Weekdays: arguments.Days, CalendarSet: true,
+                    DeliverToOrigin: arguments.Deliver,
+                    OriginRunId: context.Claim.Id),
                 now,
                 cancellationToken);
             if (result.Status != CronMutationStatus.Succeeded)
@@ -4662,7 +4682,8 @@ internal sealed class RunWorker(
                     ? "The executing agent was not found."
                     : "The provider changed while the scheduled job was being created; call cron_list before retrying.");
             context.CronJobWakeSignal?.Signal();
-            return Success("created", result.Job!, CronCreatedNote);
+            return Success("created", result.Job!, result.Job!.Origin is { Kind: "voice" } ? CronVoiceNote
+                : result.Job.DeliverToOrigin ? CronDeliversNote : CronCreatedNote);
         }
 
         var jobId = arguments.JobId!.Value;
@@ -4673,6 +4694,28 @@ internal sealed class RunWorker(
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
         if (current is null) return Failure(CronJobNotFoundError);
+
+        if (arguments.Action is "pause" or "resume" or "run_now")
+        {
+            // Not definition edits (the revision stays), but the caller must have read the job it acts on.
+            if (current.Revision != arguments.ExpectedRevision) return Failure(MutationError(CronMutationStatus.Conflict));
+            var outcome = arguments.Action == "run_now"
+                ? await context.CronJobStore.RunNowAsync(context.Claim.OwnerUserId, jobId, now, cancellationToken)
+                : await context.CronJobStore.SetPausedAsync(context.Claim.OwnerUserId, jobId, arguments.Action == "pause", now, cancellationToken, context.AgentId);
+            if (outcome != CronMutationStatus.Succeeded)
+                return Failure(outcome switch
+                {
+                    CronMutationStatus.NotFound => CronJobNotFoundError,
+                    CronMutationStatus.Conflict => arguments.Action == "pause" ? "The scheduled job is already paused." : "The scheduled job is not paused.",
+                    CronMutationStatus.Active => "The scheduled job already has a queued or running run, or its one-shot run was already admitted; nothing was started.",
+                    CronMutationStatus.Paused => "The scheduled job is paused; resume it before run_now.",
+                    CronMutationStatus.Unavailable => "The scheduled job's provider is disabled or no longer serves conversations; nothing was started.",
+                    _ => "Scheduled job mutation failed."
+                });
+            context.CronJobWakeSignal?.Signal();
+            var changed = (await context.CronJobStore.GetAsync(context.Claim.OwnerUserId, jobId, cancellationToken)) ?? current;
+            return Success(arguments.Action switch { "pause" => "paused", "resume" => "resumed", _ => "run_requested" }, changed);
+        }
 
         if (arguments.Action == "remove")
         {
@@ -4699,6 +4742,11 @@ internal sealed class RunWorker(
         if (selectedProvider is null || !selectedProvider.Enabled
             || !ProviderUsage.Allows(selectedProvider.UseFor, ProviderPurpose.Chat))
             return Failure("The scheduled job's provider is unavailable or disabled; edit it in the Cron interface.");
+        if (FirstRunError(arguments.FirstRunAt, now) is { } editFirstRunError) return Failure(editFirstRunError);
+        if (arguments.FirstRunAt is not null && arguments.At is null && arguments.IntervalSeconds is null && current.LocalTime is not null)
+            return Failure("first_run_at belongs to an interval schedule; this job runs at a clock time. Change at or days instead.");
+        if (arguments.Deliver == true && current.Origin is null)
+            return Failure("This job was not created from a conversation, so it has nowhere to deliver; its results are in the Cron view.");
         var updated = await context.CronJobStore.UpdateAsync(
             context.Claim.OwnerUserId,
             jobId,
@@ -4711,7 +4759,11 @@ internal sealed class RunWorker(
                 arguments.OneShot ?? current.OneShot,
                 selectedProvider,
                 current.SelectedModel,
-                current.ReasoningEffort),
+                current.ReasoningEffort,
+                NextRunAt: arguments.FirstRunAt,
+                // at (+ days) makes it a clock-time job, interval_seconds an interval job; neither keeps its kind.
+                LocalTime: arguments.At, Weekdays: arguments.Days, CalendarSet: arguments.At is not null || arguments.IntervalSeconds is not null,
+                DeliverToOrigin: arguments.Deliver),
             now,
             cancellationToken,
             context.AgentId);
@@ -4733,6 +4785,11 @@ internal sealed class RunWorker(
             JsonSerializer.Serialize(new { error }),
             false,
             error);
+
+        static string? FirstRunError(DateTime? firstRunAt, DateTime utcNow) => firstRunAt is not { } first ? null
+            : first <= utcNow ? $"first_run_at must be in the future; current Harness UTC time is {YieldUntilTool.FormatUtc(utcNow)}."
+            : first > utcNow.AddSeconds(CronSchedule.MaximumIntervalSeconds) ? "first_run_at must be within 365 days."
+            : null;
 
         static string MutationError(CronMutationStatus status) => status switch
         {
