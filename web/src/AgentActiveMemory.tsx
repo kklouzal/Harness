@@ -242,7 +242,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
           </p>
           {profile.thresholds
             ? <ThresholdTable caption={`Current thresholds for ${agentName}`} thresholds={profile.thresholds} />
-            : <p className="muted">These models have no calibrated thresholds yet, so no notes are added until the weekly calibration fits them or you set an override.</p>}
+            : <p className="muted">These models have no calibrated thresholds yet, so no notes are added until a calibration fits them (Calibrate now below runs one without waiting for the weekly schedule) or you set an override.</p>}
         </>}
 
       <h4>Calibrations</h4>
