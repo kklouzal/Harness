@@ -271,17 +271,6 @@ internal static partial class CodingSchema
         """;
 
     /// <summary>
-    /// Schema 20: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
-    /// Replaces the check of schemas up to 19, <c>CHECK ((kind = 'base') = (run_id IS NULL))</c>. That check was declared
-    /// without a name in the table's CREATE TABLE, so PostgreSQL named it (<c>coding_checkpoints_check</c>, or with a
-    /// number appended where that name was taken in the schema); it is therefore found among the table's checks by
-    /// its definition under any name, compared without whitespace, parentheses, casts and letter case, because the
-    /// text <c>pg_get_constraintdef</c> prints is not a contract across PostgreSQL versions. Idempotent: a database
-    /// that already has the new check and no old one (a fresh one, or a second run) is left as it is. A database
-    /// with neither is not one this step understands, and the migration stops with the table's checks in the error
-    /// instead of leaving it without the rule.
-    /// </summary>
-    /// <summary>
     /// Schema 24: <c>coding_checkpoints.noted_at</c>, when the agent was told of a checkpoint the user made outside a run
     /// (CodingOverlay.PendingUserCheckpointNotesAsync), as <c>coding_rewinds.noted_at</c> is for a files-only rewind. The
     /// user's syncs and milestones that exist when the column is added are marked noted: turns have run since, and a
@@ -297,6 +286,17 @@ internal static partial class CodingSchema
         END $noted_checkpoints$;
         """;
 
+    /// <summary>
+    /// Schema 20: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
+    /// Replaces the check of schemas up to 19, <c>CHECK ((kind = 'base') = (run_id IS NULL))</c>. That check was declared
+    /// without a name in the table's CREATE TABLE, so PostgreSQL named it (<c>coding_checkpoints_check</c>, or with a
+    /// number appended where that name was taken in the schema); it is therefore found among the table's checks by
+    /// its definition under any name, compared without whitespace, parentheses, casts and letter case, because the
+    /// text <c>pg_get_constraintdef</c> prints is not a contract across PostgreSQL versions. Idempotent: a database
+    /// that already has the new check and no old one (a fresh one, or a second run) is left as it is. A database
+    /// with neither is not one this step understands, and the migration stops with the table's checks in the error
+    /// instead of leaving it without the rule.
+    /// </summary>
     internal const string RunlessCheckpointsSql = """
         DO $runless_checkpoints$ DECLARE old_check text; found_old boolean := FALSE; BEGIN
             FOR old_check IN SELECT conname FROM pg_constraint
