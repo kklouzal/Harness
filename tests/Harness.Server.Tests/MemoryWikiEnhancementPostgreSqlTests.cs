@@ -351,7 +351,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
 
         var page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
         Assert.Equal(2, page.MemoryRequests.TotalCount);
-        Assert.Equal([remember.Id, revise.Id], page.MemoryRequests.Requests.Select(item => item.Id).Order());
+        Assert.Equal(new[] { remember.Id, revise.Id }.Order(), page.MemoryRequests.Requests.Select(item => item.Id).Order());
         var first = page.MemoryRequests.Requests.Single(item => item.Id == remember.Id);
         Assert.Equal((f.Agent, "A", "remember", true), (first.AgentId, first.AgentName, first.Action, first.Truncated));
         Assert.Equal(AttentionPages.MemoryRequestSnippetLength, first.Snippet.Length);
