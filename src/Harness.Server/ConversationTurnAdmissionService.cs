@@ -146,6 +146,22 @@ internal sealed class ConversationTurnAdmissionService(
         }
     }
 
+    // The skills a queued message sent, when the run is the turn its queue entry was promoted to (RunSteeringStore's
+    // promotion gives the run the entry's request ID); null otherwise.
+    private static async Task<Guid[]?> PromotedRequestSkillsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid runId, string requestId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT skill_ids FROM run_steering_requests
+            WHERE owner_user_id=@owner AND promoted_run_id=@run AND request_id=@request AND disposition='next_turn'
+            ORDER BY delivered_at, id LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("request", requestId);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid[];
+    }
+
     internal async Task<ConversationTurnAdmissionOutcome> AdmitAsync(
         Guid ownerUserId,
         Guid conversationId,
@@ -314,10 +330,11 @@ internal sealed class ConversationTurnAdmissionService(
                     if (!replayAttachments.SequenceEqual(attachments))
                         return new(ConversationTurnAdmissionStatus.AttachmentConflict);
                     // The skills this request sent, as recorded with it: steering that joined skills to the message
-                    // since, or a sent skill deleted since, leaves the request the same. A run admitted before schema 28
-                    // (or a queued message promoted to a turn, whose queue entry keeps its skills) recorded none, and is
-                    // compared with its message's attachments, as that schema did.
-                    replaySkills ??= await SkillStore.AttachedAsync(connection, transaction, replayMessageId, cancellationToken);
+                    // since, or a sent skill deleted since, leaves the request the same. A queued message promoted to a
+                    // turn recorded them on its queue entry (skill_ids, as sent). Only a run admitted before schema 28
+                    // has neither, and is compared with its message's attachments, as that schema did.
+                    replaySkills ??= await PromotedRequestSkillsAsync(connection, transaction, ownerUserId, replayRunId, requestId, cancellationToken)
+                        ?? await SkillStore.AttachedAsync(connection, transaction, replayMessageId, cancellationToken);
                     if (!replaySkills.SequenceEqual(skills))
                         return new(ConversationTurnAdmissionStatus.SkillConflict);
                     return new(ConversationTurnAdmissionStatus.Replayed, conversationId,

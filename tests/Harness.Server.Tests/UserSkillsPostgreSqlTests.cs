@@ -312,6 +312,18 @@ public sealed class UserSkillsPostgreSqlTests
         Assert.Equal(edited, await AcceptedRunAsync(client.PostAsJsonAsync(editPath, new { runId = first, content = "Start again", requestId = "edit-1", skillIds = new[] { d } })));
         await ConflictAsync(client.PostAsJsonAsync(editPath, new { runId = first, content = "Start again", requestId = "edit-1", skillIds = new[] { d, a } }), "skill_unavailable");
         Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id AND request_id='edit-1'", conversation.Id));
+
+        // A queued message promoted to a turn records what it sent on its queue entry: a retry of it as a turn (the web
+        // sends a failed queued message to /turns when nothing runs) is the same request after steering joined a skill.
+        using (var queued = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/queue", new { content = "Queued", requestId = "queue-1", skillIds = new[] { c } }))
+            Assert.Equal(HttpStatusCode.Accepted, queued.StatusCode);
+        await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", edited);
+        var promoted = await Scalar<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND request_id='queue-1'", conversation.Id);
+        Assert.True(await Scalar<bool>(cs, "SELECT request_skill_ids IS NULL FROM runs WHERE id=@id", promoted));
+        await SteerAndDeliverAsync(promoted, "steer-3", a);
+        Assert.Equal($"{c},{a}", await AttachedAsync(cs, promoted));
+        Assert.Equal(promoted, await AcceptedRunAsync(client.PostAsJsonAsync(turnsPath, new { content = "Queued", requestId = "queue-1", skillIds = new[] { c } })));
+        await ConflictAsync(client.PostAsJsonAsync(turnsPath, new { content = "Queued", requestId = "queue-1", skillIds = new[] { c, a } }), "skill_unavailable");
     }
 
     private static object Revised(string title) => new
