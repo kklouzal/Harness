@@ -2,6 +2,9 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
+/// <summary>An attached skill a send was refused for: its title, or null when no skill of the owner's has that id.</summary>
+internal sealed record UnavailableSkill(Guid Id, string? Title);
+
 internal sealed class SkillStore
 {
     private readonly string _connectionString;
@@ -366,19 +369,43 @@ internal sealed class SkillStore
 
     internal const int MaximumAttachedSkills = 3;
 
-    // True when every id names one of the owner's skills that can be attached now (active or shadow).
-    internal static async Task<bool> AttachableAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
+    // Null when every id names one of the owner's skills that can be attached now (active or shadow). Otherwise the ones
+    // that cannot, in the order sent, each with its title when it is one of the owner's (retired) and null when no such
+    // skill of theirs exists (deleted, or never theirs); empty when the list itself is refused (more than three, repeated).
+    internal static async Task<UnavailableSkill[]?> UnattachableAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid[] skills, CancellationToken cancellationToken)
     {
-        if (skills.Length == 0) return true;
+        if (skills.Length == 0) return null;
         if (skills.Length > MaximumAttachedSkills || skills.Any(id => id == Guid.Empty) || skills.Distinct().Count() != skills.Length)
-            return false;
-        await using var command = new NpgsqlCommand("""
-            SELECT count(*) FROM skills WHERE owner_user_id=@owner AND id=ANY(@skills) AND status IN ('active','shadow')
+            return [];
+        await using var command = new NpgsqlCommand($"""
+            SELECT listed.id, CASE WHEN s.id IS NOT NULL THEN {MessageSkillChips.TitleSql("s")} END
+            FROM unnest(@skills::uuid[]) WITH ORDINALITY listed(id, position)
+            LEFT JOIN skills s ON s.id=listed.id AND s.owner_user_id=@owner
+            WHERE s.id IS NULL OR s.status NOT IN ('active','shadow')
+            ORDER BY listed.position
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("skills", skills);
-        return (long)(await command.ExecuteScalarAsync(cancellationToken))! == skills.Length;
+        var unavailable = new List<UnavailableSkill>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            unavailable.Add(new(reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetString(1)));
+        return unavailable.Count == 0 ? null : [.. unavailable];
+    }
+
+    // The refusal's words: the skills by title (a deleted one has none left to name), or why the list was refused.
+    internal static string UnavailableText(IReadOnlyList<UnavailableSkill>? unavailable)
+    {
+        if (unavailable is not { Count: > 0 })
+            return $"One or more attached skills can no longer be attached (retired or deleted in the Skill Library), there are more than {MaximumAttachedSkills}, or they differ from the original request. Remove them and send again.";
+        var names = unavailable.Where(skill => skill.Title is not null).Select(skill => $"“{skill.Title}”").ToList();
+        var deleted = unavailable.Count(skill => skill.Title is null);
+        if (deleted > 0) names.Add(deleted == 1 ? "a skill that was deleted" : $"{deleted} skills that were deleted");
+        var listed = names.Count == 1 ? names[0] : string.Join(", ", names.Take(names.Count - 1)) + " and " + names[^1];
+        return unavailable.Count == 1
+            ? $"{listed} can no longer be attached (retired or deleted in the Skill Library). Remove it and send again."
+            : $"{listed} can no longer be attached (retired or deleted in the Skill Library). Remove them and send again.";
     }
 
     internal static async Task<int> AttachAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid message,

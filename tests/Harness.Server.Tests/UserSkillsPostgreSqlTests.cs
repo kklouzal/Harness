@@ -230,13 +230,35 @@ public sealed class UserSkillsPostgreSqlTests
             Assert.Equal($"{d}", await AttachedAsync(cs, body.GetProperty("run").GetProperty("id").GetGuid()));
         }
 
-        // A skill retired meanwhile cannot be attached; one deleted leaves the messages that carried it.
+        // A skill retired meanwhile cannot be attached, and the refusal names it; one deleted leaves the messages that
+        // carried it and is refused as a skill that no longer exists (no title is left to name).
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync($"/api/skills/{b}/retire", null)).StatusCode);
         await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id);
-        await ConflictAsync(client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+        var refused = await ConflictAsync(client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
             new { content = "Retired", requestId = "retired", skillIds = new[] { b } }), "skill_unavailable");
+        Assert.Equal("“Skill B” can no longer be attached (retired or deleted in the Skill Library). Remove it and send again.",
+            refused.GetProperty("error").GetString());
+        Assert.Equal((b, "Skill B"), Unavailable(refused).Single());
+        // The transcript's chip of the retired skill says it can no longer be attached; the others still can.
+        var chips = (await client.GetFromJsonAsync<JsonElement>($"/api/conversations/{conversation.Id}/messages")).EnumerateArray()
+            .Where(m => m.TryGetProperty("skills", out _)).SelectMany(m => m.GetProperty("skills").EnumerateArray())
+            .Select(chip => (chip.GetProperty("id").GetGuid(), chip.GetProperty("attachable").GetBoolean())).ToArray();
+        Assert.Contains((b, false), chips);
+        Assert.DoesNotContain((b, true), chips);
+        Assert.Contains((a, true), chips);
         Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/skills/{a}")).StatusCode);
         Assert.Equal($"{b}", await AttachedAsync(cs, first));
+        // Every path names them: the queue (behind a run), Steer, and a deleted one with no title.
+        var third = await Scalar<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id ORDER BY created_at DESC LIMIT 1", conversation.Id);
+        await fixture.SetRunningAsync(third);
+        refused = await ConflictAsync(client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/queue",
+            new { content = "Queued with both", requestId = "queue-refused", skillIds = new[] { b, a } }), "skill_unavailable");
+        Assert.Equal("“Skill B” and a skill that was deleted can no longer be attached (retired or deleted in the Skill Library). Remove them and send again.",
+            refused.GetProperty("error").GetString());
+        Assert.Equal([(b, (string?)"Skill B"), (a, null)], Unavailable(refused));
+        refused = await ConflictAsync(client.PostAsJsonAsync($"/api/runs/{third}/steer",
+            new { content = "Steer with it", requestId = "steer-refused", skillIds = new[] { b } }), "skill_unavailable");
+        Assert.Equal((b, "Skill B"), Unavailable(refused).Single());
     }
 
     private static object Revised(string title) => new
@@ -265,13 +287,17 @@ public sealed class UserSkillsPostgreSqlTests
         JOIN messages m ON m.id=a.message_id WHERE m.run_id=@id AND m.role='user' AND m.run_sequence=0
         """, run);
 
-    private static async Task ConflictAsync(Task<HttpResponseMessage> request, string code)
+    private static async Task<JsonElement> ConflictAsync(Task<HttpResponseMessage> request, string code)
     {
         using var response = await request;
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(response.StatusCode == HttpStatusCode.Conflict, body.ToString());
         Assert.Equal(code, body.GetProperty("code").GetString());
+        return body;
     }
+
+    private static (Guid Id, string? Title)[] Unavailable(JsonElement refusal) => [.. refusal.GetProperty("unavailableSkills").EnumerateArray()
+        .Select(skill => (skill.GetProperty("id").GetGuid(), skill.GetProperty("title").ValueKind == JsonValueKind.Null ? null : skill.GetProperty("title").GetString()))];
 
     private static async Task Execute(NpgsqlConnection connection, string sql, params (string Name, object Value)[] parameters)
     {
