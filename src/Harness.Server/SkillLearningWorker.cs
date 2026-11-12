@@ -634,16 +634,13 @@ internal sealed class SkillLearningWorker(
         return result;
     }
 
-    // Related skills, when supplied, are the only refinement targets: a refinement must name one of them at its current
-    // revision. Each refinement rejection names its field and the valid pairs, which are the ids and revisions the
-    // model was given, so a correction can copy one or choose refinement: [] for a new skill.
     // Equal when every part an agent acts on (use-when condition, prerequisites, steps, pitfalls, verification, capability
-    // requirements) is the same after letter case and punctuation are set aside; title and summary are labels.
+    // requirements) is the same, section by section, after letter case and punctuation are set aside; title and summary
+    // are labels.
     internal static bool AddsNothing(SkillDocument candidate, SkillDocument current)
     {
-        static IEnumerable<string> Procedural(SkillDocument document) => [document.UseWhen, "\0requires", .. document.Requires,
-            "\0procedure", .. document.Procedure, "\0avoid", .. document.Avoid, "\0verify", .. document.Verify,
-            "\0capabilities", .. document.CapabilityRequirements];
+        static string[][] Procedural(SkillDocument document) => [[document.UseWhen], document.Requires, document.Procedure,
+            document.Avoid, document.Verify, document.CapabilityRequirements];
         static string Normal(string text)
         {
             var builder = new StringBuilder(text.Length);
@@ -654,9 +651,13 @@ internal sealed class SkillLearningWorker(
             }
             return builder.ToString().TrimEnd();
         }
-        return Procedural(candidate).Select(Normal).SequenceEqual(Procedural(current).Select(Normal));
+        return Procedural(candidate).Zip(Procedural(current))
+            .All(section => section.First.Select(Normal).SequenceEqual(section.Second.Select(Normal)));
     }
 
+    // Related skills, when supplied, are the only refinement targets: a refinement must name one of them at its current
+    // revision. Each refinement rejection names its field and the valid pairs, which are the ids and revisions the
+    // model was given, so a correction can copy one or choose refinement: [] for a new skill.
     internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text,
         SkillLearningReferences references, SkillLearningCorrections? corrections = null, IReadOnlyList<StoredSkill>? related = null)
     {

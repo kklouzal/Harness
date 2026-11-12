@@ -584,6 +584,10 @@ public sealed class SkillLearningTests
         Assert.False(SkillLearningWorker.AddsNothing(current with { UseWhen = "Before extracting any archive." }, current));
         // The same text moved to another section is a change.
         Assert.False(SkillLearningWorker.AddsNothing(current with { Avoid = [], Verify = [.. current.Verify, .. current.Avoid] }, current));
+        // Section boundaries are structural, not text a step can match: a step reading "Procedure" moved from the
+        // prerequisites to the steps is still a change.
+        Assert.False(SkillLearningWorker.AddsNothing(current with { Requires = [], Procedure = ["Procedure"] },
+            current with { Requires = ["Procedure"], Procedure = [] }));
     }
 
     // gemma4 filled the refinement item with a blank identity for a new skill; the correction named no field ("$",
