@@ -891,7 +891,8 @@ internal static partial class PlaywrightPageTool
         var mirrored = mirror is { Paths.Count: > 0 };
         if (mirror is { Paths: [var only] }) payload["worktree_path"] = only;
         else if (mirrored) payload["worktree_paths"] = mirror!.Paths;
-        if (mirrored)
+        if (mirror?.Note is { } mirrorNote) payload["worktree_note"] = mirrorNote;
+        else if (mirrored)
             payload["worktree_note"] = "The browser saves in the agent workspace; worktree_path is the copy media_view, file tools " +
                                        "and exec see here. .playwright-cli/ is git-excluded: in Build mode move a file out with exec " +
                                        "to keep it in the project.";

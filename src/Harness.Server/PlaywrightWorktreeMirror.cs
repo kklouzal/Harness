@@ -16,25 +16,34 @@ internal static partial class PlaywrightWorktreeMirror
     internal const string DirectoryName = ".playwright-cli";
 
     // The largest file Harness keeps as model media (AttachmentLimits.MediaCeilingBytes): media_view, the reason for
-    // the copy, refuses or compresses from there. Browser files are screenshots, videos, PDFs and saved state, so a
+    // the copy, refuses or compresses from there. Browser files are screenshots, videos, PDFs and snapshots, so a
     // larger one is not a file a model could use; it is reported instead of copied.
     internal const long MaximumBytes = AttachmentLimits.MediaCeilingBytes;
 
-    internal sealed record Outcome(IReadOnlyList<string> Paths, IReadOnlyList<string> Failures);
+    internal sealed record Outcome(IReadOnlyList<string> Paths, IReadOnlyList<string> Failures, string? Note = null);
+
+    // Files that carry the session's credentials stay in the agent workspace: saved state (cookies, local storage),
+    // traces (their network log records request headers) and one request's details. A worktree may be project storage
+    // on a remote share, and state_load, the only consumer of saved state, reads the agent workspace anyway.
+    internal static bool KeepsSessionCredentials(string action) => action is "state_save" or "trace_stop" or "request";
+
+    internal const string CredentialsNote =
+        "Not copied into the worktree: this file can hold the session's cookies or tokens, so it stays in the browser's " +
+        "agent workspace (state_load reads it there).";
 
     /// <summary>
     /// The agent-workspace files a succeeded action saved: its own output <c>path</c>, and the files the CLI's result
-    /// links to (default names such as <c>.playwright-cli/page-….png</c>, videos, traces). Only results the CLI writes
+    /// links to (default names such as <c>.playwright-cli/page-….png</c>, videos). Only results the CLI writes
     /// itself are read for links; evaluate and run_code results carry page-controlled text and are never parsed.
     /// </summary>
     internal static IReadOnlyList<string> OutputFiles(PlaywrightPageTool.Arguments arguments, PlaywrightPageResult result)
     {
-        if (result.Status != "succeeded") return [];
+        if (result.Status != "succeeded" || KeepsSessionCredentials(arguments.Action)) return [];
         var files = new List<string>();
         // video_start's path is where video_stop saves later, and that stop's result links to it.
         if (arguments.Path is { } path && PlaywrightPageTool.IsOutputPathAction(arguments.Action) && arguments.Action != "video_start")
             files.Add(path);
-        if (arguments.Action is "screenshot" or "pdf" or "snapshot" or "state_save" or "video_stop" or "trace_stop"
+        if (arguments.Action is "screenshot" or "pdf" or "snapshot" or "video_stop"
             && result.Result is { ValueKind: JsonValueKind.String } text)
             files.AddRange(ArtifactLink().Matches(text.GetString()!).Select(link => link.Groups[1].Value));
         return files.DistinctBy(file => Normalize(file) ?? file, StringComparer.Ordinal).ToArray();
@@ -48,6 +57,7 @@ internal static partial class PlaywrightWorktreeMirror
     internal static async Task<Outcome?> MirrorAsync(string agentWorkspace, string worktree,
         PlaywrightPageTool.Arguments arguments, PlaywrightPageResult result, ILogger? logger, CancellationToken cancellationToken)
     {
+        if (result.Status == "succeeded" && KeepsSessionCredentials(arguments.Action)) return new([], [], CredentialsNote);
         var files = OutputFiles(arguments, result);
         if (files.Count == 0) return null;
         var paths = new List<string>();
@@ -76,7 +86,7 @@ internal static partial class PlaywrightWorktreeMirror
     }
 
     // Both sides through the link-safe API: the source opened with no symlink and no mount crossing as a regular file
-    // (a trace's resources directory is reported, not copied), the copy prepared in the worktree's publication staging,
+    // (a directory is reported, not copied), the copy prepared in the worktree's publication staging,
     // which no sandbox reaches, and published by an atomic replacing rename, so taking the same name again replaces
     // the earlier copy and a reader never sees a partial file. Every destination component is opened without
     // following links, so a link the agent planted at .playwright-cli fails the copy instead of redirecting it.

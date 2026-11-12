@@ -43,8 +43,13 @@ public sealed class PlaywrightWorktreeMirrorTests : IDisposable
         Assert.Equal([".playwright-cli/video-a.webm", ".playwright-cli/video-a-1.webm"], PlaywrightWorktreeMirror.OutputFiles(
             Parse("""{"action":"video_stop"}"""),
             Succeeded("video_stop", "- [Video](.playwright-cli/video-a.webm)\n- [Video](.playwright-cli/video-a-1.webm)")));
-        Assert.Equal(["probeA/state.json"], PlaywrightWorktreeMirror.OutputFiles(
+        // Files carrying the session's cookies or tokens are never selected: saved state, traces, a request's details.
+        Assert.Empty(PlaywrightWorktreeMirror.OutputFiles(
             Parse("""{"action":"state_save","path":"probeA/state.json"}"""), Succeeded("state_save", "- [Storage state](probeA/state.json)")));
+        Assert.Empty(PlaywrightWorktreeMirror.OutputFiles(Parse("""{"action":"trace_stop"}"""),
+            Succeeded("trace_stop", "- [Trace](.playwright-cli/traces/t.trace)\n- [Network log](.playwright-cli/traces/t.network)")));
+        Assert.Empty(PlaywrightWorktreeMirror.OutputFiles(Parse("""{"action":"request","index":1,"path":"req.txt"}"""),
+            Succeeded("request", "- [Request](req.txt)")));
         // video_start's path is saved by video_stop, which reports it then.
         Assert.Empty(PlaywrightWorktreeMirror.OutputFiles(
             Parse("""{"action":"video_start","path":"clip.webm"}"""), Succeeded("video_start", "Video recording started.")));
@@ -55,6 +60,25 @@ public sealed class PlaywrightWorktreeMirrorTests : IDisposable
             Parse("""{"action":"evaluate","code":"document.title","path":"out/title.json"}"""), Succeeded("evaluate", "[x](secret.txt)")));
         Assert.Empty(PlaywrightWorktreeMirror.OutputFiles(Parse("""{"action":"screenshot","path":"a.png"}"""),
             new PlaywrightPageResult("failed", "screenshot", "default", null, "boom")));
+    }
+
+    [Fact]
+    public async Task SavedStateIsNotCopiedAndItsResultSaysWhereItStays()
+    {
+        var token = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(Path.Combine(Agent, "probeA"));
+        await File.WriteAllTextAsync(Path.Combine(Agent, "probeA", "state.json"), "{\"cookies\":[]}", token);
+        var outcome = await PlaywrightWorktreeMirror.MirrorAsync(Agent, Worktree,
+            Parse("""{"action":"state_save","path":"probeA/state.json"}"""),
+            Succeeded("state_save", "- [Storage state](probeA/state.json)"), null, token);
+        Assert.Empty(outcome!.Paths);
+        Assert.Empty(outcome.Failures);
+        Assert.False(Directory.Exists(Path.Combine(Worktree, ".playwright-cli")));
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            Succeeded("state_save", "- [Storage state](probeA/state.json)"), mirror: outcome));
+        Assert.False(payload.TryGetProperty("worktree_path", out _));
+        Assert.False(payload.TryGetProperty("mirror_error", out _));
+        Assert.Equal(PlaywrightWorktreeMirror.CredentialsNote, payload.GetProperty("worktree_note").GetString());
     }
 
     [Fact]
