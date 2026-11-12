@@ -11,20 +11,22 @@ const memoryStorage = (entries: Record<string, string> = {}) => {
 }
 const blocked = () => { throw new DOMException('blocked', 'SecurityError') }
 
-test('the stored choice is read as System when absent, unknown or unreadable', () => {
-  assert.equal(readThemeChoice(() => memoryStorage()), 'system')
-  assert.equal(readThemeChoice(() => memoryStorage({ [themeStorageKey]: 'sepia' })), 'system')
-  assert.equal(readThemeChoice(blocked), 'system')
+test('the stored choice is read as Dark, the default, when absent, unknown or unreadable', () => {
+  assert.equal(readThemeChoice(() => memoryStorage()), 'dark')
+  assert.equal(readThemeChoice(() => memoryStorage({ [themeStorageKey]: 'sepia' })), 'dark')
+  assert.equal(readThemeChoice(blocked), 'dark')
   for (const choice of ['dark', 'light', 'system'] as const) assert.equal(readThemeChoice(() => memoryStorage({ [themeStorageKey]: choice })), choice)
 })
 
-test('System removes the stored entry; a blocked storage reports that the choice was not kept', () => {
+test('Light and System are stored, Dark removes the entry; a blocked storage reports that the choice was not kept', () => {
   const storage = memoryStorage()
   assert.equal(writeThemeChoice(() => storage, 'light'), true)
   assert.equal(storage.values.get(themeStorageKey), 'light')
   assert.equal(writeThemeChoice(() => storage, 'system'), true)
+  assert.equal(storage.values.get(themeStorageKey), 'system')
+  assert.equal(writeThemeChoice(() => storage, 'dark'), true)
   assert.equal(storage.values.has(themeStorageKey), false)
-  assert.equal(writeThemeChoice(blocked, 'dark'), false)
+  assert.equal(writeThemeChoice(blocked, 'light'), false)
 })
 
 test('System follows the OS; Dark and Light ignore it', () => {
@@ -34,18 +36,27 @@ test('System follows the OS; Dark and Light ignore it', () => {
 })
 
 // public/theme-boot.js runs before the first paint with its own copy of the decision; it must agree with theme.ts.
-test('theme-boot.js decides as readThemeChoice and resolveTheme do, blocked storage included', () => {
+test('theme-boot.js decides as readThemeChoice and resolveTheme do, blocked storage included, and sets the same metas', () => {
   const source = readFileSync(new URL('../public/theme-boot.js', import.meta.url), 'utf8')
   for (const stored of [null, 'dark', 'light', 'system', 'sepia', 'blocked'] as const) for (const prefersLight of [true, false]) {
     const storage = stored === 'blocked' ? null : memoryStorage(stored === null ? {} : { [themeStorageKey]: stored })
     const dataset: Record<string, string> = {}
+    const metas: Record<string, string> = { 'color-scheme': 'dark', 'theme-color': themeChromeColour.dark }
+    const document = { documentElement: { dataset }, querySelector: (selector: string) => {
+      const name = /^meta\[name="([^"]+)"\]$/.exec(selector)![1]!
+      return { setAttribute: (attribute: string, value: string) => { assert.equal(attribute, 'content'); metas[name] = value } }
+    } }
     const window = {
       get localStorage() { if (!storage) throw new DOMException('blocked', 'SecurityError'); return storage },
       matchMedia: (query: string) => { assert.equal(query, '(prefers-color-scheme: light)'); return { matches: prefersLight } },
     }
-    vm.runInNewContext(source, { window, document: { documentElement: { dataset } } })
+    vm.runInNewContext(source, { window, document })
     const expected = resolveTheme(readThemeChoice(() => window.localStorage), prefersLight)
-    assert.equal(dataset.theme, expected, `stored ${stored}, OS ${prefersLight ? 'light' : 'dark'}`)
+    const label = `stored ${stored}, OS ${prefersLight ? 'light' : 'dark'}`
+    assert.equal(dataset.theme, expected, label)
+    assert.deepEqual(metas, { 'color-scheme': expected, 'theme-color': themeChromeColour[expected] }, label)
+    // Dark unless Light is stored or System is stored on a light device.
+    assert.equal(expected, stored === 'light' || (stored === 'system' && prefersLight) ? 'light' : 'dark', label)
   }
 })
 
@@ -82,8 +93,18 @@ test('the controller applies the stored choice at once, with the color-scheme an
   assert.deepEqual([page.metas['color-scheme']!.content, page.metas['theme-color']!.content], ['light', themeChromeColour.light])
 })
 
+test('with nothing stored the page is Dark whatever the OS prefers', () => {
+  for (const prefersLight of [true, false]) {
+    const page = fakeWindow(null, prefersLight)
+    const controller = new ThemeController(page.window)
+    assert.deepEqual(controller.snapshot(), { choice: 'dark', resolved: 'dark' })
+    page.osChanges(!prefersLight)
+    assert.deepEqual([controller.snapshot().resolved, page.dataset.theme, page.metas['theme-color']!.content], ['dark', 'dark', themeChromeColour.dark])
+  }
+})
+
 test('System follows the OS live; an explicit choice does not', () => {
-  const page = fakeWindow(null, false)
+  const page = fakeWindow('system', false)
   const controller = new ThemeController(page.window)
   let notified = 0
   controller.subscribe(() => { notified += 1 })
@@ -91,7 +112,7 @@ test('System follows the OS live; an explicit choice does not', () => {
   page.osChanges(true)
   assert.deepEqual([controller.snapshot().resolved, page.dataset.theme, page.metas['theme-color']!.content, notified], ['light', 'light', themeChromeColour.light, 1])
   assert.equal(controller.choose('dark'), true)
-  assert.equal(page.storage.values.get(themeStorageKey), 'dark')
+  assert.equal(page.storage.values.has(themeStorageKey), false)
   page.osChanges(false)
   page.osChanges(true)
   assert.deepEqual([controller.snapshot(), page.dataset.theme, notified], [{ choice: 'dark', resolved: 'dark' }, 'dark', 2])
@@ -106,8 +127,8 @@ test('a choice made in another tab applies here; an unrelated key changes nothin
   page.storage.values.set(themeStorageKey, 'light')
   page.otherTab(themeStorageKey)
   assert.deepEqual([controller.snapshot().choice, page.dataset.theme], ['light', 'light'])
-  // localStorage.clear() in another tab reports a null key: back to System.
+  // localStorage.clear() in another tab reports a null key: back to Dark.
   page.storage.values.clear()
   page.otherTab(null)
-  assert.deepEqual(controller.snapshot(), { choice: 'system', resolved: 'dark' })
+  assert.deepEqual([controller.snapshot(), page.dataset.theme], [{ choice: 'dark', resolved: 'dark' }, 'dark'])
 })

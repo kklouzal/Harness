@@ -1,4 +1,4 @@
-// Appearance: System (the default, follows the OS), Dark or Light, chosen per browser in Account.
+// Appearance: Dark (the default, the original look), Light or System (follows the OS), chosen per browser in Account.
 //
 // The choice is stored unscoped in localStorage: it is a display preference of this browser, not account data, and it
 // must be readable before anyone signs in so the first paint already has the right colours. The resolved theme is
@@ -7,7 +7,7 @@
 // chrome match. System follows `prefers-color-scheme` live, and a choice made in another tab of this browser applies here too.
 //
 // Before the first paint, public/theme-boot.js (a classic script in index.html's <head>; the CSP admits no inline script)
-// sets `data-theme` the same way, because this entry module runs only after the first frame has been painted. main.tsx
+// sets `data-theme` and the two metas the same way, because this entry module runs only after the first frame has been painted. main.tsx
 // creates the controller, which takes over from there.
 
 import { createContext } from 'react'
@@ -24,20 +24,20 @@ export const themeChromeColour: Readonly<Record<ResolvedTheme, string>> = { dark
 
 const isChoice = (value: unknown): value is ThemeChoice => typeof value === 'string' && (themeChoices as readonly string[]).includes(value)
 
-/** The stored choice; System when nothing valid is stored or storage is blocked. */
+/** The stored choice; Dark when nothing valid is stored or storage is blocked. */
 export function readThemeChoice(storage: () => Pick<Storage, 'getItem'>): ThemeChoice {
   try {
     const value = storage().getItem(themeStorageKey)
-    return isChoice(value) ? value : 'system'
+    return isChoice(value) ? value : 'dark'
   } catch {
-    return 'system'
+    return 'dark'
   }
 }
 
-/** Stores the choice (System removes the entry). Returns false when storage is blocked: the choice then lasts this page only. */
+/** Stores the choice (Dark, the default, removes the entry). Returns false when storage is blocked: the choice then lasts this page only. */
 export function writeThemeChoice(storage: () => Pick<Storage, 'setItem' | 'removeItem'>, choice: ThemeChoice): boolean {
   try {
-    if (choice === 'system') storage().removeItem(themeStorageKey)
+    if (choice === 'dark') storage().removeItem(themeStorageKey)
     else storage().setItem(themeStorageKey, choice)
     return true
   } catch {

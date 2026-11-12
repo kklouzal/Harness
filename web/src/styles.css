@@ -1,5 +1,5 @@
 /* Harness has a dark theme (these :root values, also what shows before main.tsx runs) and a light one
-   (`:root[data-theme="light"]` below; theme.ts sets data-theme from the choice in Account: System, Dark or Light).
+   (`:root[data-theme="light"]` below; theme.ts sets data-theme from the choice in Account: Dark, the default, Light or System).
    Every colour is a token here, so the light theme redefines only tokens. Text tokens are chosen for WCAG 2.2 AA
    (4.5:1) on every surface token they are used on in both themes, and --color-control-border gives form-field
    boundaries 3:1 (non-text contrast); scripts/test-styles.mjs checks those pairs. Fonts are self-hosted (main.tsx): the CSP allows only same-origin

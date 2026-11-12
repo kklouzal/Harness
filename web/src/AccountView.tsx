@@ -192,7 +192,7 @@ function DisplayNameForm({ current, username, role, setUnsaved }: { current: str
 }
 
 const themeOptions: readonly { value: ThemeChoice; label: string }[] = [
-  { value: 'system', label: 'System' }, { value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' },
 ]
 
 /** This browser's theme (theme.ts): applied at once, kept for the next visit, never sent to the server. */
