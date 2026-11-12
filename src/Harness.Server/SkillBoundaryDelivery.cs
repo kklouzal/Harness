@@ -143,7 +143,7 @@ internal sealed partial class SkillContextSession
     internal async Task<bool> IsCurrentAsync(CancellationToken token)
     {
         var (placement, selection) = await FreshnessAsync(token);
-        return placement && (selection || outgoingDispatch.All(reference => attachedIds.Contains(reference.SkillId)));
+        return placement && (selection || outgoingDispatch.Length > 0 && outgoingDispatch.All(reference => attachedIds.Contains(reference.SkillId)));
     }
 
     // Placement: the run, its evidence epoch and the boundary are unchanged. Selection: so are the mode, the active
