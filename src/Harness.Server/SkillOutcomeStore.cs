@@ -154,7 +154,7 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             skill_id uuid REFERENCES skills(id) ON DELETE SET NULL,
-            action text NOT NULL CHECK(action IN ('promoted','demoted','duplicate','aliases','verdict')),
+            action text NOT NULL CHECK(action IN ('promoted','demoted','duplicate','merged','distinct','aliases','verdict')),
             reason text NOT NULL CHECK(char_length(reason) BETWEEN 1 AND 300),
             at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
@@ -350,6 +350,135 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         return result;
     }
 
+    /// <summary>
+    /// A recurrence candidate the confirmation found not to carry out the skill's procedure: it is no observation, so its
+    /// pending record goes (the run was read once; the next best candidate of the skill is confirmed next).
+    /// </summary>
+    internal async Task<bool> DiscardRecurrenceCandidateAsync(Guid owner, Guid skillId, string windowKey, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM skill_observations WHERE owner_user_id=@owner AND skill_id=@skill AND kind='recurrence' AND window_key=@window
+              AND confirmation='pending';
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("skill", skillId);
+        command.Parameters.AddWithValue("window", windowKey);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    /// <summary>Promotes the owner's Learning learned skill (or every one, for null) whose confirmed recurrence came after its
+    /// last demotion, in Active mode; returns whether that skill (or any) was promoted.</summary>
+    internal async Task<bool> PromoteRecurredAsync(Guid owner, Guid? skillId, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken);
+        var promoted = await PromoteRecurredAsync(ownerDb.Connection, ownerDb.Transaction, owner, skillId, cancellationToken);
+        await ownerDb.Transaction.CommitAsync(cancellationToken);
+        return promoted.Count > 0;
+    }
+
+    // The one promotion rule, for the post-run pass and the evaluation alike.
+    internal static async Task<IReadOnlyList<Guid>> PromoteRecurredAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid? skillId, CancellationToken cancellationToken)
+    {
+        await using var promote = new NpgsqlCommand("""
+            UPDATE skills s SET status='active',activated_at=clock_timestamp()
+            WHERE s.owner_user_id=@owner AND (@skill::uuid IS NULL OR s.id=@skill) AND s.status='shadow' AND s.origin='learned'
+              AND s.retirement_reason IS NULL AND s.owner_verdict IS DISTINCT FROM 'not_helpful'
+              AND EXISTS(SELECT 1 FROM user_skill_settings settings WHERE settings.owner_user_id=@owner AND settings.mode='active')
+              AND EXISTS(SELECT 1 FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation<>'pending'
+                  AND o.observed_at>=COALESCE((SELECT max(e.at) FROM skill_curator_events e WHERE e.skill_id=s.id AND e.action='demoted'),'-infinity'))
+            RETURNING s.id;
+            """, connection, transaction);
+        promote.Parameters.AddWithValue("owner", owner);
+        promote.Parameters.AddWithValue("skill", NpgsqlDbType.Uuid, (object?)skillId ?? DBNull.Value);
+        var promoted = new List<Guid>();
+        await using (var reader = await promote.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) promoted.Add(reader.GetGuid(0));
+        foreach (var skill in promoted)
+            await EventAsync(connection, transaction, owner, skill, "promoted", "Its procedure recurred in an independent run.", cancellationToken);
+        return promoted;
+    }
+
+    /// <summary>A skill's learned aliases, oldest first.</summary>
+    internal async Task<IReadOnlyList<string>> AliasesAsync(Guid owner, Guid skillId, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT term FROM skill_aliases WHERE owner_user_id=@owner AND skill_id=@skill ORDER BY added_at,term", ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("skill", skillId);
+        var terms = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) terms.Add(reader.GetString(0));
+        return terms;
+    }
+
+    /// <summary>
+    /// Near-duplicate pairs the post-run pass reported that no confirmation has decided yet, while both skills are still
+    /// current learned skills: (newer, keeper) by first revision, at their current revisions.
+    /// </summary>
+    internal async Task<IReadOnlyList<(Guid Newer, int NewerRevision, Guid Keeper, int KeeperRevision)>> UnresolvedDuplicatesAsync(Guid owner,
+        int limit = 20, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            WITH pairs AS (
+                SELECT DISTINCT e.skill_id AS first,(substring(e.reason FROM '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'))::uuid AS second
+                FROM skill_curator_events e WHERE e.owner_user_id=@owner AND e.action='duplicate' AND e.skill_id IS NOT NULL),
+            current AS (
+                SELECT s.id,s.active_revision,(SELECT min(created_at) FROM skill_revisions r WHERE r.skill_id=s.id) AS born FROM skills s
+                WHERE s.owner_user_id=@owner AND s.origin='learned' AND s.status IN ('active','shadow') AND s.active_revision IS NOT NULL)
+            SELECT CASE WHEN a.born>b.born OR a.born=b.born AND a.id>b.id THEN a.id ELSE b.id END,
+                   CASE WHEN a.born>b.born OR a.born=b.born AND a.id>b.id THEN a.active_revision ELSE b.active_revision END,
+                   CASE WHEN a.born>b.born OR a.born=b.born AND a.id>b.id THEN b.id ELSE a.id END,
+                   CASE WHEN a.born>b.born OR a.born=b.born AND a.id>b.id THEN b.active_revision ELSE a.active_revision END
+            FROM pairs p JOIN current a ON a.id=p.first JOIN current b ON b.id=p.second
+            WHERE NOT EXISTS(SELECT 1 FROM skill_curator_events d WHERE d.owner_user_id=@owner AND d.action IN ('merged','distinct')
+                AND (d.skill_id=p.first AND d.reason LIKE '%' || p.second::text || '%' OR d.skill_id=p.second AND d.reason LIKE '%' || p.first::text || '%'))
+            ORDER BY 1,3 LIMIT @limit;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 100));
+        var result = new List<(Guid, int, Guid, int)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            result.Add((reader.GetGuid(0), reader.GetInt32(1), reader.GetGuid(2), reader.GetInt32(3)));
+        return result;
+    }
+
+    /// <summary>
+    /// Records a duplicate confirmation. A duplicate newer skill is retired with reason 'duplicate' (Restore in the Library
+    /// brings it back) and its distinctive words become aliases of the keeper; a distinct pair is recorded so it is not asked
+    /// again. False when the newer skill could not be retired now (a running run still holds it, or it changed); the pair
+    /// stays undecided.
+    /// </summary>
+    internal async Task<bool> ResolveDuplicateAsync(Guid owner, Guid newer, Guid keeper, bool duplicate, IReadOnlyList<string> aliases,
+        CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken);
+        var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+        if (!duplicate)
+        {
+            await EventAsync(connection, transaction, owner, newer, "distinct", $"Distinct from {keeper:D}: not a duplicate.", cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+        await using (var retire = new NpgsqlCommand("""
+            UPDATE skills s SET active_revision=NULL,status='retired',retirement_reason='duplicate'
+            WHERE s.id=@newer AND s.owner_user_id=@owner AND s.origin='learned' AND s.status IN ('active','shadow')
+              AND EXISTS(SELECT 1 FROM skills k WHERE k.id=@keeper AND k.owner_user_id=@owner AND k.status IN ('active','shadow'))
+              AND NOT EXISTS(SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
+                  WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id);
+            """, connection, transaction))
+        {
+            retire.Parameters.AddWithValue("newer", newer); retire.Parameters.AddWithValue("keeper", keeper);
+            retire.Parameters.AddWithValue("owner", owner);
+            if (await retire.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await EventAsync(connection, transaction, owner, newer, "merged", $"Retired as a duplicate of {keeper:D}.", cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        if (aliases.Count > 0) await AddAliasesAsync(owner, keeper, aliases, "evaluator", cancellationToken);
+        return true;
+    }
+
     internal Task<bool> RecordProcedureAsync(Guid owner, Guid skillId, int revision, SkillWindow window, double score, bool delivered,
         int toolCalls, int errors, CancellationToken cancellationToken = default) =>
         ObserveAsync(owner, skillId, revision, "procedure", "hindsight", window, score, null, "deterministic", delivered, toolCalls, errors, cancellationToken);
@@ -372,7 +501,11 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
                   WHERE src.skill_id=s.id AND t.conversation_id=@conversation)
                 AND NOT EXISTS(
                   SELECT 1 FROM skill_revision_sources src JOIN messages m ON m.id=src.source_id AND src.kind='message'
-                  WHERE src.skill_id=s.id AND m.conversation_id=@conversation))
+                  WHERE src.skill_id=s.id AND m.conversation_id=@conversation)
+                AND NOT EXISTS(
+                  SELECT 1 FROM skill_revision_sources src JOIN exec_jobs j ON j.id=src.source_id AND src.kind='job'
+                  JOIN runs jr ON jr.id=j.originating_run_id
+                  WHERE src.skill_id=s.id AND jr.conversation_id=@conversation))
             ON CONFLICT(skill_id,kind,window_key) DO UPDATE SET confirmation=EXCLUDED.confirmation,
                 score=GREATEST(skill_observations.score,EXCLUDED.score)
                 WHERE skill_observations.confirmation='pending' AND EXCLUDED.confirmation<>'pending';

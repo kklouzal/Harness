@@ -103,6 +103,7 @@ internal static class ChannelToolSwitches
             (MemoryTools.ListName, "Memory", "List memory"),
             (MemoryTools.EditName, "Memory", "Edit memory"),
             (SkillLookupTool.Name, "Memory", "Look up skills"),
+            (SkillSaveTool.Name, "Memory", "Save skills"),
             (CronTools.ListName, "Schedules", "List scheduled jobs"),
             (CronTools.EditName, "Schedules", "Create and edit scheduled jobs"),
             (YieldUntilTool.Name, "Schedules", "Continue later"),

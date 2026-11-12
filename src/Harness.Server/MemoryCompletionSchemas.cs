@@ -150,6 +150,39 @@ internal static class MemoryCompletionSchemas
             required = new[] { "edits" }
         }));
 
+    // Stage 2 while the owner learns skills (round 14, "Detection"): Dream's decision plus an optional skillSignals list that
+    // Core turns into skill-learning flags (SkillLearningStore.FlagWindowsAsync). Edits are unchanged.
+    internal static readonly HarnessJsonSchema DreamWithSkillSignals = BuildDreamWithSkillSignals();
+
+    private static HarnessJsonSchema BuildDreamWithSkillSignals()
+    {
+        var schema = System.Text.Json.Nodes.JsonNode.Parse(Dream.Schema.GetRawText())!;
+        schema["properties"]!["skillSignals"] = JsonSerializer.SerializeToNode(new
+        {
+            type = "array",
+            maxItems = MemoryMaintenanceCoordinator.MaxDreamSkillSignals,
+            items = new
+            {
+                type = "object",
+                additionalProperties = false,
+                properties = new
+                {
+                    kind = new { type = "string", @enum = MemoryMaintenanceCoordinator.DreamSkillSignalKinds },
+                    evidenceMessageIds = new
+                    {
+                        type = "array",
+                        minItems = 1,
+                        maxItems = MemoryMaintenanceCoordinator.MaxDreamSkillSignalEvidence,
+                        items = new { type = "string" }
+                    },
+                    note = new { type = "string", maxLength = MemoryMaintenanceCoordinator.MaxDreamSkillSignalNoteRunes }
+                },
+                required = new[] { "kind", "evidenceMessageIds", "note" }
+            }
+        });
+        return new("memory_dream_decision", JsonSerializer.SerializeToElement(schema));
+    }
+
     internal static readonly HarnessJsonSchema Consolidation = new(
         "memory_consolidation_decision",
         JsonSerializer.SerializeToElement(new

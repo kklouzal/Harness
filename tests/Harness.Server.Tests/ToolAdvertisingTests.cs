@@ -33,6 +33,7 @@ public sealed class ToolAdvertisingTests
             ("image_generate", "Create or transform", "{\"prompt\":\"A blue ceramic cup on a wooden table\",\"negative_prompt\":\"blur, watermark\"}"),
             ("media_view", "actual media input", "{\"path\":\"out/screenshot.png\"}"),
             ("skill_lookup", "unfamiliar work", "{\"query\":\"PostgreSQL migration failure recovery\"}"),
+            ("skill_save", "asks to make or save a skill", "{\"note\":\"Restore a minified bundle's source: extract, format, diff against the original.\"}"),
             ("memory_search", "past decisions", "{\"query\":\"Preferred test deployment environment\"}"),
             ("memory_get", "verify an edit receipt", "{\"id\":\"memory:" + id + "\"}"),
             ("memory_list", "without a query", "{}"),
@@ -60,13 +61,13 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(32, HarnessToolCatalog.All.Count);
+        Assert.Equal(33, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
     public void ChildCatalogKeepsTeamAndOmitsDelegationContinuationsAndUserQuestions()
     {
-        Assert.Equal(29, HarnessToolCatalog.ChildTools.Count);
+        Assert.Equal(30, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool =>
             tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name));
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
@@ -265,6 +266,7 @@ public sealed class ToolAdvertisingTests
         "image_generate" => ImageGenerateTool.TryParseArguments(json, out _, out _),
         "media_view" => MediaViewTool.TryParseArguments(json, out _, out _),
         "skill_lookup" => SkillLookupTool.TryParseArguments(json, out _, out _),
+        "skill_save" => SkillSaveTool.TryParseArguments(json, out _, out _),
         "memory_search" => MemoryTools.TryParseSearchArguments(json, out _, out _),
         "memory_get" => MemoryTools.TryParseGetArguments(json, out _, out _),
         "memory_list" => MemoryTools.TryParseListArguments(json, out _, out _),

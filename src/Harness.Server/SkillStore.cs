@@ -524,8 +524,8 @@ internal sealed class SkillStore
         return (UserSkillChange.Changed, revision);
     }
 
-    // A retired skill of the owner's own, or a learned skill the stale tier retired as unused, becomes active again at its
-    // latest revision; restoring renews the unused period.
+    // A retired skill of the owner's own, or a learned skill the stale tier retired as unused or a confirmed duplicate retired
+    // (SkillCurationQueue), becomes active again at its latest revision; restoring renews the unused period.
     internal async Task<bool> RestoreUserSkillAsync(Guid owner, Guid id, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
@@ -533,7 +533,7 @@ internal sealed class SkillStore
             UPDATE skills s SET status='active',retirement_reason=NULL,activated_at=clock_timestamp(),
                 active_revision=(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL)
             WHERE s.id=@id AND s.owner_user_id=@owner AND s.status='retired'
-              AND (s.origin='user' AND s.retirement_reason='operator' OR s.origin='learned' AND s.retirement_reason='unused')
+              AND (s.origin='user' AND s.retirement_reason='operator' OR s.origin='learned' AND s.retirement_reason IN ('unused','duplicate'))
               AND EXISTS(SELECT 1 FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL);
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);

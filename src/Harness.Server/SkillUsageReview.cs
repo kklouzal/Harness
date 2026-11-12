@@ -5,8 +5,9 @@ using System.Text.Json;
 internal sealed record SkillUse(string Kind, string[] EvidenceRefs);
 
 // A batch of one skill revision's learnable uses whose evidence is the job's frozen sources; the job runs it at its
-// distill stage (SkillLearningWorker.ReviewUsageAsync).
-internal sealed record SkillUsageBatch(Guid SkillId, int Revision, SkillUse[] Uses);
+// distill stage (SkillLearningWorker.ReviewUsageAsync). Runs are the runs the uses came from (SkillCurationQueue reads them
+// to queue an occurrence once).
+internal sealed record SkillUsageBatch(Guid SkillId, int Revision, SkillUse[] Uses, Guid[]? Runs = null);
 
 // The usage review: the only source of refinements. One call reads a batch of a skill's learnable uses and proposes
 // typed item operations on its current revision; Harness applies them (SkillLearningWorker.ApplyOperations), discards

@@ -119,7 +119,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
             var span = run.Steps.Skip(match.Start).Take(match.End - match.Start + 1).ToArray();
             await outcomes.RecordProcedureAsync(owner, skill.Id, skill.Revision, window, match.Score, false, span.Length,
                 span.Count(step => step.Failed), cancellationToken);
-            var cause = mode != SkillMode.Active ? SkillMissCause.Mode : Cause(taskWords, skill);
+            var cause = mode != SkillMode.Active ? SkillMissCause.Mode : Cause(taskWords, skill.Document, skill.Aliases);
             if (await outcomes.RecordMissedOpportunityAsync(owner, skill.Id, skill.Revision, window, cause, "hindsight", match.Score, cancellationToken))
             {
                 changed++;
@@ -134,11 +134,12 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
     // Why an Active skill whose procedure the run performed was not delivered: the task named none of its key words
     // (vocabulary), it named enough that lexical retrieval could have chosen it but three others ranked first (cap), or it
     // was selectable and still not delivered (not selected: admission, presence or an unavailable selection).
-    private static SkillMissCause Cause(HashSet<string> task, Catalog skill)
+    // Shared with the evaluation's library-first check (SkillLearningWorker), so both record the same cause.
+    internal static SkillMissCause Cause(HashSet<string> task, SkillDocument document, IReadOnlyList<string> aliases)
     {
-        var key = SkillAliases.Words(string.Join('\n', new[] { skill.Document.Title, skill.Document.UseWhen, skill.Document.Summary }.Concat(skill.Aliases)));
+        var key = SkillAliases.Words(string.Join('\n', new[] { document.Title, document.UseWhen, document.Summary }.Concat(aliases)));
         var shared = key.Count(task.Contains);
-        var title = SkillAliases.Words(skill.Document.Title).Count(task.Contains);
+        var title = SkillAliases.Words(document.Title).Count(task.Contains);
         if (shared < 2 && title == 0) return SkillMissCause.Vocabulary;
         return shared >= 3 || title >= 2 ? SkillMissCause.NotSelected : SkillMissCause.Cap;
     }
@@ -385,23 +386,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken);
         var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
         var changed = 0;
-        await using (var promote = new NpgsqlCommand("""
-            UPDATE skills s SET status='active',activated_at=clock_timestamp()
-            WHERE s.owner_user_id=@owner AND s.status='shadow' AND s.origin='learned' AND s.retirement_reason IS NULL
-              AND s.owner_verdict IS DISTINCT FROM 'not_helpful'
-              AND EXISTS(SELECT 1 FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation<>'pending'
-                  AND o.observed_at>=COALESCE((SELECT max(e.at) FROM skill_curator_events e WHERE e.skill_id=s.id AND e.action='demoted'),'-infinity'))
-            RETURNING s.id;
-            """, connection, transaction))
-        {
-            promote.Parameters.AddWithValue("owner", owner);
-            var promoted = new List<Guid>();
-            await using (var reader = await promote.ExecuteReaderAsync(cancellationToken))
-                while (await reader.ReadAsync(cancellationToken)) promoted.Add(reader.GetGuid(0));
-            foreach (var skill in promoted)
-                await SkillOutcomeStore.EventAsync(connection, transaction, owner, skill, "promoted", "Its procedure recurred in an independent run.", cancellationToken);
-            changed += promoted.Count;
-        }
+        changed += (await SkillOutcomeStore.PromoteRecurredAsync(connection, transaction, owner, null, cancellationToken)).Count;
         await using (var demote = new NpgsqlCommand("""
             WITH since AS (SELECT s.id,COALESCE((SELECT max(e.at) FROM skill_curator_events e WHERE e.skill_id=s.id AND e.action IN ('promoted','demoted')),
                     s.activated_at) AS at FROM skills s

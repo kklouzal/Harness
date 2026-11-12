@@ -670,7 +670,8 @@ internal sealed class StorageGovernanceWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<StorageGovernanceWorker> logger,
     SkillStore? skills = null,
-    SkillMatchPass? skillMatches = null) : BackgroundService
+    SkillMatchPass? skillMatches = null,
+    SkillCurationQueue? skillCuration = null) : BackgroundService
 {
     internal const int IntervalHours = 6;
     private static readonly TimeSpan Interval = TimeSpan.FromHours(IntervalHours);
@@ -712,6 +713,8 @@ internal sealed class StorageGovernanceWorker(
                 var inactiveSkills = skills is null ? 0 : await RunClassAsync("skills", skills.RetireInactiveAsync);
                 // The post-run skill match pass: outcomes, misses, recurrences, promotion and demotion (no model call).
                 if (skillMatches is not null) await RunClassAsync("skill-matches", skillMatches.RunAsync);
+                // The model work the pass found (usage reviews, recurrence and duplicate confirmations), queued for skill learning.
+                if (skillCuration is not null) await RunClassAsync("skill-curation", skillCuration.RunAsync);
                 var retired = await RunClassAsync(
                     "semantic-index", store.RetireSemanticIndexesAsync);
                 var staged = await RunClassAsync(

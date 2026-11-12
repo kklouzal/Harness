@@ -145,14 +145,21 @@ public sealed class SkillLearningUsePostgreSqlTests
         var other = Guid.NewGuid();
         await f.ExecuteAsync("INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@id,@owner,@agent,'Later')", ct,
             ("id", other), ("owner", f.Owner), ("agent", f.Agent));
-        SkillLearningJob Job(Guid conversation) => new(Guid.NewGuid(), f.Owner, f.Agent, conversation, f.Scope, 0, "distill", 0, new([], [], 0, null, [], []), "active");
+        // The evaluation records a covered incubating skill through the outcome store, under its independence rule.
+        var outcomes = new SkillOutcomeStore(f.ConnectionString);
+        SkillWindow Window(Guid conversation) => SkillWindow.ForJob(Guid.NewGuid(), conversation, null, DateTimeOffset.UtcNow);
         // Same conversation, or too soon: not independent.
-        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(f.Conversation), incubating.Id, 1, ct));
-        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 1, ct));
+        Assert.False(await outcomes.RecordRecurrenceAsync(f.Owner, incubating.Id, Window(f.Conversation), "evaluator", modelConfirmed: true, cancellationToken: ct));
+        Assert.False(await outcomes.RecordRecurrenceAsync(f.Owner, incubating.Id, Window(other), "evaluator", modelConfirmed: true, cancellationToken: ct));
+        Assert.False(await outcomes.PromoteRecurredAsync(f.Owner, incubating.Id, ct));
         await f.ExecuteAsync("UPDATE skill_revisions SET created_at=clock_timestamp()-interval '7 hours' WHERE skill_id=@id", ct, ("id", incubating.Id));
-        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(f.Conversation), incubating.Id, 1, ct));
-        Assert.True(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 1, ct));
-        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 2, ct));
+        Assert.False(await outcomes.RecordRecurrenceAsync(f.Owner, incubating.Id, Window(f.Conversation), "evaluator", modelConfirmed: true, cancellationToken: ct));
+        Assert.True(await outcomes.RecordRecurrenceAsync(f.Owner, incubating.Id, Window(other), "evaluator", modelConfirmed: true, cancellationToken: ct));
+        // The recurrence activates it once (the post-run pass would too), with its event.
+        Assert.True(await outcomes.PromoteRecurredAsync(f.Owner, incubating.Id, ct));
+        Assert.False(await outcomes.PromoteRecurredAsync(f.Owner, incubating.Id, ct));
+        Assert.Equal("active", Assert.Single(await f.Catalog.LookupAsync(f.Owner, f.Agent, "zebra archive", ct)).Status);
+        await f.ExecuteAsync("UPDATE skills SET status='shadow' WHERE id=@id", ct, ("id", incubating.Id));
 
         // Never recurred in 30 days of Active mode: retired as unused, restorable as an active skill.
         await f.ExecuteAsync("""

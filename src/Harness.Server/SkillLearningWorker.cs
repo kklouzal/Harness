@@ -15,7 +15,7 @@ internal sealed class SkillLearningWorker(
     BackgroundProviderLoadGate? loadGate = null,
     OwnerWorkFence? ownerWork = null,
     int auditSampleRate = SkillSignals.AuditSampleRate,
-    ISkillLearningObservations? observations = null) : BackgroundService
+    SkillOutcomeStore? outcomes = null) : BackgroundService
 {
     // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
     // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
@@ -236,7 +236,7 @@ internal sealed class SkillLearningWorker(
                             (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var discovery = submission.Value!;
-                        var admitted = AdmitRoutines(discovery.Routines, evidence);
+                        var admitted = AdmitRoutines(discovery.Routines, evidence, job.State.Flag == "requested");
                         foreach (var (_, reason) in admitted.Dropped)
                             if (logger.IsEnabled(LogLevel.Information))
                                 logger.LogInformation("Skill learning job {JobId} dropped a discovered routine: {Reason}.", job.Id, reason);
@@ -246,6 +246,11 @@ internal sealed class SkillLearningWorker(
                     }
                 case "distill":
                     {
+                        if (job.State.Confirm is { } confirm)
+                        {
+                            await ConfirmAsync(job, provider, references, confirm, authority, token);
+                            break;
+                        }
                         if (job.State.Usage is { } usage)
                         {
                             await ReviewUsageAsync(job, provider, references, usage, authority, token);
@@ -269,12 +274,12 @@ internal sealed class SkillLearningWorker(
                         var parsed = submission.Value;
                         if (parsed.CoveredBy is { } covered)
                         {
-                            await CoveredAsync(job, routine, related.First(item => item.Id == covered), usedIds.Contains(covered), incubating.Contains(covered), authority, token);
+                            await CoveredAsync(job, routine, related.First(item => item.Id == covered), usedIds.Contains(covered), incubating.Contains(covered), related, authority);
                             var after = SkillLearningStore.NextRoutine(job.State);
                             await store.SaveAsync(job, after.Stage, after.State, token);
                             break;
                         }
-                        if (Admit(parsed, evidence) is { } dropped)
+                        if (Admit(parsed, evidence, job.State.Flag == "requested") is { } dropped)
                         {
                             if (parsed.Candidate is not null && logger.IsEnabled(LogLevel.Information))
                                 logger.LogInformation("Skill learning job {JobId} dropped its candidate ({Reason}).", job.Id, dropped);
@@ -296,7 +301,7 @@ internal sealed class SkillLearningWorker(
                         }
                         var source = ReviewInput(job.State, references, related);
                         var submission = await CompleteAsync(job, provider, references, source, SkillLearningContract.ReviewFunction,
-                            (output, corrections) => SkillLearningContract.Review(output, references, corrections), authority);
+                            (output, corrections) => SkillLearningContract.Review(output, references, corrections, job.State.Flag == "requested"), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
@@ -354,33 +359,88 @@ internal sealed class SkillLearningWorker(
     }
 
     // A routine an existing skill already describes is not learned again (round 14, "the evaluator checks the library
-    // first"). An incubating skill seen again is recurrence evidence and, from an independent window, is activated; an
-    // active skill that this window did not use is a missed opportunity, and the routine's wording becomes an alias.
+    // first"). An incubating skill seen again is a model-confirmed recurrence and, from an independent window, activates it;
+    // an active skill that this window did not use is a missed opportunity (a vocabulary miss also adds aliases). Both go
+    // through the outcome store, one observation per (run, skill) whichever of the evaluation and the post-run pass sees it
+    // first, under the same independence and promotion rules.
     private async Task CoveredAsync(SkillLearningJob job, SkillRoutine routine, StoredSkill skill, bool used, bool incubating,
-        CancellationToken authority, CancellationToken token)
+        IReadOnlyList<StoredSkill> related, CancellationToken authority)
     {
-        var window = new SkillWindowReference(job.Id, job.Conversation, job.Scope, job.State.Sources);
         string outcome;
-        if (incubating)
+        // The user asked for this skill (skill_save) and the library already has it learning: their request activates it.
+        if (incubating && job.State.Flag == "requested")
+            outcome = await catalog.ActivateAsync(job.Owner, job.Agent, skill.Id, skill.Revision, authority) == SkillActivationOutcome.Activated
+                ? "requested; activated" : "requested; not activated (mode or revision changed)";
+        else if (outcomes is null) outcome = "not recorded";
+        else if (incubating)
         {
-            if (observations is not null) await observations.RecordRecurrenceAsync(job.Owner, skill.Id, window, "mining", authority);
-            var promoted = await store.IndependentRecurrenceAsync(job, skill.Id, skill.Revision, authority)
-                && await catalog.ActivateAsync(job.Owner, job.Agent, skill.Id, skill.Revision, token) == SkillActivationOutcome.Activated;
-            outcome = promoted ? "recurred; activated" : "recurred in a dependent window; still incubating";
+            var window = await store.ObservationWindowAsync(job, authority);
+            var recorded = await outcomes.RecordRecurrenceAsync(job.Owner, skill.Id, window, "evaluator", modelConfirmed: true, cancellationToken: authority);
+            var promoted = recorded && await outcomes.PromoteRecurredAsync(job.Owner, skill.Id, authority);
+            outcome = promoted ? "recurred; activated" : recorded ? "recurred; still learning" : "seen again in a dependent window; still learning";
         }
         else if (!used && skill.Status == "active")
         {
-            if (observations is not null)
-            {
-                await observations.RecordMissedOpportunityAsync(job.Owner, skill.Id, skill.Revision, window, "not_delivered", authority);
-                await observations.AddAliasesAsync(job.Owner, skill.Id, [routine.Operation], authority);
-            }
-            outcome = "missed opportunity (not delivered)";
+            var window = await store.ObservationWindowAsync(job, authority);
+            var aliases = await outcomes.AliasesAsync(job.Owner, skill.Id, authority);
+            var task = string.Join('\n', (await store.WindowSignalsAsync(job, authority)).Where(item => item.Kind == "message" && item.Name == "user").Select(item => item.Text));
+            var cause = job.Mode != "active" ? SkillMissCause.Mode : SkillMatchPass.Cause(SkillAliases.Words(task), skill.Document, aliases);
+            var recorded = await outcomes.RecordMissedOpportunityAsync(job.Owner, skill.Id, skill.Revision, window, cause, "evaluator", cancellationToken: authority);
+            if (recorded && cause == SkillMissCause.Vocabulary)
+                await outcomes.AddAliasesAsync(job.Owner, skill.Id, SkillAliases.Terms(task + "\n" + routine.Operation, skill.Document, aliases,
+                    related.Select(item => SkillAliases.Words(SkillProcedure.DocumentText(item.Document))).ToArray()), "evaluator", authority);
+            outcome = "missed opportunity (" + SkillOutcomeStore.CauseName(cause) + ")";
         }
         else outcome = used ? "used in this window" : "covered by a " + skill.Status + " skill";
         if (logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Skill learning job {JobId}: a routine is covered by skill {SkillId} revision {Revision}: {Outcome}.",
                 job.Id, skill.Id, skill.Revision, outcome);
+    }
+
+    // A confirmation (SkillConfirmation): one call, then the decision is recorded and the job ends. The finished job keeps
+    // its question, which is how the maintenance step knows it was asked (SkillLearningStore.ConfirmationAskedAsync).
+    private async Task ConfirmAsync(SkillLearningJob job, ProviderConfig provider, SkillLearningReferences references,
+        SkillConfirmation confirm, CancellationToken authority, CancellationToken token)
+    {
+        var skill = await catalog.GetRevisionAsync(job.Owner, job.Agent, confirm.SkillId, confirm.Revision, authority);
+        var other = confirm.OtherSkillId is { } otherId ? await catalog.GetRevisionAsync(job.Owner, job.Agent, otherId, confirm.OtherRevision!.Value, authority) : null;
+        // The question no longer stands: the skill changed, was retired, promoted or deleted meanwhile.
+        if (outcomes is null || skill is null || confirm.Kind == SkillConfirmation.Recurrence && skill.Status != "shadow"
+            || confirm.Kind == SkillConfirmation.Duplicate && (other is null || skill.Status == "retired" || other.Status == "retired"))
+        {
+            await store.SaveAsync(job, "done", job.State, token);
+            return;
+        }
+        var input = confirm.Kind == SkillConfirmation.Recurrence ? SkillConfirmation.RecurrenceInput(job.State, skill, references)
+            : SkillConfirmation.DuplicateInput(skill, other!);
+        var submission = await CompleteAsync(job, provider, references, input, confirm.Function,
+            (output, corrections) => confirm.Parse(output, references, corrections), authority);
+        if (await SaveExpansionAsync(job, submission.Expansion, token)) return;
+        var confirmed = submission.Value.Confirmed;
+        string outcome;
+        if (confirm.Kind == SkillConfirmation.Recurrence)
+        {
+            if (confirmed)
+            {
+                await outcomes.RecordRecurrenceAsync(job.Owner, skill.Id, confirm.Window, "evaluator", confirm.Score, modelConfirmed: true, cancellationToken: authority);
+                outcome = await outcomes.PromoteRecurredAsync(job.Owner, skill.Id, authority) ? "confirmed; activated" : "confirmed";
+            }
+            else
+            {
+                await outcomes.DiscardRecurrenceCandidateAsync(job.Owner, skill.Id, confirm.WindowKey!, authority);
+                outcome = "not a recurrence";
+            }
+        }
+        else
+        {
+            var aliases = confirmed ? SkillAliases.Terms(string.Join('\n', skill.Document.Title, skill.Document.UseWhen, skill.Document.Summary),
+                other!.Document, await outcomes.AliasesAsync(job.Owner, other.Id, authority), []) : [];
+            var resolved = await outcomes.ResolveDuplicateAsync(job.Owner, skill.Id, other!.Id, confirmed, aliases, authority);
+            outcome = !resolved ? "duplicate; still held by a running run" : confirmed ? "duplicate; retired" : "distinct";
+        }
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("Skill learning job {JobId}: {Kind} confirmation of skill {SkillId}: {Outcome}.", job.Id, confirm.Kind, skill.Id, outcome);
+        await store.SaveAsync(job, "done", job.State, token);
     }
 
     // A usage review: one call over a batch of a skill's learnable uses, proposing delta operations on its current revision
@@ -420,15 +480,16 @@ internal sealed class SkillLearningWorker(
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
         // Measured on gemma4-26b-a4b with production windows (review/feature-audit-20261111/skills-quality-r14.md).
-        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag),
+        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag, state.Note),
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
         evidence = references.Evidence
     });
 
-    private static string FlagNote(string? flag) => flag switch
+    private static string FlagNote(string? flag, string? note = null) => flag switch
     {
-        "requested" => " The user asked for a skill from this conversation: find the procedure they asked for; when they described it themselves, that description is the procedure.",
+        "requested" => " The user asked for a skill from this conversation" + (note is null ? "" : " (the agent noted: " + note + ")")
+            + ": find the procedure they asked for and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
         { } flagged when flagged.StartsWith("dreaming:", StringComparison.Ordinal) => " A review of this conversation flagged it as likely holding a procedure worth a skill (" + flagged["dreaming:".Length..] + ").",
         _ => ""
     };
@@ -436,7 +497,8 @@ internal sealed class SkillLearningWorker(
     internal static string DistillInput(SkillLearningState state, SkillRoutine routine, SkillLearningReferences references,
         IReadOnlyList<StoredSkill> related, IReadOnlySet<Guid>? used = null, IReadOnlySet<Guid>? incubating = null) => ModelInputJson.Serialize(new
         {
-            instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkills + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body.",
+            instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkills + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body." + (state.Flag == "requested"
+                ? " The user asked for this skill: distill it even when it would not otherwise be worth one, from their own description when the evidence shows no execution; cite their message." : ""),
             routine = references.Project(routine),
             sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
             evidence = references.Evidence,
@@ -448,7 +510,8 @@ internal sealed class SkillLearningWorker(
     internal static string ReviewInput(SkillLearningState state, SkillLearningReferences references, IReadOnlyList<StoredSkill> related) =>
         ModelInputJson.Serialize(new
         {
-            instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkills + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
+            instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkills + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing." + (state.Flag == "requested"
+                ? " The user asked for this skill, so only sourceFidelity (to the evidence or to the user's own description of the method) and privacySafe decide it; still answer every check." : ""),
             candidate = state.Candidate,
             existingSkillId = state.ExistingSkillId,
             expectedRevision = state.ExpectedRevision,
@@ -531,7 +594,7 @@ internal sealed class SkillLearningWorker(
         string[] fields = stage switch
         {
             "discovery" => ["routines", "unresolved", "capacityExceeded", "readRequests"],
-            "distill" => state.Usage is not null ? SkillUsageReview.Fields
+            "distill" => state.Confirm is { } confirm ? confirm.Fields : state.Usage is not null ? SkillUsageReview.Fields
                 : root.TryGetProperty("coveredBy", out _) ? ["candidates", "evidenceRefs", "coveredBy", "readRequests"] : ["candidates", "evidenceRefs", "readRequests"],
             "review" => ["checks", "evidenceRefs", "issues", "readRequests"],
             _ => throw new InvalidOperationException("This stage cannot expand source evidence.")
@@ -756,14 +819,17 @@ internal sealed class SkillLearningWorker(
     // Deterministic admission of discovered routines before any distillation call (docs/goals-and-skills.md, "What is
     // worth a skill"). A routine its own discoverer classifies as one of the non-skill kinds, or that cites no tool or job
     // execution, cannot become a skill: the learner can verify an outcome only from execution evidence.
+    // A skill the user asked for (skill_save) is the user's decision: worthiness and execution evidence are not required, so
+    // a procedure the user described can be drafted from their description.
     internal static (SkillRoutine[] Admitted, (SkillRoutine Routine, string Reason)[] Dropped) AdmitRoutines(
-        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence)
+        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false)
     {
         var admitted = new List<SkillRoutine>();
         var dropped = new List<(SkillRoutine, string)>();
         foreach (var routine in routines)
         {
-            if (routine.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) dropped.Add((routine, "kind_" + kind));
+            if (requested) admitted.Add(routine);
+            else if (routine.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) dropped.Add((routine, "kind_" + kind));
             else if (!CitesExecution(routine.EvidenceRefs, evidence)) dropped.Add((routine, "no_execution_evidence"));
             else admitted.Add(routine);
         }
@@ -774,9 +840,10 @@ internal sealed class SkillLearningWorker(
         refs.Any(reference => evidence.Any(item => item.Ref == reference && item.Kind is "tool" or "job" && item.Origin != "delegation_control"));
 
     // Deterministic admission of a new distilled skill before its review call: null admits, otherwise a fixed reason code.
-    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence)
+    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false)
     {
         if (parsed.Candidate is not { } candidate) return "no_candidate";
+        if (requested) return candidate.Procedure.Length < 2 ? "single_step" : null;
         if (parsed.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) return "kind_" + kind;
         if (parsed.NonObvious == 0) return "nothing_non_obvious";
         if (candidate.Procedure.Length < 2) return "single_step";
@@ -1033,18 +1100,6 @@ internal sealed record DistilledCandidate(SkillDocument? Candidate, string[] Ref
 
 // A learned skill used (delivered or looked up) in a run of the window, at its current revision.
 internal sealed record SkillInPlay(Guid Id, int Revision);
-
-// The window a mining observation refers to: the learning job and its frozen sources.
-internal sealed record SkillWindowReference(Guid Job, Guid Conversation, Guid Scope, IReadOnlyList<SkillLearningSource> Sources);
-
-// Observations the evaluator reports to the skill-usage records (the delivery/lifecycle side owns their storage, triage
-// and promotion rules; wired at integration, absent until then).
-internal interface ISkillLearningObservations
-{
-    Task RecordMissedOpportunityAsync(Guid owner, Guid skill, int revision, SkillWindowReference window, string cause, CancellationToken token);
-    Task RecordRecurrenceAsync(Guid owner, Guid shadowSkill, SkillWindowReference window, string source, CancellationToken token);
-    Task AddAliasesAsync(Guid owner, Guid skill, IReadOnlyList<string> aliases, CancellationToken token);
-}
 
 internal sealed class SkillLearningStaleException : Exception { }
 

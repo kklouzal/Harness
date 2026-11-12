@@ -173,6 +173,7 @@ internal static class HarnessToolCatalog
         ImageGenerateTool.ToolDefinition,
         MediaViewTool.ToolDefinition,
         SkillLookupTool.ToolDefinition,
+        SkillSaveTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.ListToolDefinition,

@@ -426,6 +426,201 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         });
 
     // A failed tool call and its successful repeat after the window's messages: the evidence gate admits the window.
+    // A learned skill of another conversation ("Learned"), published from one message there, its revision `age` old.
+    private static async Task<StoredSkill> LearnedElsewhereAsync(ScriptedContext context, SkillDocument document, TimeSpan age, bool incubate, CancellationToken ct)
+    {
+        var other = Guid.NewGuid(); var message = Guid.NewGuid();
+        const string text = "Measure the bars with getBoundingClientRect.";
+        await using (var seed = new NpgsqlCommand("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@other,@owner,@agent,'Learned');
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@other,'user',@text);
+            """, context.Connection))
+        {
+            seed.Parameters.AddWithValue("other", other); seed.Parameters.AddWithValue("owner", context.Owner);
+            seed.Parameters.AddWithValue("agent", context.Agent); seed.Parameters.AddWithValue("message", message); seed.Parameters.AddWithValue("text", text);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        StoredSkill skill;
+        await using (var transaction = await context.Connection.BeginTransactionAsync(ct))
+        {
+            skill = Assert.IsType<StoredSkill>(await context.Catalog.PublishAsync(context.Connection, transaction, context.Owner, context.Agent, document,
+                [new("message", message, SkillContract.HashContent(text))], false, ct, incubate: incubate));
+            await transaction.CommitAsync(ct);
+        }
+        await using var aged = new NpgsqlCommand("UPDATE skill_revisions SET created_at=clock_timestamp()-@age WHERE skill_id=@skill", context.Connection);
+        aged.Parameters.AddWithValue("age", age); aged.Parameters.AddWithValue("skill", skill.Id);
+        await aged.ExecuteNonQueryAsync(ct);
+        return skill;
+    }
+
+    private static async Task ActiveWithoutPendingWindowAsync(ScriptedContext context, CancellationToken ct)
+    {
+        await context.ExecuteAsync("DELETE FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+        await context.Catalog.SetModeAsync(context.Owner, SkillMode.Active, ct);
+    }
+
+    // Round 14 wiring: a recurrence candidate of a Learning skill (the post-run pass's weaker match) is confirmed by one
+    // call in a learning job of the candidate run's scope. Confirmed: a model recurrence that promotes the skill. Rejected:
+    // the candidate is dropped and the skill keeps learning. Either way the question is asked once.
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task RecurrenceCandidatesAreConfirmedOnceByTheLearningProvider(bool performed) => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) =>
+        {
+            using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+            Assert.Equal(SkillContractTests.Example.Title, input.RootElement.GetProperty("skill").GetProperty("title").GetString());
+            Assert.Equal(2, input.RootElement.GetProperty("evidence").GetArrayLength());
+            return JsonSerializer.Serialize(new { reason = "The run listed the archive members before extracting.", performed, evidenceRefs = performed ? new[] { "e2" } : [], readRequests = Array.Empty<object>() });
+        },
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var skill = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromHours(7), incubate: true, ct);
+            var run = await context.ScalarAsync<Guid>("SELECT id FROM runs WHERE conversation_id=@conversation", ct);
+            Assert.True(await context.Outcomes.RecordRecurrenceAsync(context.Owner, skill.Id, SkillWindow.ForRun(run, context.Conversation, DateTimeOffset.UtcNow),
+                "hindsight", 0.4, cancellationToken: ct, pending: true));
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            Assert.Equal(performed ? 1L : 0L, await context.ScalarAsync<long>(
+                $"SELECT count(*) FROM skill_observations WHERE skill_id='{skill.Id}' AND kind='recurrence' AND confirmation='model'", ct));
+            Assert.Equal(0L, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_observations WHERE skill_id='{skill.Id}' AND confirmation='pending'", ct));
+            Assert.Equal(performed ? "active" : "shadow", await context.ScalarAsync<string>($"SELECT status FROM skills WHERE id='{skill.Id}'", ct));
+            Assert.Equal(performed ? 1L : 0L, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_curator_events WHERE skill_id='{skill.Id}' AND action='promoted'", ct));
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+        }, outcomes: true);
+
+    // A near-duplicate pair the post-run pass reported gets one confirmation. A duplicate newer skill is retired as such
+    // (Restore brings it back) and its wording becomes the keeper's aliases; a distinct pair is recorded and not asked again.
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task NearDuplicatePairsAreConfirmedOnceAndTheNewerRetiresRecoverably(bool duplicate) => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) =>
+        {
+            using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+            Assert.Equal(SkillContractTests.Example.Title, input.RootElement.GetProperty("kept").GetProperty("title").GetString());
+            Assert.Equal("Inspect a zebra tarball before unpacking", input.RootElement.GetProperty("other").GetProperty("title").GetString());
+            return JsonSerializer.Serialize(new { reason = "Both list members, then extract.", duplicate, readRequests = Array.Empty<object>() });
+        },
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var keeper = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromDays(3), incubate: false, ct);
+            var newer = await LearnedElsewhereAsync(context, SkillContractTests.Example with { Title = "Inspect a zebra tarball before unpacking" },
+                TimeSpan.FromDays(1), incubate: false, ct);
+            var (first, second) = keeper.Id.CompareTo(newer.Id) < 0 ? (keeper.Id, newer.Id) : (newer.Id, keeper.Id);
+            await using (var reported = new NpgsqlCommand("""
+                INSERT INTO skill_curator_events(id,owner_user_id,skill_id,action,reason) VALUES(gen_random_uuid(),@owner,@first,'duplicate',@reason)
+                """, context.Connection))
+            {
+                reported.Parameters.AddWithValue("owner", context.Owner); reported.Parameters.AddWithValue("first", first);
+                reported.Parameters.AddWithValue("reason", $"Near-duplicate of {second:D}; merge awaits confirmation.");
+                await reported.ExecuteNonQueryAsync(ct);
+            }
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET available_at=clock_timestamp()", ct);
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+            Assert.Equal(duplicate ? "retired:duplicate" : "active:", await context.ScalarAsync<string>(
+                $"SELECT status || ':' || COALESCE(retirement_reason,'') FROM skills WHERE id='{newer.Id}'", ct));
+            Assert.Equal(duplicate ? "merged" : "distinct", await context.ScalarAsync<string>(
+                $"SELECT action FROM skill_curator_events WHERE skill_id='{newer.Id}' AND action IN ('merged','distinct')", ct));
+            Assert.Equal(duplicate, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_aliases WHERE skill_id='{keeper.Id}'", ct) > 0);
+            Assert.Empty(await context.Outcomes.UnresolvedDuplicatesAsync(context.Owner, cancellationToken: ct));
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(duplicate, await context.Catalog.RestoreUserSkillAsync(context.Owner, newer.Id, ct));
+        }, outcomes: true);
+
+    // The usage-review queue becomes one usage-review job per skill and pass: its queued learnable uses (a correction cites
+    // the user's next message) and its unassisted occurrences with a failed step, each queued once.
+    [PostgreSqlFact]
+    public Task LearnableUsesAndFailedOccurrencesBecomeOneUsageReviewPerSkill() => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) => throw new InvalidOperationException("No call is made while queueing."),
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var skill = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromDays(2), incubate: false, ct);
+            var run = await context.ScalarAsync<Guid>("SELECT id FROM runs WHERE conversation_id=@conversation", ct);
+            // The user's next message, in a later run of the same conversation.
+            var correction = Guid.NewGuid(); var later = Guid.NewGuid();
+            await using (var next = new NpgsqlCommand("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at,completed_at)
+                    VALUES(@later,@owner,@conversation,'succeeded',clock_timestamp()+interval '1 minute',clock_timestamp(),clock_timestamp());
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,role,content,run_sequence)
+                    VALUES(@correction,@owner,@conversation,@later,'user','No, list it with the ./ prefix first.',0);
+                """, context.Connection))
+            {
+                next.Parameters.AddWithValue("later", later); next.Parameters.AddWithValue("owner", context.Owner);
+                next.Parameters.AddWithValue("conversation", context.Conversation); next.Parameters.AddWithValue("correction", correction);
+                await next.ExecuteNonQueryAsync(ct);
+            }
+            var learnable = new SkillUsage(skill.Id, 1, SkillTrigger.Task, SkillWindow.ForRun(run, context.Conversation, DateTimeOffset.UtcNow), 0)
+            { Triage = SkillUseTriage.Learnable, ReviewReason = "correction after use" };
+            var use = await context.Outcomes.RecordUsageAsync(context.Owner, learnable, ct);
+            Assert.NotNull(use);
+            Assert.True(await context.Outcomes.RecordProcedureAsync(context.Owner, skill.Id, 1, SkillWindow.ForRun(later, context.Conversation, DateTimeOffset.UtcNow),
+                0.8, false, 2, 1, ct));
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            var state = JsonSerializer.Deserialize<SkillLearningState>(await context.ScalarAsync<string>(
+                "SELECT j.state::text FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct))!;
+            var usage = Assert.IsType<SkillUsageBatch>(state.Usage);
+            Assert.Equal((skill.Id, 1), (usage.SkillId, usage.Revision));
+            Assert.Equal(["correction", "failed_step"], usage.Uses.Select(item => item.Kind).Order());
+            Assert.Contains(correction.ToString("D"), usage.Uses.Single(item => item.Kind == "correction").EvidenceRefs);
+            Assert.Equal(new[] { run, later }.Order(), usage.Runs!.Order());
+            Assert.All(usage.Uses.SelectMany(item => item.EvidenceRefs), reference => Assert.Contains(state.Sources, source => source.Id.ToString("D") == reference));
+            Assert.Equal("reviewed", await context.ScalarAsync<string>($"SELECT status FROM skill_usage_reviews WHERE use_id='{use}'", ct));
+            // Done or not, neither the use nor the occurrence is queued again.
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET stage='done' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+        }, outcomes: true);
+
+    // skill_save marks the conversation's scope: its next window freezes at once, while the run is still going, with flag
+    // "requested" and the note, and carries the last finished window, where the procedure usually was.
+    [PostgreSqlFact]
+    public Task ASkillRequestFreezesTheWindowAtOnceWithThePreviousWindowCarried() => RunScriptedAsync(
+        ["Always list archive members before extracting."],
+        (call, messages) => throw new InvalidOperationException("Freezing makes no call."),
+        async (context, ct) =>
+        {
+            var previous = JsonSerializer.Deserialize<SkillLearningSource[]>(await context.ScalarAsync<string>(
+                "SELECT j.state->>'Sources' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct))!;
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET stage='done' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+            var run = Guid.NewGuid(); var request = Guid.NewGuid();
+            await using (var running = new NpgsqlCommand("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,role,content,run_sequence)
+                    VALUES(@request,@owner,@conversation,@run,'user','Make a skill of that.',0);
+                """, context.Connection))
+            {
+                running.Parameters.AddWithValue("run", run); running.Parameters.AddWithValue("owner", context.Owner);
+                running.Parameters.AddWithValue("conversation", context.Conversation); running.Parameters.AddWithValue("request", request);
+                await running.ExecuteNonQueryAsync(ct);
+            }
+            // Without the request the running conversation's window waits.
+            Assert.Null((await context.Store.SelectAsync(ct)).Job);
+            Assert.True(await SkillLearningStore.RequestSkillAsync(context.ConnectionString, context.Owner, run, "Archive member check before extraction.", ct));
+            var job = Assert.IsType<SkillLearningJob>((await context.Store.SelectAsync(ct)).Job);
+            Assert.Equal(("requested", "Archive member check before extraction."), (job.State.Flag, job.State.Note));
+            Assert.Contains(job.State.Sources, source => source.Id == request);
+            Assert.All(previous.Where(source => !source.RelatedContext), source => Assert.Contains(job.State.Sources, item => item.Id == source.Id));
+            Assert.Equal(0L, await context.ScalarAsync<long>(
+                "SELECT count(*) FROM skill_learning_scopes c JOIN execution_scopes s ON s.id=c.scope_id WHERE s.conversation_id=@conversation AND c.requested_at IS NOT NULL", ct));
+            // With learning disabled, a request is refused and nothing is marked.
+            await context.Catalog.SetModeAsync(context.Owner, SkillMode.Disabled, ct);
+            Assert.False(await SkillLearningStore.RequestSkillAsync(context.ConnectionString, context.Owner, run, "Again.", ct));
+        });
+
     private static async Task SeedErrorThenFixAsync(NpgsqlConnection connection, Guid owner, Guid agent, Guid conversation, CancellationToken ct)
     {
         await using var execution = new NpgsqlCommand("""
@@ -451,9 +646,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         readRequests = reads ?? []
     });
 
-    private sealed class ScriptedContext(NpgsqlConnection connection, SkillLearningStore store, SkillStore catalog, SkillLearningWorker worker, ScriptedPlugin plugin, Guid owner, Guid agent, Guid conversation)
+    private sealed class ScriptedContext(NpgsqlConnection connection, SkillLearningStore store, SkillStore catalog, SkillLearningWorker worker, ScriptedPlugin plugin, Guid owner, Guid agent, Guid conversation,
+        string connectionString = "", SkillOutcomeStore? outcomes = null)
     {
         internal NpgsqlConnection Connection => connection;
+        internal string ConnectionString => connectionString;
+        internal SkillOutcomeStore Outcomes => outcomes!;
+        internal Guid Conversation => conversation;
         internal SkillStore Catalog => catalog;
         internal SkillLearningStore Store => store;
         internal SkillLearningWorker Worker => worker;
@@ -507,7 +706,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     // in scripted output is replaced with the Nth seeded message ID before validation, and
     // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
-        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true, int auditSampleRate = 0)
+        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true, int auditSampleRate = 0,
+        bool outcomes = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
@@ -553,12 +753,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             }
             var plugin = new ScriptedPlugin(provider.Type, (call, sent) => Bind(respond(call, sent)));
             var activity = new SkillProviderActivity();
+            var outcomeStore = outcomes ? new SkillOutcomeStore(cs) : null;
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance,
-                ownerWork: ownerWork, auditSampleRate: auditSampleRate);
+                ownerWork: ownerWork, auditSampleRate: auditSampleRate, outcomes: outcomeStore);
             // Freeze the packet without generation, exactly as foreground pressure would defer it.
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
-            var context = new ScriptedContext(connection, store, catalog, worker, plugin, owner.Id, agent, conversation);
+            var context = new ScriptedContext(connection, store, catalog, worker, plugin, owner.Id, agent, conversation, cs, outcomeStore);
             await context.MakeAvailableAsync(ct);
             Assert.Equal(0, plugin.Calls);
             await scenario(context, ct);

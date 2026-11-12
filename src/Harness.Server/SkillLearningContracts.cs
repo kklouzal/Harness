@@ -13,10 +13,11 @@ internal sealed record SkillUnresolved(string Operation, string[] EvidenceRefs, 
 internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns, string? Kind = null);
 // Flag records why a window was mined or skipped outside the ordinary path: "gated:<reason>" (the evidence gate skipped
 // it), "audit" (mined anyway as the gate's miss-rate sample), "dreaming:<kind>" (Dreaming flagged it) or "requested"
-// (the user asked for a skill; published active at once). Usage makes the job a usage review (SkillUsageReview).
+// (the user asked for a skill with skill_save; published active, Note is what the agent said to save). Usage makes the job
+// a usage review (SkillUsageReview), Confirm a confirmation (SkillConfirmation).
 internal sealed record SkillLearningState(SkillLearningSource[] Sources, SkillRoutine[] Routines,
     int RoutineIndex, SkillDocument? Candidate, string[] CandidateEvidence, SkillUnresolved[] Unresolved, Guid? ExistingSkillId = null, int? ExpectedRevision = null, SkillLearningRead[]? Reads = null, int ReadExpansions = 0,
-    string? Flag = null, SkillUsageBatch? Usage = null);
+    string? Flag = null, SkillUsageBatch? Usage = null, SkillConfirmation? Confirm = null, string? Note = null);
 internal sealed record SkillLearningJob(Guid Id, Guid Owner, Guid Agent, Guid Conversation, Guid Scope,
     long Epoch, string Stage, int Attempts, SkillLearningState State, string Mode = "shadow");
 
@@ -355,8 +356,12 @@ internal static class SkillLearningContract
     // Refs are the reviewed durable source UUIDs, returned only for an approval. A review answers the one call that
     // carried its candidate, so nothing is echoed to bind it (an echoed work token was mangled or lengthened by gemma4
     // in 15 production reviews and failed them).
+    // A requested skill (the user asked for it with skill_save) needs only fidelity and privacy: whether it is worth a skill,
+    // shown by execution or reusable beyond this project is the user's call.
+    internal static readonly string[] RequestedReviewChecks = ["sourceFidelity", "privacySafe"];
+
     internal static (bool Approved, string[] Refs) Review(string text, SkillLearningReferences references,
-        SkillLearningCorrections? corrections = null)
+        SkillLearningCorrections? corrections = null, bool requested = false)
     {
         var root = Parse(text);
         Shape(root, "checks", "evidenceRefs", "issues", "readRequests");
@@ -366,7 +371,7 @@ internal static class SkillLearningContract
         if (issues.ValueKind != JsonValueKind.Array || issues.GetArrayLength() > MaxReviewIssues)
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review requires a bounded issue list.", reason: "array_count_or_type") { SchemaPath = "$.issues" };
         var violations = new List<SkillLearningViolation>();
-        var approved = issues.GetArrayLength() == 0;
+        var approved = requested || issues.GetArrayLength() == 0;
         foreach (var (name, _) in ReviewChecks)
         {
             var path = "$.checks." + name;
@@ -374,7 +379,7 @@ internal static class SkillLearningContract
             At(path, () => { Shape(check, "reason", "passed"); return true; });
             if (check.GetProperty("passed").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review returned an invalid check.", reason: "expected_boolean") { SchemaPath = path + ".passed" };
-            approved &= check.GetProperty("passed").GetBoolean();
+            if (!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) approved &= check.GetProperty("passed").GetBoolean();
             At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
         }
         var refs = Collect(violations, references, () =>

@@ -3075,6 +3075,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, SkillLookup: arguments)
                 : Malformed(error);
         }
+        if (call.Name == SkillSaveTool.Name)
+        {
+            return SkillSaveTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, SkillSave: arguments)
+                : Malformed(error);
+        }
         if (CloakTools.IsKnown(call.Name))
         {
             return CloakTools.TryParseArguments(call.Name, call.ArgumentsJson, out var arguments, out var error)
@@ -4132,6 +4138,13 @@ internal sealed class RunWorker(
                 NotifyChanged();
                 return new(content, true);
             }
+            else if (call.SkillSave is not null)
+            {
+                content = SkillSaveTool.Result(await SkillLearningStore.RequestSkillAsync(context.ConnectionString,
+                    context.Claim.OwnerUserId, context.Claim.Id, call.SkillSave.Note, cancellationToken));
+                NotifyChanged();
+                return new(content, true);
+            }
             else if (call.MediaViewPath is not null)
             {
                 var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
@@ -4552,6 +4565,8 @@ internal sealed class RunWorker(
                 publicError = "web_fetch could not complete or record its result. No page content is being claimed; retry once or continue without it.";
             else if (call.Call.Name == SkillLookupTool.Name)
                 publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
+            else if (call.Call.Name == SkillSaveTool.Name)
+                publicError = "The skill request could not be recorded; nothing was saved. Tell the user, or retry once.";
             else if (MemoryTools.IsKnown(call.Call.Name))
             {
                 if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
@@ -7402,6 +7417,7 @@ internal sealed class RunWorker(
         MemoryTools.MemoryListArguments? MemoryList = null,
         string? MediaViewPath = null,
         SkillLookupTool.Arguments? SkillLookup = null,
+        SkillSaveTool.Arguments? SkillSave = null,
         SubagentTools.Arguments? Subagent = null,
         WebSearchTool.Arguments? WebSearch = null,
         WebFetchTool.Arguments? WebFetch = null,

@@ -30,6 +30,7 @@ const retirementLabels: Record<string, string> = {
   privacy: 'Retired for privacy.',
   inactivity: 'Retired after a period without use.',
   unused: 'Retired because agents never used it in its first 30 days; Restore brings it back.',
+  duplicate: 'Retired as a duplicate of another skill, which took its wording as aliases; Restore brings it back.',
 }
 
 const statusTones: Record<SkillStatus, string> = { active: 'tone-positive', shadow: 'tone-info', retired: '' }
@@ -526,7 +527,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                       await load(signal)
                       setNotice({ text: `“${skill.title}” is no longer given to agents; it is back to Learning.`, place: 'content' })
                     }), 'content', [readButtonId(skill.id), SEARCH_ID])}>Not helpful</button>}
-                {skill.status === 'retired' && (skill.origin === 'user' ? skill.retirementReason === 'operator' : skill.retirementReason === 'unused') &&
+                {skill.status === 'retired' && (skill.origin === 'user' ? skill.retirementReason === 'operator' : skill.retirementReason === 'unused' || skill.retirementReason === 'duplicate') &&
                   <button aria-label={`Restore ${skill.title}`} disabled={busy} type="button" onClick={() => void perform(signal => onSkill(signal, async () => {
                     await send<void>(librarySkillPath(skill.id, 'restore'), { method: 'POST', signal })
                     onContextChange?.()

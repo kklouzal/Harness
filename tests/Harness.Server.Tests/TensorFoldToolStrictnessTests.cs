@@ -12,7 +12,7 @@ public sealed class TensorFoldToolStrictnessTests
     [
         "exec", "playwright_page", "playwright_act", "playwright_inspect", "web_search", "web_fetch", "exec_interactive", "exec_history", "context_compact",
         "file_list", "file_search", "file_read", "file_edit", "file_create", "attach_file", "tts",
-        "image_generate", "media_view", "skill_lookup", "memory_search", "memory_edit", "cron_edit",
+        "image_generate", "media_view", "skill_lookup", "skill_save", "memory_search", "memory_edit", "cron_edit",
         "yield_until", "ask_user", "subagent", "team"
     ];
 
@@ -72,7 +72,7 @@ public sealed class TensorFoldToolStrictnessTests
             Assert.Equal(parent.RequiresStrictArguments, tool.RequiresStrictArguments);
             Assert.Equal(!RuntimeValidated.Contains(tool.Name), tool.RequiresStrictArguments);
         }
-        Assert.Equal(child ? 23 : 26, tools.Count(tool => !tool.RequiresStrictArguments));
+        Assert.Equal(child ? 24 : 27, tools.Count(tool => !tool.RequiresStrictArguments));
     }
 
     [Theory]

@@ -125,6 +125,8 @@ builder.Services.AddSingleton(services => new SkillOutcomeStore(services.GetRequ
 builder.Services.AddSingleton(services => new SkillMatchPass(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<SkillOutcomeStore>()));
 builder.Services.AddSingleton<SkillProviderActivity>();
 builder.Services.AddSingleton<SkillLearningStore>();
+builder.Services.AddSingleton(services => new SkillCurationQueue(services.GetRequiredService<IConfiguration>(),
+    services.GetRequiredService<SkillOutcomeStore>(), services.GetRequiredService<SkillLearningStore>()));
 builder.Services.AddHostedService<SkillLearningWorker>();
 builder.Services.AddSingleton<WebSearchSettingsStore>();
 builder.Services.AddSingleton(_ => new BraveSearchClient());
