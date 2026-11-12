@@ -24,8 +24,8 @@ internal sealed record AttentionPage(
 
 /// <summary>
 /// The owner's failed explicit memory requests (remember, revise or forget asked for in a conversation or the Memory
-/// Wiki) that a requeue in Memory status would schedule (MemoryEditQueue.OwnerRequeueEligibleSql), less those a later
-/// identical request has since curated: the exact total and the newest failures, at most <see cref="AttentionPages.PageSize"/>.
+/// Wiki) that a requeue in Memory status would schedule (MemoryEditQueue.OwnerRequeueEligibleSql): the exact total and
+/// the newest failures, at most <see cref="AttentionPages.PageSize"/>.
 /// A requeue or a superseding identical request (active or curated) removes one.
 /// </summary>
 internal sealed record AttentionMemoryRequests(long TotalCount, IReadOnlyList<AttentionMemoryRequest> Requests);
@@ -77,18 +77,9 @@ internal static class AttentionPages
     internal const int PageSize = 50;
     // Characters of a failed memory request shown in its attention row.
     internal const int MemoryRequestSnippetLength = 120;
-    // Of the requeue-eligible failures: explicit ones, the oldest of identical failures, and not one that a later identical
-    // explicit request has since curated (an active one already excludes it in the eligible set). Requeue still offers
-    // that one in Memory status; it needs nothing from the owner.
-    private const string FailedMemoryRequestFilter = """
-        eligible.origin='explicit' AND eligible.duplicate_rank=1
-          AND NOT EXISTS (
-              SELECT 1 FROM memory_write_candidates later
-              WHERE later.owner_user_id=@owner AND later.agent_id=eligible.agent_id
-                AND later.origin='explicit' AND later.action=eligible.action
-                AND later.content_hash=eligible.content_hash AND later.status='curated'
-                AND later.created_at > eligible.created_at)
-        """;
+    // Of the requeue-eligible failures (which already leave out those a later identical request is curating or has
+    // curated): the explicit ones, the oldest of identical failures.
+    private const string FailedMemoryRequestFilter = "eligible.origin='explicit' AND eligible.duplicate_rank=1";
 
     private const string QuestionColumns = """
         q.conversation_id, c.agent_id, q.run_id, q.tool_execution_id,

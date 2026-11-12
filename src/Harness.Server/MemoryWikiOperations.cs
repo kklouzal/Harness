@@ -162,7 +162,8 @@ internal sealed partial class MemoryEditQueue
 
     // The failed requests an explicit requeue may schedule (RequeueFailedAsync), also counted by the queue status:
     // not a remember whose recall a later revise/forget suppressed, not an explicit request whose identical
-    // action/content is active again, and of identical explicit failures only the oldest (duplicate_rank 1).
+    // action/content is active again or was curated by a later request (requeuing it would re-apply stale intent, e.g.
+    // forget again what was remembered since), and of identical explicit failures only the oldest (duplicate_rank 1).
     private const string RequeueEligibleSql = RequeueEligibleHead + "  AND failed.agent_id=@agent\n" + RequeueEligibleTail;
     // The same predicate across every agent of the owner: the failed explicit requests the attention summary reports
     // (AttentionPages) are exactly the ones a requeue in Memory status would schedule.
@@ -186,7 +187,8 @@ internal sealed partial class MemoryEditQueue
               WHERE active.owner_user_id=failed.owner_user_id AND active.agent_id=failed.agent_id
                 AND active.origin='explicit' AND active.action=failed.action
                 AND active.content_hash=failed.content_hash
-                AND active.status IN ('pending','processing')))
+                AND (active.status IN ('pending','processing')
+                     OR active.status='curated' AND active.created_at > failed.created_at)))
         """;
 
     internal const int MaxCurationRequeueBatch = 100;

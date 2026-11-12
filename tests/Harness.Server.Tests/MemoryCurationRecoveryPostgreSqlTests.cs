@@ -229,6 +229,11 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             var active = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Forget,
                 "Forget the old endpoint.", f.Token);
             Assert.NotEqual(shadowed, active.Id);
+            // A failed forget whose identical later request was curated: requeuing it would forget again whatever was
+            // remembered since, so it stays failed and is not offered.
+            var replaced = await f.Failed(MemoryEditAction.Forget, "Forget the staging host.");
+            var later = await f.Queue.EnqueueAsync(f.Owner.Id, f.Agent, MemoryEditAction.Forget, "Forget the staging host.", f.Token);
+            await f.Sql("UPDATE memory_write_candidates SET status='curated' WHERE id=@id", ("id", later.Id));
             var olderDuplicate = await f.Failed(MemoryEditAction.Revise, "The endpoint moved to port 8443.");
             var newerDuplicate = await f.Failed(MemoryEditAction.Revise, "The endpoint moved to port 8443.");
             Assert.NotEqual(olderDuplicate, newerDuplicate);
@@ -247,16 +252,16 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             using (var missing = await client.PostAsync($"/api/agents/{Guid.NewGuid()}/memory-wiki/curation/retry", null, f.Token))
                 Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
             Assert.Equal("failed", (await f.Row(retained)).Status);
-            // The status says how many of the failed requests a requeue would schedule: here 3 of 6.
+            // The status says how many of the failed requests a requeue would schedule: here 3 of 7.
             using (var before = await client.GetFromJsonAsync<JsonDocument>($"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token))
-                Assert.Equal((6, 3), (before!.RootElement.GetProperty("curation").GetProperty("failed").GetInt64(),
+                Assert.Equal((7, 3), (before!.RootElement.GetProperty("curation").GetProperty("failed").GetInt64(),
                     before.RootElement.GetProperty("curation").GetProperty("requeueableFailed").GetInt64()));
 
             using (var accepted = await client.PostAsync(route, null, f.Token))
             {
                 Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
                 var body = await accepted.Content.ReadFromJsonAsync<RequeueResponse>(f.Token);
-                Assert.Equal(new RequeueResponse(3, 3), body);
+                Assert.Equal(new RequeueResponse(3, 4), body);
             }
             foreach (var id in new[] { retained, olderDuplicate, dream })
             {
@@ -266,7 +271,7 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
                     (row.Status, row.Attempts, row.UnavailableAttempts, row.LastError));
                 Assert.True(row.DelaySeconds <= 0);
             }
-            foreach (var id in new[] { suppressed, shadowed, newerDuplicate })
+            foreach (var id in new[] { suppressed, shadowed, replaced, newerDuplicate })
                 Assert.Equal(("failed", MemoryCuratorWorker.MaxAttempts), ((await f.Row(id)).Status, (await f.Row(id)).Attempts));
 
             using (var repeated = await client.PostAsync(route, null, f.Token))
@@ -275,13 +280,13 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             using var maintenance = await client.GetFromJsonAsync<JsonDocument>(
                 $"/api/agents/{f.Agent}/memory-wiki/maintenance", f.Token);
             var curation = maintenance!.RootElement.GetProperty("curation");
-            Assert.Equal(3, curation.GetProperty("failed").GetInt64());
+            Assert.Equal(4, curation.GetProperty("failed").GetInt64());
             // What stays failed was superseded: nothing is left for the owner to requeue.
             Assert.Equal(0, curation.GetProperty("requeueableFailed").GetInt64());
             Assert.Equal("provider_unavailable", curation.GetProperty("headLastError").GetString());
             var failedError = Assert.Single(curation.GetProperty("failedErrors").EnumerateArray());
             Assert.Equal("provider_unavailable", failedError.GetProperty("error").GetString());
-            Assert.Equal(3, failedError.GetProperty("count").GetInt64());
+            Assert.Equal(4, failedError.GetProperty("count").GetInt64());
         }
         finally
         {
