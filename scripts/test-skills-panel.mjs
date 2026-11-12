@@ -20,6 +20,8 @@ const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/style
 <script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
 sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
+// The Library opens on the tab last used: the learned skills first here, then Mine.
+localStorage.setItem('harness.skill-library.tab', 'learned')
 import{createElement,StrictMode}from'react';import{createRoot}from'react-dom/client';import{SkillLibraryView}from'/src/SkillLibraryView.tsx';
 const root=createRoot(document.getElementById('root'));function show(open){root.render(createElement(StrictMode,null,open?createElement(SkillLibraryView):createElement('p',null,'Another workspace')));}
 document.getElementById('library').onclick=()=>show(true);document.getElementById('away').onclick=()=>show(false);show(false);window.ready=true;
@@ -36,6 +38,8 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = [], errors = []
   let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false, goneDetail = false
+  const skillMine = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  let own = [], ownDocument = null, kept = 0
   let modeSave = Promise.resolve(), releaseModeSave
   const mining = { pending: 0, completed: 2, failed: 1, stale: 2, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold', learningProviderReady: false, waiting: 3 }
   const day = 86_400_000
@@ -46,7 +50,32 @@ try {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`Unexpected external request: ${url.origin}`); return route.abort() }
     const method = request.method(), path = url.pathname
-    requests.push({ method, path, body: request.postData(), search: url.search })
+    // `search` leaves out the tab (origin), which `origin` records.
+    const tab = url.searchParams.get('origin'); url.searchParams.delete('origin')
+    requests.push({ method, path, body: request.postData(), search: url.search, origin: tab })
+    if (path === '/api/skills' && method === 'GET' && tab === 'user') {
+      const listed = own.filter(skill => (!url.searchParams.get('status') || skill.status === url.searchParams.get('status')))
+      return route.fulfill({ json: { skills: listed, hasMore: false, nextCursor: null, counts: { active: own.filter(s => s.status === 'active').length, shadow: 0,
+        retired: own.filter(s => s.status === 'retired').length }, originCounts: { user: own.length, learned: 2 } } })
+    }
+    if (path === '/api/skills' && method === 'POST') {
+      const created = { id: skillMine, title: request.postDataJSON().document.title, status: 'active', revision: 1, retirementReason: null,
+        originAgentId: null, originAgentName: null, summary: request.postDataJSON().document.summary, lastUsedAt: null,
+        revisedAt: new Date().toISOString(), expiresAt: null, origin: 'user' }
+      ownDocument = request.postDataJSON().document; own = [created]
+      return route.fulfill({ status: 201, json: { id: skillMine, revision: 1 } })
+    }
+    if (path === `/api/skills/${skillMine}` && method === 'GET')
+      return route.fulfill({ json: { id: skillMine, revision: own[0].revision, status: own[0].status, body: 'OWN_BODY', validation: 'user_authored',
+        originAgentId: null, originAgentName: null, document: ownDocument, origin: 'user' } })
+    if (path === `/api/skills/${skillMine}` && method === 'PUT') {
+      assert.equal(request.postDataJSON().expectedRevision, own[0].revision)
+      ownDocument = request.postDataJSON().document; own = [{ ...own[0], title: ownDocument.title, revision: own[0].revision + 1 }]
+      return route.fulfill({ json: { id: skillMine, revision: own[0].revision, changed: true } })
+    }
+    if (path === `/api/skills/${skillMine}/retire`) { own = [{ ...own[0], status: 'retired', retirementReason: 'operator' }]; return route.fulfill({ status: 204 }) }
+    if (path === `/api/skills/${skillMine}/restore`) { own = [{ ...own[0], status: 'active', retirementReason: null }]; return route.fulfill({ status: 204 }) }
+    if (path === `/api/skills/${skillA}/keep`) { kept++; return route.fulfill({ status: kept === 1 ? 201 : 200, json: { id: skillMine, created: kept === 1 } }) }
     if (path === '/api/skills/settings') {
       if (method === 'PUT') { await modeSave; mode = request.postDataJSON().mode }
       return route.fulfill({ json: { mode } })
@@ -61,9 +90,9 @@ try {
     if (path === `${base}/mine`) { mining.waiting = 2; return route.fulfill({ json: 2 }) }
     if (path === `${base}/mining/retry`) { mining.pending++; mining.failed = 0; mining.lastFailure = null; return route.fulfill({ json: 1 }) }
     if (path === base && method === 'GET') {
-      const second = { id: skillB, title: 'Second page procedure', status: 'retired', revision: 1, retirementReason: 'operator', originAgentId: agentB, originAgentName: 'Agent B',
+      const second = { id: skillB, title: 'Second page procedure', status: 'retired', revision: 1, retirementReason: 'operator', originAgentId: agentB, originAgentName: 'Agent B', origin: 'learned',
         summary: 'An older way.', lastUsedAt: new Date(Date.now() - 115 * day).toISOString(), revisedAt: new Date(Date.now() - 200 * day).toISOString(), expiresAt: new Date(Date.now() + 5 * day).toISOString() }
-      const first = { id: skillA, title: 'Archive procedure', status, revision: 1, retirementReason: null, originAgentId: agentA, originAgentName: 'Agent A',
+      const first = { id: skillA, title: 'Archive procedure', status, revision: 1, retirementReason: null, originAgentId: agentA, originAgentName: 'Agent A', origin: 'learned',
         summary: skillDocument.summary, lastUsedAt: null, revisedAt: new Date(Date.now() - day).toISOString(), expiresAt: new Date(Date.now() + 119 * day).toISOString() }
       const counts = deleted ? { active: 0, shadow: 0, retired: 1 } : { active: 0, shadow: 0, retired: 1, [status]: status === 'retired' ? 2 : 1 }
       const wanted = url.searchParams.get('status'), text = url.searchParams.get('query')
@@ -110,7 +139,9 @@ try {
   assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Shadow')
   assert.match(await page.locator('.skill-library-list > li').innerText(), /Learned by Agent A · revision 1 · updated .+\n+Removed automatically after .+ unless you activate it first\./)
   assert.equal(await page.locator('.skill-library-expiring').count(), 0)
-  await page.getByText('2 skills · 1 waiting for activation', { exact: true }).waitFor()
+  await page.getByText('2 learned skills · 1 waiting for activation', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('tab', { name: 'Learned', exact: false }).getAttribute('aria-selected'), 'true')
+  assert.equal(requests.find(request => request.path === '/api/skills').origin, 'learned')
   await page.getByText('Skill use is Disabled. Choose Shadow or Active above to learn from conversations.', { exact: true }).waitFor()
   // Filter by status, then search; neither needs the rail, and both restart at the first page.
   await page.getByRole('button', { name: 'Retired 1', exact: true }).click()
@@ -191,6 +222,14 @@ try {
   failActivation = false
   await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).click()
   await page.getByText('Reviewed skill activated for use across all your agents.', { exact: true }).waitFor()
+  // Keep copies a learned skill into Mine; keeping it again says it is there already.
+  await page.getByRole('button', { name: 'Keep Archive procedure', exact: true }).click()
+  await page.getByText('Kept: a copy of “Archive procedure” is now in Mine, where it is never removed automatically.', { exact: true }).waitFor()
+  await idle()
+  assert.equal(await focused(), 'Keep Archive procedure')
+  await page.getByRole('button', { name: 'Keep Archive procedure', exact: true }).click()
+  await page.getByText('“Archive procedure” is already in Mine.', { exact: true }).waitFor()
+  await idle()
   await page.getByRole('button', { name: 'Next page', exact: true }).click()
   await page.getByText('Second page procedure', { exact: true }).waitFor()
   await page.getByText('Page 2', { exact: true }).waitFor()
@@ -226,7 +265,7 @@ try {
   await idle()
   // An active skill is supplied only in Active mode; the list says so instead of implying use.
   await page.getByLabel('Skill use across all agents').selectOption('shadow')
-  await page.getByRole('status').filter({ hasText: 'Skill use is Shadow, so agents receive no skills, including the active ones below.' }).waitFor()
+  await page.getByRole('status').filter({ hasText: 'Skill use is Shadow, so agents receive no skills by themselves, including the active ones below.' }).waitFor()
   await page.getByLabel('Skill use across all agents').selectOption('active')
   await page.waitForFunction(() => !document.querySelector('select').disabled)
   assert.equal(await page.getByText('agents receive no skills', { exact: false }).count(), 0)
@@ -312,7 +351,68 @@ try {
   assert.equal(requests.filter(request => request.method === 'DELETE').length, 1)
   assert.equal(requests.some(request => request.path.startsWith('/api/agents/')), false)
   assert.deepEqual(errors, [])
-  console.log('Chromium Skill Library smoke passed: lazy top-level entry, shared routes and origin display, row summaries and removal dates, status filter and search, modes and their feedback, the missing-provider warning, all-agent mining/retry, the procedure shown by its parts, reviewed revision activation, paging both ways, errors, navigation cancellation, retirement and confirmed deletion.')
+  // Mine: skills written by hand, part by part, never removed automatically.
+  deleted = false
+  const mineTab = page.getByRole('tab', { name: /^Mine/ }), learnedTab = page.getByRole('tab', { name: /^Learned/ })
+  await mineTab.click()
+  await page.getByText('You have not written any skills yet.', { exact: true }).waitFor()
+  assert.equal(requests.filter(request => request.path === '/api/skills' && request.method === 'GET').at(-1).origin, 'user')
+  assert.equal(await page.getByLabel('Skill use across all agents').count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'Mine past conversations', exact: true }).count(), 0)
+  // The tabs answer the arrow keys.
+  await mineTab.focus(); await page.keyboard.press('ArrowRight')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-selected') === 'true' && document.activeElement.textContent.startsWith('Learned'))
+  await idle()
+  assert.equal(requests.filter(request => request.path === '/api/skills' && request.method === 'GET').at(-1).origin, 'learned')
+  await page.keyboard.press('ArrowLeft')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-selected') === 'true' && document.activeElement.textContent.startsWith('Mine'))
+  await idle()
+  await page.getByRole('button', { name: 'New skill', exact: true }).click()
+  const form = page.locator('form.skill-editor')
+  await form.waitFor()
+  assert.deepEqual(await form.locator('label').allInnerTexts(), ['Title', 'One-line summary', 'When to use it', 'Prerequisites (optional)', 'Procedure',
+    'What to avoid (optional)', 'Verification', 'Capability requirements (optional)'])
+  await form.getByText('The steps, in order. One step per line; put commands between backticks.', { exact: true }).waitFor()
+  const size = () => form.locator('.skill-editor-size').innerText()
+  assert.match(await size(), /^\d+ of 8,192 bytes$/)
+  await page.getByRole('button', { name: 'Save skill', exact: true }).click()
+  await form.getByText('Title is required.', { exact: true }).waitFor()
+  await form.getByText('Procedure needs at least one line.', { exact: true }).waitFor()
+  await page.waitForFunction(() => document.activeElement?.id === 'skill-form-title')
+  assert.equal(requests.some(request => request.method === 'POST' && request.path === '/api/skills'), false)
+  await page.getByLabel('Title', { exact: true }).fill('Rotate the build logs')
+  await page.getByLabel('One-line summary', { exact: true }).fill('Keeps the build disk from filling.')
+  await page.getByLabel('When to use it', { exact: true }).fill('The build disk passes 80 percent.')
+  await page.getByLabel('Procedure', { exact: true }).fill('Run `logrotate -f /etc/logrotate.conf`.\n\n  Check `df -h`.  ')
+  const before = await size()
+  await page.getByLabel('Verification', { exact: true }).fill('Disk use is below 70 percent.')
+  assert.notEqual(await size(), before)
+  await page.getByRole('button', { name: 'Save skill', exact: true }).click()
+  await page.getByText('Skill “Rotate the build logs” saved in Mine.', { exact: true }).waitFor()
+  assert.deepEqual(JSON.parse(requests.findLast(request => request.method === 'POST' && request.path === '/api/skills').body), { document: {
+    title: 'Rotate the build logs', summary: 'Keeps the build disk from filling.', useWhen: 'The build disk passes 80 percent.', requires: [],
+    procedure: ['Run `logrotate -f /etc/logrotate.conf`.', 'Check `df -h`.'], avoid: [], verify: ['Disk use is below 70 percent.'], capabilityRequirements: [] } })
+  assert.match(await page.locator('.skill-library-list > li').innerText(), /Written by you · revision 1[\s\S]*Never removed automatically\./)
+  await idle()
+  assert.equal(await focused(), 'Read Rotate the build logs')
+  // Editing saves a new revision from the one opened.
+  await page.getByRole('button', { name: 'Edit Rotate the build logs', exact: true }).click()
+  await form.waitFor()
+  assert.equal(await page.getByLabel('Procedure', { exact: true }).inputValue(), 'Run `logrotate -f /etc/logrotate.conf`.\nCheck `df -h`.')
+  await page.getByLabel('Title', { exact: true }).fill('Rotate and compress the build logs')
+  await page.getByRole('button', { name: 'Save skill', exact: true }).click()
+  await page.getByText('Skill “Rotate and compress the build logs” saved as a new revision.', { exact: true }).waitFor()
+  assert.equal(JSON.parse(requests.findLast(request => request.method === 'PUT').body).expectedRevision, 1)
+  await page.getByRole('button', { name: 'Read Rotate and compress the build logs', exact: true }).click()
+  await page.getByText('Revision 2. Written by you.', { exact: true }).waitFor()
+  // Retire and Restore.
+  await page.getByRole('button', { name: 'Retire Rotate and compress the build logs', exact: true }).click()
+  await page.getByRole('status').filter({ hasText: 'Restore brings it back' }).waitFor()
+  await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
+  await page.getByRole('button', { name: 'Restore Rotate and compress the build logs', exact: true }).click()
+  await page.getByText('“Rotate and compress the build logs” is active again.', { exact: true }).waitFor()
+  assert.deepEqual(errors, [])
+  console.log('Chromium Skill Library smoke passed: lazy top-level entry, shared routes and origin display, row summaries and removal dates, status filter and search, modes and their feedback, the missing-provider warning, all-agent mining/retry, the procedure shown by its parts, reviewed revision activation, Keep, paging both ways, errors, navigation cancellation, retirement and confirmed deletion; Mine and Learned tabs by pointer and keys; the skill form with its parts, help, size and errors; saving, editing, retiring and restoring an own skill.')
 } catch (error) { failures.push(error) }
 finally {
   releaseSlow?.()

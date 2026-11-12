@@ -22,7 +22,7 @@ internal static class RowLevelSecurity
         "conversations", "cron_job_runs", "cron_jobs", "device_action_confirmations", "device_approved_folders", "exec_jobs", "execution_scopes", "mcp_account_credentials", "mcp_conversation_servers",
         "mcp_conversation_tools", "mcp_elicitations", "memory_consolidation_embedding_chunks", "memory_consolidation_page_state",
         "memory_dream_pages", "memory_dream_receipts", "memory_index_retirements", "memory_maintenance_runs",
-        "memory_write_candidates", "message_attachments", "messages", "pending_user_questions", "project_branches",
+        "memory_write_candidates", "message_attachments", "message_skill_attachments", "messages", "pending_user_questions", "project_branches",
         "project_pull_requests", "project_upstreams", "projects", "reasoning_messages", "run_steering_requests", "runs",
         "side_question_calls", "skill_revision_tombstones", "skill_source_tombstones", "skills", "subagent_tasks",
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",

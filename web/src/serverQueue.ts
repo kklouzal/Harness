@@ -1,4 +1,4 @@
-import type { Attachment, Message, Run } from './appTypes.ts'
+import type { Attachment, Message, Run, SkillChip } from './appTypes.ts'
 import type { QueuedTurn } from './composerQueue.ts'
 
 // The conversation's message queue lives on the server (POST /api/conversations/{id}/queue): a message sent while a
@@ -19,6 +19,8 @@ export type ServerQueuedTurn = {
   content: string
   attachments: Attachment[]
   createdAt: string
+  /** The skills it carries; absent from an older server. */
+  skills?: SkillChip[]
 }
 
 /** Why the queue is not being sent although no run is working (`queueHold` of the live state). */
@@ -61,6 +63,7 @@ export function composeQueueList(
       serverEntryId: entry.id,
       content: entry.content,
       ...(entry.attachments.length ? { attachmentIds: entry.attachments.map((attachment) => attachment.id) } : {}),
+      ...(entry.skills?.length ? { skills: entry.skills } : {}),
       phase: entry.id === editingEntryId ? 'editing' : 'pending',
       ...(busyLabel ? { busyLabel } : {}),
     }

@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentySixPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyFiveSql = """
+    internal const string RestoreSchemaTwentyFiveSql = SchemaVersionTwentySevenPostgreSqlTests.RestoreSchemaTwentySixSql + """
         UPDATE harness_schema_version SET version = 25;
         ALTER TABLE channel_bindings DROP COLUMN IF EXISTS native_conversation_name,
             DROP COLUMN IF EXISTS native_conversation_name_observed_at;

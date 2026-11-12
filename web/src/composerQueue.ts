@@ -1,3 +1,4 @@
+import type { SkillChip } from './appTypes.ts'
 type ObservedRun = {
   id: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
@@ -7,6 +8,8 @@ export type QueuedTurn = {
   id: string
   content: string
   attachmentIds?: string[]
+  /** Skills attached to the message, sent with it (at most three). */
+  skills?: SkillChip[]
   answerToQuestionId?: string
   resumeRunId?: string
   phase: 'pending' | 'editing' | 'dispatching' | 'waiting-for-terminal' | 'failed'

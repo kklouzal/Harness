@@ -1,3 +1,4 @@
+import { isSkillChip } from './skillChips.ts'
 import type { QueuedTurn } from './composerQueue.ts'
 
 // Keep the deployed key stable; payload versions migrate in decodeComposerSession.
@@ -26,13 +27,14 @@ function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void 
   Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true })
 }
 
-export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds' | 'answerToQuestionId' | 'resumeRunId'>): { content: string; requestId: string; attachmentIds?: string[]; answerToQuestionId?: string; resumeRunId?: string } {
+export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds' | 'skills' | 'answerToQuestionId' | 'resumeRunId'>): { content: string; requestId: string; attachmentIds?: string[]; skillIds?: string[]; answerToQuestionId?: string; resumeRunId?: string } {
   return {
     content: turn.content,
     requestId: turn.id,
     ...(turn.resumeRunId ? { resumeRunId: turn.resumeRunId } : {}),
     ...(turn.answerToQuestionId ? { answerToQuestionId: turn.answerToQuestionId } : {}),
     ...(turn.attachmentIds?.length ? { attachmentIds: turn.attachmentIds } : {}),
+    ...(turn.skills?.length ? { skillIds: turn.skills.map((skill) => skill.id) } : {}),
   }
 }
 
@@ -92,6 +94,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       const attachmentIds = Array.isArray(turn.attachmentIds)
         ? turn.attachmentIds.filter(validKey).slice(0, 8)
         : []
+      const skills = Array.isArray(turn.skills) ? turn.skills.filter(isSkillChip).slice(0, 3) : []
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
       if (turn.steerRunId !== undefined && !validKey(turn.steerRunId)) continue
@@ -113,7 +116,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
           phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined
         } else editingTurnRecovered = true
       }
-      queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
+      queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(skills.length ? { skills } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
     }
     if (queue.length) setOwnEntry(queues, id, queue)
   }

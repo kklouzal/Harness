@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 26;
+    internal const int SchemaVersion = 27;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3859,6 +3859,9 @@ internal sealed class DatabaseInitializer(
         // Schema 26: a binding's channel name as the channel last listed it (ChannelBindingNames.SchemaSql), after schema 25's step.
         await using (var channelNames = new NpgsqlCommand(ChannelBindingNames.SchemaSql, connection, transaction))
             await channelNames.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 27: skills the owner writes and skills attached to a message (SkillStore.UserSkillsSchemaSql), after schema 26's step.
+        await using (var userSkills = new NpgsqlCommand(SkillStore.UserSkillsSchemaSql, connection, transaction))
+            await userSkills.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

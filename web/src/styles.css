@@ -1383,7 +1383,20 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .skill-library-statuses { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .skill-library-statuses button { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
 .skill-library-statuses button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); background: var(--color-surface-raised); }
-[data-view="skill-library"] .workspace-content .workspace-body > div > p, [data-view="skill-library"] .workspace-content .workspace-body > div > .workspace-empty { max-width: var(--content-max-width); margin-inline: auto; }
+[data-view="skill-library"] .workspace-content .workspace-body > div > [role="tabpanel"] > p, [data-view="skill-library"] .workspace-content .workspace-body > div > [role="tabpanel"] > .workspace-empty { max-width: var(--content-max-width); margin-inline: auto; }
+.skill-library-tabs { display: flex; gap: var(--space-1); max-width: var(--content-max-width); margin: 0 auto var(--space-3); border-bottom: 1px solid var(--color-divider); }
+.skill-library-tabs [role="tab"] { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height-sm); margin-bottom: -1px; padding: 0 var(--space-4); border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-sm); font-weight: 550; }
+.skill-library-tabs [role="tab"][aria-selected="true"] { border-bottom-color: var(--color-accent); color: var(--color-text); }
+.skill-editor { display: grid; gap: var(--space-3); max-width: var(--content-max-width); margin: 0 auto; }
+.skill-editor h3 { color: var(--color-text); font-size: var(--text-md); font-weight: 600; }
+.skill-editor > p { margin: 0; }
+.skill-editor-field { display: grid; gap: var(--space-1); }
+.skill-editor-field label { color: var(--color-text-soft); font-size: var(--text-sm); font-weight: 550; }
+.skill-editor-field input, .skill-editor-field textarea { width: 100%; margin: 0; }
+.skill-editor-field textarea { resize: vertical; line-height: 1.5; }
+.skill-editor-help { margin: 0; color: var(--color-muted); font-size: var(--text-xs); }
+.skill-editor-field .error, .skill-editor-size { margin: 0; font-size: var(--text-xs); }
+.skill-editor-size { color: var(--color-muted-strong); font-variant-numeric: tabular-nums; }
 .skill-library-notice { margin: 0 0 var(--space-2); padding: 0.625rem var(--space-3); border: 1px solid var(--color-divider); border-radius: var(--radius-control); color: var(--color-text-soft); background: var(--color-frame); font-size: var(--text-sm); }
 .skill-library-list { display: grid; gap: var(--space-2); max-width: var(--content-max-width); margin: 0 auto; padding: 0; list-style: none; }
 .skill-library-list > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.25rem var(--space-4); padding: var(--space-3) var(--space-4); transition: border-color var(--duration) ease; }
@@ -1824,6 +1837,39 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .queue-edit-banner button { flex: none; min-height: 1.625rem; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .staged-attachments, .message-attachments { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .message-form > .staged-attachments { order: 5; }
+/* Skills attached to the message: pills above the box. */
+.message-form > .staged-skills { order: 3; display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-2) var(--space-4) 0; padding: 0; list-style: none; }
+.staged-skills li { display: inline-flex; align-items: center; gap: 0.25rem; max-width: 100%; min-height: 1.75rem; padding: 0 0.125rem 0 var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); background: var(--color-frame); font-size: var(--text-xs); }
+.staged-skills li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.staged-skills button { min-width: 1.5rem; min-height: 1.5rem; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; box-shadow: none; font-size: var(--text-sm); line-height: 1; }
+.message-skills { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.message-skills li { padding: 0.125rem var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); font-size: var(--text-2xs); overflow-wrap: anywhere; }
+.message-form > .queue-status { position: relative; }
+.composer-skill-attach { margin-left: auto; }
+.composer-skill-button { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
+.composer-skill-button[aria-expanded="true"] { border-color: var(--color-accent); color: var(--color-text); }
+.composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }
+.skill-picker { position: absolute; right: var(--space-2); bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
+.skill-picker-head { display: grid; gap: var(--space-2); }
+.skill-picker-head input { width: 100%; margin: 0; }
+.skill-picker-origins { display: inline-flex; gap: 0; justify-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); overflow: hidden; }
+.skill-picker-origins button { min-height: var(--control-height-sm); padding: 0 var(--space-3); border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: var(--text-xs); }
+.skill-picker-origins button + button { border-left: 1px solid var(--color-border); }
+.skill-picker-origins button[aria-pressed="true"] { color: var(--color-text); background: var(--color-surface-raised); }
+.skill-picker-list { min-height: 0; margin: var(--space-2) 0 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+.skill-picker-option { display: grid; gap: 0.125rem; padding: var(--space-2); border-radius: var(--radius-control); cursor: pointer; }
+.skill-picker-option[aria-selected="true"] { background: var(--color-surface-raised); outline: 1px solid var(--color-border-interactive); }
+.skill-picker-option[aria-disabled="true"] { cursor: not-allowed; opacity: 0.6; }
+.skill-picker-title { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.skill-picker-title strong { min-width: 0; overflow-wrap: anywhere; color: var(--color-text); font-weight: 600; }
+.skill-picker-tags { display: inline-flex; gap: 0.25rem; }
+.skill-picker-summary { color: var(--color-muted-strong); overflow-wrap: anywhere; }
+.skill-picker-unavailable { color: var(--color-warning); font-size: var(--text-2xs); }
+.skill-picker-note { margin: var(--space-2) 0 0; color: var(--color-muted); }
+/* A phone: a sheet along the bottom of the screen. */
+@media (max-width: 720px) {
+  .skill-picker { position: fixed; left: 0; right: 0; bottom: 0; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
+}
 .staged-attachments li, .message-attachments li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); font-size: var(--text-xs); }
 .staged-attachments li + li, .message-attachments li + li { margin-top: 0.375rem; }
 .staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
