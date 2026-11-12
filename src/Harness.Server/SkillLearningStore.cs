@@ -671,10 +671,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await checkedCommand.ExecuteNonQueryAsync(token);
     }
 
-    private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content, string origin) => new(
-        source.Id.ToString("D"), source.Kind,
-        (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content,
-        source.Length > SkillLearningContract.MaxSourceCharacters, origin);
+    private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content, string origin) =>
+        ComposeEvidence(source, content, [], origin);
 
     internal async Task<IReadOnlyList<SkillLearningEvidence>?> LoadEvidenceAsync(SkillLearningJob job, CancellationToken token)
     {
@@ -689,17 +687,14 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         {
             var loaded = await ReadSourceAsync(connection, transaction, job.Scope, source, token);
             if (loaded is null || loaded.Value.Hash != source.Hash) return await SourceChangedAsync(connection, transaction, job, token);
-            var content = loaded.Value.Content;
-            var covered = SkillLearningContract.MaxSourceCharacters;
+            var reads = new List<(int Offset, string Content)>();
             foreach (var read in (job.State.Reads ?? []).Where(r => r.SourceRef == source.Id.ToString("D")).OrderBy(r => r.Offset))
             {
                 var extra = await ReadSourceAsync(connection, transaction, job.Scope, source, token, read.Offset);
                 if (extra is null || extra.Value.Hash != source.Hash) return await SourceChangedAsync(connection, transaction, job, token);
-                content += $"\n[Original source fragment at Unicode offset {read.Offset}]\n" + extra.Value.Content;
-                if (read.Offset <= covered) covered = Math.Max(covered, read.Offset + SkillLearningContract.MaxSourceCharacters);
+                reads.Add((read.Offset, extra.Value.Content));
             }
-            var evidence = new SkillLearningEvidence(source.Id.ToString("D"), source.Kind,
-                (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content, covered < source.Length, loaded.Value.Origin);
+            var evidence = ComposeEvidence(source, loaded.Value.Content, reads, loaded.Value.Origin);
             bytes += JsonSerializer.SerializeToUtf8Bytes(evidence).Length + 1;
             if (bytes > SkillLearningContract.MaxInputBytes)
                 throw new SkillLearningCapacityException(EvidenceWindowReason, "Skill evidence window exceeds its byte bound; work remains held.");
@@ -707,6 +702,23 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         }
         await transaction.CommitAsync(token);
         return result;
+    }
+
+    // One source as the model sees it: its initial 8,192-character projection followed by any requested reads, each in
+    // ascending offset order; Fragment stays true while unread text remains past the contiguous covered prefix.
+    internal static SkillLearningEvidence ComposeEvidence(SkillLearningSource source, string initial,
+        IReadOnlyList<(int Offset, string Content)> reads, string origin)
+    {
+        var content = initial;
+        var covered = SkillLearningContract.MaxSourceCharacters;
+        foreach (var (offset, extra) in reads)
+        {
+            content += $"\n[Original source fragment at Unicode offset {offset}]\n" + extra;
+            if (offset <= covered) covered = Math.Max(covered, offset + SkillLearningContract.MaxSourceCharacters);
+        }
+        return new(source.Id.ToString("D"), source.Kind,
+            (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content,
+            covered < source.Length, origin);
     }
 
     // A source that changed or left the transcript without the source trigger reaching this job (a retried failure, or a
