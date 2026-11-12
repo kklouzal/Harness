@@ -81,8 +81,8 @@ internal static class SkillLearningContract
         {"type":"array","maxItems":2,"description":"At most sourceReadsRemaining new reads; [] when none remain or none are needed.","items":{"type":"object","additionalProperties":false,"properties":{"sourceRef":{"type":"string","description":"Evidence handle from evidence[].Ref, such as e2, of a supplied item whose Fragment is true."},"offset":{"type":"integer","minimum":8192,"description":"Unicode character offset into that source, outside already supplied content."}},"required":["sourceRef","offset"]}}
         """;
     internal static readonly HarnessFunctionDefinition ReviewFunction = Function("submit_skill_review",
-        "Submit an independent review of the supplied candidate, copying its workToken exactly. Approve only when every check is supported by supplied evidence; otherwise reject and explain issues.", $$$$"""
-        {"type":"object","additionalProperties":false,"properties":{"workToken":{"type":"string"},"issues":{"type":"array","maxItems":{{{{MaxReviewIssues}}}},"description":"List only substantive defects, never approval rationale. Return [] when none exist. Any listed issue prevents approval.","items":{"type":"string","minLength":1,"maxLength":{{{{MaxReviewIssueCharacters}}}}}},"approved":{"type":"boolean","description":"True only when issues is empty and every quality check is true."},"sourceFidelity":{"type":"boolean"},"outcomeSupported":{"type":"boolean"},"privacySafe":{"type":"boolean"},"boundedApplicability":{"type":"boolean"},"evidenceRefs":{"type":"array","description":"{{{{EvidenceRefsDescription}}}}","maxItems":{{{{MaxEvidenceRefs}}}},"items":{"type":"string"}},"readRequests":{{{{ReadRequestsSchema}}}}},"required":["workToken","issues","approved","sourceFidelity","outcomeSupported","privacySafe","boundedApplicability","evidenceRefs","readRequests"]}
+        "Submit an independent review of the supplied candidate. Approve only when every check is supported by supplied evidence; otherwise reject and explain issues.", $$$$"""
+        {"type":"object","additionalProperties":false,"properties":{"issues":{"type":"array","maxItems":{{{{MaxReviewIssues}}}},"description":"List only substantive defects, never approval rationale. Return [] when none exist. Any listed issue prevents approval.","items":{"type":"string","minLength":1,"maxLength":{{{{MaxReviewIssueCharacters}}}}}},"approved":{"type":"boolean","description":"True only when issues is empty and every quality check is true."},"sourceFidelity":{"type":"boolean"},"outcomeSupported":{"type":"boolean"},"privacySafe":{"type":"boolean"},"boundedApplicability":{"type":"boolean"},"evidenceRefs":{"type":"array","description":"{{{{EvidenceRefsDescription}}}}","maxItems":{{{{MaxEvidenceRefs}}}},"items":{"type":"string"}},"readRequests":{{{{ReadRequestsSchema}}}}},"required":["issues","approved","sourceFidelity","outcomeSupported","privacySafe","boundedApplicability","evidenceRefs","readRequests"]}
         """);
     internal static HarnessFunctionDefinition Function(string name, string description, string json) => ProviderFunctionSchema.Create(name, description, JsonSerializer.Deserialize<JsonElement>(json));
     internal static T At<T>(string path, Func<T> validate)
@@ -309,14 +309,14 @@ internal static class SkillLearningContract
         return state with { Reads = existing.Concat(added).ToArray(), ReadExpansions = state.ReadExpansions + added.Count };
     }
 
-    // Refs are the reviewed durable source UUIDs, returned only for an approval.
-    internal static (bool Approved, string[] Refs) Review(string text, Guid token, SkillLearningReferences references,
+    // Refs are the reviewed durable source UUIDs, returned only for an approval. A review answers the one call that
+    // carried its candidate, so nothing is echoed to bind it (an echoed work token was mangled or lengthened by gemma4
+    // in 15 production reviews and failed them).
+    internal static (bool Approved, string[] Refs) Review(string text, SkillLearningReferences references,
         SkillLearningCorrections? corrections = null)
     {
         var root = Parse(text);
-        Shape(root, "workToken", "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests");
-        if (At("$.workToken", () => Text(root.GetProperty("workToken"), 36)) != token.ToString("D"))
-            throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill review did not match the current candidate.", reason: "candidate_token_mismatch") { SchemaPath = "$.workToken" };
+        Shape(root, "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests");
         var approved = true;
         foreach (var name in new[] { "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability" })
         {
