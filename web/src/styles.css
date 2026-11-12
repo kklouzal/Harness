@@ -1,7 +1,8 @@
-/* Harness ships one dark theme. Every colour used in more than one rule is a token here; a value that appears in
-   a single component rule stays local to that rule. Text tokens are chosen for WCAG 2.2 AA (4.5:1) on every
-   surface token they are used on, and --color-control-border gives form-field boundaries 3:1 (non-text contrast);
-   scripts/test-styles.mjs checks those pairs. Fonts are self-hosted (main.tsx): the CSP allows only same-origin
+/* Harness has a dark theme (these :root values, also what shows before main.tsx runs) and a light one
+   (`:root[data-theme="light"]` below; theme.ts sets data-theme from the choice in Account: System, Dark or Light).
+   Every colour is a token here, so the light theme redefines only tokens. Text tokens are chosen for WCAG 2.2 AA
+   (4.5:1) on every surface token they are used on in both themes, and --color-control-border gives form-field
+   boundaries 3:1 (non-text contrast); scripts/test-styles.mjs checks those pairs. Fonts are self-hosted (main.tsx): the CSP allows only same-origin
    files, so no asset may become a data: URI. */
 :root {
   color-scheme: dark;
@@ -213,6 +214,161 @@
     --color-border-strong: #5e8279;
     --color-divider: #3a524c;
     --color-control-border: #7f9f97;
+  }
+}
+
+/* The light theme: the same hierarchy, accent and states on light surfaces. Surfaces get lighter as they rise (canvas,
+   rail, content, cards); the accent darkens so it reads as text and carries white on fills; status colours become their
+   deep shades. Measured with scripts/test-styles.mjs and recorded in review/feature-audit-20261111/ui.md (round 8). */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-inset: #f3f6f5;
+  --color-canvas: #e9eeed;
+  --color-surface: #f1f5f4;
+  --color-frame: #f8faf9;
+  --color-popover: #ffffff;
+  --color-surface-raised: #ffffff;
+  --color-surface-hover: #e6eceb;
+  --color-surface-selected: #d9eee9;
+  --color-brand-tile: #dcf1ec;
+  --color-divider: #dfe6e5;
+  --color-border: #d2dbda;
+  --color-border-strong: #bdc9c7;
+  --color-border-hover: #a3b2b0;
+  --color-border-interactive: #6fab9f;
+  --color-control-border: #758683;
+  --color-control-border-hover: #5c6d6a;
+  --color-scrollbar: #b7c3c1;
+  --color-timeline: #c3cecc;
+  --color-text: #0f1918;
+  --color-text-item: #1a2524;
+  --color-heading: #24312f;
+  --color-role-label: #0a6b5d;
+  --color-text-soft: #36433f;
+  --color-label: #435150;
+  --color-muted-strong: #4b5957;
+  --color-muted: #536260;
+  --color-accent: #0a7262;
+  --color-accent-hover: #086052;
+  --color-accent-soft: #0a6b5d;
+  --color-accent-strong: #0a7060;
+  --color-accent-border: #2b9884;
+  --color-accent-glow: rgba(12, 122, 105, 0.24);
+  --color-accent-tint: rgba(12, 122, 105, 0.1);
+  --color-selected-border: rgba(12, 122, 105, 0.22);
+  --color-chrome: rgba(255, 255, 255, 0.78);
+  --gradient-primary: linear-gradient(180deg, #0f8672, var(--color-accent) 55%, #086656);
+  --gradient-primary-hover: linear-gradient(180deg, #0b7563, var(--color-accent-hover) 55%, #065446);
+  --gradient-accent-tile: linear-gradient(180deg, var(--color-accent), var(--color-accent-hover));
+  --color-on-accent: #ffffff;
+  --color-field-focus-glow: rgba(12, 122, 105, 0.18);
+  --rgb-accent: 12, 122, 105;
+  --rgb-accent-soft: 10, 107, 93;
+  --rgb-info: 29, 95, 168;
+  --rgb-warning: 180, 116, 6;
+  --rgb-attention: 196, 98, 4;
+  --rgb-ready: 13, 133, 98;
+  --rgb-positive: 12, 122, 105;
+  --rgb-success: 22, 120, 62;
+  --rgb-failure: 190, 18, 60;
+  --rgb-error: 190, 18, 60;
+  --rgb-reasoning-tint: 91, 63, 184;
+  --rgb-overlay: 0, 0, 0;
+  --color-success: #15693a;
+  --color-ready: #0b7354;
+  --color-positive: #0c7a69;
+  --color-positive-text: #095c50;
+  --color-positive-border: #7fc2b5;
+  --color-positive-bg: #e2f3ef;
+  --color-positive-surface: #d4ede7;
+  --color-positive-hover-bg: #cfe9e2;
+  --color-choice-bg: #eef8f5;
+  --color-choice-border: #98cbc0;
+  --color-choice-selected: #d6eee8;
+  --color-warning: #7f4b00;
+  --color-warning-bg: #fcf1d8;
+  --color-warning-border: #d49a32;
+  --color-warning-soft-border: rgba(180, 116, 6, 0.4);
+  --color-warning-soft-bg: rgba(234, 170, 40, 0.1);
+  --color-attention: #a94d00;
+  --color-attention-bg: #fcead0;
+  --color-attention-border: #d9922f;
+  --color-danger: #8f1131;
+  --color-danger-bg: #fce7ec;
+  --color-danger-border: #dc8ca0;
+  --color-danger-hover-bg: #f9d3dc;
+  --color-danger-zone-title: #851630;
+  --color-danger-zone-text: #6c3442;
+  --color-error-text: #a8113a;
+  --color-error-surface: #fdf0f3;
+  --color-error-surface-border: #efb8c5;
+  --color-failure: #b5133c;
+  --color-failure-border: #df6982;
+  --color-failure-bg: #fde8ed;
+  --color-positive-fill: #0f766e;
+  --color-info: #1b5797;
+  --color-info-border: #98bde3;
+  --color-info-bg: #e7f0fa;
+  --color-reasoning: #5534b0;
+  --color-reasoning-border: #c3b5ec;
+  --color-tool-heading: #5f4d0a;
+  --color-tool-text: #625118;
+  --color-tool-code: #6e5200;
+  --color-tool-border: #dfd29b;
+  --color-tool-bg: #fbf8e9;
+  --color-tool-error-border: #e0a496;
+  --color-tool-error-text: #922f0e;
+  --color-tool-child-bg: rgba(120, 100, 20, 0.05);
+  --color-tool-output: #352f1c;
+  --color-tool-output-bg: #f6f3e3;
+  --color-success-border: #86c9a3;
+  --color-on-attention: #ffffff;
+  --color-goal-review: #7a4f00;
+  --color-cache-text: #0a5f91;
+  --color-issue-hover-bg: #fbe5c4;
+  --color-job-failed-bg: #fce3e8;
+  --color-job-terminated: #8c4206;
+  --color-job-terminated-bg: #fdead6;
+  --color-danger-zone-border: #efcbd4;
+  --color-danger-zone-bg: #fdf3f5;
+  --color-danger-zone-divider: #f1d2da;
+  --color-diff-add: #1c9a6c;
+  --color-diff-remove: #d03c58;
+  --color-toast-bg: rgba(234, 247, 243, 0.95);
+  --color-avatar-top: #c9e9e1;
+  --color-login-flow-bg: #e9f5f2;
+  --color-user-bubble-top: #edf2f1;
+  --color-user-bubble-bottom: #e6edec;
+  --color-composer-top: #ffffff;
+  --color-composer-bottom: #f7f9f9;
+  --color-steer-bg: #d4ede7;
+  --color-code-inline: #1b2725;
+  --color-code-help: #1d4a42;
+  /* The terminal stays dark: programs choose their ANSI colours for a dark background. */
+  --color-terminal-state-bg: #e9eeed;
+  --color-backdrop: rgba(18, 30, 28, 0.38);
+  --color-scrim: rgb(18 30 28 / 0.38);
+  --highlight: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  --sheen-primary: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  --sheen-tile: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  --shadow-composer: 0 0.75rem 2rem -1rem rgba(16, 40, 36, 0.2);
+  --shadow-sm: 0 1px 2px rgba(16, 40, 36, 0.08);
+  --shadow-md: 0 0.25rem 1rem -0.25rem rgba(16, 40, 36, 0.14), 0 1px 2px rgba(16, 40, 36, 0.06);
+  --shadow-popover: 0 1.25rem 3.5rem -0.75rem rgba(16, 40, 36, 0.26), 0 0 0 1px rgba(16, 40, 36, 0.06);
+  --shadow-dialog: 0 1.5rem 4rem -1rem rgba(16, 40, 36, 0.26);
+  --shadow-float: 0 6px 20px rgb(16 40 36 / 0.16);
+  --shadow-sheet: 0 -12px 40px rgb(16 40 36 / 0.18);
+}
+@media (prefers-contrast: more) {
+  /* The light block outranks the plain :root rule above, so it repeats the text promotions. */
+  :root[data-theme="light"] {
+    --color-muted: var(--color-text-soft);
+    --color-muted-strong: var(--color-text-soft);
+    --color-label: var(--color-heading);
+    --color-border: #8b9a97;
+    --color-border-strong: #73827f;
+    --color-divider: #a2b0ad;
+    --color-control-border: #4d5c59;
   }
 }
 

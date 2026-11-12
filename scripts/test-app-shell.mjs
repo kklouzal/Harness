@@ -1090,6 +1090,53 @@ try {
     await context.close()
   })
 
+  // Appearance (theme.ts, public/theme-boot.js): System follows the OS live; Dark and Light are kept in this browser and
+  // are on the page from its first frame after a reload.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    const look = () => page.evaluate(() => ({ theme: document.documentElement.dataset.theme, scheme: getComputedStyle(document.documentElement).colorScheme,
+      chrome: document.querySelector('meta[name="theme-color"]').content, stored: localStorage.getItem('harness:theme'),
+      firstFrame: window.__firstFrameTheme }))
+    // What the first frame is painted with: requestAnimationFrame callbacks run before a frame is produced.
+    await page.addInitScript(() => { requestAnimationFrame(() => { window.__firstFrameTheme = document.documentElement.dataset.theme ?? null }) })
+    const theme = () => page.getByRole('group', { name: 'Theme' })
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.goto(origin + '/#/account')
+    await theme().waitFor()
+    await check('Appearance offers System, Dark and Light; System is the default and follows the OS live', async () => {
+      assert.deepEqual(await theme().getByRole('button').allTextContents(), ['System', 'Dark', 'Light'])
+      assert.equal(await theme().getByRole('button', { name: 'System' }).getAttribute('aria-pressed'), 'true')
+      assert.deepEqual(await look(), { theme: 'dark', scheme: 'dark', chrome: '#09100f', stored: null, firstFrame: 'dark' })
+      await page.emulateMedia({ colorScheme: 'light' })
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
+      assert.deepEqual(await look(), { theme: 'light', scheme: 'light', chrome: '#e9eeed', stored: null, firstFrame: 'dark' })
+      await page.getByText(/Follows this device’s setting \(now light\)/).waitFor()
+    })
+    await check('Dark and Light are kept in this browser, override the OS and apply from the first frame after a reload', async () => {
+      await theme().getByRole('button', { name: 'Dark' }).click()
+      assert.deepEqual(await look(), { theme: 'dark', scheme: 'dark', chrome: '#09100f', stored: 'dark', firstFrame: 'dark' })
+      await page.reload()
+      await theme().waitFor()
+      assert.deepEqual(await look(), { theme: 'dark', scheme: 'dark', chrome: '#09100f', stored: 'dark', firstFrame: 'dark' })
+      assert.equal(await theme().getByRole('button', { name: 'Dark' }).getAttribute('aria-pressed'), 'true')
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await theme().getByRole('button', { name: 'Light' }).click()
+      assert.deepEqual(await look(), { theme: 'light', scheme: 'light', chrome: '#e9eeed', stored: 'light', firstFrame: 'dark' })
+      await page.reload()
+      await theme().waitFor()
+      assert.deepEqual(await look(), { theme: 'light', scheme: 'light', chrome: '#e9eeed', stored: 'light', firstFrame: 'light' })
+      // The light canvas and text, not the dark ones, are what the page shows.
+      const colours = await page.evaluate(() => [getComputedStyle(document.body).color, getComputedStyle(document.documentElement).backgroundColor])
+      assert.deepEqual(colours, ['rgb(15, 25, 24)', 'rgb(233, 238, 237)'])
+    })
+    await check('System again removes the stored choice and follows the OS', async () => {
+      await theme().getByRole('button', { name: 'System' }).click()
+      assert.deepEqual(await look(), { theme: 'dark', scheme: 'dark', chrome: '#09100f', stored: null, firstFrame: 'light' })
+    })
+    await check('no page errors in the appearance session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   sections.add(async () => {
     const fixtureProvider = { id: 'provider-a', name: 'Fixture provider', type: 'codex', baseUrl: null, model: 'fixture-model',
       requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isDefaultChat: false, isDefaultCompaction: false,
