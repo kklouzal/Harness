@@ -25,6 +25,23 @@ internal sealed record ExecutionRoot(
 
     internal string ManagedAreaDirectory(string area) =>
         ExecutionRootLayout.ManagedAreaDirectory(Kind == ExecutionRootKind.Worktree, area);
+
+    /// <summary>
+    /// The server path of the agent workspace, where the browser runs in every conversation (docs/browser.md): this
+    /// root for an agent root, else the owner tree's agent directory, above a worktree's fixed four segments
+    /// (<see cref="ExecutionRootLayout.WorktreeSegments"/>). A path only: nothing is created or checked.
+    /// </summary>
+    internal string AgentServerPath
+    {
+        get
+        {
+            if (Kind == ExecutionRootKind.Agent) return ServerPath;
+            var ownerRoot = ServerPath;
+            for (var level = 0; level < ExecutionRootLayout.WorktreeSegments(ProjectId!.Value, CodingConversationId!.Value).Length; level++)
+                ownerRoot = Path.GetDirectoryName(ownerRoot)!;
+            return Path.Combine(ownerRoot, ExecutionRootLayout.AgentRelativePath(AgentId));
+        }
+    }
 }
 
 /// <summary>Coding binding of one coding conversation (the projects slice supplies the store).</summary>

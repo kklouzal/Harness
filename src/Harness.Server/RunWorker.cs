@@ -3860,8 +3860,13 @@ internal sealed class RunWorker(
                     context.Claim.ConversationId,
                     call.Playwright,
                     cancellationToken);
+                // The browser runs in the agent workspace; a worktree conversation's tools look in the worktree.
+                var mirror = context.Root.Kind == ExecutionRootKind.Worktree
+                    ? await PlaywrightWorktreeMirror.MirrorAsync(context.Root.AgentServerPath, context.Root.ServerPath,
+                        call.Playwright, result, context.Logger, cancellationToken)
+                    : null;
                 content = JsonSerializer.Serialize(
-                    PlaywrightPageTool.ToProviderPayload(result, call.Playwright.Correction));
+                    PlaywrightPageTool.ToProviderPayload(result, call.Playwright.Correction, mirror));
                 EnsureProviderToolResultBound(content);
                 status = result.Status switch
                 {

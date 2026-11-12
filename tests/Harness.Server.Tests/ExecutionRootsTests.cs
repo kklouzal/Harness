@@ -60,6 +60,9 @@ public sealed class ExecutionRootsTests : IDisposable
         Assert.Equal(mode, root.Mode);
         Assert.Equal(Path.Combine(OwnerRoot, "projects", _project.ToString("D"), "worktrees", _conversation.ToString("D")),
             root.ServerPath);
+        // The browser's root stays the agent workspace (docs/browser.md).
+        Assert.Equal(Path.Combine(OwnerRoot, _agent.ToString("D")), root.AgentServerPath);
+        Assert.Equal(resolver.Agent(TestWorkspaces.Owner, _agent).ServerPath, root.AgentServerPath);
         Assert.Equal($"/workspaces/projects/{_project:D}/worktrees/{_conversation:D}", root.ExecPath);
         Assert.Equal(new ExecRootDescriptor("worktree", _agent, _project, _conversation, wireMode) { OwnerUserId = TestWorkspaces.Owner }, root.Descriptor);
         Assert.Equal(".harness/inbox", root.ManagedAreaDirectory("inbox"));

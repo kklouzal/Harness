@@ -251,6 +251,58 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // The browser runs in the agent workspace while a coding run's file tools, media_view and exec use the
+        // worktree (production 2026-11-08: screenshots the model could not find). Each file a succeeded action
+        // saved is copied to .playwright-cli/ in the worktree, which info/exclude keeps out of the project.
+        [PostgreSqlFact]
+        public async Task BrowserFilesOfACodingRunAreCopiedIntoTheWorktreeWhereItsFileToolsLook()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                var agentWorkspace = rig.Workspaces.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
+                const string defaultArtifact = ".playwright-cli/page-2026-11-08T02-12-48-901Z.png";
+                // The pinned CLI saves into the agent workspace and reports the file as a markdown link, "./name"
+                // for a top-level path (the shapes of the production receipts).
+                rig.Runtime.Playwright = arguments =>
+                {
+                    var relative = arguments.Path ?? defaultArtifact;
+                    var file = Path.Combine(agentWorkspace, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    File.WriteAllBytes(file, arguments.Path is null ? [1, 2, 3] : [4, 5]);
+                    var link = relative.Contains('/') ? relative : "./" + relative;
+                    return new PlaywrightPageResult("succeeded", arguments.Action, "default",
+                        JsonSerializer.SerializeToElement($"- [Screenshot of viewport]({link})"), null);
+                };
+                var requests = await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "default", PlaywrightPageTool.Name, new { action = "screenshot" }),
+                    FunctionCall(1, "named", PlaywrightPageTool.Name, new { action = "screenshot", path = "shots/full.png" }),
+                    FunctionCall(2, "top", PlaywrightPageTool.Name, new { action = "screenshot", path = "meridian9-shot.png" }),
+                    FunctionCall(3, "list", FileTools.ListName, new { path = ".playwright-cli/shots" }));
+
+                Assert.Equal([1, 2, 3], await File.ReadAllBytesAsync(Path.Combine(rig.Worktree, defaultArtifact), token));
+                Assert.Equal([4, 5], await File.ReadAllBytesAsync(Path.Combine(rig.Worktree, ".playwright-cli", "shots", "full.png"), token));
+                Assert.Equal([4, 5], await File.ReadAllBytesAsync(Path.Combine(rig.Worktree, ".playwright-cli", "meridian9-shot.png"), token));
+                foreach (var (call, path) in new[] { ("default", defaultArtifact), ("named", ".playwright-cli/shots/full.png"),
+                             ("top", ".playwright-cli/meridian9-shot.png") })
+                {
+                    var result = JsonDocument.Parse(ToolMessageContent(requests[1], call)).RootElement;
+                    Assert.Equal("succeeded", result.GetProperty("status").GetString());
+                    Assert.Equal(path, result.GetProperty("worktree_path").GetString());
+                    Assert.False(result.TryGetProperty("mirror_error", out _));
+                }
+                Assert.Contains("full.png", ToolMessageContent(requests[1], "list"));
+                // Not project content: the worktree's git status (info/exclude applied) shows none of it.
+                var branch = (await rig.Store.GetBranchAsync(fixture.UserId, fixture.ConversationId, token))!;
+                var status = await rig.Service.Engine.RunAsync(branch.BuildRoot, ["status", "--porcelain", "--untracked-files=all"], token: token);
+                Assert.DoesNotContain(".playwright", System.Text.Encoding.UTF8.GetString(status.Stdout));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         // A turn in a merged conversation whose worktree reconciliation removed is refused as such
         // before its root is prepared (nothing reaches the provider), not as a worktree to repair.
         [PostgreSqlFact]

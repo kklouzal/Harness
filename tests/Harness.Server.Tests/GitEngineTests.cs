@@ -36,8 +36,12 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
     public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId,
         ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) =>
         throw new NotSupportedException();
+    /// <summary>When set, answers browser actions (a stand-in for the owner runtime's Playwright CLI).</summary>
+    internal Func<PlaywrightPageTool.Arguments, PlaywrightPageResult>? Playwright { get; set; }
+
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
-        PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) =>
+        Playwright is { } playwright ? Task.FromResult(playwright(arguments)) : throw new NotSupportedException();
     public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset,
         int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
     public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
