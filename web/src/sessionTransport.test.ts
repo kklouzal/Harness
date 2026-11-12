@@ -38,7 +38,7 @@ test('bootstrap routes that take no context carry none, and activity and reauthe
   transport.setAntiforgeryToken('token-1')
   transport.bind(alice)
   for (const path of ['/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate', '/api/auth/activate/check',
-    '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
+    '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/password-reset/check', '/api/auth/recovery-email/verify'])
     await send(transport, path, { method: 'POST' })
   for (const request of requests) {
     assert.equal(request.headers.has('X-Harness-Session-Context'), false, request.path)

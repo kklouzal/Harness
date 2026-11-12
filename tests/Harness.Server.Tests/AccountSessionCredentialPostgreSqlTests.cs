@@ -516,6 +516,14 @@ public sealed partial class AccountSessionPostgreSqlTests
             Assert.EndsWith("x second line.", AccountMailService.DescribeFailure(new InvalidOperationException("x\r\n  second line")), StringComparison.Ordinal);
             Assert.DoesNotContain('\n', bounded);
             Assert.Equal("The message could not be sent.", AccountMailService.DescribeFailure(new InvalidOperationException("")));
+            // MailKit's text for a trusted private CA whose certificate names no revocation list, from a real STARTTLS server.
+            var revocation = AccountMailService.DescribeFailure(new MailKit.Security.SslHandshakeException(
+                "An error occurred while attempting to establish an SSL or TLS connection.\n\nThe server's SSL certificate could not be validated for the following reasons:\n" +
+                "\u2022 The server certificate has the following errors:\n  \u2022 unable to get certificate CRL\n  \u2022 unable to get certificate CRL\n"));
+            Assert.Equal("A secure connection could not be established (the port must offer TLS on 465 or STARTTLS otherwise, and the server's certificate must be " +
+                "trusted here and name a revocation list or OCSP responder this server can reach): An error occurred while attempting to establish an SSL or TLS " +
+                "connection. The server's SSL certificate could not be validated for the following reasons: \u2022 The server certificate has the following errors: " +
+                "\u2022 unable to get certificate CRL.", revocation);
         }
 
         // The account's own routes say what the person needs: the confirmed recovery address is the account's to read (and no

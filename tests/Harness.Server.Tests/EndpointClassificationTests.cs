@@ -31,6 +31,7 @@ public sealed class EndpointClassificationTests
         "POST /api/auth/activate",
         "POST /api/auth/activate/check",
         "POST /api/auth/login",
+        "POST /api/auth/password-reset/check",
         "POST /api/auth/password-reset/complete",
         "POST /api/auth/password-reset/request",
         "POST /api/auth/recovery-email/verify",
