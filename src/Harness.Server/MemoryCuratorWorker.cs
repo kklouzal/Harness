@@ -781,6 +781,38 @@ internal sealed class MemoryCuratorWorker(
         return completion.Content;
     }
 
+    // Production 2026-11-07/11-12: in a revision batch gemma4 expresses "rewrite this page" as a delete followed by an
+    // upsert of the same path (sometimes after appends to it). Applied in order, those operations leave exactly the
+    // upsert's complete body at that path, which is what one upsert does while also keeping the page's identity, so the
+    // earlier operations are dropped. Their rejection's correction instead led the model to keep the delete and drop
+    // the rewrite, deleting the page. Only that exact ordered shape is read this way; anything else on a shared path
+    // keeps its rejection.
+    private static HashSet<int> SupersededByReplacement(JsonElement operations)
+    {
+        var byPath = new Dictionary<string, List<(int Position, string Action)>>(StringComparer.Ordinal);
+        var position = -1;
+        foreach (var operation in operations.EnumerateArray())
+        {
+            position++;
+            if (operation.ValueKind != JsonValueKind.Object
+                || !operation.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String
+                || !operation.TryGetProperty("path", out var pathValue) || pathValue.ValueKind != JsonValueKind.String
+                || !MemoryWikiValidation.TryNormalizePath(pathValue.GetString(), out var path, out _))
+                continue;
+            if (!byPath.TryGetValue(path!, out var sequence)) byPath[path!] = sequence = [];
+            sequence.Add((position, action.GetString()!));
+        }
+        var superseded = new HashSet<int>();
+        foreach (var sequence in byPath.Values)
+        {
+            if (sequence.Count < 2 || sequence[^1].Action != "upsert" || sequence[^2].Action != "delete"
+                || sequence.Take(sequence.Count - 2).Any(item => item.Action != "append"))
+                continue;
+            foreach (var item in sequence.Take(sequence.Count - 1)) superseded.Add(item.Position);
+        }
+        return superseded;
+    }
+
     internal static ParsedCuratorDecision ParseDecision(JsonElement root,
         IReadOnlyList<SelectedContextPage>? context = null, bool allowReplacement = true)
     {
@@ -800,10 +832,12 @@ internal sealed class MemoryCuratorWorker(
         var parsed = new List<MemoryEditQueue.CuratorPageOperation>();
         var paths = new Dictionary<string, (int Index, bool Append, int Position, string Action)>(StringComparer.Ordinal);
         var seenOperations = new List<JsonElement>();
+        var superseded = allowReplacement ? SupersededByReplacement(operations) : [];
         var position = -1;
         foreach (var operation in operations.EnumerateArray())
         {
             position++;
+            if (superseded.Contains(position)) continue;
             // A verbatim repeat of an earlier create, upsert or delete carries no further meaning; dropping it is
             // lossless. Appends keep their ordered-join meaning.
             if (operation.ValueKind == JsonValueKind.Object && operation.TryGetProperty("action", out var repeatedAction)
@@ -841,7 +875,10 @@ internal sealed class MemoryCuratorWorker(
             if (hasPrior && (!append || !prior.Append))
                 throw new ProviderProtocolException(
                     $"operations[{position}] ({actionValue.GetString()}) and operations[{prior.Position}] ({prior.Action}) both target path {path}. "
-                    + "Only ordered append operations may share a page path; replacements, creates and deletions must be distinct, so give each path one operation.");
+                    + "Only ordered append operations may share a page path; replacements, creates and deletions must be distinct, so give each path one operation."
+                    + (actionValue.GetString() == "delete" || prior.Action == "delete"
+                        ? " To rewrite an existing page, give one upsert with its complete new body at the same path (it keeps the page's identity); delete a page only when its knowledge is obsolete or kept elsewhere, and never name a deleted page in an outcome."
+                        : ""));
             string? title = null;
             string? markdown = null;
             if (action == CuratorPageAction.Upsert)
