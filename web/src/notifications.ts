@@ -40,13 +40,26 @@ export type DeviceConfirmationAttention = {
   expiresAt: string
 }
 
+/** A failed explicit memory request (remember, revise or forget) that a requeue in Memory status would schedule. */
+export type MemoryRequestAttention = {
+  id: string
+  agentId: string
+  agentName: string
+  action: 'remember' | 'revise' | 'forget'
+  /** The request's first characters; `truncated` when there is more. */
+  snippet: string
+  truncated: boolean
+  failedAt: string
+}
+
 /**
  * One bounded attention read (`GET /api/notifications/state/v2`, docs/api.md): at most
  * `attentionPageSize` questions, the exact owner total, keyset cursors, the selected agent's
  * pending conversations and the selected conversation's question. `null` agent/selected mean
  * they were not requested; a non-null selected with a null question is authoritative absence.
  * `deviceConfirmations` is the exact total of pending device confirmations and the conversations
- * holding them, oldest first, at most `attentionPageSize`.
+ * holding them, oldest first, at most `attentionPageSize`. `memoryRequests` is the exact total of failed explicit memory
+ * requests across the owner's agents and the newest of them, at most `attentionPageSize`.
  */
 export type AttentionPage = {
   totalCount: number
@@ -56,6 +69,7 @@ export type AttentionPage = {
   agent: { agentId: string, pendingConversationIds: string[] } | null
   selected: { conversationId: string, pendingQuestion: PendingUserQuestion | null } | null
   deviceConfirmations: { totalCount: number, conversations: DeviceConfirmationAttention[] }
+  memoryRequests: { totalCount: number, requests: MemoryRequestAttention[] }
 }
 
 export type AttentionRequest = { cursor: string | null, agentId: string | null, conversationId: string | null }
@@ -136,6 +150,23 @@ function decodeDeviceConfirmations(value: unknown): AttentionPage['deviceConfirm
   return { totalCount: value.totalCount, conversations }
 }
 
+function isMemoryRequestAttention(value: unknown): value is MemoryRequestAttention {
+  return isRecord(value) && isId(value.id) && isId(value.agentId) && isId(value.agentName) &&
+    ['remember', 'revise', 'forget'].includes(value.action as string) && isId(value.snippet) &&
+    typeof value.truncated === 'boolean' && isTimestamp(value.failedAt)
+}
+
+/** The page's failed memory requests, exactly: each once, and no more listed than the total. */
+function decodeMemoryRequests(value: unknown): AttentionPage['memoryRequests'] | null {
+  if (!isRecord(value) || !isCount(value.totalCount, 0) || !Array.isArray(value.requests) ||
+      value.requests.length > attentionPageSize || value.requests.length > value.totalCount ||
+      !value.requests.every(isMemoryRequestAttention)) return null
+  const requests = value.requests.map(({ id, agentId, agentName, action, snippet, truncated, failedAt }) =>
+    ({ id, agentId, agentName, action, snippet, truncated, failedAt }))
+  if (new Set(requests.map((item) => item.id)).size !== requests.length) return null
+  return { totalCount: value.totalCount, requests }
+}
+
 const isCursor = (value: unknown): value is string | null =>
   value === null || (typeof value === 'string' && attentionCursorShape.test(value))
 
@@ -148,6 +179,8 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
   const { totalCount, pendingQuestions, previousCursor, nextCursor, agent, selected } = value
   const deviceConfirmations = decodeDeviceConfirmations(value.deviceConfirmations)
   if (deviceConfirmations === null) return null
+  const memoryRequests = decodeMemoryRequests(value.memoryRequests)
+  if (memoryRequests === null) return null
   if (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0) return null
   if (!Array.isArray(pendingQuestions) || pendingQuestions.length > attentionPageSize ||
       pendingQuestions.length > totalCount || !pendingQuestions.every(isPendingQuestion)) return null
@@ -165,21 +198,35 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
         selected.pendingQuestion.conversationId !== request.conversationId))) return null
   if (isRecord(selected))
     decodedSelected = { conversationId: request.conversationId!, pendingQuestion: selected.pendingQuestion as PendingUserQuestion | null }
-  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected, deviceConfirmations }
+  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected, deviceConfirmations,
+    memoryRequests }
 }
 
 /**
  * What needs the owner across Harness (the badge and the tab title): the conversations whose question waits for an
- * answer and the device calls that wait for an approval, counted together, and a label naming each.
+ * answer, the device calls that wait for an approval and the failed memory requests, counted together, and a label
+ * naming each.
  */
-export function attentionSummary(page: Pick<AttentionPage, 'totalCount' | 'deviceConfirmations'> | null): { count: number, label: string } {
+export function attentionSummary(page: Pick<AttentionPage, 'totalCount' | 'deviceConfirmations' | 'memoryRequests'> | null): { count: number, label: string } {
   const questions = page?.totalCount ?? 0
   const approvals = page?.deviceConfirmations.totalCount ?? 0
+  const memory = page?.memoryRequests.totalCount ?? 0
   const parts = [
     ...questions > 0 ? [`${questions} ${questions === 1 ? 'conversation needs' : 'conversations need'} input`] : [],
     ...approvals > 0 ? [`${approvals} device ${approvals === 1 ? 'action needs' : 'actions need'} approval`] : [],
+    ...memory > 0 ? [`${memory} memory ${memory === 1 ? 'request' : 'requests'} failed`] : [],
   ]
-  return { count: questions + approvals, label: parts.join(', ') }
+  return { count: questions + approvals + memory, label: parts.join(', ') }
+}
+
+/** A failed memory request's row: what failed, and the next step. */
+export function memoryRequestAttentionText(request: MemoryRequestAttention): { title: string, next: string } {
+  return {
+    title: `A memory request failed: ${request.snippet}${request.truncated ? '…' : ''}`,
+    next: request.action === 'remember'
+      ? 'Requeue or review it in Memory status; it stays searchable meanwhile.'
+      : `Requeue or review it in Memory status; the ${request.action === 'revise' ? 'correction' : 'removal'} has not been made.`,
+  }
 }
 
 /** The constant `attention-invalidated` event of `/api/notifications/events/v2`. */

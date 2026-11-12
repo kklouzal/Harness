@@ -15,7 +15,8 @@ internal sealed class MemoryCuratorWorker(
     MemoryWikiWakeSignal? wakeSignal = null,
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
-    OwnerWorkFence? ownerWork = null) : BackgroundService
+    OwnerWorkFence? ownerWork = null,
+    UserNotificationBroadcaster? notifications = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -243,6 +244,10 @@ internal sealed class MemoryCuratorWorker(
             logger.LogInformation(
                 "Memory curator failure transition was stale for lease {LeaseId} and requests {RequestIds}",
                 requests[0].LeaseId, requests.Select(request => request.Id).ToArray());
+        // A failed explicit request is listed in the owner's attention summary (AttentionPages); open views reread it.
+        // A transition that only scheduled a retry changes nothing there, but telling them costs one bounded read.
+        if (transitioned && !environmental && requests.Any(request => request.Origin == MemoryEditOrigin.Explicit))
+            notifications?.NotifyAttentionChanged(requests[0].OwnerUserId);
     }
 
     private async Task<CuratorDecision> CurateAsync(

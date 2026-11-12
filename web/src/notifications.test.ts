@@ -3,6 +3,7 @@ import { sessionTransport } from './sessionTransport.ts'
 import test, { type TestContext } from 'node:test'
 import {
   attentionSummary,
+  memoryRequestAttentionText,
   decodePushConfiguration,
   isHarnessNotification,
   attentionPagePath,
@@ -32,12 +33,17 @@ const page = {
   protocol: 'attention-pages-v1', totalCount: 51, pendingQuestions: [pending],
   previousCursor: null, nextCursor: cursor, agent: null, selected: null,
   deviceConfirmations: { totalCount: 0, conversations: [] },
+  memoryRequests: { totalCount: 0, requests: [] },
 }
 const approval = {
   conversationId: 'conversation-b', agentId: 'agent-a', conversationTitle: 'Clean up', agentName: 'Builder', count: 2,
   createdAt: '2026-09-04T12:00:00Z', expiresAt: '2026-09-04T12:10:00Z',
 }
 const unscoped = { cursor: null, agentId: null, conversationId: null }
+const memoryRequest = {
+  id: 'memory-a', agentId: 'agent-a', agentName: 'Builder', action: 'remember' as const, snippet: 'The user prefers tea',
+  truncated: false, failedAt: '2026-11-12T09:04:00Z',
+}
 
 test('attention pages validate durable pending question identity and times', () => {
   assert.deepEqual(decodeAttentionPage(page, unscoped)?.pendingQuestions, [pending])
@@ -76,14 +82,34 @@ test('attention pages carry the device confirmations waiting, exactly', () => {
     'more than one page')
 })
 
-test('the badge counts questions and device approvals together and names each', () => {
+test('the badge counts questions, device approvals and failed memory requests together and names each', () => {
+  const noMemory = { totalCount: 0, requests: [] }
   assert.deepEqual(attentionSummary(null), { count: 0, label: '' })
-  assert.deepEqual(attentionSummary({ totalCount: 1, deviceConfirmations: { totalCount: 0, conversations: [] } }),
+  assert.deepEqual(attentionSummary({ totalCount: 1, deviceConfirmations: { totalCount: 0, conversations: [] }, memoryRequests: noMemory }),
     { count: 1, label: '1 conversation needs input' })
-  assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 1, conversations: [approval] } }),
+  assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 1, conversations: [approval] }, memoryRequests: noMemory }),
     { count: 1, label: '1 device action needs approval' })
-  assert.deepEqual(attentionSummary({ totalCount: 2, deviceConfirmations: { totalCount: 3, conversations: [approval] } }),
+  assert.deepEqual(attentionSummary({ totalCount: 2, deviceConfirmations: { totalCount: 3, conversations: [approval] }, memoryRequests: noMemory }),
     { count: 5, label: '2 conversations need input, 3 device actions need approval' })
+  assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 0, conversations: [] },
+    memoryRequests: { totalCount: 2, requests: [memoryRequest] } }), { count: 2, label: '2 memory requests failed' })
+})
+
+test('attention pages carry the failed memory requests, exactly, and say what failed and what to do', () => {
+  const withMemory = { ...page, memoryRequests: { totalCount: 1, requests: [memoryRequest] } }
+  assert.deepEqual(decodeAttentionPage(withMemory, unscoped)?.memoryRequests, { totalCount: 1, requests: [memoryRequest] })
+  const refused = (memoryRequests: unknown, why: string) =>
+    assert.equal(decodeAttentionPage({ ...page, memoryRequests }, unscoped), null, why)
+  refused(undefined, 'an older server without the section')
+  refused({ totalCount: 0, requests: [memoryRequest] }, 'more listed than the total')
+  refused({ totalCount: 2, requests: [memoryRequest, memoryRequest] }, 'a request twice')
+  refused({ totalCount: 1, requests: [{ ...memoryRequest, action: 'delete' }] }, 'an unknown action')
+  refused({ totalCount: 1, requests: [{ ...memoryRequest, snippet: '' }] }, 'no content')
+  assert.deepEqual(memoryRequestAttentionText({ ...memoryRequest, truncated: true }), {
+    title: 'A memory request failed: The user prefers tea…',
+    next: 'Requeue or review it in Memory status; it stays searchable meanwhile.' })
+  assert.equal(memoryRequestAttentionText({ ...memoryRequest, action: 'revise' }).next,
+    'Requeue or review it in Memory status; the correction has not been made.')
 })
 
 test('attention pages answer exactly the requested agent and selected conversation', () => {

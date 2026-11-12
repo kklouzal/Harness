@@ -19,7 +19,18 @@ internal sealed record AttentionPage(
     string? NextCursor,
     AttentionAgent? Agent,
     AttentionSelected? Selected,
-    AttentionDeviceConfirmations DeviceConfirmations);
+    AttentionDeviceConfirmations DeviceConfirmations,
+    AttentionMemoryRequests MemoryRequests);
+
+/// <summary>
+/// The owner's failed explicit memory requests (remember, revise or forget asked for in a conversation or the Memory
+/// Wiki) that a requeue in Memory status would schedule (MemoryEditQueue.OwnerRequeueEligibleSql): the exact total and
+/// the newest failures, at most <see cref="AttentionPages.PageSize"/>. A requeue or a superseding request removes one.
+/// </summary>
+internal sealed record AttentionMemoryRequests(long TotalCount, IReadOnlyList<AttentionMemoryRequest> Requests);
+
+internal sealed record AttentionMemoryRequest(Guid Id, Guid AgentId, string AgentName, string Action, string Snippet,
+    bool Truncated, DateTime FailedAt);
 
 /// <summary>
 /// The owner's device calls waiting for a confirmation (DeviceConfirmationService): the exact pending total and the
@@ -63,6 +74,8 @@ internal static class AttentionPages
 {
     internal const string Protocol = "attention-pages-v1";
     internal const int PageSize = 50;
+    // Characters of a failed memory request shown in its attention row.
+    internal const int MemoryRequestSnippetLength = 120;
 
     private const string QuestionColumns = """
         q.conversation_id, c.agent_id, q.run_id, q.tool_execution_id,
@@ -143,8 +156,28 @@ internal static class AttentionPages
             LIMIT {PageSize}
             """, owner));
 
+        // Failed explicit memory requests, across the owner's agents (only explicit ones: Dreaming findings are reviewed
+        // in Memory status, not raised as needing the owner).
+        batch.BatchCommands.Add(Command($"""
+            SELECT count(*) FROM ({MemoryEditQueue.OwnerRequeueEligibleSql}) eligible
+            WHERE eligible.origin='explicit' AND eligible.duplicate_rank=1
+            """, owner));
+        var memoryRequests = Command($"""
+            SELECT eligible.id, eligible.agent_id, a.name, eligible.action, left(eligible.content, @snippet),
+                   char_length(eligible.content) > @snippet, eligible.updated_at
+            FROM ({MemoryEditQueue.OwnerRequeueEligibleSql}) eligible
+            JOIN agents a ON a.id=eligible.agent_id AND a.owner_user_id=@owner
+            WHERE eligible.origin='explicit' AND eligible.duplicate_rank=1
+            ORDER BY eligible.updated_at DESC, eligible.id
+            LIMIT {PageSize}
+            """, owner);
+        memoryRequests.Parameters.AddWithValue("snippet", MemoryRequestSnippetLength);
+        batch.BatchCommands.Add(memoryRequests);
+
         long total;
         long confirmationTotal;
+        long memoryTotal;
+        var failedMemory = new List<AttentionMemoryRequest>();
         var confirmations = new List<AttentionDeviceConfirmationConversation>();
         var rows = new List<PendingUserQuestion>(PageSize + 1);
         var agentConversations = new List<Guid>();
@@ -174,6 +207,14 @@ internal static class AttentionPages
             while (await reader.ReadAsync(cancellationToken))
                 confirmations.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4),
                     reader.GetDateTime(5), reader.GetDateTime(6)));
+            await reader.NextResultAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("The failed memory request count returned no row.");
+            memoryTotal = reader.GetInt64(0);
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                failedMemory.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetBoolean(5), reader.GetDateTime(6)));
         }
 
         var more = rows.Count > PageSize;
@@ -196,7 +237,7 @@ internal static class AttentionPages
         return new(Protocol, total, rows, previous, next,
             agentId is { } requestedAgent ? new(requestedAgent, agentConversations) : null,
             conversationId is { } requested ? new(requested, selectedQuestion) : null,
-            new(confirmationTotal, confirmations));
+            new(confirmationTotal, confirmations), new(memoryTotal, failedMemory));
 
         NpgsqlBatchCommand Command(string sql, Guid ownerUserId)
         {

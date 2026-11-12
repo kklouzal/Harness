@@ -73,6 +73,8 @@ function fixture() {
     confirmations: [],
     /** The attention page's conversations with device confirmations waiting. */
     approvals: [],
+    /** The attention page's failed memory requests. */
+    memoryRequests: [],
     /** Answers to these ids are refused with 409 (the card stopped waiting elsewhere). */
     stale: new Set(),
     folders: {
@@ -129,7 +131,9 @@ async function route(state, request) {
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
-  if (p === '/api/notifications/state/v2') return json(attentionPage(url, [], state.approvals))
+  if (p === '/api/notifications/state/v2') return json(attentionPage(url, [], state.approvals, state.memoryRequests))
+  // Memory Wiki is opened only to check where a failed memory request leads; its contents are outside this fixture.
+  if (p.startsWith(`/api/agents/${agentA}/memory-`)) return json({ error: 'Outside the fixture' }, 503)
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
@@ -470,6 +474,41 @@ try {
       assert.equal(await page.locator('#primary-navigation .nav-attention-count').count(), 0)
     })
     await check('attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 3c. Attention: a failed memory request is counted, says what failed and what to do, and opens Memory status.
+  sections.add(async () => {
+    const { context, page, state } = await openChat()
+    const notifications = '/api/notifications/events/v2'
+    await page.waitForFunction((value) => window.__sources.some((source) => source.readyState !== 2 && source.url.includes(value)), notifications)
+    const invalidate = () => page.evaluate((match) => window.__emit(match, 'attention-invalidated', { protocol: 'attention-pages-v1' }), notifications)
+    const rail = page.locator('[aria-label="Memory requests that failed"]')
+    await check('attention: a failed memory request is counted in the badge and listed with what failed and the next step', async () => {
+      state.memoryRequests = [{ id: uuid(901), agentId: agentA, agentName: 'Coder', action: 'revise',
+        snippet: 'The deploy window moved to Friday.', truncated: false, failedAt: stamp(3) }]
+      await invalidate()
+      await page.getByText('Memory requests failed (1)', { exact: true }).waitFor()
+      const row = rail.getByRole('button', { name: /A memory request failed: The deploy window moved to Friday\./ })
+      await row.getByText('Coder · Requeue or review it in Memory status; the correction has not been made.').waitFor()
+      const badge = page.locator('#primary-navigation .nav-attention-count')
+      assert.equal(await badge.textContent(), '1')
+      assert.equal(await badge.getAttribute('aria-label'), '1 memory request failed')
+      await page.waitForFunction(() => document.title === '(1) Chat · Harness')
+    })
+    await check('attention: the failed memory request opens Memory Wiki → Memory status for its agent', async () => {
+      await rail.getByRole('button', { name: /A memory request failed/ }).click()
+      await page.waitForFunction(() => location.hash === '#/memory-wiki')
+      await page.locator('#memory-status-title', { hasText: 'Memory status' }).waitFor()
+    })
+    await check('attention: a requeued request leaves the badge', async () => {
+      state.memoryRequests = []
+      await invalidate()
+      await page.waitForFunction(() => document.title === 'Memory Wiki · Harness')
+      assert.equal(await page.locator('#primary-navigation .nav-attention-count').count(), 0)
+    })
+    await check('attention: no unexpected requests or page errors outside Memory Wiki', () =>
+      assert.deepEqual(state.errors.filter((error) => !/503|Outside the fixture/.test(error)), []))
     await context.close()
   })
 

@@ -30,6 +30,7 @@ internal static class MemoryWikiEndpoints
         EditRequest request,
         MemoryEditQueue editQueue,
         CurrentIdentity currentIdentity,
+        UserNotificationBroadcaster notifications,
         CancellationToken cancellationToken)
     {
         if (!MemoryEditActionExtensions.TryParse(request.Action, out var action))
@@ -44,6 +45,8 @@ internal static class MemoryWikiEndpoints
         if (!await editQueue.AgentExistsAsync(currentIdentity.User.Id, agentId, cancellationToken))
             return Results.NotFound(new { error = "Memory wiki not found." });
         var queued = await editQueue.EnqueueAsync(currentIdentity.User.Id, agentId, action, content, cancellationToken);
+        // An identical request active again supersedes its failed copy in the attention summary.
+        notifications.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Accepted(value: new
         {
             id = queued.Id,
@@ -70,9 +73,13 @@ internal static class MemoryWikiEndpoints
         Guid agentId,
         MemoryEditQueue editQueue,
         CurrentIdentity currentIdentity,
+        UserNotificationBroadcaster notifications,
         CancellationToken cancellationToken)
     {
         var result = await editQueue.RequeueFailedAsync(currentIdentity.User.Id, agentId, cancellationToken);
+        // Requeued requests leave the attention summary.
+        if (result.Outcome == MemoryEditQueue.CurationRequeueOutcome.Requeued)
+            notifications.NotifyAttentionChanged(currentIdentity.User.Id);
         return result.Outcome switch
         {
             MemoryEditQueue.CurationRequeueOutcome.NotFound =>
