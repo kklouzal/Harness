@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
   decodeSkillPage, describeSkillRetention, documentFromForm, emptySkillForm, formFromDocument, libraryListPath, renderSkillBody,
   SKILL_BODY_MAX_BYTES, skillParts, validateSkillForm, type SkillDocument,
@@ -125,4 +126,15 @@ test('the picker says which attached skill the 24 KiB delivery window would hold
   // As the server: a skill that does not fit is skipped and a later smaller one still fits.
   assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400), sized(4, 500)]), [sized(3, 8400)])
   assert.equal(heldBackWarning([chip(1), chip(2), chip(3)]), null)
+})
+
+test('Edit and resend offers a sent message’s first three skills, never more than a send can carry', async () => {
+  const { editedTurnSkills } = await import('./skillChips.ts')
+  // Steering delivered to the run joined a fourth and fifth skill to the message the person now edits.
+  const sent = [chip(1), chip(2), chip(3), chip(4), chip(5)]
+  assert.deepEqual(editedTurnSkills(sent), [chip(1), chip(2), chip(3)])
+  assert.equal(editedTurnSkills(sent).length, MAX_ATTACHED_SKILLS)
+  assert.deepEqual(editedTurnSkills([chip(1)]), [chip(1)])
+  assert.deepEqual(editedTurnSkills(undefined), [])
+  assert.match(readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8'), /setStagedSkills\(conversationId, editedTurnSkills\(message\.skills\)\)/)
 })

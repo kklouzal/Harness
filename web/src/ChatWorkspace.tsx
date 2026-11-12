@@ -153,7 +153,7 @@ import type {
   SkillChip,
   ToolExecution,
 } from './appTypes.ts'
-import { withSkill } from './skillChips.ts'
+import { editedTurnSkills, withSkill } from './skillChips.ts'
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
@@ -3031,7 +3031,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // The edited message offers its own skills again; those staged before come back when the edit ends.
     if (skillsBeforeEditRef.current?.conversationId !== conversationId)
       skillsBeforeEditRef.current = { conversationId, skills: stagedSkills }
-    setStagedSkills(conversationId, message.skills ?? [])
+    setStagedSkills(conversationId, editedTurnSkills(message.skills))
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
   }

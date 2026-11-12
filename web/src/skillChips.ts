@@ -56,6 +56,14 @@ export function withSkill(staged: readonly SkillChip[], skill: SkillChip): Skill
   return [...staged, skill]
 }
 
+/**
+ * The skills Edit and resend offers again for a sent message: its first three, the ones it was sent with. Steering
+ * delivered to the run can have joined up to nine more to the same message, but a send carries at most three, so
+ * offering them all would only make the edited message's send fail.
+ */
+export const editedTurnSkills = (skills: readonly SkillChip[] | undefined): SkillChip[] =>
+  (skills ?? []).slice(0, MAX_ATTACHED_SKILLS)
+
 /** Why a listed skill cannot be chosen now, or null when it can. */
 export function skillPickerUnavailable(staged: readonly SkillChip[], id: string): string | null {
   if (staged.some((item) => item.id === id)) return 'Already attached'
