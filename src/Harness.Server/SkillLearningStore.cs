@@ -144,22 +144,25 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return await command.ExecuteNonQueryAsync(token);
     }
 
+    // A failed job whose evidence changed afterwards is retried too (the source trigger relabels it source_changed). The
+    // retry takes the scope's current evidence epoch, which edits, resets and rewinds advance: the frozen sources are
+    // still checked by hash and visibility at every stage, and a changed one hands the window to the changed-packet
+    // reconciliation (SourceChangedAsync), so a later edit elsewhere cannot leave the retried window stale for good.
     internal async Task<int> RetryAsync(Guid owner, Guid? agent, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH selected AS MATERIALIZED (
-                SELECT j.id,settings.mode FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                SELECT j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN conversations c ON c.id=s.conversation_id
                 JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
                 WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent) AND j.stage='failed'
-                  AND j.failure_category IS DISTINCT FROM 'source_changed'
                   AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
                   AND j.id=(SELECT first.id FROM skill_learning_jobs first WHERE first.scope_id=j.scope_id AND first.stage='failed'
-                      AND first.failure_category IS DISTINCT FROM 'source_changed' ORDER BY first.created_at,first.id LIMIT 1)
+                      ORDER BY first.created_at,first.id LIMIT 1)
                 ORDER BY j.created_at,j.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED
-            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,
+            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
                 state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
                     'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
                     'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0),
@@ -685,13 +688,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         foreach (var source in job.State.Sources)
         {
             var loaded = await ReadSourceAsync(connection, transaction, job.Scope, source, token);
-            if (loaded is null || loaded.Value.Hash != source.Hash) return null;
+            if (loaded is null || loaded.Value.Hash != source.Hash) return await SourceChangedAsync(connection, transaction, job, token);
             var content = loaded.Value.Content;
             var covered = SkillLearningContract.MaxSourceCharacters;
             foreach (var read in (job.State.Reads ?? []).Where(r => r.SourceRef == source.Id.ToString("D")).OrderBy(r => r.Offset))
             {
                 var extra = await ReadSourceAsync(connection, transaction, job.Scope, source, token, read.Offset);
-                if (extra is null || extra.Value.Hash != source.Hash) return null;
+                if (extra is null || extra.Value.Hash != source.Hash) return await SourceChangedAsync(connection, transaction, job, token);
                 content += $"\n[Original source fragment at Unicode offset {read.Offset}]\n" + extra.Value.Content;
                 if (read.Offset <= covered) covered = Math.Max(covered, read.Offset + SkillLearningContract.MaxSourceCharacters);
             }
@@ -704,6 +707,24 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         }
         await transaction.CommitAsync(token);
         return result;
+    }
+
+    // A source that changed or left the transcript without the source trigger reaching this job (a retried failure, or a
+    // visibility change such as a rewind) makes it stale as the trigger would, so the changed-packet reconciliation reads
+    // the window again from its surviving sources instead of the evidence being dropped.
+    private static async Task<IReadOnlyList<SkillLearningEvidence>?> SourceChangedAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, SkillLearningJob job, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs SET stage='stale',
+              state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"CandidateEvidence":[],"Reads":[]}'::jsonb,
+              failure_category='source_changed',updated_at=clock_timestamp()
+            WHERE id=@id AND stage IN ('discovery','distill','review','publish');
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", job.Id);
+        await command.ExecuteNonQueryAsync(token);
+        await transaction.CommitAsync(token);
+        return null;
     }
 
     internal static async Task<(string Content, string Hash, bool Fragment, int Length, string Origin)?> ReadSourceAsync(

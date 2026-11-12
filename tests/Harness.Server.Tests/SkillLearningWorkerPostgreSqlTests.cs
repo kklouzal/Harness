@@ -908,6 +908,35 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         });
     }
 
+    // A held failure whose evidence later changes is still retryable: the source trigger relabels every job that cites
+    // the source as source_changed, a failed one included, and Retry failed must not pass those over. The retried job
+    // finds its frozen hash outdated and becomes stale as source_changed, so the changed-packet reconciliation reads the
+    // window again at its current content instead of the evidence being skipped for good.
+    [PostgreSqlFact]
+    public async Task ARetriedFailureWhoseSourceChangedIsReadAgainAtItsCurrentContent()
+    {
+        await RunPublishStageAsync(async (context, ct) =>
+        {
+            await context.ExecuteAsync("""
+                UPDATE skill_learning_jobs SET stage='failed',attempts=3,
+                    failure_category='invalid_response:candidate_mismatch; stage=distill; path=$; reason=contract_violation'
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)
+                """, ct);
+            await context.ExecuteAsync("UPDATE messages SET content=content || ' Corrected.' WHERE conversation_id=@conversation", ct);
+            Assert.Equal(1, await context.Store.RetryAsync(context.Owner, context.Agent, ct));
+            var retried = await context.JobAsync(ct);
+            Assert.Equal(("discovery", 0), (retried.Stage, retried.Attempts));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            var (stage, _, failure, _) = await context.JobAsync(ct);
+            Assert.Equal(("stale", "source_changed"), (stage, failure));
+            var calls = await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_calls", ct);
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            (stage, _, failure, _) = await context.JobAsync(ct);
+            Assert.Equal(("distill", (string?)null), (stage, failure));
+            Assert.Equal(calls + 1, await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_calls", ct));
+        });
+    }
+
     private sealed class PublishContext(string connectionString, string application, NpgsqlConnection connection,
         SkillStore catalog, SkillLearningStore store, SkillLearningWorker worker, Guid owner, Guid agent, Guid conversation, Guid message)
     {
