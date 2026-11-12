@@ -353,7 +353,9 @@ internal sealed class SkillLearningWorker(
 
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
-        instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
+        // Measured on gemma4-26b-a4b (review/feature-audit-20261111/skills-r13.md): role-play and chat windows no longer
+        // yield routines, a procedural window keeps its routines.
+        instruction = "Discover up to four independently useful routines: reusable methods a future agent would otherwise have to rediscover, because the work needed investigation, correction, troubleshooting or a non-obvious technique and the evidence shows its outcome. These are not routines: casual conversation, greetings, role-play, persona, tone or storytelling replies, opinions, answers from general knowledge, and a single tool request that simply worked as asked (such as playing a requested song or running one search). When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
         evidence = references.Evidence
