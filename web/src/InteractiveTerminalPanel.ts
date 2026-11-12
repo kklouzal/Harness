@@ -81,6 +81,18 @@ export type TerminalSurfaceProps = {
 }
 
 const FIT_DEBOUNCE_MILLISECONDS = 120
+
+/** xterm draws on a canvas, so its colours come from the theme's tokens (styles.css) rather than from CSS rules. */
+function terminalTheme() {
+  const tokens = getComputedStyle(document.documentElement)
+  const token = (name: string) => tokens.getPropertyValue(name).trim()
+  return {
+    background: token('--color-terminal-bg'),
+    foreground: token('--color-terminal-text'),
+    cursor: token('--color-terminal-cursor'),
+    selectionBackground: token('--color-terminal-selection'),
+  }
+}
 const DROPPED_OUTPUT_NOTICE = '\r\n\x1b[2m[earlier output is no longer retained]\x1b[0m\r\n'
 
 /**
@@ -106,6 +118,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
     let cursor = 0
     let stopEvents = () => {}
     let stopFit = () => {}
+    let stopTheme = () => {}
     let terminal: Terminal | null = null
     const report = (status: TerminalStatus, final: InteractiveTerminalEvent | null = null) => {
       if (!disposed) callbacks.current.onStatus(status, final)
@@ -133,15 +146,15 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
           rows: dimensionsRef.current.rows,
           screenReaderMode: true,
           scrollback: 5_000,
-          theme: {
-            background: '#09110f',
-            foreground: '#dce7e4',
-            cursor: '#5eead4',
-            selectionBackground: '#244a43',
-          },
+          theme: terminalTheme(),
         })
         terminal.open(containerRef.current)
         terminalRef.current = terminal
+        // The page's theme (theme.ts) can change while the terminal is open.
+        const themed = terminal
+        const themeObserver = new MutationObserver(() => { themed.options.theme = terminalTheme() })
+        themeObserver.observe(document.documentElement, { attributeFilter: ['data-theme'] })
+        stopTheme = () => themeObserver.disconnect()
 
         if (interactive) {
           const current = terminal
@@ -233,6 +246,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
       } catch {
         stopEvents()
         stopFit()
+        stopTheme()
         if (terminalRef.current === terminal) terminalRef.current = null
         terminal?.dispose()
         terminal = null
@@ -245,6 +259,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
       disposed = true
       stopEvents()
       stopFit()
+      stopTheme()
       terminalRef.current = null
       terminal?.dispose()
     }
