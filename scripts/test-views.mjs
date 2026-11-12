@@ -172,6 +172,9 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false, 
     if (companion) return route.fulfill({ json: companion }).catch(() => {})
     // A voice binding's details read its recent activity; a scenario that does not serve it has none.
     if (entry.path.endsWith('/voice/activity')) return route.fulfill({ json: { activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } } }).catch(() => {})
+    // A binding's details read its channel name when none is stored; a scenario that does not serve it has no directory.
+    if (entry.method === 'GET' && /^\/api\/channel-bindings\/[^/]+\/channel-name$/.test(entry.path))
+      return route.fulfill({ json: { name: null, observedAt: null, state: 'none' } }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })
