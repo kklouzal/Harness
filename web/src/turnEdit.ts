@@ -41,7 +41,9 @@ export function beginTurnEdit(message: Message & { runId: string }, messages: re
 
 export const turnEditPath = (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/edit-turn`
 
-export const turnEditRequest = (edit: TurnEdit, content: string) => ({ runId: edit.runId, content, requestId: edit.requestId })
+/** `skillIds`: the skills the edited message carries (the composer offers the original message's again). */
+export const turnEditRequest = (edit: TurnEdit, content: string, skillIds: readonly string[] = []) =>
+  ({ runId: edit.runId, content, requestId: edit.requestId, ...(skillIds.length ? { skillIds: [...skillIds] } : {}) })
 
 /** What sending the edit does, shown while editing (the composer's confirmation). */
 export function turnEditNotice(edit: TurnEdit, also: { heldMessages?: number; replacesRewind?: number | null } = {}): string {

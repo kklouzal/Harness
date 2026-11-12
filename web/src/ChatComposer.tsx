@@ -1,5 +1,5 @@
 import { lazy, memo, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
-import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
+import type { Attachment, ExecutionScopes, Run, SkillChip } from './appTypes.ts'
 import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
@@ -14,6 +14,7 @@ import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
 import { LazyView } from './ViewLoading.tsx'
+import { SkillPicker } from './SkillPicker.tsx'
 import { formatDateTime } from './dateTime.ts'
 
 // The picker loads when it is first opened.
@@ -46,6 +47,10 @@ type ChatComposerProps = {
    * message as the next turn, so the action is named for what it does. */
   steerInterrupts: boolean
   stagedAttachments: Attachment[]
+  /** Skills attached to the message being written (at most three), shown as pills above the box. */
+  stagedSkills: SkillChip[]
+  attachSkill: (skill: SkillChip) => void
+  removeStagedSkill: (skillId: string) => void
   uploadingAttachments: boolean
   attachmentError: string | null
   attachmentInputRef: RefObject<HTMLInputElement | null>
@@ -87,7 +92,8 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
+  stagedSkills, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -153,6 +159,9 @@ export const ChatComposer = memo(function ChatComposer({
   // Typing on a short phone screen, styles.css sets aside the view toggles, the composer's label, the pane switch and
   // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
   const [moreShown, setMoreShown] = useState(false)
+  // The skill picker belongs to the conversation it was opened in. A queued message being edited keeps its skills.
+  const [skillPickerFor, setSkillPickerFor] = useState<string | null>(null)
+  const skillPickerOpen = skillPickerFor !== null && skillPickerFor === selectedConversationId && !editedQueuedTurn
   return (<>
     <form className="message-form" data-composer-more={moreShown || undefined} onSubmit={postMessage}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMoreShown(false) }}>
@@ -181,6 +190,19 @@ export const ChatComposer = memo(function ChatComposer({
           <span>Editing your message from {formatDateTime(editedTurn.createdAt)}. {turnEditNotice(editedTurn, { heldMessages: queuedTurns.length, replacesRewind: editReplacesRewind })}</span>
           <button disabled={sendingTurnEdit} onClick={cancelTurnEdit} type="button">Cancel edit</button>
         </div>
+      )}
+      {stagedSkills.length > 0 && (
+        <ul className="staged-skills" aria-label="Skills attached to this message">
+          {stagedSkills.map((skill) => (
+            <li key={skill.id} title={skill.origin === 'user' ? 'Your skill' : 'A learned skill'}>
+              <span>Skill: {skill.title}</span>
+              <button aria-label={`Remove skill ${skill.title}`} disabled={Boolean(editedQueuedTurn)} onClick={() => {
+                removeStagedSkill(skill.id)
+                textarea.current?.focus()
+              }} type="button">×</button>
+            </li>
+          ))}
+        </ul>
       )}
       <textarea
         {...slashMenu.inputProps}
@@ -290,6 +312,16 @@ export const ChatComposer = memo(function ChatComposer({
             {providerMetricsLabel(latestRun.providerMetrics)}
           </span>
         )}
+        <span className="composer-skill-attach">
+          <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
+            data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
+            onClick={() => setSkillPickerFor(skillPickerOpen ? null : selectedConversationId)}
+            title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
+            <Icon name="sparkles" />{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
+          </button>
+          {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
+            returnFocus={textarea} staged={stagedSkills} />}
+        </span>
         {failedQueuedTurn && (
           <span className="queue-actions">
             <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
@@ -313,6 +345,8 @@ export const ChatComposer = memo(function ChatComposer({
               <span className="queued-turn-preview">
                 {index + 1}. {queuedTurnPreview(turn.content)}{(turn.attachmentIds?.length ?? 0) > 0
                   ? ` · ${turn.attachmentIds!.length} file${turn.attachmentIds!.length === 1 ? '' : 's'}`
+                  : ''}{(turn.skills?.length ?? 0) > 0
+                  ? ` · ${turn.skills!.length} skill${turn.skills!.length === 1 ? '' : 's'}`
                   : ''}
               </span>
               <span className="queued-turn-phase">

@@ -4,14 +4,17 @@ type SkillMode = 'disabled' | 'shadow' | 'active'
 export const SKILL_LIBRARY_PATH = '/api/skills'
 export const SKILL_QUERY_MAX_LENGTH = 160
 export type SkillStatus = 'active' | 'shadow' | 'retired'
-/** `summary` and the three times are absent from a server older than this page; absent stays unknown. */
+/** Who wrote a skill: the person ("user", the Mine tab) or learning ("learned"). */
+export type SkillOrigin = 'user' | 'learned'
+/** `summary`, `origin` and the three times are absent from a server older than this page; absent stays unknown.
+ * `expiresAt` is null for the person's own skills, which are never removed automatically. */
 export type SkillSummary = {
   id: string; title: string; status: SkillStatus; revision: number
   retirementReason: string | null; originAgentId: string | null; originAgentName: string | null
-  summary?: string; lastUsedAt?: string | null; revisedAt?: string; expiresAt?: string
+  summary?: string; lastUsedAt?: string | null; revisedAt?: string; expiresAt?: string | null; origin?: SkillOrigin
 }
 export type SkillCounts = Record<SkillStatus, number>
-export type SkillPage = { skills: SkillSummary[]; hasMore: boolean; nextCursor: string | null; counts?: SkillCounts }
+export type SkillPage = { skills: SkillSummary[]; hasMore: boolean; nextCursor: string | null; counts?: SkillCounts; originCounts?: Record<SkillOrigin, number> }
 export type SkillDocument = {
   title: string; summary: string; useWhen: string
   requires: string[]; procedure: string[]; avoid: string[]; verify: string[]; capabilityRequirements: string[]
@@ -19,7 +22,7 @@ export type SkillDocument = {
 export type SkillDetail = {
   id: string; revision: number; status: SkillStatus; body: string; validation: string
   originAgentId: string | null; originAgentName: string | null
-  document?: SkillDocument
+  document?: SkillDocument; origin?: SkillOrigin
 }
 export type MiningStatus = {
   pending: number; completed: number; failed: number; stale: number; calls: number
@@ -38,10 +41,11 @@ const nullableText = (v: unknown) => v === null || typeof v === 'string'
 const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
 const time = (v: unknown) => typeof v === 'string' && v.length <= 64 && Number.isFinite(Date.parse(v))
 const textList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 24 && v.every(item => typeof item === 'string')
+const origin = (v: unknown): v is SkillOrigin => v === 'user' || v === 'learned'
 
 export const noSkillFilter: SkillFilter = { status: null, query: '' }
 
-export function libraryListPath(after: string | null = null, filter: SkillFilter = noSkillFilter): string {
+export function libraryListPath(after: string | null = null, filter: SkillFilter = noSkillFilter, tab: SkillOrigin | null = null): string {
   if (after !== null && !isUuid(after)) throw new Error('Invalid Skill Library page cursor.')
   const query = filter.query.trim()
   if (query.length > SKILL_QUERY_MAX_LENGTH) throw new Error('Skill Library search text is too long.')
@@ -49,10 +53,11 @@ export function libraryListPath(after: string | null = null, filter: SkillFilter
   if (after) parameters.set('after', after)
   if (filter.status) parameters.set('status', filter.status)
   if (query) parameters.set('query', query)
+  if (tab) parameters.set('origin', tab)
   const search = parameters.toString()
   return SKILL_LIBRARY_PATH + (search ? `?${search}` : '')
 }
-export function librarySkillPath(id: string, action: 'activate' | 'retire' | null = null): string {
+export function librarySkillPath(id: string, action: 'activate' | 'retire' | 'restore' | 'keep' | null = null): string {
   if (!isUuid(id)) throw new Error('Invalid skill identity.')
   return `${SKILL_LIBRARY_PATH}/${encodeURIComponent(id)}${action ? `/${action}` : ''}`
 }
@@ -61,6 +66,8 @@ export function decodeSkillPage(value: unknown, after: string | null): SkillPage
     throw new Error('Invalid Skill Library response.')
   if (after !== null && !isUuid(after)) throw new Error('Invalid Skill Library page cursor.')
   if (value.counts !== undefined && (!isRecord(value.counts) || !(['active', 'shadow', 'retired'] as const).every(key => count((value.counts as Record<string, unknown>)[key]))))
+    throw new Error('Invalid Skill Library counts.')
+  if (value.originCounts !== undefined && (!isRecord(value.originCounts) || !(['user', 'learned'] as const).every(key => count((value.originCounts as Record<string, unknown>)[key]))))
     throw new Error('Invalid Skill Library counts.')
   // The server lists by title. A page may not repeat a skill or return the cursor's own skill:
   // either would navigate back to entries already shown.
@@ -71,7 +78,8 @@ export function decodeSkillPage(value: unknown, after: string | null): SkillPage
         !(item.originAgentId === null || isUuid(item.originAgentId)) || !nullableText(item.originAgentName) ||
         !(item.summary === undefined || typeof item.summary === 'string') ||
         !(item.lastUsedAt === undefined || item.lastUsedAt === null || time(item.lastUsedAt)) ||
-        !(item.revisedAt === undefined || time(item.revisedAt)) || !(item.expiresAt === undefined || time(item.expiresAt)))
+        !(item.revisedAt === undefined || time(item.revisedAt)) || !(item.expiresAt === undefined || item.expiresAt === null || time(item.expiresAt)) ||
+        !(item.origin === undefined || origin(item.origin)))
       throw new Error('Invalid Skill Library entry.')
     const canonicalId = item.id.toLowerCase()
     if (seen.has(canonicalId)) throw new Error('Skill Library pagination did not advance.')
@@ -95,6 +103,7 @@ export function decodeSkillDetail(value: unknown, id: string): SkillDetail {
       typeof value.validation !== 'string' || !(value.originAgentId === null || isUuid(value.originAgentId)) || !nullableText(value.originAgentName))
     throw new Error('Invalid skill detail response.')
   decodeSkillDocument(value.document)
+  if (!(value.origin === undefined || origin(value.origin))) throw new Error('Invalid skill detail response.')
   return value as SkillDetail
 }
 export function decodeSkillMode(value: unknown): SkillMode {
@@ -142,10 +151,10 @@ export const MINING_STALE_MEANING = 'The conversation changed, was reset or was 
 
 // An empty later page says nothing about the preceding shared library. This is
 // also used after a confirmed delete when the attempted refresh fails.
-export function emptySkillPageMessage(after: string | null, refreshNeeded = false, filtered = false): string {
+export function emptySkillPageMessage(after: string | null, refreshNeeded = false, filtered = false, tab: SkillOrigin = 'learned'): string {
   if (refreshNeeded) return 'No skills are shown. Refresh the library to verify the remaining entries.'
   if (after !== null) return 'No skills remain on this page. Return to the first page or refresh the library.'
-  return filtered ? 'No skills match this search or filter.' : 'No learned skills in your library yet.'
+  return filtered ? 'No skills match this search or filter.' : tab === 'user' ? 'You have not written any skills yet.' : 'No learned skills in your library yet.'
 }
 
 // Server diagnostics are fixed codes (`category[:detail]; stage=…; reason=…`).
@@ -196,7 +205,7 @@ export type SkillRetention = { text: string; soon: boolean }
  * shadow one, and nothing renews a retired one. `soon` marks the last two weeks.
  */
 export function describeSkillRetention(skill: Pick<SkillSummary, 'status' | 'expiresAt'>, now: number, formatDate: (time: number) => string): SkillRetention | null {
-  if (skill.expiresAt === undefined) return null
+  if (skill.expiresAt === undefined || skill.expiresAt === null) return null
   const expires = Date.parse(skill.expiresAt)
   const renewal = skill.status === 'active' ? ' unless an agent uses it first' : skill.status === 'shadow' ? ' unless you activate it first' : ''
   if (expires <= now) return { text: `Due for automatic removal${renewal}`, soon: true }
@@ -215,4 +224,82 @@ export function skillTextSegments(text: string): { text: string; code: boolean }
   }
   if (position < text.length) segments.push({ text: text.slice(position), code: false })
   return segments
+}
+
+/** The parts of a skill, as learned skills have them (SkillDocument and SkillContract on the server): the form shows
+ * one box per part. A list part takes one item per line. Limits are Unicode characters; the whole text agents
+ * receive is limited to SKILL_BODY_MAX_BYTES. */
+export type SkillPartKey = keyof SkillDocument
+export type SkillPart = { key: SkillPartKey; label: string; help: string; required: boolean; list: boolean; max: number; multiline: boolean }
+export const SKILL_BODY_MAX_BYTES = 8192
+export const SKILL_LIST_MAX_ITEMS = 24
+export const skillParts: readonly SkillPart[] = [
+  { key: 'title', label: 'Title', help: 'A short name for the method, as the library and the chat box list it.', required: true, list: false, max: 160, multiline: false },
+  { key: 'summary', label: 'One-line summary', help: 'What the method achieves, in one sentence.', required: true, list: false, max: 600, multiline: false },
+  { key: 'useWhen', label: 'When to use it', help: 'The situation where this method applies; agents also find it by these words.', required: true, list: false, max: 1000, multiline: true },
+  { key: 'requires', label: 'Prerequisites', help: 'What must be true or available before starting. One per line; optional.', required: false, list: true, max: 2000, multiline: true },
+  { key: 'procedure', label: 'Procedure', help: 'The steps, in order. One step per line; put commands between backticks.', required: true, list: true, max: 2000, multiline: true },
+  { key: 'avoid', label: 'What to avoid', help: 'Mistakes and traps to stay clear of. One per line; optional.', required: false, list: true, max: 2000, multiline: true },
+  { key: 'verify', label: 'Verification', help: 'How to check the result worked. One check per line.', required: true, list: true, max: 2000, multiline: true },
+  { key: 'capabilityRequirements', label: 'Capability requirements', help: 'Tools, access or permissions an agent needs to follow it. One per line; optional.', required: false, list: true, max: 2000, multiline: true },
+]
+
+export type SkillForm = Record<SkillPartKey, string>
+export const emptySkillForm: SkillForm = { title: '', summary: '', useWhen: '', requires: '', procedure: '', avoid: '', verify: '', capabilityRequirements: '' }
+
+export function formFromDocument(document: SkillDocument): SkillForm {
+  return Object.fromEntries(skillParts.map(part => [part.key,
+    part.list ? (document[part.key] as string[]).join('\n') : document[part.key] as string])) as SkillForm
+}
+
+/** The document a form stands for: text trimmed, list parts split by line with empty lines left out. */
+export function documentFromForm(form: SkillForm): SkillDocument {
+  const text = (key: SkillPartKey) => form[key].trim()
+  const items = (key: SkillPartKey) => form[key].split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0)
+  return {
+    title: text('title'), summary: text('summary'), useWhen: text('useWhen'), requires: items('requires'),
+    procedure: items('procedure'), avoid: items('avoid'), verify: items('verify'), capabilityRequirements: items('capabilityRequirements'),
+  }
+}
+
+/** The text agents receive, as the server renders it (SkillContract.Render). */
+export function renderSkillBody(document: SkillDocument): string {
+  let body = `# ${document.title}\n\n${document.summary}\n\n## Use when\n${document.useWhen}\n`
+  const section = (heading: string, items: string[]) => {
+    if (items.length === 0) return
+    body += `\n## ${heading}\n` + items.map(item => `- ${item}\n`).join('')
+  }
+  section('Prerequisites', document.requires)
+  section('Procedure', document.procedure)
+  section('Avoid', document.avoid)
+  section('Verification', document.verify)
+  section('Capability requirements', document.capabilityRequirements)
+  return body.trimEnd()
+}
+
+const characters = (text: string) => [...text].length
+export const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+
+/** Each part's problem in words (absent when it is fine), and the size of the text agents would receive. */
+export function validateSkillForm(form: SkillForm): { errors: Partial<Record<SkillPartKey, string>>; bytes: number; tooLarge: boolean } {
+  const document = documentFromForm(form)
+  const errors: Partial<Record<SkillPartKey, string>> = {}
+  for (const part of skillParts) {
+    const value = document[part.key]
+    if (part.list) {
+      const items = value as string[]
+      if (part.required && items.length === 0) errors[part.key] = `${part.label} needs at least one line.`
+      else if (items.length > SKILL_LIST_MAX_ITEMS) errors[part.key] = `${part.label} can have at most ${SKILL_LIST_MAX_ITEMS} lines.`
+      else if (items.some(item => characters(item) > part.max)) errors[part.key] = `Each line of ${part.label.toLowerCase()} can have at most ${part.max.toLocaleString()} characters.`
+      else if (items.some(item => item.includes('\0'))) errors[part.key] = `${part.label} contains a character that cannot be saved.`
+    } else {
+      const text = value as string
+      if (part.required && text.length === 0) errors[part.key] = `${part.label} is required.`
+      else if (characters(text) > part.max) errors[part.key] = `${part.label} can have at most ${part.max.toLocaleString()} characters.`
+      else if (part.key !== 'useWhen' && /[\r\n]/.test(text)) errors[part.key] = `${part.label} is one line.`
+      else if (text.includes('\0')) errors[part.key] = `${part.label} contains a character that cannot be saved.`
+    }
+  }
+  const bytes = utf8Bytes(renderSkillBody(document))
+  return { errors, bytes, tooLarge: bytes > SKILL_BODY_MAX_BYTES }
 }

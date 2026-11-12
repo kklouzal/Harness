@@ -158,8 +158,8 @@ internal static class SkillEndpoints
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT @agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
-            SELECT s.status,count(*) FROM skills s WHERE s.owner_user_id=@owner AND (@origin::text IS NULL OR s.origin=@origin)
-              AND EXISTS(SELECT 1 FROM skill_revisions r WHERE r.skill_id=s.id AND r.body IS NOT NULL) GROUP BY s.status;
+            SELECT s.origin,s.status,count(*) FROM skills s WHERE s.owner_user_id=@owner
+              AND EXISTS(SELECT 1 FROM skill_revisions r WHERE r.skill_id=s.id AND r.body IS NOT NULL) GROUP BY s.origin,s.status;
             WITH library AS (
                 SELECT s.id,r.document->>'title' AS title,COALESCE(r.document->>'summary','') AS summary,s.status,r.revision,
                     s.retirement_reason,s.agent_id,origin.name AS origin_name,s.last_used_at,r.created_at AS revised_at,
@@ -186,11 +186,13 @@ internal static class SkillEndpoints
         await reader.ReadAsync(ct);
         if (!reader.GetBoolean(0)) return ApiErrors.NotFound("agent");
         await reader.NextResultAsync(ct);
-        long active = 0, shadow = 0, retired = 0;
+        long active = 0, shadow = 0, retired = 0, user = 0, learned = 0;
         while (await reader.ReadAsync(ct))
         {
-            var count = reader.GetInt64(1);
-            switch (reader.GetString(0))
+            var count = reader.GetInt64(2);
+            if (reader.GetString(0) == "user") user += count; else learned += count;
+            if (origin is not null && reader.GetString(0) != origin) continue;
+            switch (reader.GetString(1))
             {
                 case "active": active = count; break;
                 case "shadow": shadow = count; break;
@@ -205,7 +207,9 @@ internal static class SkillEndpoints
             reader.IsDBNull(10) ? null : reader.GetDateTime(10), reader.GetString(11)));
         var hasMore = skills.Count > 50;
         if (hasMore) skills.RemoveAt(50);
-        return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null, counts = new { active, shadow, retired } });
+        // counts: by status within the origin asked for (all when none); originCounts: each tab's total.
+        return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null, counts = new { active, shadow, retired },
+            originCounts = new { user, learned } });
     }
 
     private static async Task<IResult> DetailAsync(Guid? agentId, Guid skillId, IConfiguration configuration,
