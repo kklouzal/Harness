@@ -1380,15 +1380,16 @@ internal sealed class MemoryMaintenanceCoordinator(
                 || targets.GetArrayLength() == 0)
                 throw new ProviderProtocolException(
                     $"Memory consolidation returned an invalid group: groups[{index}].deletePageIds must be a nonempty array.");
-            // A group that "deletes" only its own keeper says to keep that page (a live gemma4 replay sent one such
-            // group per page it meant to keep): it deletes nothing, so it is dropped.
-            if (targets.EnumerateArray().All(value => value.ValueKind == JsonValueKind.String
-                    && handles.TryGetValue(value.GetString()!, out var target) && target == keep))
-                continue;
             if (deletes.Contains(keep))
                 throw new ProviderProtocolException(
                     $"Memory consolidation returned an invalid group: groups[{index}].keepPageId {Contradiction}.");
             kept.Add(keep);
+            // A group that "deletes" only its own keeper says to keep that page (a live gemma4 replay sent one such
+            // group per page it meant to keep): it deletes nothing, so it is dropped. Its page is still kept, so
+            // another group deleting it remains a contradiction.
+            if (targets.EnumerateArray().All(value => value.ValueKind == JsonValueKind.String
+                    && handles.TryGetValue(value.GetString()!, out var target) && target == keep))
+                continue;
             var target = -1;
             foreach (var value in targets.EnumerateArray())
             {

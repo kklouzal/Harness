@@ -264,6 +264,13 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Equal("Memory consolidation returned an invalid page id: groups[1].deletePageIds[0] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
                 new { keepPageId = "p3", deletePageIds = new[] { one } } }));
+        // A self-only group keeps its page, so another group deleting that page is a contradiction in either order.
+        Assert.Equal("Memory consolidation returned an invalid page id: groups[1].deletePageIds[0] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { one } },
+                new { keepPageId = two, deletePageIds = new[] { one } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
+            Rejection(new[] { new { keepPageId = two, deletePageIds = new[] { one } },
+                new { keepPageId = one, deletePageIds = new[] { one } } }));
         // A repeated keeper or deletion restates the same plan (production 2026-11-11/12: "groups[1].deletePageIds[0]
         // already appears earlier" kept a target unchanged and once failed its run); it is merged, not rejected.
         Assert.Equal([pages[1].Id, pages[2].Id], MemoryMaintenanceCoordinator.ParseConsolidationDecision(JsonSerializer.Serialize(new
