@@ -794,7 +794,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(other, CancellationToken.None))!.State);
     }
 
-    // A run waits for its owner's startup recovery before it touches anything (RunWorker.ExecuteClaimedRunAsync): until this
+    // A run's tools wait for their owner's startup recovery (RunWorker.ExecuteAcceptedToolAsync): until this
     // server's pass has reconnected and recovered the owner's live generation, or that generation is proved stopped. An owner with
     // no generation never waits, and once settled the wait is free.
     [PostgreSqlFact]
@@ -834,6 +834,31 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
             await restarted.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(frozen, CancellationToken.None))!.State);
         await proved.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully);
+    }
+
+    // A held generation whose stop was recorded without SettleStoppedAsync observing its own write (the update committed, then
+    // the call was cancelled or the connection dropped) is released by the next pass, which finds no live row naming it: the
+    // owner's tools are not refused at every start deadline until the next restart.
+    [PostgreSqlFact]
+    public async Task AStartupHoldEndsOnceNoLiveRowNamesItsGeneration()
+    {
+        await using var fixture = await StartAsync();
+        var frozen = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(frozen, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
+        fixture.Connector.UnansweringOwner = frozen;
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(fixture.Settings.StartupDeadline + TimeSpan.FromSeconds(10));
+        var row = (await fixture.Store.GetAsync(frozen, CancellationToken.None))!;
+        Assert.Equal(OwnerRuntimeStates.Unavailable, row.State);
+        var held = restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None);
+        Assert.False(held.IsCompleted);
+
+        Assert.True(await fixture.Store.MarkStoppedAsync(frozen, row.Generation!.Value, CancellationToken.None));
+        await restarted.ReconcileOnceAsync(CancellationToken.None);
+        await held.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully);
     }
 
