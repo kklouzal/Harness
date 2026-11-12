@@ -13,10 +13,10 @@ internal sealed record SkillUnresolved(string Operation, string[] EvidenceRefs, 
 internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns, string? Kind = null);
 // Flag records why a window was mined or skipped outside the ordinary path: "gated:<reason>" (the evidence gate skipped
 // it), "audit" (mined anyway as the gate's miss-rate sample), "dreaming:<kind>" (Dreaming flagged it) or "requested"
-// (the user asked for a skill; published active at once).
+// (the user asked for a skill; published active at once). Usage makes the job a usage review (SkillUsageReview).
 internal sealed record SkillLearningState(SkillLearningSource[] Sources, SkillRoutine[] Routines,
     int RoutineIndex, SkillDocument? Candidate, string[] CandidateEvidence, SkillUnresolved[] Unresolved, Guid? ExistingSkillId = null, int? ExpectedRevision = null, SkillLearningRead[]? Reads = null, int ReadExpansions = 0,
-    string? Flag = null);
+    string? Flag = null, SkillUsageBatch? Usage = null);
 internal sealed record SkillLearningJob(Guid Id, Guid Owner, Guid Agent, Guid Conversation, Guid Scope,
     long Epoch, string Stage, int Attempts, SkillLearningState State, string Mode = "shadow");
 

@@ -67,33 +67,20 @@ public sealed class SkillLearningUsePostgreSqlTests
         return new(cs, owner.Id, agent, conversation, scopeId, run, tool, message, catalog, new SkillLearningStore(configuration, catalog), connection);
     }
 
+    // The evaluator tells a covered routine's skill apart by whether this window used it: used means nothing to learn,
+    // not used means a missed opportunity.
     [PostgreSqlFact]
-    public async Task OnlyASkillUsedInTheWindowAtItsCurrentRevisionAndPastItsCooldownIsRefinable()
+    public async Task SkillsUsedInTheWindowAreThoseWithAUseReceiptInOneOfItsRuns()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var f = await CreateAsync(ct);
         var used = await f.PublishAsync(SkillContractTests.Example, ct);
-        var young = await f.PublishAsync(SkillContractTests.Example with { Title = "Inspect a tar archive", Procedure = ["Run tar -tvf.", "Read every path."] }, ct);
         var unused = await f.PublishAsync(SkillContractTests.Example with { Title = "Inspect a zip archive", Procedure = ["Run unzip -l.", "Read every path."] }, ct);
-        await f.ExecuteAsync("""
-            UPDATE skill_revisions SET created_at=clock_timestamp()-interval '2 days' WHERE skill_id IN (@used,@unused);
-            INSERT INTO skill_use_receipts(skill_id,receipt,run_id,created_at) VALUES(@used,'guidance:a',@run,clock_timestamp()),(@young,'guidance:b',@run,clock_timestamp());
-            """, ct, ("used", used.Id), ("young", young.Id), ("unused", unused.Id), ("run", f.Run));
+        await f.ExecuteAsync("INSERT INTO skill_use_receipts(skill_id,receipt,run_id) VALUES(@used,'guidance:a',@run)", ct, ("used", used.Id), ("run", f.Run));
         var job = new SkillLearningJob(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation, f.Scope, 0, "distill", 0,
             new([new("message", f.Message, DateTime.UtcNow, "h"), new("tool", f.Tool, DateTime.UtcNow, "h")], [], 0, null, [], []));
-
-        var inPlay = await f.Store.InPlayAsync(job, ct);
-        Assert.Equal(new SkillInPlay(used.Id, 1, true, false), inPlay[used.Id]);
-        // Written less than a day ago: in play, comparison only.
-        Assert.Equal(new SkillInPlay(young.Id, 1, false, false), inPlay[young.Id]);
-        Assert.False(inPlay.ContainsKey(unused.Id));
-
-        // A tool failing after the use lifts the cooldown; a use older than the current revision does not count.
-        await f.ExecuteAsync("UPDATE tool_executions SET status='failed',exit_code=1 WHERE id=@tool", ct, ("tool", f.Tool));
-        Assert.True((await f.Store.InPlayAsync(job, ct))[young.Id] is { Refinable: true, FailedAfterUse: true });
-        await f.ExecuteAsync("UPDATE skill_use_receipts SET created_at=clock_timestamp()-interval '3 days' WHERE skill_id=@used", ct, ("used", used.Id));
-        Assert.False((await f.Store.InPlayAsync(job, ct))[used.Id].Refinable);
-
+        Assert.Equal([new SkillInPlay(used.Id, 1)], await f.Store.InPlayAsync(job, ct));
+        Assert.DoesNotContain(await f.Store.InPlayAsync(job, ct), item => item.Id == unused.Id);
         // A window without that run has nothing in play.
         Assert.Empty(await f.Store.InPlayAsync(job with { State = job.State with { Sources = [new("message", f.Message, DateTime.UtcNow, "h")] } }, ct));
     }

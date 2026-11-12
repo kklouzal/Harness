@@ -59,10 +59,9 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
                     .Select(read => (read.Offset, Slice(position, read.Offset))).ToArray(), item.Origin)).ToArray();
         var related = root.TryGetProperty("related", out var stored)
             ? stored.Deserialize<StoredSkill[]>(SkillContract.Json)! : [];
-        // Optional "inPlay": [{"id","revision","refinable","failedAfterUse"}], as SkillLearningStore.InPlayAsync reports them.
-        var inPlay = root.TryGetProperty("inPlay", out var used)
-            ? used.Deserialize<SkillInPlay[]>(SkillContract.Json)!.ToDictionary(item => item.Id) : new Dictionary<Guid, SkillInPlay>();
-        var refinable = inPlay.Values.Where(item => item.Refinable).Select(item => item.Id).ToHashSet();
+        // Optional "used": ids of related skills used in the window; a related shadow skill is learning (incubating).
+        var used = root.TryGetProperty("used", out var usedIds) ? usedIds.Deserialize<Guid[]>()!.ToHashSet() : [];
+        var incubating = related.Where(item => item.Status == "shadow").Select(item => item.Id).ToHashSet();
 
         Assert.True(ProviderConfig.TryNormalizeBaseUrl(endpoint, out var baseUrl));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Skill eval", ProviderTypes.TensorFold,
@@ -143,7 +142,6 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
         var outcome = new JsonArray();
         report["routines"] = outcome;
         report["calls"] = calls;
-        var state = new SkillLearningState(sources.Select(item => item.Source).ToArray(), [], 0, null, [], []);
         // The evidence gate reads what SkillLearningStore.WindowSignalsAsync reads: role, tool name/status, command and arguments.
         var signals = sources.Select(item =>
         {
@@ -154,8 +152,14 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
             string? Field(string name) => tool.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             return new SkillWindowSignal("tool", Field("name"), Field("status"), (Field("command") ?? "") + " " + (Field("arguments") ?? ""));
         }).ToArray();
-        var gate = SkillLearningWorker.EvidenceGate(signals);
+        // Fixture "flag" (dreaming:<kind>, requested, audit) evaluates the window whatever the error-then-fix trigger says.
+        // HARNESS_TEST_SKILL_EVAL_FLAG sets one for every fixture, to measure the evaluation itself.
+        var flag = Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_EVAL_FLAG") is { Length: > 0 } forced ? forced
+            : root.TryGetProperty("flag", out var flagValue) ? flagValue.GetString() : null;
+        var gate = flag is null ? SkillSignals.Trigger(signals) : null;
         report["gate"] = gate ?? "admitted";
+        report["hints"] = new JsonArray(SkillSignals.Hints(signals).Select(hint => (JsonNode)hint!).ToArray());
+        var state = new SkillLearningState(sources.Select(item => item.Source).ToArray(), [], 0, null, [], [], Flag: flag);
         (SkillRoutine[] Routines, SkillUnresolved[] Unresolved)? discovery = null;
         while (gate is null)
         {
@@ -181,24 +185,24 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
                 (bool Ok, DistilledCandidate Value, SkillLearningState? Expansion) distill;
                 while (true)
                 {
-                    distill = await StageAsync("distill", current, SkillLearningWorker.DistillInput(current, routine, new SkillLearningReferences(Load(current)), related, inPlay),
-                        SkillLearningWorker.DistillationFunction, (text, references, corrections) => SkillLearningWorker.ParseCandidate(text, references, corrections, related, refinable));
+                    distill = await StageAsync("distill", current, SkillLearningWorker.DistillInput(current, routine, new SkillLearningReferences(Load(current)), related, used, incubating),
+                        SkillLearningWorker.DistillationFunction, (text, references, corrections) => SkillLearningWorker.ParseCandidate(text, references, corrections, related));
                     if (distill.Expansion is not null) { current = distill.Expansion; continue; }
                     break;
                 }
                 if (!distill.Ok) { entry["distill"] = "failed"; continue; }
                 var parsed = distill.Value;
-                var decision = SkillLearningWorker.Admit(parsed, related, Load(current));
+                var decision = SkillLearningWorker.Admit(parsed, Load(current));
                 entry["candidate"] = parsed.Candidate is null ? null : JsonSerializer.SerializeToNode(parsed.Candidate, SkillContract.Json);
-                entry["refinementOf"] = parsed.ExistingSkillId?.ToString();
+                entry["coveredBy"] = parsed.CoveredBy?.ToString();
                 entry["candidateKind"] = parsed.Kind;
                 entry["nonObvious"] = parsed.NonObvious;
-                entry["rewordingOps"] = parsed.RewordingOps;
                 var cited = Load(current).Where(item => parsed.Refs.Contains(item.Ref)).ToArray();
                 entry["citedExecutions"] = cited.Count(item => item.Kind is "tool" or "job");
                 entry["citedMessages"] = cited.Count(item => item.Kind == "message");
+                if (parsed.CoveredBy is not null) { entry["distill"] = "covered"; continue; }
                 if (decision is not null) { entry["distill"] = decision; continue; }
-                var reviewState = current with { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs, ExistingSkillId = parsed.ExistingSkillId, ExpectedRevision = parsed.ExpectedRevision };
+                var reviewState = current with { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs };
                 (bool Ok, Reviewed Value, SkillLearningState? Expansion) review;
                 while (true)
                 {

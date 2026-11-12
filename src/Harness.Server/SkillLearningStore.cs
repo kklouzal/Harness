@@ -777,7 +777,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return await command.ExecuteScalarAsync(token) is true;
     }
 
-    // What the deterministic evidence gate reads of each frozen source (SkillLearningWorker.EvidenceGate), in source order.
+    // What the window signals read of each frozen source (SkillSignals), in source order.
     internal async Task<IReadOnlyList<SkillWindowSignal>> WindowSignalsAsync(SkillLearningJob job, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
@@ -800,14 +800,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return result;
     }
 
-    // A revision is refined only after it was used and has stood for a day: 111 of 131 production refinements came within
-    // 24 h of the revision they replaced (76 within an hour) and only 23 followed any use of it; requiring both would have
-    // allowed 12 (review/feature-audit-20261111/skills-quality-r14.md). A tool failure after the use lifts the wait.
-    internal static readonly TimeSpan RefinementCooldown = TimeSpan.FromHours(24);
-
     // Learned skills used (a qualifying-use receipt, which delivery and skill_lookup record) in a run that produced one of
-    // this window's sources, at their current revision. A window may refine only these (docs/goals-and-skills.md).
-    internal async Task<IReadOnlyDictionary<Guid, SkillInPlay>> InPlayAsync(SkillLearningJob job, CancellationToken token)
+    // this window's sources, at their current revision, most recent use first.
+    internal async Task<IReadOnlyList<SkillInPlay>> InPlayAsync(SkillLearningJob job, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
         await using var command = new NpgsqlCommand("""
@@ -819,29 +814,46 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 SELECT u.skill_id,max(u.created_at) AS used_at FROM skill_use_receipts u
                 WHERE u.run_id IN (SELECT run_id FROM window_runs WHERE run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope))
                 GROUP BY u.skill_id)
-            SELECT s.id,s.active_revision,used.used_at>r.created_at,
-              r.created_at<=clock_timestamp()-@cooldown,
-              EXISTS(SELECT 1 FROM tool_executions t WHERE t.id=ANY(@tools) AND t.status<>'succeeded' AND t.completed_at>used.used_at)
+            SELECT s.id,s.active_revision
             FROM used JOIN skills s ON s.id=used.skill_id
-            JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
             WHERE s.owner_user_id=@owner AND s.origin='learned' AND s.status<>'retired'
             ORDER BY used.used_at DESC,s.id LIMIT 3;
             """, ownerDb.Connection);
-        string[] Ids(string kind) => job.State.Sources.Where(source => source.Kind == kind).Select(source => source.Id.ToString("D")).ToArray();
-        command.Parameters.AddWithValue("messages", Ids("message").Select(Guid.Parse).ToArray());
-        command.Parameters.AddWithValue("tools", Ids("tool").Select(Guid.Parse).ToArray());
-        command.Parameters.AddWithValue("jobs", Ids("job").Select(Guid.Parse).ToArray());
+        Guid[] Ids(string kind) => job.State.Sources.Where(source => source.Kind == kind).Select(source => source.Id).ToArray();
+        command.Parameters.AddWithValue("messages", Ids("message"));
+        command.Parameters.AddWithValue("tools", Ids("tool"));
+        command.Parameters.AddWithValue("jobs", Ids("job"));
         command.Parameters.AddWithValue("scope", job.Scope);
         command.Parameters.AddWithValue("owner", job.Owner);
-        command.Parameters.AddWithValue("cooldown", RefinementCooldown);
-        var result = new Dictionary<Guid, SkillInPlay>();
+        var result = new List<SkillInPlay>();
         await using var reader = await command.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token))
-        {
-            var failed = reader.GetBoolean(4);
-            result[reader.GetGuid(0)] = new(reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2) && (reader.GetBoolean(3) || failed), failed);
-        }
+        while (await reader.ReadAsync(token)) result.Add(new(reader.GetGuid(0), reader.GetInt32(1)));
         return result;
+    }
+
+    // The integration point for the usage queue: a usage review of one skill revision over a window of the conversation
+    // scope where the uses happened. The sources must be the scope's own (with their current hashes); the job waits like any
+    // other while that scope has a window in progress. Returns the job, or null when one is already in progress.
+    internal async Task<Guid?> CreateUsageReviewJobAsync(Guid owner, Guid scope, IReadOnlyList<SkillLearningSource> sources, SkillUsageBatch usage,
+        CancellationToken token)
+    {
+        if (sources.Count is 0 or > SkillLearningContract.MaxSources || usage.Uses.Length == 0
+            || usage.Uses.Any(use => !SkillUsageReview.UseKinds.Contains(use.Kind, StringComparer.Ordinal)
+                || use.EvidenceRefs.Any(reference => sources.All(source => source.Id.ToString("D") != reference))))
+            throw new ArgumentException("A usage review needs 1 to 40 sources and uses of known kinds citing them.");
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var id = Guid.NewGuid();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state,attempts,available_at)
+            SELECT @id,s.id,s.evidence_epoch,settings.mode,'distill',@state,0,clock_timestamp()
+            FROM execution_scopes s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+            WHERE s.id=@scope AND s.owner_user_id=@owner
+              AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=s.id AND p.stage IN ('discovery','distill','review','publish'))
+            ON CONFLICT DO NOTHING;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("scope", scope); command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(new SkillLearningState(sources.ToArray(), [], 0, null, [], [], Usage: usage)));
+        return await command.ExecuteNonQueryAsync(token) == 1 ? id : null;
     }
 
     // A source that changed or left the transcript without the source trigger reaching this job (a retried failure, or a

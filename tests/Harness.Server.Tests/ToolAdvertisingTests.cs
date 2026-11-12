@@ -202,8 +202,8 @@ public sealed class ToolAdvertisingTests
     {
         HarnessFunctionDefinition[] privateFunctions = [PersistentGoalLedgerContract.SubmissionFunction,
             GoalProgressSummary.Function, SkillLearningContract.DiscoveryFunction,
-            SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction];
-        Assert.Equal(5, privateFunctions.Select(function => function.Name).Distinct(StringComparer.Ordinal).Count());
+            SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction, SkillUsageReview.Function];
+        Assert.Equal(6, privateFunctions.Select(function => function.Name).Distinct(StringComparer.Ordinal).Count());
         foreach (var function in privateFunctions)
         {
             Assert.False(string.IsNullOrWhiteSpace(function.Description));

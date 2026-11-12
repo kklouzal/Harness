@@ -12,8 +12,8 @@ public sealed class SkillLearningTests
     [Fact]
     public void PrivateStageContractsRequireGroundedUnresolvedEvidenceAndBoundedReads()
     {
-        var functions = new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction };
-        Assert.Equal(new[] { "submit_skill_discovery", "submit_skill_candidate", "submit_skill_review" }, functions.Select(f => f.Name));
+        var functions = new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction, SkillUsageReview.Function };
+        Assert.Equal(new[] { "submit_skill_discovery", "submit_skill_candidate", "submit_skill_review", "submit_skill_usage_review" }, functions.Select(f => f.Name));
         foreach (var function in functions)
         {
             Assert.False(string.IsNullOrWhiteSpace(function.Description));
@@ -76,7 +76,9 @@ public sealed class SkillLearningTests
             Assert.False(section.GetProperty("items").TryGetProperty("maxLength", out _));
             Assert.Contains($"Length: 1 to {SkillContract.MaximumItemCharacters} Unicode characters.", section.GetProperty("items").GetProperty("description").GetString());
         }
-        Assert.Equal(1, properties.GetProperty("refinement").GetProperty("items").GetProperty("properties").GetProperty("expectedRevision").GetProperty("minimum").GetInt32());
+        Assert.False(properties.TryGetProperty("refinement", out _));
+        Assert.Equal(1, properties.GetProperty("coveredBy").GetProperty("maxItems").GetInt32());
+        Assert.Equal(0, SkillUsageReview.Function.Parameters.GetProperty("properties").GetProperty("operations").GetProperty("items").GetProperty("properties").GetProperty("index").GetProperty("minimum").GetInt32());
         var refs = new[]
         {
             properties.GetProperty("evidenceRefs"),
@@ -161,7 +163,6 @@ public sealed class SkillLearningTests
         {
             candidates = new[] { SkillContractTests.Candidate(candidate) },
             evidenceRefs = new[] { Source.ToString("D") },
-            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var parsed = SkillLearningWorker.ParseCandidate(json, References);
@@ -189,7 +190,6 @@ public sealed class SkillLearningTests
             {
                 candidates = new[] { candidate },
                 evidenceRefs = new[] { Source.ToString("D") },
-                refinement = Array.Empty<object>(),
                 readRequests = Array.Empty<SkillLearningRead>()
             }, SkillContract.Json);
             if (length == maximum) Assert.NotNull(SkillLearningWorker.ParseCandidate(json, References).Candidate);
@@ -204,7 +204,6 @@ public sealed class SkillLearningTests
         {
             candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
             evidenceRefs = new[] { Source.ToString("D") },
-            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var parsed = SkillLearningWorker.ParseCandidate(json, References);
@@ -216,7 +215,6 @@ public sealed class SkillLearningTests
         {
             candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example with { Verify = [] }) },
             evidenceRefs = new[] { Source.ToString("D") },
-            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var invalid = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(incomplete, References));
@@ -233,7 +231,6 @@ public sealed class SkillLearningTests
         {
             candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
             evidenceRefs = new[] { Source.ToString("D") },
-            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json))!;
         payload["candidates"]![0]![field] = System.Text.Json.Nodes.JsonNode.Parse(value);
@@ -519,69 +516,78 @@ public sealed class SkillLearningTests
                     $"{function.Name}.{parameter.Name} needs one top-level JSON type.");
     }
 
-    private static string Distilled(object candidates, object refinement) => JsonSerializer.Serialize(new
+    private static string Distilled(object candidates, object? coveredBy = null) => JsonSerializer.Serialize(new
     {
         candidates,
         evidenceRefs = new[] { Source.ToString("D") },
-        refinement,
+        coveredBy = coveredBy ?? Array.Empty<string>(),
         readRequests = Array.Empty<SkillLearningRead>()
     }, SkillContract.Json);
 
     private static object Op(string op, string section, int index, string text = "", string reason = "none") => new { op, section, index, text, reason };
 
-    private static object Refine(Guid id, int revision, params object[] operations) => new { existingSkillId = id, expectedRevision = revision, operations };
-
     private static StoredSkill Stored(Guid id, int revision, SkillDocument? document = null) =>
         new(id, revision, "hash", document ?? SkillContractTests.Example, SkillContract.Render(document ?? SkillContractTests.Example), "evidence_reviewed");
 
+    // The library comes first: a routine a related skill (active or learning) already describes names it in coveredBy and
+    // is not learned again; distillation proposes no refinements (they come from usage reviews only).
     [Fact]
-    public void CandidateAndRefinementAreZeroOrOneItemArrays()
+    public void CandidateAndCoveredByAreZeroOrOneItemArrays()
     {
-        var id = Guid.NewGuid();
-        var refined = SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { Refine(id, 2, Op("add", "verify", 1, "Check that no member is a link.")) }), References);
-        Assert.Equal((id, 2), (refined.ExistingSkillId!.Value, refined.ExpectedRevision!.Value));
-        var none = SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), Array.Empty<object>()), References);
+        var none = SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>()), References);
         Assert.Null(none.Candidate);
         Assert.Empty(none.Refs);
+        // coveredBy omitted means [].
+        Assert.NotNull(SkillLearningWorker.ParseCandidate(JsonSerializer.Serialize(new
+        {
+            candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
+            evidenceRefs = new[] { Source.ToString("D") },
+            readRequests = Array.Empty<object>()
+        }, SkillContract.Json), References).Candidate);
         // The raw-string shape an untyped parameter took through the XML decoder is rejected precisely.
         var stringified = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
-            Distilled(JsonSerializer.Serialize(SkillContractTests.Example, SkillContract.Json), Array.Empty<object>()), References));
+            Distilled(JsonSerializer.Serialize(SkillContractTests.Example, SkillContract.Json)), References));
         Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", stringified.Diagnostic("distill"));
         Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", Assert.Throws<SkillLearningResponseException>(() =>
-            SkillLearningWorker.ParseCandidate(Distilled(new[] { SkillContractTests.Candidate(SkillContractTests.Example), SkillContractTests.Candidate(SkillContractTests.Example) }, Array.Empty<object>()), References)).Diagnostic("distill"));
-        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0].expectedRevision; reason=refinement_revision", Assert.Throws<SkillLearningResponseException>(() =>
-            SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { Refine(id, 0, Op("add", "verify", 1, "Check.")) }), References)).Diagnostic("distill"));
-        // A refinement carries operations only, never a whole new document beside them.
-        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=refinement_with_candidate", Assert.Throws<SkillLearningResponseException>(() =>
-            SkillLearningWorker.ParseCandidate(Distilled(new[] { SkillContractTests.Candidate(SkillContractTests.Example) }, new[] { Refine(id, 2, Op("add", "verify", 1, "Check.")) }), References)).Diagnostic("distill"));
-        // Against the related skills supplied: only a refinable one at its current revision is a target, and the
-        // correction lists the pairs it may copy, or says none exist.
-        var related = Stored(id, 3);
-        Assert.Equal((id, 3), (SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(),
-            new[] { Refine(id, 3, Op("add", "verify", 1, "Check that no member is a symbolic link.")) }), References, related: [related]).ExistingSkillId!.Value, 3));
-        var stale = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(),
-            new[] { Refine(id, 2, Op("add", "verify", 1, "Check.")) }), References, related: [related]));
-        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0]; reason=refinement_not_related", stale.Diagnostic("distill"));
-        Assert.Contains($"existingSkillId {id:D}, expectedRevision 3", stale.Message);
-        var unrelated = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(),
-            new[] { Refine(id, 3, Op("add", "verify", 1, "Check.")) }), References, related: []));
-        Assert.Contains("No related skill is refinable", unrelated.Message);
-        Assert.Contains("refinement_not_related", unrelated.Diagnostic("distill"));
-        // A related skill that was not used in this window is comparison only (SkillLearningStore.InPlayAsync).
-        var notInPlay = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(),
-            new[] { Refine(id, 3, Op("add", "verify", 1, "Check.")) }), References, related: [related], refinable: new HashSet<Guid>()));
-        Assert.Contains("No related skill is refinable", notInPlay.Message);
+            SkillLearningWorker.ParseCandidate(Distilled(new[] { SkillContractTests.Candidate(SkillContractTests.Example), SkillContractTests.Candidate(SkillContractTests.Example) }), References)).Diagnostic("distill"));
+        // A refinement item is no longer part of the contract.
+        Assert.Equal("unknown_field", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(JsonSerializer.Serialize(new
+        {
+            candidates = Array.Empty<object>(),
+            evidenceRefs = new[] { Source.ToString("D") },
+            refinement = Array.Empty<object>(),
+            readRequests = Array.Empty<object>()
+        }), References)).Reason);
+
+        var id = Guid.NewGuid();
+        var related = new[] { Stored(id, 3) };
+        var covered = SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { id.ToString("D") }), References, related: related);
+        Assert.Equal(id, covered.CoveredBy);
+        Assert.Null(covered.Candidate);
+        Assert.Equal([Source.ToString("D")], covered.Refs);
+        var unrelated = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { Guid.NewGuid().ToString("D") }), References, related: related));
+        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.coveredBy[0]; reason=covered_not_related", unrelated.Diagnostic("distill"));
+        Assert.Contains(id.ToString("D"), unrelated.Message);
+        Assert.Contains("No related skills", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { id.ToString("D") }), References, related: [])).Message);
+        Assert.Equal("covered_with_candidate", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
+            Distilled(new[] { SkillContractTests.Candidate(SkillContractTests.Example) }, new[] { id.ToString("D") }), References, related: related)).Reason);
     }
 
-    // A refinement is typed operations against the expected revision (round 14): Harness applies them, discards rewording,
-    // and refuses an unexplained removal, so a refinement can no longer reword or narrow the whole document.
+    // The usage review is the only source of refinements (round 14): typed operations against the reviewed revision,
+    // applied by Harness, rewording discarded, an unexplained removal refused; a skill can no longer be reworded or narrowed
+    // as a whole document.
     [Fact]
-    public void RefinementOperationsApplyToTheExpectedRevisionAndDiscardRewording()
+    public void UsageReviewOperationsApplyToTheRevisionAndDiscardRewording()
     {
-        var id = Guid.NewGuid();
-        var related = new[] { Stored(id, 4) };
-        DistilledCandidate Parse(params object[] operations) =>
-            SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { Refine(id, 4, operations) }), References, related: related);
+        var skill = Stored(Guid.NewGuid(), 4);
+        string Json(object[] operations, bool cite = true) => JsonSerializer.Serialize(new
+        {
+            operations,
+            evidenceRefs = cite ? new[] { Source.ToString("D") } : [],
+            readRequests = Array.Empty<object>()
+        });
+        DistilledCandidate Parse(params object[] operations) => SkillUsageReview.Parse(Json(operations), References, skill);
         var current = SkillContractTests.Example;
 
         var added = Parse(Op("add", "procedure", 1, "Reject members whose type is a symbolic link (tarfile.TarInfo.issym())."),
@@ -590,18 +596,19 @@ public sealed class SkillLearningTests
         Assert.Equal(["Run tar -tvf on the archive and check every path is relative."], added.Candidate.Verify);
         Assert.Equal((current.Title, current.Summary), (added.Candidate.Title, added.Candidate.Summary));
         Assert.Equal(current.Avoid, added.Candidate.Avoid);
-        Assert.Equal(0, added.RewordingOps);
-        Assert.Null(SkillLearningWorker.Admit(added, related, []));
+        Assert.Equal((skill.Id, 4, 0), (added.ExistingSkillId!.Value, added.ExpectedRevision!.Value, added.RewordingOps));
 
-        // Rewording (same words, no new literal) and restating an existing item are discarded; nothing left adds nothing.
-        var reworded = Parse(Op("replace", "procedure", 0, "Before extracting, list the members."),
-            Op("add", "avoid", 1, "Do not trust the archive paths."));
+        // Rewording (same words, no new literal) and restating an existing item are discarded; nothing left is no change.
+        var reworded = Parse(Op("replace", "procedure", 0, "Before extracting, list the members."), Op("add", "avoid", 1, "Do not trust the archive paths."));
         Assert.Equal(2, reworded.RewordingOps);
-        Assert.Equal("adds_nothing", SkillLearningWorker.Admit(reworded, related, []));
+        Assert.Null(reworded.Candidate);
+        Assert.Null(SkillUsageReview.Parse(Json([], cite: false), References, skill).Candidate);
+        Assert.Equal("reference_count_or_type", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillUsageReview.Parse(Json([Op("add", "verify", 1, "Run tar -tvf again.")], cite: false), References, skill)).Reason);
 
         // A removal needs a reason the evidence supports; one with a reason applies.
         var unexplained = Assert.Throws<SkillLearningResponseException>(() => Parse(Op("remove", "avoid", 0)));
-        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.refinement[0].operations[0].reason; reason=removal_reason", unexplained.Diagnostic("distill"));
+        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.operations[0].reason; reason=removal_reason", unexplained.Diagnostic("distill"));
         Assert.Empty(Parse(Op("remove", "avoid", 0, reason: "contradicted_by_evidence")).Candidate!.Avoid);
 
         foreach (var (operation, reason) in new[]
@@ -617,6 +624,11 @@ public sealed class SkillLearningTests
             Parse(Op("remove", "procedure", 0, reason: "unsafe"), Op("replace", "procedure", 0, "Use bsdtar --safe-writes."))).Reason);
         // Applied items still obey the text rules of a new skill.
         Assert.Equal("negative_tool_claim", Assert.Throws<SkillLearningResponseException>(() => Parse(Op("add", "avoid", 1, "tar --list does not work on zip files."))).Reason);
+        // The input numbers each item, so an index names it.
+        var references = new SkillLearningReferences([new(Source.ToString("D"), "tool", "x", false)]);
+        using var input = JsonDocument.Parse(SkillUsageReview.Input(new([], [], 0, null, [], []), new(skill.Id, 4, [new("failed_step", [Source.ToString("D")])]), skill, references));
+        Assert.Equal(1, input.RootElement.GetProperty("skill").GetProperty("sections").GetProperty("procedure")[1].GetProperty("index").GetInt32());
+        Assert.Equal("e1", input.RootElement.GetProperty("uses")[0].GetProperty("evidenceRefs")[0].GetString());
     }
 
     [Theory]
@@ -651,15 +663,15 @@ public sealed class SkillLearningTests
             Item("d", "tool", "delegation_control"), Item("j", "job", "execution_job")];
         DistilledCandidate Candidate(string[] refs, string kind = "technique", int nonObvious = 1, SkillDocument? document = null) =>
             new(document ?? SkillContractTests.Example, refs, null, null, kind, nonObvious);
-        Assert.Null(SkillLearningWorker.Admit(Candidate(["m", "t"]), [], evidence));
-        Assert.Null(SkillLearningWorker.Admit(Candidate(["j"]), [], evidence));
-        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["m"]), [], evidence));
-        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["d", "m"]), [], evidence));
-        Assert.Equal("kind_conversation_or_persona", SkillLearningWorker.Admit(Candidate(["t"], "conversation_or_persona"), [], evidence));
-        Assert.Equal("kind_single_tool_request", SkillLearningWorker.Admit(Candidate(["t"], "single_tool_request"), [], evidence));
-        Assert.Equal("nothing_non_obvious", SkillLearningWorker.Admit(Candidate(["t"], nonObvious: 0), [], evidence));
-        Assert.Equal("single_step", SkillLearningWorker.Admit(Candidate(["t"], document: SkillContractTests.Example with { Procedure = ["Call cloak_music with the song."] }), [], evidence));
-        Assert.Equal("no_candidate", SkillLearningWorker.Admit(new(null, [], null, null), [], evidence));
+        Assert.Null(SkillLearningWorker.Admit(Candidate(["m", "t"]), evidence));
+        Assert.Null(SkillLearningWorker.Admit(Candidate(["j"]), evidence));
+        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["m"]), evidence));
+        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["d", "m"]), evidence));
+        Assert.Equal("kind_conversation_or_persona", SkillLearningWorker.Admit(Candidate(["t"], "conversation_or_persona"), evidence));
+        Assert.Equal("kind_single_tool_request", SkillLearningWorker.Admit(Candidate(["t"], "single_tool_request"), evidence));
+        Assert.Equal("nothing_non_obvious", SkillLearningWorker.Admit(Candidate(["t"], nonObvious: 0), evidence));
+        Assert.Equal("single_step", SkillLearningWorker.Admit(Candidate(["t"], document: SkillContractTests.Example with { Procedure = ["Call cloak_music with the song."] }), evidence));
+        Assert.Equal("no_candidate", SkillLearningWorker.Admit(new(null, [], null, null), evidence));
 
         SkillRoutine Routine(string kind, params string[] refs) => new("Inspect archive", "Probe", refs, "", kind);
         var admitted = SkillLearningWorker.AdmitRoutines([Routine("troubleshooting_fix", "t"), Routine("answer_or_explanation", "t"),
@@ -675,50 +687,29 @@ public sealed class SkillLearningTests
         }), References)).Reason);
     }
 
+    // Window signals (shared with the post-run pass): only an error then a fix triggers an evaluation by itself; a method
+    // instruction and a checked tool sequence are hints for Dreaming.
     [Fact]
-    public void EvidenceGateAdmitsOnlyWindowsWithALearnableSignal()
+    public void WindowSignalsTriggerOnlyOnAnErrorThenAFix()
     {
         SkillWindowSignal User(string text) => new("message", "user", null, text);
         SkillWindowSignal Tool(string name, string status, string text = "") => new("tool", name, status, text);
-        // Chat and role-play, and a single tool request done as asked (the retired production skills), end before discovery.
-        Assert.Equal("no_tool_execution", SkillLearningWorker.EvidenceGate([User("Tell me about the sea."), new("message", "assistant", null, "")]));
-        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([User("Play Skull and Bones."), Tool("cloak_music", "succeeded"), Tool("cloak_music", "succeeded")]));
-        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([User("Check online."), Tool("web_search", "succeeded", "cyclone news")]));
-        Assert.Equal("no_tool_execution", SkillLearningWorker.EvidenceGate([User("Don't do that."), Tool("subagent_status", "succeeded")]));
-        // An error then a fix of the same tool.
-        Assert.Null(SkillLearningWorker.EvidenceGate([Tool("playwright_page", "malformed_arguments"), Tool("playwright_page", "succeeded")]));
-        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("playwright_page", "succeeded"), Tool("playwright_page", "malformed_arguments")]));
-        // The user said how to do it while tools were in use.
-        Assert.Null(SkillLearningWorker.EvidenceGate([User("No, use the bundled HTML instead."), Tool("exec", "succeeded", "ls")]));
-        // Checked tool work: at least three successful calls, one of them a check.
-        Assert.Null(SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "node --check src/main.mjs")]));
-        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded")]));
-        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "npm test")]));
-        Assert.Null(SkillLearningWorker.EvidenceGate([new("job", null, "succeeded", ""), Tool("exec", "succeeded"), Tool("exec", "succeeded")]));
-    }
+        Assert.Equal("no_tool_execution", SkillSignals.Trigger([User("Tell me about the sea."), new("message", "assistant", null, "")]));
+        Assert.Equal("no_error_fix", SkillSignals.Trigger([User("Play Skull and Bones."), Tool("cloak_music", "succeeded"), Tool("cloak_music", "succeeded")]));
+        Assert.Equal("no_tool_execution", SkillSignals.Trigger([User("Don't do that."), Tool("subagent_status", "succeeded")]));
+        Assert.Null(SkillSignals.Trigger([Tool("playwright_page", "malformed_arguments"), Tool("playwright_page", "succeeded")]));
+        Assert.Equal("no_error_fix", SkillSignals.Trigger([Tool("playwright_page", "succeeded"), Tool("playwright_page", "malformed_arguments")]));
+        Assert.Equal("no_error_fix", SkillSignals.Trigger([Tool("exec", "failed"), Tool("file_edit", "succeeded")]));
 
-    [Fact]
-    public void RecurrenceNamesOnlyAnIncubatingSkillAndCarriesNoCandidate()
-    {
-        var id = Guid.NewGuid();
-        string Json(object recurrenceOf, object? candidates = null) => JsonSerializer.Serialize(new
-        {
-            candidates = candidates ?? Array.Empty<object>(),
-            evidenceRefs = new[] { Source.ToString("D") },
-            refinement = Array.Empty<object>(),
-            recurrenceOf,
-            readRequests = Array.Empty<SkillLearningRead>()
-        }, SkillContract.Json);
-        var recurred = SkillLearningWorker.ParseCandidate(Json(new[] { id.ToString("D") }), References, incubating: new HashSet<Guid> { id });
-        Assert.Equal(id, recurred.RecurrenceOf);
-        Assert.Null(recurred.Candidate);
-        Assert.Equal([Source.ToString("D")], recurred.Refs);
-        Assert.Null(SkillLearningWorker.ParseCandidate(Json(Array.Empty<string>()), References, incubating: new HashSet<Guid> { id }).RecurrenceOf);
-        var unknown = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Json(new[] { Guid.NewGuid().ToString("D") }), References, incubating: new HashSet<Guid> { id }));
-        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.recurrenceOf[0]; reason=recurrence_not_incubating", unknown.Diagnostic("distill"));
-        Assert.Contains(id.ToString("D"), unknown.Message);
-        Assert.Equal("recurrence_with_candidate", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
-            Json(new[] { id.ToString("D") }, new[] { SkillContractTests.Candidate(SkillContractTests.Example) }), References, incubating: new HashSet<Guid> { id })).Reason);
+        Assert.Equal(["method_instruction"], SkillSignals.Hints([User("No, use the bundled HTML instead."), Tool("exec", "succeeded", "ls")]));
+        Assert.Empty(SkillSignals.Hints([User("No, use the bundled HTML instead.")]));
+        Assert.Equal(["checked_sequence"], SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "node --check src/main.mjs")]));
+        Assert.Empty(SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded")]));
+        Assert.Empty(SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "npm test")]));
+        Assert.Equal(["error_fix", "checked_sequence"], SkillSignals.Hints([Tool("exec", "failed"), Tool("exec", "succeeded", "npm test"), Tool("file_edit", "succeeded"), new("job", null, "succeeded", "")]));
+        Assert.True(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 20]), SkillSignals.AuditSampleRate));
+        Assert.False(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 21]), SkillSignals.AuditSampleRate));
+        Assert.False(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 20]), 0));
     }
 
     [Fact]
@@ -729,24 +720,6 @@ public sealed class SkillLearningTests
         Assert.False(SkillLearningWorker.IsRewording("Run the syntax check.", "Run node --check src/main.mjs after the edit."));
         Assert.False(SkillLearningWorker.IsRewording("Start a local server.", "Start a local server on port 8944."));
         Assert.False(SkillLearningWorker.IsRewording("Wait for the page.", "Retry the request with exponential backoff when the server answers 429."));
-    }
-
-    // gemma4 filled the refinement item with a blank identity for a new skill; the correction named no field ("$",
-    // blank_string), so every further attempt repeated it. It now names the field and the way out (refinement: []).
-    [Fact]
-    public void BlankRefinementIdentityIsACorrectionNamingTheField()
-    {
-        var json = JsonSerializer.Serialize(new
-        {
-            candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
-            evidenceRefs = new[] { "e1" },
-            refinement = new[] { new { existingSkillId = "", expectedRevision = 1, operations = new[] { Op("add", "verify", 1, "Check.") } } },
-            readRequests = Array.Empty<SkillLearningRead>()
-        }, SkillContract.Json);
-        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(json, References));
-        Assert.Equal(SkillLearningFailure.CandidateMismatch, failure.Failure);
-        Assert.Equal("$.refinement[0].existingSkillId", failure.SchemaPath);
-        Assert.Contains("refinement: []", failure.Message);
     }
 
     [Theory]
@@ -845,7 +818,6 @@ public sealed class SkillLearningTests
         {
             candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
             evidenceRefs = new[] { "e1", "e2" },
-            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<object>()
         }, SkillContract.Json), references);
         Assert.Equal([Window[0].Ref, Window[1].Ref], candidate.Refs);
@@ -925,7 +897,6 @@ public sealed class SkillLearningTests
             {
                 candidates = Array.Empty<object>(),
                 evidenceRefs = new[] { "e1", "e9" },
-                refinement = Array.Empty<object>(),
                 readRequests = Array.Empty<object>()
             }), references)).Diagnostic("distill"));
     }

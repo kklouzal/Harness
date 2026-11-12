@@ -117,7 +117,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
           <span className="skill-picker-title">
             <strong>{skill.title}</strong>
             <span className="skill-picker-tags">
-              {skill.status === 'shadow' && <span className="tone-badge tone-info" title="A learned skill not yet activated: attaching it still delivers it with the message.">Shadow</span>}
+              {skill.status === 'shadow' && <span className="tone-badge tone-info" title="A learned skill not yet activated: attaching it still delivers it with the message.">Learning</span>}
               <span className={`tone-badge${skill.origin === 'user' ? ' tone-positive' : ''}`}>{skillOriginLabel({ origin: skill.origin ?? 'learned' })}</span>
             </span>
           </span>
