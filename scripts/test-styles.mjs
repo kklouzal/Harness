@@ -186,6 +186,17 @@ try {
       ['color-info', 'color-info-bg'], ['color-tool-text', 'color-tool-bg'], ['color-tool-output', 'color-tool-output-bg'], ['color-on-attention', 'color-attention']])
       need(token(text), token(background), 4.5, `${text} on ${background}`)
     for (const surface of surfaces) need(resolve('outlineColor', 'var(--color-accent-soft)'), token(surface), 3, `focus ring on ${surface}`)
+    // Status, reasoning and usage text on any surface; tool-call and code text on their own backgrounds; the terminal.
+    for (const text of ['color-success', 'color-ready', 'color-attention', 'color-failure', 'color-warning', 'color-info', 'color-danger', 'color-error-text',
+      'color-reasoning', 'color-cache-text', 'color-goal-review', 'color-positive-text', 'color-job-terminated'])
+      for (const surface of surfaces) need(token(text), token(surface), 4.5, `${text} on ${surface}`)
+    for (const [text, background] of [['color-tool-heading', 'color-tool-bg'], ['color-tool-code', 'color-tool-bg'], ['color-tool-error-text', 'color-tool-bg'],
+      ['color-code-help', 'color-inset'], ['color-code-inline', 'color-surface-raised'], ['color-job-terminated', 'color-job-terminated-bg'],
+      ['color-terminal-text', 'color-terminal-bg'], ['color-muted', 'color-terminal-state-bg']])
+      need(token(text), token(background), 4.5, `${text} on ${background}`)
+    // Graphical objects (WCAG 1.4.11): diff bars, status dots and accent fills against the surfaces they sit on.
+    for (const mark of ['color-diff-add', 'color-diff-remove', 'color-ready', 'color-attention', 'color-failure', 'color-accent'])
+      for (const surface of ['color-frame', 'color-surface', 'color-surface-raised']) need(token(mark), token(surface), 3, `${mark} on ${surface}`)
     return failures
   })
   await check('text and field-boundary tokens meet WCAG AA on every surface', async () => assert.deepEqual(await contrastReport(), []))
@@ -201,6 +212,14 @@ try {
     assert.deepEqual(await contrastReport(), []))
   await tokenPage.emulateMedia({ contrast: 'more' })
   await check('light theme: increased-contrast preference keeps every token pair at AA or better', async () => assert.deepEqual(await contrastReport(), []))
+  await check('light theme: the interactive terminal keeps the dark theme\'s colours (InteractiveTerminalPanel reads them once)', async () => {
+    const terminal = () => tokenPage.evaluate(() => ['bg', 'text', 'cursor', 'selection'].map(name => getComputedStyle(document.documentElement).getPropertyValue(`--color-terminal-${name}`).trim()))
+    const light = await terminal()
+    await tokenPage.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+    const dark = await terminal()
+    await tokenPage.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+    assert.deepEqual(light, dark)
+  })
   await check('light theme: native controls and scrollbars render in the light scheme, with lighter surfaces than text', async () => {
     const values = await tokenPage.evaluate(() => [getComputedStyle(document.documentElement).colorScheme, getComputedStyle(document.documentElement).backgroundColor])
     assert.deepEqual(values, ['light', 'rgb(233, 238, 237)'])

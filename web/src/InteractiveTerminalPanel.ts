@@ -82,7 +82,8 @@ export type TerminalSurfaceProps = {
 
 const FIT_DEBOUNCE_MILLISECONDS = 120
 
-/** xterm draws on a canvas, so its colours come from the theme's tokens (styles.css) rather than from CSS rules. */
+/** xterm draws on a canvas, so its colours come from tokens (styles.css) rather than from CSS rules. Both themes keep
+ *  the same dark terminal (programs choose their ANSI colours for a dark background), so they are read once. */
 function terminalTheme() {
   const tokens = getComputedStyle(document.documentElement)
   const token = (name: string) => tokens.getPropertyValue(name).trim()
@@ -118,7 +119,6 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
     let cursor = 0
     let stopEvents = () => {}
     let stopFit = () => {}
-    let stopTheme = () => {}
     let terminal: Terminal | null = null
     const report = (status: TerminalStatus, final: InteractiveTerminalEvent | null = null) => {
       if (!disposed) callbacks.current.onStatus(status, final)
@@ -150,11 +150,6 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
         })
         terminal.open(containerRef.current)
         terminalRef.current = terminal
-        // The page's theme (theme.ts) can change while the terminal is open.
-        const themed = terminal
-        const themeObserver = new MutationObserver(() => { themed.options.theme = terminalTheme() })
-        themeObserver.observe(document.documentElement, { attributeFilter: ['data-theme'] })
-        stopTheme = () => themeObserver.disconnect()
 
         if (interactive) {
           const current = terminal
@@ -246,7 +241,6 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
       } catch {
         stopEvents()
         stopFit()
-        stopTheme()
         if (terminalRef.current === terminal) terminalRef.current = null
         terminal?.dispose()
         terminal = null
@@ -259,7 +253,6 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
       disposed = true
       stopEvents()
       stopFit()
-      stopTheme()
       terminalRef.current = null
       terminal?.dispose()
     }
