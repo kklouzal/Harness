@@ -43,6 +43,41 @@ public sealed partial class ChannelTransportPostgreSqlTests
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ChannelOutboxAccountUnavailablePostgreSqlCases
     {
+        // A connection that becomes ready asks once for its bindings' channel names (ChannelBindingNames.BackfillAsync);
+        // its transport reconnecting, or a repeated ready, does not ask again. Hosted services do not run here, so the
+        // request stays on the signal for the test to take.
+        [PostgreSqlFact]
+        public async Task AReadyConnectionAsksForItsChannelNamesOnce()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-names-ready-{Guid.NewGuid():N}", "Names on ready"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                var host = factory.Services.GetRequiredService<CloakRuntimeHost>();
+                var names = factory.Services.GetRequiredService<ChannelBindingNameBackfillSignal>();
+                var account = new ChannelAccountContext(Guid.NewGuid(), owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                // Without a runtime for the account, a ready event asks nothing.
+                await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+                Assert.Empty(names.TakeConnectedAccounts());
+                using (new InertCloakRuntime(host, account))
+                {
+                    await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+                    Assert.Equal(account.Id, Assert.Single(names.TakeConnectedAccounts()));
+                    await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"reconnecting"}""");
+                    await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+                    await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+                    Assert.Empty(names.TakeConnectedAccounts());
+                }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
         // A Cloak account that is not connected (a bridge restart, a Cloak outage, a network loss) is an outage, not a failed
         // attempt. The reply waits, without using any of its eight attempts however long the outage lasts, and later replies
         // to its address wait behind it. The account's reconnection makes it claimable at once; closing its route ends the wait.

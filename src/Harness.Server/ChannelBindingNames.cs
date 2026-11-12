@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -6,7 +7,8 @@ using NpgsqlTypes;
 /// asking the channel each time it is shown (docs/channels.md#channel-names). It is stored on the binding (owner-private,
 /// one per binding, gone with it) and is only ever matched to the binding's current channel ID: saving the binding takes
 /// the name the save's own channel lookup returned, a directory read in the binding form refreshes the caller's bindings
-/// in that server, and opening a binding whose name is older than <see cref="Freshness"/> reads the directory once.
+/// in that server, opening a binding whose name is older than <see cref="Freshness"/> reads the directory once, and a
+/// connection becoming ready fills in its account's missing or stale names in the background (<see cref="BackfillAsync"/>).
 /// Cloak sends no server names (SDK 0.7.1 lists servers by ID only), so only the channel's name is kept.
 /// </summary>
 internal static class ChannelBindingNames
@@ -154,27 +156,187 @@ internal static class ChannelBindingNames
     private sealed record Stored(Guid AccountId, string? ScopeId, string ConversationId, string? Name, DateTime? ObservedAt, bool Fresh,
         string? RecentMiss);
 
+    // The binding's address and name as Stored reads them (columns 0-6), then its id.
+    private const string StoredColumns = """
+        account_id, native_scope_id, native_conversation_id, native_conversation_name, native_conversation_name_observed_at,
+        COALESCE(native_conversation_name_observed_at > clock_timestamp() - @freshness, FALSE) AS fresh,
+        CASE WHEN native_conversation_name_missed_at > clock_timestamp() - @miss_retry THEN native_conversation_name_miss END AS recent_miss,
+        id
+        """;
+
+    private static Stored ReadStored(NpgsqlDataReader reader) =>
+        new(reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetDateTime(4), reader.GetBoolean(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6));
+
+    private static void AddAgeParameters(NpgsqlCommand command)
+    {
+        command.Parameters.AddWithValue("freshness", Freshness);
+        command.Parameters.AddWithValue("miss_retry", MissRetry);
+    }
+
     private static async Task<Stored?> ReadStoredAsync(IConfiguration configuration, Guid owner, Guid bindingId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(ConnectionString(configuration), owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT account_id, native_scope_id, native_conversation_id, native_conversation_name,
-                   native_conversation_name_observed_at,
-                   COALESCE(native_conversation_name_observed_at > clock_timestamp() - @freshness, FALSE),
-                   CASE WHEN native_conversation_name_missed_at > clock_timestamp() - @miss_retry THEN native_conversation_name_miss END
-            FROM channel_bindings WHERE id=@id AND owner_user_id=@owner;
+        await using var command = new NpgsqlCommand($"""
+            SELECT {StoredColumns} FROM channel_bindings WHERE id=@id AND owner_user_id=@owner;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("id", bindingId);
         command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("freshness", Freshness);
-        command.Parameters.AddWithValue("miss_retry", MissRetry);
+        AddAgeParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new(reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2),
-            reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetDateTime(4), reader.GetBoolean(5),
-            reader.IsDBNull(6) ? null : reader.GetString(6));
+        return await reader.ReadAsync(cancellationToken) ? ReadStored(reader) : null;
+    }
+
+    /// <summary>What one backfill did with the bindings that were due: named, left as they were (the channel's directory
+    /// answered without them, or the adapter has none), or not read (the account could not be asked or refused).</summary>
+    internal sealed record BackfillOutcome(int Filled, int Unchanged, int Failed);
+
+    /// <summary>
+    /// After a connection of the account becomes ready: the names its bindings would read on opening (a server channel,
+    /// no current name, no miss within <see cref="MissRetry"/>), filled in with one directory read per server, through
+    /// the read, storage and miss rules opening a binding uses. Only active Administrators' bindings, each owner's under
+    /// their own scope. Once the account cannot be asked, the remaining servers are recorded offline without a read.
+    /// </summary>
+    internal static async Task<BackfillOutcome> BackfillAsync(IConfiguration configuration, ChannelAdapterCatalog adapters,
+        Guid accountId, CancellationToken cancellationToken)
+    {
+        var due = new List<(Guid Owner, Guid Id, Stored Stored)>();
+        foreach (var owner in await OwnersAsync(configuration, cancellationToken))
+            due.AddRange((await ReadDueAsync(configuration, owner, accountId, cancellationToken))
+                .Select(binding => (owner, binding.Id, binding.Stored)));
+        int filled = 0, unchanged = 0, failed = 0;
+        var offline = false;
+        foreach (var scope in due.GroupBy(binding => binding.Stored.ScopeId!, StringComparer.Ordinal))
+        {
+            var read = offline ? null : await ChannelDirectoryEndpoints.DiscoverAsync(configuration, adapters, accountId,
+                (discovery, account) => discovery.ReadDirectoryAsync(account, scope.Key, cancellationToken), cancellationToken);
+            var failure = read?.Failure ?? ChannelDirectoryEndpoints.Failure.Offline;
+            if (failure == ChannelDirectoryEndpoints.Failure.Unsupported) return new(0, due.Count, 0);
+            if (failure != ChannelDirectoryEndpoints.Failure.None)
+            {
+                var refused = failure == ChannelDirectoryEndpoints.Failure.Refused;
+                offline |= !refused;
+                foreach (var binding in scope)
+                    await RecordMissAsync(configuration, binding.Owner, binding.Id, binding.Stored, refused ? "unlisted" : "offline",
+                        cancellationToken);
+                failed += scope.Count();
+                continue;
+            }
+            foreach (var owner in scope.Select(binding => binding.Owner).Distinct())
+                await RecordAsync(configuration, owner, accountId, scope.Key, read!.Value!.Channels, cancellationToken);
+            foreach (var binding in scope)
+            {
+                // As opening it would: the name the directory gave, or (re-addressed meanwhile) unlisted for the address read.
+                if ((await ReadStoredAsync(configuration, binding.Owner, binding.Id, cancellationToken))?.Fresh == true) filled++;
+                else
+                {
+                    unchanged++;
+                    await RecordMissAsync(configuration, binding.Owner, binding.Id, binding.Stored, "unlisted", cancellationToken);
+                }
+            }
+        }
+        return new(filled, unchanged, failed);
+    }
+
+    // Active Administrators, who alone hold channel authority (spec 10.1); each one's bindings are then read under their
+    // own scope (row security hides bindings from a system read).
+    private static async Task<IReadOnlyList<Guid>> OwnersAsync(IConfiguration configuration, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT id FROM users WHERE state='active' AND role='Administrator' ORDER BY id;", connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var owners = new List<Guid>();
+        while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
+        return owners;
+    }
+
+    // The owner's bindings on the account that opening would read the directory for.
+    private static async Task<IReadOnlyList<(Guid Id, Stored Stored)>> ReadDueAsync(IConfiguration configuration, Guid owner, Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(ConnectionString(configuration), owner, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT * FROM (SELECT {StoredColumns} FROM channel_bindings
+                           WHERE owner_user_id=@owner AND account_id=@account AND native_scope_id IS NOT NULL) binding
+            WHERE NOT binding.fresh AND binding.recent_miss IS NULL
+            ORDER BY binding.id;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("account", accountId);
+        AddAgeParameters(command);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var due = new List<(Guid, Stored)>();
+        while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(7), ReadStored(reader)));
+        return due;
     }
 
     private static string ConnectionString(IConfiguration configuration) => configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+}
+
+/// <summary>The accounts whose connection just became ready, at most one pending entry each (the Cloak runtime asks once per
+/// connection), for <see cref="ChannelBindingNameBackfill"/>.</summary>
+internal sealed class ChannelBindingNameBackfillSignal : CoalescingWakeSignal
+{
+    private readonly ConcurrentDictionary<Guid, byte> _connected = new();
+
+    internal void AccountConnected(Guid accountId)
+    {
+        _connected.TryAdd(accountId, 0);
+        Signal();
+    }
+
+    internal IReadOnlyList<Guid> TakeConnectedAccounts()
+    {
+        var taken = new List<Guid>();
+        foreach (var account in _connected.Keys)
+            if (_connected.TryRemove(account, out _)) taken.Add(account);
+        return taken;
+    }
+}
+
+/// <summary>
+/// Fills in channel names after a connection becomes ready (<see cref="ChannelBindingNames.BackfillAsync"/>), off the
+/// connection's own path: the runtime only records the account. One attempt per request and no retry: whatever fails
+/// stays as it was, and opening the binding reads it as before. One summary line per backfill that had names to fill.
+/// </summary>
+internal sealed class ChannelBindingNameBackfill(
+    IConfiguration configuration,
+    ChannelAdapterCatalog adapters,
+    ChannelBindingNameBackfillSignal signal,
+    DatabaseInitializationReadiness readiness,
+    ILogger<ChannelBindingNameBackfill> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await readiness.WaitAsync(stoppingToken);
+            while (true)
+            {
+                await signal.WaitAsync(Timeout.InfiniteTimeSpan, stoppingToken);
+                foreach (var account in signal.TakeConnectedAccounts())
+                {
+                    try
+                    {
+                        var outcome = await ChannelBindingNames.BackfillAsync(configuration, adapters, account, stoppingToken);
+                        if (outcome.Filled + outcome.Unchanged + outcome.Failed > 0 && logger.IsEnabled(LogLevel.Information))
+                            logger.LogInformation(
+                                "Channel names after a connection became ready: {Filled} filled, {Unchanged} unchanged, {Failed} failed",
+                                outcome.Filled, outcome.Unchanged, outcome.Failed);
+                    }
+                    // Contained: names are display metadata, and a failed fill leaves the binding to the read on opening.
+                    catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(exception,
+                                "Channel names could not be filled in after a connection became ready; they are read when a binding is opened");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
 }
