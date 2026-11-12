@@ -260,7 +260,7 @@ internal sealed class RunWorker(
                 if (claim.CronConversation) cronJobWakeSignal.Signal();
                 conversationWakeSignal.Signal();
                 await _settlement.RetireAsync(execution,
-                    token => CloseRunResourcesAsync(claim, runtime, token, paused), TimeSpan.FromSeconds(7), stoppingToken,
+                    token => CloseRunResourcesAsync(claim, runtime, coding, subagents, token, paused), TimeSpan.FromSeconds(7), stoppingToken,
                     pending: () =>
                     {
                         if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
@@ -274,20 +274,23 @@ internal sealed class RunWorker(
                             claim.Id);
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     },
-                    failed: exception => RecordRunCleanupFailureAsync(claim, exception, execution, runtime));
+                    failed: exception => RecordRunCleanupFailureAsync(claim, exception, execution, runtime, stoppingToken.IsCancellationRequested));
             }
         }
     }
 
     // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
     // can last hours, and neither survives a restart), but it has not ended: no turn commit and no subagent settlement.
-    private async Task CloseRunResourcesAsync(RunClaim claim, RetainedExecRuntime runtime, CancellationToken stoppingToken,
-        bool paused = false)
+    // Server shutdown (stoppingToken cancelled) closes the run's scope too, within ShutdownScopeCloseBudget, and leaves the
+    // rest to the next start: the turn commit and a subagent's settlement would only fail on the cancelled token (the resumed
+    // turn commits the worktree, and startup recovery settles subagents), and a failure here would record a cleanup failure.
+    internal static async Task CloseRunResourcesAsync(RunClaim claim, RetainedExecRuntime runtime, CodingRunHooks? coding,
+        SubagentStore? subagents, CancellationToken stoppingToken, bool paused = false)
     {
         try
         {
-            await runtime.CloseInteractiveSessionsAsync(claim.AgentId, claim.Id, stoppingToken);
-            if (paused) return;
+            await CloseRunScopeAsync(runtime, claim.AgentId, claim.Id, stoppingToken, ShutdownScopeCloseBudget);
+            if (paused || stoppingToken.IsCancellationRequested) return;
             // D1.8: the turn commit; it records its own failures and never throws.
             if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
             if (claim.IsSubagent && subagents is not null)
@@ -299,6 +302,30 @@ internal sealed class RunWorker(
         }
         // Anything a failed close left running is still live work, which pins the Pod without this lease.
         finally { await runtime.DisposeAsync(); }
+    }
+
+    /// <summary>
+    /// How long a run's scope close may still take once the server is stopping. A shutdown cancels the run itself, but a close
+    /// sent with that cancelled token never leaves (ExecRuntime checks it first), so a run that merely held its owner's runtime
+    /// would always record a cleanup failure at a release. Without live commands the close is one local round trip; with them it
+    /// is the runtime's own join. Bounded well inside the host's 30 s shutdown and the Pod's 40 s grace, after the 5 s
+    /// interruption mark: what does not settle by then is joined by the next start's generation recovery before that
+    /// generation admits anything.
+    /// </summary>
+    internal static readonly TimeSpan ShutdownScopeCloseBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Closes a run's foreground commands and interactive sessions in its owner's runtime. The close follows the run's lifetime
+    /// until the server stops; from then on it has <paramref name="shutdownBudget"/> left instead of being cancelled at once.
+    /// </summary>
+    internal static async Task CloseRunScopeAsync(IExecRuntime runtime, Guid agentId, Guid runId, CancellationToken stoppingToken,
+        TimeSpan shutdownBudget)
+    {
+        using var close = new CancellationTokenSource();
+        // Disposed before `close` (reverse declaration order), and its Dispose waits for a running callback, so CancelAfter
+        // never reaches a disposed source. An already-cancelled token runs the callback here, synchronously.
+        using var shutdown = stoppingToken.Register(() => close.CancelAfter(shutdownBudget));
+        await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token);
     }
 
     // A run that ended while paused (cancelled, stopped, deleted): what its worker would have done at its end. Its
@@ -323,23 +350,35 @@ internal sealed class RunWorker(
             logger.LogInformation("Run {RunId} ended while paused for provider {ProviderId}; its end was settled", run.Id, run.ProviderId);
     }
 
-    private Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime) =>
+    private Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime,
+        bool serverStopping) =>
         SettleFailedCleanupAsync(_connectionString, _settlement, ownerRuntimes, subagents, deltaBroadcaster, logger,
-            claim, execution, runtime.Generation, exception);
+            claim, execution, runtime.Generation, exception, serverStopping);
 
     /// <summary>
     /// A run's cleanup failed. Its conversation stays held only while something of the run can still be running, that is
     /// until the generation it used is proved stopped. A run that never reached an execution environment (no command,
     /// session or browser) has nothing there to wait for: what failed is bookkeeping, which only a subagent's settlement
     /// can fail, so it is released at once and that settlement is tried again. What is recorded says which of these holds.
+    /// While the server stops (<paramref name="serverStopping"/>) the hold ends with this process, and what proves the run's
+    /// commands stopped is the next start's generation recovery, which joins them before that generation admits anything
+    /// (OwnerGenerationRecovery); the record says so instead of telling the person the conversation waits.
     /// </summary>
     internal static async Task SettleFailedCleanupAsync(string connectionString, RunExecutionSettlement settlement,
         IOwnerRuntimes ownerRuntimes, SubagentStore? subagents, AssistantDeltaBroadcaster broadcaster, ILogger logger,
-        RunClaim claim, RunExecutionSettlement.Execution execution, Guid? generation, Exception exception)
+        RunClaim claim, RunExecutionSettlement.Execution execution, Guid? generation, Exception exception, bool serverStopping = false)
     {
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         bool stopped;
-        if (generation is { } used)
+        var restartProves = generation is not null && serverStopping;
+        if (restartProves)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
+                "Could not confirm foreground command/interactive cleanup for run {RunId} while the server stops; the next start's execution recovery confirms it",
+                claim.Id);
+            stopped = false;
+        }
+        else if (generation is { } used)
         {
             if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
                 "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
@@ -357,9 +396,11 @@ internal sealed class RunWorker(
                     token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, diagnostic.Token))
                 return;
         }
-        if (await TryRecordCleanupFailureAsync(connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token, stopped))
+        if (await TryRecordCleanupFailureAsync(connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token, stopped,
+                restartProves))
             broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-        if (claim.IsSubagent && subagents is not null)
+        // A member's task is settled by the next start's recovery (SubagentStore.RecoverAsync); a quarantine note would outlive it.
+        if (claim.IsSubagent && subagents is not null && !restartProves)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.OwnerUserId, claim.Id, token, stopped),
                 claim.Id, logger, diagnostic.Token);
     }
@@ -396,9 +437,10 @@ internal sealed class RunWorker(
     }
 
     // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
+    // serverStopping: not proved, but the server is stopping, so the hold ends with it and the next start proves it.
     internal static Task<bool> TryRecordCleanupFailureAsync(
         string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default,
-        bool stopped = false) =>
+        bool stopped = false, bool serverStopping = false) =>
         CleanupDiagnostic.TryPersistAsync(async token =>
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
@@ -412,8 +454,12 @@ internal sealed class RunWorker(
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("error", stopped
                 ? "Harness could not confirm this run's cleanup, but nothing of it is still running, so this conversation continues."
-                : "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
-                  "environment is proved stopped; queued work remains queued.");
+                : serverStopping
+                    ? "Harness could not confirm this run's command cleanup before the server stopped. This does not hold the " +
+                      "conversation: when the server starts again, it confirms those commands stopped before running anything in " +
+                      "the execution environment."
+                    : "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
+                      "environment is proved stopped; queued work remains queued.");
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 

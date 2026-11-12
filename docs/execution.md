@@ -184,6 +184,12 @@ commands and PTYs; detached background jobs remain separately owned. A disconnec
 request, supervisor exit, empty output, or terminal database status is not settlement
 proof. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
 its conversation quarantined rather than continuing into another tool/model call.
+A server stop cancels its runs but still sends each run's scope close, with 10
+seconds left for it (inside the host's 30 s shutdown and the Pod's 40 s grace), so a
+release does not record a cleanup failure for a run that merely held its owner's
+runtime. A close that still fails then holds nothing past the process: the next
+start's generation recovery joins the commands before that generation admits work,
+and the run's record says so.
 
 Foreground admission is bounded to 64 concurrently occupied commands (matching
 the declared maximum run-worker count), independently of the background allowance
