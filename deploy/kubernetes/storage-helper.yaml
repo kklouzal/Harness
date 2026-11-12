@@ -67,7 +67,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: storage-helper
-          image: harness-storage-helper:ec115c0388f7
+          image: harness-storage-helper:6bb7f942f305
           imagePullPolicy: IfNotPresent
           # The workspace root, socket, token and credential directory are the image's (its Dockerfile ENV and the
           # helper's built-in defaults); the volume mounts below place the host directories there.
