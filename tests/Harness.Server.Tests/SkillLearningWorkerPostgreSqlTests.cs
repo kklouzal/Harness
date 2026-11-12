@@ -30,8 +30,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task ForegroundArrivalDuringRuntimePolicyReadDefersWithoutConsumingGenerationRetry() =>
         RunLearningAsync(false, 1, deferDuringSettings: true);
 
+    // A submission cut off at the output limit is asked again with a notice, within the stage's three-call bound.
     [PostgreSqlFact]
-    public Task IncompleteOutputPersistsBoundedFailureAndUsageWithoutRetry() => RunLearningAsync(false, 1, incomplete: true);
+    public Task IncompleteOutputIsAskedAgainWithANoticeAndRecovers() => RunLearningAsync(false, 2, incompleteCalls: 1);
+
+    [PostgreSqlFact]
+    public Task RepeatedIncompleteOutputPersistsBoundedFailureAndUsageAtTheThreeCallBound() =>
+        RunLearningAsync(false, SkillLearningContract.MaxAttempts, incompleteCalls: SkillLearningContract.MaxAttempts);
 
     [PostgreSqlFact]
     public Task NullJsonOutputIsHeldWithoutCrashingWorkerOrRetrying() => RunLearningAsync(false, 1, nullOutput: true);
@@ -44,6 +49,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
 
     [PostgreSqlFact]
     public Task RefinementReviewReceivesExactTargetEvenWhenRenamed() => RunLearningAsync(true, 3, refine: true);
+
+    // Production churn: 33 of 129 learned refinements changed only the title, summary, letter case or punctuation of the
+    // revision they replaced. Such a refinement teaches nothing: the routine ends as an unsupported one would, with no
+    // review call and no new revision.
+    [PostgreSqlFact]
+    public Task CosmeticRefinementEndsWithoutReviewOrNewRevision() => RunLearningAsync(true, 2, refine: true, cosmetic: true);
 
     [PostgreSqlFact]
     public Task DiscoveryValidationUsesPairedToolErrorAndRecovers() => RunLearningAsync(false, 2, repairStage: "submit_skill_discovery");
@@ -223,7 +234,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                     Assert.Equal(["e1"], input.RootElement.GetProperty("routine").GetProperty("EvidenceRefs").EnumerateArray().Select(item => item.GetString()));
                     return JsonSerializer.Serialize(new { candidates = new[] { SkillContractTests.Example }, evidenceRefs = new[] { "e1" }, refinement = Array.Empty<object>(), readRequests = Array.Empty<object>() }, SkillContract.Json);
                 default:
-                    return JsonSerializer.Serialize(new { workToken = input.RootElement.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { "e1" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
+                    return JsonSerializer.Serialize(new { approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { "e1" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
             }
         },
         async (context, ct) =>
@@ -453,8 +464,9 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         }
     }
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false)
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, int incompleteCalls = 0, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false, bool cosmetic = false)
     {
+        var incomplete = incompleteCalls >= SkillLearningContract.MaxAttempts;
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
         var owner = await TestDatabase.InitializeAsync(config);
@@ -489,7 +501,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config)
                 .GetDefaultChatAsync(owner.Id, ct)) with
             { RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, candidate, message, incomplete, nullOutput, missingCall, predecessor, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments);
+            var plugin = new LearningPlugin(provider.Type, candidate, message, incompleteCalls, nullOutput, missingCall, predecessor, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments) { CosmeticRefinement = cosmetic };
             var activity = new SkillProviderActivity();
             IDisposable? foregroundDuringPreflight = null;
             var runtime = deferDuringSettings ? new PreflightRuntimeSettings(
@@ -547,7 +559,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 var now = await store.GetStatusAsync(owner.Id, agent, ct);
                 return (now.Pending, now.Stale);
             }
-            for (var stage = 0; stage < (candidate ? 4 : 1); stage++)
+            for (var stage = 0; stage < (cosmetic ? 2 : candidate ? 4 : 1); stage++)
             {
                 if (switchMode && stage == 3) await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
                 Assert.True(await worker.ProcessOneAsync(ct));
@@ -573,10 +585,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             if (incomplete || nullOutput || missingCall || capacityExceeded)
             {
                 Assert.Equal(capacityExceeded ? "capacity_exceeded; stage=discovery; path=$.capacityExceeded; reason=capacity_exceeded" : missingCall ? "invalid_response:missing_call" : incomplete ? "invalid_response:incomplete:output_limit; stage=discovery; path=$; reason=contract_violation" : "invalid_response:invalid_schema; stage=discovery; path=$; reason=expected_object", status.LastFailure);
-                Assert.Equal(30, status.CompletionTokens);
+                Assert.Equal(30 * expectedCalls, status.CompletionTokens);
                 Assert.Equal(0, status.UnknownUsageCalls);
                 Assert.False(await worker.ProcessOneAsync(ct));
-                Assert.Equal(1, plugin.Calls);
+                Assert.Equal(expectedCalls, plugin.Calls);
             }
             if (exhaustCorrections)
             {
@@ -596,8 +608,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             {
                 var revised = Assert.Single(related);
                 Assert.Equal(predecessor!.Id, revised.Id);
-                Assert.Equal(2, revised.Revision);
-                Assert.Equal(plugin.ReviewedBody, revised.Body);
+                Assert.Equal(cosmetic ? 1 : 2, revised.Revision);
+                Assert.Equal(cosmetic ? predecessor.Body : plugin.ReviewedBody, revised.Body);
             }
             await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count,jsonb_array_length(state->'Sources') FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
             verify.Parameters.AddWithValue("conversation", conversation);
@@ -605,7 +617,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             {
                 Assert.True(await reader.ReadAsync(ct));
                 Assert.Equal("null", reader.GetString(0));
-                Assert.Equal(candidate ? 1 : 0, reader.GetInt32(1));
+                Assert.Equal(candidate && !cosmetic ? 1 : 0, reader.GetInt32(1));
                 if (capacityExceeded) Assert.Equal(1, reader.GetInt32(2));
             }
             if (deliver)
@@ -802,7 +814,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
             { Type = ProviderTypes.TensorFold, BaseUrl = new Uri("http://tensorfold.invalid/v1/"), RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, false, message, false, false, false, null, false, null, false, false, false);
+            var plugin = new LearningPlugin(provider.Type, false, message, 0, false, false, null, false, null, false, false, false);
             var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":1,"requests_waiting":0}}""";
             var clock = new TensorFoldServerStatsTests.ManualClock();
             var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
@@ -908,6 +920,35 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         });
     }
 
+    // A held failure whose evidence later changes is still retryable: the source trigger relabels every job that cites
+    // the source as source_changed, a failed one included, and Retry failed must not pass those over. The retried job
+    // finds its frozen hash outdated and becomes stale as source_changed, so the changed-packet reconciliation reads the
+    // window again at its current content instead of the evidence being skipped for good.
+    [PostgreSqlFact]
+    public async Task ARetriedFailureWhoseSourceChangedIsReadAgainAtItsCurrentContent()
+    {
+        await RunPublishStageAsync(async (context, ct) =>
+        {
+            await context.ExecuteAsync("""
+                UPDATE skill_learning_jobs SET stage='failed',attempts=3,
+                    failure_category='invalid_response:candidate_mismatch; stage=distill; path=$; reason=contract_violation'
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)
+                """, ct);
+            await context.ExecuteAsync("UPDATE messages SET content=content || ' Corrected.' WHERE conversation_id=@conversation", ct);
+            Assert.Equal(1, await context.Store.RetryAsync(context.Owner, context.Agent, ct));
+            var retried = await context.JobAsync(ct);
+            Assert.Equal(("discovery", 0), (retried.Stage, retried.Attempts));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            var (stage, _, failure, _) = await context.JobAsync(ct);
+            Assert.Equal(("stale", "source_changed"), (stage, failure));
+            var calls = await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_calls", ct);
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            (stage, _, failure, _) = await context.JobAsync(ct);
+            Assert.Equal(("distill", (string?)null), (stage, failure));
+            Assert.Equal(calls + 1, await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_calls", ct));
+        });
+    }
+
     private sealed class PublishContext(string connectionString, string application, NpgsqlConnection connection,
         SkillStore catalog, SkillLearningStore store, SkillLearningWorker worker, Guid owner, Guid agent, Guid conversation, Guid message)
     {
@@ -980,7 +1021,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
             { RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, true, message, false, false, false, null, false, null, false, false, false);
+            var plugin = new LearningPlugin(provider.Type, true, message, 0, false, false, null, false, null, false, false, false);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
@@ -1004,12 +1045,17 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
         public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(string providerType, bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
+    private sealed class LearningPlugin(string providerType, bool candidate, Guid source, int incompleteCalls, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new(providerType, "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
         public Action? OnCount { get; set; }
         public string? ReviewedBody { get; private set; }
+        public bool CosmeticRefinement { get; init; }
+        // A refinement either rewords its predecessor only (cosmetic) or adds a supported verification step.
+        private SkillDocument Refined => CosmeticRefinement
+            ? SkillContractTests.Example with { Title = "Inspect package containment", Procedure = ["list members, before extracting"] }
+            : SkillContractTests.Example with { Title = "Inspect package containment", Verify = [.. SkillContractTests.Example.Verify, "Check that no member links outside the destination."] };
         private HarnessFunctionDefinition? countedFunction;
         private IReadOnlyList<HarnessMessage>? countedMessages;
         private int correctionCalls;
@@ -1040,7 +1086,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(SkillLearningContract.CompletionTokens, maxCompletionTokens);
             if (missingCall) throw new ProviderFunctionSubmissionException("Mock learner", "missing_call", new(100, 30, 130));
             if (nullOutput) return Task.FromResult(new HarnessTextCompletion("null", HarnessFinishReason.Completed, new(100, 30, 130)));
-            if (incomplete) return Task.FromResult(new HarnessTextCompletion("{\"routines\":[]   ", HarnessFinishReason.OutputLimit, new(100, 30, 130)));
+            if (incompleteCalls > 0)
+            {
+                var user = Assert.Single(messages, message => message.Kind == HarnessMessageKind.User).Content!;
+                Assert.Equal(Calls > 1, user.EndsWith(SkillLearningWorker.OutputLimitNotice, StringComparison.Ordinal));
+                if (Calls <= incompleteCalls) return Task.FromResult(new HarnessTextCompletion("{\"routines\":[]   ", HarnessFinishReason.OutputLimit, new(100, 30, 130)));
+            }
             if (options.Function.Name == repairStage)
             {
                 if (correctionDeadline is { } previousDeadline) Assert.Equal(previousDeadline, cancellationToken);
@@ -1073,7 +1124,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                     text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded, readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 case "submit_skill_candidate":
-                    text = JsonSerializer.Serialize(new { candidates = new[] { predecessor is null ? SkillContractTests.Example : SkillContractTests.Example with { Title = "Inspect package containment" } }, evidenceRefs = new[] { source.ToString("D") }, refinement = predecessor is null ? Array.Empty<object>() : [new { existingSkillId = predecessor.Id, expectedRevision = predecessor.Revision }], readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
+                    text = JsonSerializer.Serialize(new { candidates = new[] { predecessor is null ? SkillContractTests.Example : Refined }, evidenceRefs = new[] { source.ToString("D") }, refinement = predecessor is null ? Array.Empty<object>() : [new { existingSkillId = predecessor.Id, expectedRevision = predecessor.Revision }], readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
                     break;
                 case "submit_skill_review":
                     var payload = JsonSerializer.Deserialize<JsonElement>(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
@@ -1090,7 +1141,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                         Assert.Equal(predecessor.Body, comparison.GetProperty("body").GetString());
                     }
                     ReviewedBody = SkillContract.Render(payload.GetProperty("candidate").Deserialize<SkillDocument>(SkillContract.Json)!);
-                    text = JsonSerializer.Serialize(new { workToken = payload.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = Array.Empty<string>(), readRequests = Array.Empty<SkillLearningRead>() });
+                    text = JsonSerializer.Serialize(new { approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = Array.Empty<string>(), readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 default: throw new InvalidOperationException("Unexpected model stage.");
             }

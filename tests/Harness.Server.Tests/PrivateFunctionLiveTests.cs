@@ -79,10 +79,9 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         var candidate = SkillLearningWorker.ParseCandidate(candidateJson, references);
         Assert.NotNull(candidate.Candidate);
         await CheckBomLiteral(candidate.Candidate, timeout.Token);
-        var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
         var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
-            SkillMessages(new { instruction = "Review this candidate against supplied evidence; approve only if useful, grounded and bounded.", workToken, candidate = candidate.Candidate, evidence = references.Evidence }), false);
-        Assert.True(SkillLearningContract.Review(review, workToken, references).Approved);
+            SkillMessages(new { instruction = "Review this candidate against supplied evidence; approve only if useful, grounded and bounded.", candidate = candidate.Candidate, evidence = references.Evidence }), false);
+        Assert.True(SkillLearningContract.Review(review, references).Approved);
     }
 
     [Fact]
@@ -99,15 +98,14 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
             ["A Python runtime supporting str.removeprefix with csv and io modules, as demonstrated."],
             ["Remove the prefix using text = text.removeprefix('ufeff').", "Read rows using csv.DictReader(io.StringIO(text))."],
             ["Do not use naive comma splitting."], ["Verify two rows, a BOM-free header, quoted commas and embedded newlines."], []);
-        var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
         var references = new SkillLearningReferences(evidence);
         foreach (var expectedApproval in new[] { false, true })
         {
             var reviewedCandidate = expectedApproval ? candidate with
             { Procedure = ["Remove the prefix using text = text.removeprefix('\\ufeff').", candidate.Procedure[1]] } : candidate;
             var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
-                SkillMessages(new { instruction = "Independently review this exact candidate against original evidence. Approve only if useful, grounded and bounded. The author is not trusted.", workToken, candidate = reviewedCandidate, evidence = references.Evidence }), false);
-            Assert.Equal(expectedApproval, SkillLearningContract.Review(review, workToken, references).Approved);
+                SkillMessages(new { instruction = "Independently review this exact candidate against original evidence. Approve only if useful, grounded and bounded. The author is not trusted.", candidate = reviewedCandidate, evidence = references.Evidence }), false);
+            Assert.Equal(expectedApproval, SkillLearningContract.Review(review, references).Approved);
         }
     }
 

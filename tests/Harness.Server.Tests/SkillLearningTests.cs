@@ -246,12 +246,10 @@ public sealed class SkillLearningTests
     [InlineData(true, "", true)]
     [InlineData(false, "", false)]
     [InlineData(true, "Executable literal differs from the evidence.", false)]
-    public void IndependentReviewRequiresEveryCheckNoIssuesAndCurrentToken(bool privacy, string issues, bool expected)
+    public void IndependentReviewRequiresEveryCheckAndNoIssuesWithoutAnEchoedToken(bool privacy, string issues, bool expected)
     {
-        var token = Guid.NewGuid();
         var json = JsonSerializer.Serialize(new
         {
-            workToken = token.ToString("D"),
             approved = true,
             sourceFidelity = true,
             outcomeSupported = true,
@@ -261,19 +259,22 @@ public sealed class SkillLearningTests
             issues = issues.Length == 0 ? Array.Empty<string>() : new[] { issues },
             readRequests = Array.Empty<SkillLearningRead>()
         });
-        var review = SkillLearningContract.Review(json, token, References);
+        var review = SkillLearningContract.Review(json, References);
         Assert.Equal(expected, review.Approved);
         Assert.Equal(expected ? [Source.ToString("D")] : [], review.Refs);
-        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Review(json, Guid.NewGuid(), References));
+        // Production reviews failed when gemma4 lengthened or altered an echoed work token; none is asked for or accepted.
+        var echoed = JsonSerializer.Deserialize<System.Text.Json.Nodes.JsonObject>(json)!;
+        echoed["workToken"] = Guid.NewGuid().ToString("D");
+        Assert.Equal("invalid_response:invalid_schema; stage=review; path=$; reason=unknown_field",
+            Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(echoed.ToJsonString(), References)).Diagnostic("review"));
+        Assert.DoesNotContain("workToken", SkillLearningContract.ReviewFunction.Parameters.GetRawText());
     }
 
     [Fact]
     public void ReviewIssuesRequireBoundedNonemptyStrings()
     {
-        var token = Guid.NewGuid();
         string Response(object issues) => JsonSerializer.Serialize(new
         {
-            workToken = token.ToString("D"),
             approved = true,
             sourceFidelity = true,
             outcomeSupported = true,
@@ -286,9 +287,9 @@ public sealed class SkillLearningTests
         foreach (var invalid in new object[] { "", new[] { "" }, new[] { " " }, new string?[] { null },
             Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray(),
             new[] { new string('x', SkillLearningContract.MaxReviewIssueCharacters + 1) } })
-            Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(invalid), token, References));
+            Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(invalid), References));
         var maximum = Enumerable.Repeat(new string('x', SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
-        Assert.False(SkillLearningContract.Review(Response(maximum), token, References).Approved);
+        Assert.False(SkillLearningContract.Review(Response(maximum), References).Approved);
     }
 
     [Fact]
@@ -459,10 +460,8 @@ public sealed class SkillLearningTests
     public void MissingRequiredFieldsAreNamedInTheCorrection()
     {
         // Production review job 7da91c9e was held at path=$ reason=missing_field without naming the field.
-        var token = Guid.NewGuid();
         var json = JsonSerializer.Serialize(new
         {
-            workToken = token.ToString("D"),
             approved = true,
             sourceFidelity = true,
             outcomeSupported = true,
@@ -470,7 +469,7 @@ public sealed class SkillLearningTests
             boundedApplicability = true,
             evidenceRefs = new[] { "e1" }
         });
-        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, token, References));
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, References));
         Assert.Equal("invalid_response:invalid_schema; stage=review; path=$; reason=missing_field", failure.Diagnostic("review"));
         Assert.Contains("omitted required fields: issues, readRequests.", failure.Message);
     }
@@ -478,10 +477,8 @@ public sealed class SkillLearningTests
     [Fact]
     public void ReviewIssueBoundsAreReportedTogether()
     {
-        var token = Guid.NewGuid();
         var json = JsonSerializer.Serialize(new
         {
-            workToken = token.ToString("D"),
             approved = false,
             sourceFidelity = false,
             outcomeSupported = true,
@@ -491,7 +488,7 @@ public sealed class SkillLearningTests
             issues = new[] { new string('x', 501), "Fine", " " },
             readRequests = Array.Empty<SkillLearningRead>()
         });
-        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, token, References));
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, References));
         Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "string_too_long", 501, 500, 333), new("$.issues[2]", "blank_string") }, failure.Violations);
     }
 
@@ -560,8 +557,51 @@ public sealed class SkillLearningTests
         Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", stringified.Diagnostic("distill"));
         Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", Assert.Throws<SkillLearningResponseException>(() =>
             SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example, SkillContractTests.Example }, Array.Empty<object>()), References)).Diagnostic("distill"));
-        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0]; reason=contract_violation", Assert.Throws<SkillLearningResponseException>(() =>
+        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0].expectedRevision; reason=refinement_revision", Assert.Throws<SkillLearningResponseException>(() =>
             SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example }, new[] { new { existingSkillId = id, expectedRevision = 0 } }), References)).Diagnostic("distill"));
+        // Against the related skills supplied: only one of them at its current revision is a refinement target, and the
+        // correction lists the pairs it may copy, or says none exist.
+        var related = new StoredSkill(id, 3, "hash", SkillContractTests.Example, SkillContract.Render(SkillContractTests.Example), "evidence_reviewed");
+        Assert.Equal((id, 3), (SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example },
+            new[] { new { existingSkillId = id, expectedRevision = 3 } }), References, related: [related]).ExistingSkillId!.Value, 3));
+        var stale = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example },
+            new[] { new { existingSkillId = id, expectedRevision = 2 } }), References, related: [related]));
+        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0]; reason=refinement_not_related", stale.Diagnostic("distill"));
+        Assert.Contains($"existingSkillId {id:D}, expectedRevision 3", stale.Message);
+        var unrelated = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example },
+            new[] { new { existingSkillId = id, expectedRevision = 3 } }), References, related: []));
+        Assert.Contains("No related skills were supplied", unrelated.Message);
+        Assert.Contains("refinement_not_related", unrelated.Diagnostic("distill"));
+    }
+
+    [Fact]
+    public void OnlyProceduralTextMakesARefinement()
+    {
+        var current = SkillContractTests.Example;
+        Assert.True(SkillLearningWorker.AddsNothing(current with { Title = "Another title", Summary = "Another summary." }, current));
+        Assert.True(SkillLearningWorker.AddsNothing(current with { Procedure = ["list members -- before extracting!"] }, current));
+        Assert.False(SkillLearningWorker.AddsNothing(current with { Verify = [.. current.Verify, "Check links."] }, current));
+        Assert.False(SkillLearningWorker.AddsNothing(current with { UseWhen = "Before extracting any archive." }, current));
+        // The same text moved to another section is a change.
+        Assert.False(SkillLearningWorker.AddsNothing(current with { Avoid = [], Verify = [.. current.Verify, .. current.Avoid] }, current));
+    }
+
+    // gemma4 filled the refinement item with a blank identity for a new skill; the correction named no field ("$",
+    // blank_string), so every further attempt repeated it. It now names the field and the way out (refinement: []).
+    [Fact]
+    public void BlankRefinementIdentityIsACorrectionNamingTheField()
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            candidates = new[] { SkillContractTests.Example },
+            evidenceRefs = new[] { "e1" },
+            refinement = new[] { new { existingSkillId = "", expectedRevision = 1 } },
+            readRequests = Array.Empty<SkillLearningRead>()
+        }, SkillContract.Json);
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(json, References));
+        Assert.Equal(SkillLearningFailure.CandidateMismatch, failure.Failure);
+        Assert.Equal("$.refinement[0].existingSkillId", failure.SchemaPath);
+        Assert.Contains("refinement: []", failure.Message);
     }
 
     [Theory]
@@ -664,10 +704,8 @@ public sealed class SkillLearningTests
             readRequests = Array.Empty<object>()
         }, SkillContract.Json), references);
         Assert.Equal([Window[0].Ref, Window[1].Ref], candidate.Refs);
-        var token = Guid.NewGuid();
         var review = SkillLearningContract.Review(JsonSerializer.Serialize(new
         {
-            workToken = token.ToString("D"),
             approved = true,
             sourceFidelity = true,
             outcomeSupported = true,
@@ -676,7 +714,7 @@ public sealed class SkillLearningTests
             evidenceRefs = new[] { "e2" },
             issues = Array.Empty<string>(),
             readRequests = Array.Empty<object>()
-        }), token, references);
+        }), references);
         Assert.True(review.Approved);
         Assert.Equal([Window[1].Ref], review.Refs);
         var sources = Window.Select(item => new SkillLearningSource(item.Kind, Guid.Parse(item.Ref), DateTime.UtcNow, "hash", item.Fragment ? 20000 : 100)).ToArray();
@@ -733,11 +771,9 @@ public sealed class SkillLearningTests
         }
         Assert.All(invalid.Where(value => value.Length > 2), value => Assert.DoesNotContain(value, feedback));
         // Review and distillation apply the same contract.
-        var token = Guid.NewGuid();
         Assert.Equal("invalid_response:invalid_evidence; stage=review; path=$.evidenceRefs[0]; reason=unknown_reference", Assert.Throws<SkillLearningResponseException>(() =>
             SkillLearningContract.Review(JsonSerializer.Serialize(new
             {
-                workToken = token.ToString("D"),
                 approved = true,
                 sourceFidelity = true,
                 outcomeSupported = true,
@@ -746,7 +782,7 @@ public sealed class SkillLearningTests
                 evidenceRefs = new[] { invalid[0] },
                 issues = Array.Empty<string>(),
                 readRequests = Array.Empty<object>()
-            }), token, references)).Diagnostic("review"));
+            }), references)).Diagnostic("review"));
         Assert.Equal("invalid_response:invalid_evidence; stage=distill; path=$.evidenceRefs[1]; reason=unknown_reference", Assert.Throws<SkillLearningResponseException>(() =>
             SkillLearningWorker.ParseCandidate(JsonSerializer.Serialize(new
             {
