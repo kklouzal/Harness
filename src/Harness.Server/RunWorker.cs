@@ -846,9 +846,6 @@ internal sealed class RunWorker(
         ActiveMemoryService? activeMemory = null,
         IOwnerRuntimes? ownerRuntimes = null)
     {
-        // Before anything of the run: a turn resumed after a restart must not edit its worktree (Harness-side file and coding
-        // tools need no Pod) beside a command of the run it continues, which only the owner's startup recovery joins.
-        if (ownerRuntimes is not null) await ownerRuntimes.WaitStartupRecoveredAsync(claim.OwnerUserId, cancellationToken);
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
         var resume = claim.Resume;
@@ -990,6 +987,11 @@ internal sealed class RunWorker(
         // resolver; direct callers without coding projects resolve agent roots.
         executionRoots ??= new(workspaceSettings, NoCodingRootSource.Instance);
         var resolvedRoot = await executionRoots.ResolveAsync(claim.OwnerUserId, context.AgentId, claim.ConversationId, cancellationToken);
+        // A coding run prepares its worktree before the provider call (creates it, writes the repository's exclude list), so it
+        // waits for the owner's startup recovery first (IOwnerRuntimes.WaitStartupRecoveredAsync); every tool waits in
+        // ExecuteAcceptedToolAsync. A run that only talks to its provider never waits.
+        if (coding is not null && resolvedRoot.Kind == ExecutionRootKind.Worktree && ownerRuntimes is not null)
+            await ownerRuntimes.WaitStartupRecoveredAsync(claim.OwnerUserId, cancellationToken);
         if (coding is not null) await coding.EnsureWorktreeAsync(claim.OwnerUserId, resolvedRoot, cancellationToken);
         var executionRoot = executionRoots.Prepare(resolvedRoot);
         var workspace = executionRoot.ServerPath;
@@ -1056,7 +1058,8 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync);
+                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync,
+                ownerRuntimes);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1755,7 +1758,7 @@ internal sealed class RunWorker(
                 contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts);
+                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1964,7 +1967,7 @@ internal sealed class RunWorker(
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
-        SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames)
+        SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2074,7 +2077,7 @@ internal sealed class RunWorker(
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
             ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts);
+            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -3557,6 +3560,11 @@ internal sealed class RunWorker(
 
         try
         {
+            // A turn resumed after a restart must not act on the owner's workspace or Pod (Harness-side file and coding tools need
+            // no Pod) beside a command of the run it continues, which only the owner's startup recovery joins. Free once settled; a
+            // recovery that does not complete in time is an ordinary admission failure below (execution_quarantined).
+            if (context.OwnerRuntimes is { } owners)
+                await owners.WaitStartupRecoveredAsync(context.Claim.OwnerUserId, cancellationToken);
             string content;
             string status;
             string? error;
@@ -7455,7 +7463,9 @@ internal sealed class RunWorker(
         MediaMemoryLeases? MediaLeases = null,
         SshService? Ssh = null,
         // The provider model's reasoning efforts, which subagent create accepts (HarnessProviderModelSupport).
-        IReadOnlyList<string>? ReasoningEfforts = null)
+        IReadOnlyList<string>? ReasoningEfforts = null,
+        // Every tool waits for the owner's startup recovery (ExecuteAcceptedToolAsync).
+        IOwnerRuntimes? OwnerRuntimes = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

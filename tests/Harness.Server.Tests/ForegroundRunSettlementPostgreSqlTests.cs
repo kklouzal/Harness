@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Npgsql;
 using Xunit;
 
@@ -9,12 +10,17 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ForegroundRunSettlementPostgreSqlCases
     {
-        // A turn resumed after a restart starts nothing (no provider call, so no file tool either) until its owner's startup recovery
-        // has joined what the interrupted run may have left running; a recovery that never completes fails the run with its reason.
+        // A turn resumed after a restart acts on nothing of its owner's workspace or Pod until the owner's startup recovery has
+        // joined what the interrupted run may have left running: each tool waits for it, and one that does not complete in time is
+        // refused like any execution-environment admission (execution_quarantined), the run going on. A turn that only talks to its
+        // provider never waits, so an unreachable cluster does not fail it.
+        public enum StartupRecovery { ChatOnly, ToolWaitsThenRuns, ToolRefused }
+
         [PostgreSqlTheory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AResumedRunWaitsForItsOwnersStartupRecoveryBeforeAnything(bool recoveryFails)
+        [InlineData(StartupRecovery.ChatOnly)]
+        [InlineData(StartupRecovery.ToolWaitsThenRuns)]
+        [InlineData(StartupRecovery.ToolRefused)]
+        public async Task AResumedRunsToolsWaitForItsOwnersStartupRecoveryWhileChatGoesOn(StartupRecovery scenario)
         {
             var fixture = await CreateFixture();
             var token = TestContext.Current.CancellationToken;
@@ -22,12 +28,20 @@ public sealed partial class RunWorkerPostgreSqlTests
             try
             {
                 await ConfigureCodexProvider(fixture);
-                var calls = 0;
-                var executor = new DelegateTurnExecutor((_, _, _) =>
+                var providerCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                HarnessToolResult? toolResult = null;
+                var executor = new DelegateTurnExecutor(async (_, request, callToken) =>
                 {
-                    Interlocked.Increment(ref calls);
-                    return Task.FromResult(new HarnessTurnResult("thread", "turn", "Finished", null, [],
-                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed));
+                    providerCalled.TrySetResult();
+                    if (scenario != StartupRecovery.ChatOnly)
+                    {
+                        await request.ToolCallStartedCallback!(new HarnessToolCallStart("resumed-tool", ExecTool.Name));
+                        toolResult = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                            new HarnessToolCall("resumed-tool", ExecTool.Name, JsonSerializer.Serialize(new { command = "true" })), []),
+                            callToken);
+                    }
+                    return new HarnessTurnResult("thread", "turn", "Finished", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
                 });
                 var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 var runtimes = new TestOwnerRuntimes { StartupRecovered = recovered.Task };
@@ -36,24 +50,28 @@ public sealed partial class RunWorkerPostgreSqlTests
                 running = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
                     providerTurnExecutor: executor, ownerRuntimes: runtimes,
                     providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
-                await Task.Delay(TimeSpan.FromMilliseconds(500), token);
-                Assert.False(running.IsCompleted);
-                Assert.Equal(0, Volatile.Read(ref calls));
 
-                if (recoveryFails)
+                // The provider is asked at once, recovery or not.
+                await providerCalled.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+                if (scenario == StartupRecovery.ChatOnly)
                 {
-                    recovered.SetException(new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined, "not yet confirmed stopped"));
-                    var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => running.WaitAsync(TimeSpan.FromSeconds(30), token));
-                    Assert.Contains("not yet confirmed stopped", RunWorker.FailureText(refused), StringComparison.Ordinal);
-                    Assert.Equal(0, Volatile.Read(ref calls));
+                    await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+                    Assert.False(recovered.Task.IsCompleted);
                 }
                 else
                 {
-                    recovered.SetResult();
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+                    Assert.Null(toolResult);
+                    Assert.False(running.IsCompleted);
+                    if (scenario == StartupRecovery.ToolWaitsThenRuns) recovered.SetResult();
+                    else recovered.SetException(new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined, "not yet confirmed stopped"));
                     await running.WaitAsync(TimeSpan.FromSeconds(30), token);
-                    Assert.Equal(1, Volatile.Read(ref calls));
-                    Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                    Assert.NotNull(toolResult);
+                    Assert.Equal(scenario == StartupRecovery.ToolWaitsThenRuns, toolResult.Success);
+                    if (scenario == StartupRecovery.ToolRefused)
+                        Assert.Contains(OwnerRuntimeUnavailableException.Quarantined, toolResult.Content, StringComparison.Ordinal);
                 }
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             }
             finally
             {
