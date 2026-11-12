@@ -12,14 +12,14 @@ public sealed class SkillContractTests
     // A review's checks object: every check with a reason and its verdict.
     internal static Dictionary<string, object> ReviewChecks(bool sourceFidelity = true, bool outcomeSupported = true, bool privacySafe = true,
         bool boundedApplicability = true, bool reusableClass = true, bool nonObviousMethod = true) => new()
-    {
-        ["sourceFidelity"] = new { reason = "Steps match e1.", passed = sourceFidelity },
-        ["outcomeSupported"] = new { reason = "e1 shows the result.", passed = outcomeSupported },
-        ["privacySafe"] = new { reason = "No private values.", passed = privacySafe },
-        ["boundedApplicability"] = new { reason = "Scoped to archives.", passed = boundedApplicability },
-        ["reusableClass"] = new { reason = "Any archive extraction.", passed = reusableClass },
-        ["nonObviousMethod"] = new { reason = "Path escape check.", passed = nonObviousMethod }
-    };
+        {
+            ["sourceFidelity"] = new { reason = "Steps match e1.", passed = sourceFidelity },
+            ["outcomeSupported"] = new { reason = "e1 shows the result.", passed = outcomeSupported },
+            ["privacySafe"] = new { reason = "No private values.", passed = privacySafe },
+            ["boundedApplicability"] = new { reason = "Scoped to archives.", passed = boundedApplicability },
+            ["reusableClass"] = new { reason = "Any archive extraction.", passed = reusableClass },
+            ["nonObviousMethod"] = new { reason = "Path escape check.", passed = nonObviousMethod }
+        };
 
     // A distillation candidate item: the document plus the author's worthiness statement.
     internal static System.Text.Json.Nodes.JsonObject Candidate(SkillDocument document, string kind = "technique")

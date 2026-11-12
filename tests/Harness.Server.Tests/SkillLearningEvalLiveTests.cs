@@ -144,8 +144,20 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
         report["routines"] = outcome;
         report["calls"] = calls;
         var state = new SkillLearningState(sources.Select(item => item.Source).ToArray(), [], 0, null, [], []);
+        // The evidence gate reads what SkillLearningStore.WindowSignalsAsync reads: role, tool name/status, command and arguments.
+        var signals = sources.Select(item =>
+        {
+            if (item.Source.Kind == "message")
+                return new SkillWindowSignal("message", item.Origin == "user_request" ? "user" : "assistant", null, item.Origin == "user_request" ? item.Text : "");
+            if (item.Source.Kind == "job") return new SkillWindowSignal("job", null, "succeeded", "");
+            using var tool = JsonDocument.Parse(item.Text);
+            string? Field(string name) => tool.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            return new SkillWindowSignal("tool", Field("name"), Field("status"), (Field("command") ?? "") + " " + (Field("arguments") ?? ""));
+        }).ToArray();
+        var gate = SkillLearningWorker.EvidenceGate(signals);
+        report["gate"] = gate ?? "admitted";
         (SkillRoutine[] Routines, SkillUnresolved[] Unresolved)? discovery = null;
-        while (true)
+        while (gate is null)
         {
             var (ok, value, expansion) = await StageAsync("discovery", state, SkillLearningWorker.DiscoveryInput(state, new SkillLearningReferences(Load(state))),
                 SkillLearningContract.DiscoveryFunction, (text, references, corrections) => SkillLearningContract.Discovery(text, references, corrections));

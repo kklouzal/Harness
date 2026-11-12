@@ -267,7 +267,8 @@ internal static class SkillLearningContract
                 var kind = At(path + ".kind", () => Text(r.GetProperty("kind"), MaxOperationCharacters));
                 if (!RoutineKinds.Contains(kind, StringComparer.Ordinal))
                     throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
-                        "kind must be exactly one of: " + string.Join(", ", RoutineKinds) + ".", reason: "invalid_kind") { SchemaPath = path + ".kind" };
+                        "kind must be exactly one of: " + string.Join(", ", RoutineKinds) + ".", reason: "invalid_kind")
+                    { SchemaPath = path + ".kind" };
                 return new SkillRoutine(Field(r, path, "operation", MaxOperationCharacters),
                     Field(r, path, "avoidedDiscovery", MaxDetailCharacters), Cited(r, path),
                     Field(r, path, "unknowns", MaxDetailCharacters, true), kind);

@@ -669,8 +669,32 @@ public sealed class SkillLearningTests
         Assert.Equal("invalid_kind", Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(JsonSerializer.Serialize(new
         {
             routines = new[] { new { operation = "Inspect", avoidedDiscovery = "Probe", evidenceRefs = new[] { Source.ToString("D") }, unknowns = "", kind = "skill" } },
-            unresolved = Array.Empty<object>(), capacityExceeded = false, readRequests = Array.Empty<object>()
+            unresolved = Array.Empty<object>(),
+            capacityExceeded = false,
+            readRequests = Array.Empty<object>()
         }), References)).Reason);
+    }
+
+    [Fact]
+    public void EvidenceGateAdmitsOnlyWindowsWithALearnableSignal()
+    {
+        SkillWindowSignal User(string text) => new("message", "user", null, text);
+        SkillWindowSignal Tool(string name, string status, string text = "") => new("tool", name, status, text);
+        // Chat and role-play, and a single tool request done as asked (the retired production skills), end before discovery.
+        Assert.Equal("no_tool_execution", SkillLearningWorker.EvidenceGate([User("Tell me about the sea."), new("message", "assistant", null, "")]));
+        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([User("Play Skull and Bones."), Tool("cloak_music", "succeeded"), Tool("cloak_music", "succeeded")]));
+        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([User("Check online."), Tool("web_search", "succeeded", "cyclone news")]));
+        Assert.Equal("no_tool_execution", SkillLearningWorker.EvidenceGate([User("Don't do that."), Tool("subagent_status", "succeeded")]));
+        // An error then a fix of the same tool.
+        Assert.Null(SkillLearningWorker.EvidenceGate([Tool("playwright_page", "malformed_arguments"), Tool("playwright_page", "succeeded")]));
+        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("playwright_page", "succeeded"), Tool("playwright_page", "malformed_arguments")]));
+        // The user said how to do it while tools were in use.
+        Assert.Null(SkillLearningWorker.EvidenceGate([User("No, use the bundled HTML instead."), Tool("exec", "succeeded", "ls")]));
+        // Checked tool work: at least three successful calls, one of them a check.
+        Assert.Null(SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "node --check src/main.mjs")]));
+        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded")]));
+        Assert.Equal("no_learnable_signal", SkillLearningWorker.EvidenceGate([Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "npm test")]));
+        Assert.Null(SkillLearningWorker.EvidenceGate([new("job", null, "succeeded", ""), Tool("exec", "succeeded"), Tool("exec", "succeeded")]));
     }
 
     [Fact]

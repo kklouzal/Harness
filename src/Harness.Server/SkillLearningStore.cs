@@ -721,6 +721,29 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             covered < source.Length, origin);
     }
 
+    // What the deterministic evidence gate reads of each frozen source (SkillLearningWorker.EvidenceGate), in source order.
+    internal async Task<IReadOnlyList<SkillWindowSignal>> WindowSignalsAsync(SkillLearningJob job, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
+        await using var command = new NpgsqlCommand("""
+            SELECT s.ord,s.kind,
+              CASE s.kind WHEN 'message' THEN (SELECT m.role FROM messages m WHERE m.id=s.id)
+                WHEN 'tool' THEN (SELECT t.provider_tool_name FROM tool_executions t WHERE t.id=s.id) END,
+              CASE s.kind WHEN 'tool' THEN (SELECT t.status FROM tool_executions t WHERE t.id=s.id) WHEN 'job' THEN 'succeeded' END,
+              CASE s.kind WHEN 'message' THEN (SELECT left(m.content,4000) FROM messages m WHERE m.id=s.id AND m.role='user')
+                WHEN 'tool' THEN (SELECT left(coalesce(t.command,'')||' '||coalesce(t.provider_arguments_json,''),2000) FROM tool_executions t WHERE t.id=s.id) END
+            FROM unnest(@kinds,@ids) WITH ORDINALITY AS s(kind,id,ord) ORDER BY s.ord;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("kinds", job.State.Sources.Select(source => source.Kind).ToArray());
+        command.Parameters.AddWithValue("ids", job.State.Sources.Select(source => source.Id).ToArray());
+        var result = new List<SkillWindowSignal>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token))
+            result.Add(new(reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.IsDBNull(4) ? "" : reader.GetString(4)));
+        return result;
+    }
+
     // A revision is refined only after it was used and has stood for a day: 111 of 131 production refinements came within
     // 24 h of the revision they replaced (76 within an hour) and only 23 followed any use of it; requiring both would have
     // allowed 12 (review/feature-audit-20261111/skills-quality-r14.md). A tool failure after the use lifts the wait.

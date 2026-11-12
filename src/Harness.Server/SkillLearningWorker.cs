@@ -250,6 +250,15 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
+                        // Only a window with an error then a fix, a user's instruction about method, or several successful
+                        // tool calls with a check reaches the model (docs/goals-and-skills.md, "Evidence gate").
+                        if (job.State.Unresolved.Length == 0 && EvidenceGate(await store.WindowSignalsAsync(job, authority)) is { } skipped)
+                        {
+                            if (logger.IsEnabled(LogLevel.Information))
+                                logger.LogInformation("Skill learning job {JobId} skipped discovery: {Reason}.", job.Id, skipped);
+                            await store.SaveAsync(job, "done", job.State with { Routines = [] }, token);
+                            break;
+                        }
                         var submission = await CompleteAsync(job, provider, references, DiscoveryInput(job.State, references), SkillLearningContract.DiscoveryFunction,
                             (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
@@ -690,6 +699,34 @@ internal sealed class SkillLearningWorker(
         return result;
     }
 
+    // The evidence gate (round 14): a window reaches discovery only with a server-visible sign of a learnable method. On
+    // 863 production windows it skipped 309 (all role-play, 166 of 187 voice/chat), and every window of the eval set
+    // holding a worthy routine passed (review/feature-audit-20261111/skills-quality-r14.md). Null admits.
+    internal const int GateSuccessfulCalls = 3;
+    private static readonly System.Text.RegularExpressions.Regex Instruction = new(
+        @"(^|\b)(no[,.!]|nope\b|not (that|what|like)\b|instead\b|don'?t\b|do not\b|never\b|always\b|make sure\b|shouldn'?t\b|should\b|wrong\b|you need to\b|you have to\b|please use\b|use the\b|stop\b)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex Check = new(
+        @"(test|check|verify|assert|build|grep|\bcat\b|\bls\b|status|snapshot|screenshot|curl|diff|node -e|--version|readback|inspect|evaluate|run_code)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly HashSet<string> DelegationTools = new(StringComparer.Ordinal)
+        { "subagent", "team", "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait" };
+
+    internal static string? EvidenceGate(IReadOnlyList<SkillWindowSignal> window)
+    {
+        var tools = window.Where(item => item.Kind == "job" || item.Kind == "tool" && item.Name is { } name && !DelegationTools.Contains(name)).ToArray();
+        if (tools.Length == 0) return "no_tool_execution";
+        // An error then a fix: a call that did not succeed followed by a successful call of the same tool.
+        for (var index = 0; index < tools.Length; index++)
+            if (tools[index].Status != "succeeded" && tools.Skip(index + 1).Any(later => later.Name == tools[index].Name && later.Status == "succeeded"))
+                return null;
+        // The user said how to do something (a correction or a procedure instruction) while tools were in use.
+        if (window.Any(item => item.Kind == "message" && item.Name == "user" && Instruction.IsMatch(item.Text))) return null;
+        var succeeded = tools.Where(item => item.Status == "succeeded").ToArray();
+        if (succeeded.Length >= GateSuccessfulCalls && succeeded.Any(item => item.Kind == "job" || Check.IsMatch(item.Text))) return null;
+        return "no_learnable_signal";
+    }
+
     // Deterministic admission of discovered routines before any distillation call (docs/goals-and-skills.md, "What is
     // worth a skill"). A routine its own discoverer classifies as one of the non-skill kinds, or that cites no tool or job
     // execution, cannot become a skill: the learner can verify an outcome only from execution evidence.
@@ -814,7 +851,8 @@ internal sealed class SkillLearningWorker(
             var (_, existing, revision, applied, rewording) = Refinement(root.GetProperty("refinement")[0], related, refinable);
             if (root.GetProperty("candidates").GetArrayLength() != 0)
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
-                    "A refinement carries only its operations: submit candidates: [] with it, or refinement: [] for a new skill.", reason: "refinement_with_candidate") { SchemaPath = "$.candidates" };
+                    "A refinement carries only its operations: submit candidates: [] with it, or refinement: [] for a new skill.", reason: "refinement_with_candidate")
+                { SchemaPath = "$.candidates" };
             return new(applied, Cited(true), existing, revision, RewordingOps: rewording);
         }
         if (root.GetProperty("candidates").GetArrayLength() == 0)
@@ -828,7 +866,8 @@ internal sealed class SkillLearningWorker(
         var kind = SkillLearningContract.At(prefix + ".kind", () => SkillLearningContract.Text(item.GetProperty("kind"), MaxAssessmentCharacters));
         if (!SkillLearningContract.RoutineKinds.Contains(kind, StringComparer.Ordinal))
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
-                "kind must be exactly one of: " + string.Join(", ", SkillLearningContract.RoutineKinds) + ".", reason: "invalid_kind") { SchemaPath = prefix + ".kind" };
+                "kind must be exactly one of: " + string.Join(", ", SkillLearningContract.RoutineKinds) + ".", reason: "invalid_kind")
+            { SchemaPath = prefix + ".kind" };
         var nonObvious = item.GetProperty("nonObvious");
         if (nonObvious.ValueKind != JsonValueKind.Array || nonObvious.GetArrayLength() > MaxNonObviousItems)
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, $"nonObvious must be an array of at most {MaxNonObviousItems} strings.", reason: "array_count_or_type") { SchemaPath = prefix + ".nonObvious" };
@@ -957,8 +996,12 @@ internal sealed class SkillLearningWorker(
         }
         var applied = document with
         {
-            UseWhen = Apply("useWhen").Single(), Requires = Apply("requires"), Procedure = Apply("procedure"),
-            Avoid = Apply("avoid"), Verify = Apply("verify"), CapabilityRequirements = Apply("capabilityRequirements")
+            UseWhen = Apply("useWhen").Single(),
+            Requires = Apply("requires"),
+            Procedure = Apply("procedure"),
+            Avoid = Apply("avoid"),
+            Verify = Apply("verify"),
+            CapabilityRequirements = Apply("capabilityRequirements")
         };
         if (current is not null)
         {
@@ -994,6 +1037,10 @@ internal sealed record DistilledCandidate(SkillDocument? Candidate, string[] Ref
 
 // A learned skill used (delivered or looked up) in a run of the window. Refinable: its current revision was the one used
 // and is at least SkillLearningStore.RefinementCooldown old, or a tool failed in the window after that use.
+// One frozen source as the evidence gate reads it: kind, message role or tool name, tool status, and the user's text or
+// the tool's command and arguments (bounded).
+internal sealed record SkillWindowSignal(string Kind, string? Name, string? Status, string Text);
+
 internal sealed record SkillInPlay(Guid Id, int Revision, bool Refinable, bool FailedAfterUse);
 
 internal sealed class SkillLearningStaleException : Exception { }

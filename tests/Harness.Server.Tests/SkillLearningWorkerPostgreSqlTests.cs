@@ -178,6 +178,19 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await context.AssertCompletedAsync(2, ct);
         });
 
+    // Round 14 evidence gate: production mined every chat and role-play window (309 of 863 windows had no tool error then
+    // fix, no user instruction and no checked tool work); such a window now ends without a provider call.
+    [PostgreSqlFact]
+    public Task ChatOnlyWindowEndsWithoutAProviderCall() => RunScriptedAsync(
+        ["*leans closer* Tell me a story about the sea.", "What a lovely evening it is."],
+        (_, _) => throw new InvalidOperationException("The evidence gate admits no call for this window."),
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(0, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+        }, errorThenFix: false);
+
     [PostgreSqlFact]
     public Task OverlongDiscoveryFieldsReceiveCountedFeedbackAndRecover() => RunScriptedAsync(
         ["The archive member validation and extraction passed an independent readback."],
@@ -223,7 +236,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         (call, messages) =>
         {
             using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
-            Assert.Equal(["e1", "e2"], input.RootElement.GetProperty("evidence").EnumerateArray().Select(item => item.GetProperty("Ref").GetString()));
+            Assert.Equal(["e1", "e2", "e3"], input.RootElement.GetProperty("evidence").EnumerateArray().Select(item => item.GetProperty("Ref").GetString()));
             switch (call)
             {
                 case 1:
@@ -248,7 +261,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                   AND c.open_sources @> jsonb_build_array(jsonb_build_object('Kind','message','Id',m.id))
                 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN skill_learning_scopes c ON c.scope_id=s.id JOIN messages m ON m.conversation_id=s.conversation_id
-                JOIN tool_executions t ON t.conversation_id=s.conversation_id
+                JOIN tool_executions t ON t.conversation_id=s.conversation_id AND t.status='failed'
                 WHERE s.conversation_id=@conversation
                 """, ct));
             for (var stage = 0; stage < 3; stage++) Assert.True(await context.Worker.ProcessOneAsync(ct));
@@ -262,7 +275,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                   AND p.content_hash=encode(sha256(convert_to(m.content,'UTF8')),'hex')
                 """, ct));
             Assert.Equal(2L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id WHERE k.owner_user_id=@owner", ct));
-        }, tool: true);
+        });
 
     // Production failure: a source UUID mis-copied by one character (d05d7025-… cited as 005d7025-…).
     // Near-miss identifiers are never guessed; the correction names the index and the valid handles.
@@ -277,10 +290,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             using var parsed = JsonDocument.Parse(feedback);
             Assert.Equal("unknown_reference", parsed.RootElement.GetProperty("reasonCode").GetString());
             Assert.Equal("$.routines[0].evidenceRefs[1]", parsed.RootElement.GetProperty("path").GetString());
-            Assert.Equal("e1 to e3", parsed.RootElement.GetProperty("validEvidenceRefs").GetString());
-            Assert.Contains("e1 to e3", parsed.RootElement.GetProperty("reason").GetString());
+            Assert.Equal("e1 to e4", parsed.RootElement.GetProperty("validEvidenceRefs").GetString());
+            Assert.Contains("e1 to e4", parsed.RootElement.GetProperty("reason").GetString());
             Assert.DoesNotMatch("[0-9a-f]{8}-[0-9a-f]{4}-", feedback);
-            return Discovery(routines: [Routine("e1", "e2", "e3")]);
+            return Discovery(routines: [Routine("e1", "e2", "e3", "e4")]);
         },
         async (context, ct) =>
         {
@@ -293,7 +306,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                     UNION ALL SELECT t.id::text FROM tool_executions t WHERE t.conversation_id=@conversation) cited)
                 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation
                 """, ct));
-        }, tool: true);
+        });
 
     [PostgreSqlFact]
     public Task SourceReadByHandlePersistsTheExactSourceIdentity() => RunScriptedAsync(
@@ -301,7 +314,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         (call, messages) =>
         {
             using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
-            var evidence = Assert.Single(input.RootElement.GetProperty("evidence").EnumerateArray());
+            var evidence = input.RootElement.GetProperty("evidence")[0];
             Assert.Equal("e1", evidence.GetProperty("Ref").GetString());
             if (call == 1) return Discovery(reads: [new { sourceRef = "e1", offset = 8192 }]);
             Assert.Contains("[Original source fragment at Unicode offset 8192]", evidence.GetProperty("Content").GetString());
@@ -320,6 +333,24 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             await context.AssertCompletedAsync(2, ct);
         });
+
+    // A failed tool call and its successful repeat after the window's messages: the evidence gate admits the window.
+    private static async Task SeedErrorThenFixAsync(NpgsqlConnection connection, Guid owner, Guid agent, Guid conversation, CancellationToken ct)
+    {
+        await using var execution = new NpgsqlCommand("""
+            INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
+                provider_result_content,started_at,completed_at)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'archive-check',gen_random_uuid(),'exec','{}','tar -tvf archive.tar','failed',2,
+                'tar: archive.tar: Cannot open',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second'),
+              (gen_random_uuid(),@owner,@agent,@conversation,@run,2,2,'archive-recheck',gen_random_uuid(),'exec','{}','tar -tvf ./archive.tar','succeeded',0,
+                'all members beneath the destination',clock_timestamp()+interval '2 seconds',clock_timestamp()+interval '2 seconds');
+            """, connection);
+        execution.Parameters.AddWithValue("run", Guid.NewGuid()); execution.Parameters.AddWithValue("owner", owner);
+        execution.Parameters.AddWithValue("agent", agent); execution.Parameters.AddWithValue("conversation", conversation);
+        await execution.ExecuteNonQueryAsync(ct);
+    }
 
     private static string Discovery(object[]? routines = null, object[]? unresolved = null, object[]? reads = null) => JsonSerializer.Serialize(new
     {
@@ -383,7 +414,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     // in scripted output is replaced with the Nth seeded message ID before validation, and
     // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
-        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool tool = false)
+        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
@@ -411,21 +442,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 insert.Parameters.AddWithValue("content", messages[index]);
                 await insert.ExecuteNonQueryAsync(ct);
             }
-            // An optional tool execution after the messages: the window's last source, the execution evidence a skill needs.
-            if (tool)
-            {
-                await using var execution = new NpgsqlCommand("""
-                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
-                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
-                        provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
-                        provider_result_content,started_at,completed_at)
-                    VALUES(gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'archive-check',gen_random_uuid(),'exec','{}','tar -tvf archive.tar','succeeded',0,
-                        'all members beneath the destination',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second');
-                    """, connection);
-                execution.Parameters.AddWithValue("run", Guid.NewGuid()); execution.Parameters.AddWithValue("owner", owner.Id);
-                execution.Parameters.AddWithValue("agent", agent); execution.Parameters.AddWithValue("conversation", conversation);
-                await execution.ExecuteNonQueryAsync(ct);
-            }
+            if (errorThenFix) await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
@@ -499,7 +516,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill loop','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill loop');
-                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Always list archive members before extracting; the validation passed an independent readback.');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
                 INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                     provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
@@ -520,7 +537,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             {
                 await using var transaction = await connection.BeginTransactionAsync(ct);
                 predecessor = await catalog.PublishAsync(connection, transaction, owner.Id, agent, SkillContractTests.Example,
-                    [new("message", message, SkillContract.HashContent("The archive member validation and extraction passed an independent readback."))], true, ct);
+                    [new("message", message, SkillContract.HashContent("Always list archive members before extracting; the validation passed an independent readback."))], true, ct);
                 Assert.NotNull(predecessor);
                 await transaction.CommitAsync(ct);
                 // In play: delivered in this window's run, a day after its revision was written (SkillLearningStore.InPlayAsync).
@@ -735,6 +752,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 seed.Parameters.AddWithValue("conversation", conversation);
                 await seed.ExecuteNonQueryAsync(ct);
             }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
@@ -843,6 +861,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
                 await seed.ExecuteNonQueryAsync(ct);
             }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
@@ -1043,7 +1062,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill publish','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill publish');
-                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Always list archive members before extracting; the validation passed an independent readback.');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
                 INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                     provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
