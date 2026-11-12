@@ -68,7 +68,7 @@ Coding conversations receive the base catalogue plus three tools (a subagent chi
 
 Language packs add `diagnostics` and `code_navigate`; in coding conversations Harness also analyses the whole worktree on demand, sends a small `[Harness project diagnostics]` frame at a turn's input when the problems changed, and serves the cache through `diagnostics` with `scope: "project"` ([Project-wide diagnostics](language-packs.md#project-wide-diagnostics)).
 
-The overlay also appends one system-prompt block (`[Harness coding mode]`: project, branch, base, the git tools, the pull-request route and that the Playwright tools stay rooted at the agent workspace). It is applied by `CodingOverlay.EffectiveSystemPrompt` at every prompt assembly, so the continuation fingerprint hashes exactly what the model receives. The block names no mode.
+The overlay also appends one system-prompt block (`[Harness coding mode]`: project, branch, base, the git tools, the pull-request route and that the Playwright tools run in the agent workspace while their saved files are copied into the worktree under `.playwright-cli/`, [Browser files in coding conversations](browser.md#browser-files-in-coding-conversations)). It is applied by `CodingOverlay.EffectiveSystemPrompt` at every prompt assembly, so the continuation fingerprint hashes exactly what the model receives. The block names no mode.
 
 ## Plan mode
 

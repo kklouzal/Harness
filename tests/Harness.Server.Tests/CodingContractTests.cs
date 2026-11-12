@@ -149,7 +149,7 @@ public sealed class CodingContractTests
         Assert.Equal(prompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding with { }));
         Assert.StartsWith("Agent prompt.\n\n" + CodingOverlay.BlockOpen, prompt);
         foreach (var expected in new[] { "Project: Parser", "harness/fix-1234abcd", "based on main", GitTools.InspectName,
-                     GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "The Playwright tools stay rooted at the agent workspace" })
+                     GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "files they save are copied here under .playwright-cli/" })
             Assert.Contains(expected, prompt);
         Assert.DoesNotContain("currently", prompt);
         var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });
@@ -187,7 +187,7 @@ public sealed class CodingContractTests
     {
         const string open = "[Harness coding mode]\n";
         const string tail = "Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n" +
-            "The Playwright tools stay rooted at the agent workspace, not this worktree.\n[/Harness coding mode]";
+            "The Playwright tools run in the agent workspace; files they save are copied here under .playwright-cli/ (worktree_path in their result).\n[/Harness coding mode]";
         var root = new CodingOverlayContext("Parser", "harness/fix-1234abcd", "main", Conversation, Child: false);
         const string rootHead = open + "Project: Parser. Your workspace root is this conversation's own git worktree on branch harness/fix-1234abcd, " +
             "based on main.\nHarness records a checkpoint after each tool group that changes files and commits your work to this branch at the " +
