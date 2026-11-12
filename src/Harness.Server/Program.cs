@@ -121,6 +121,7 @@ builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
 builder.Services.AddSingleton(services => new SkillStore(services.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(services => new SkillOutcomeStore(services.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<SkillProviderActivity>();
 builder.Services.AddSingleton<SkillLearningStore>();
 builder.Services.AddHostedService<SkillLearningWorker>();

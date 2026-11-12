@@ -31,6 +31,8 @@ internal static class RowLevelSecurity
         "memory_wiki_passages", "memory_wiki_passage_jobs", "active_memory_notes", "active_memory_thresholds",
         "active_memory_calibrations", "team_members", "team_messages", "team_message_deliveries",
         "team_waits", "team_board_reads", "team_notices",
+        "skill_signatures", "skill_aliases", "skill_uses", "skill_usage_reviews", "skill_observations",
+        "skill_curator_state", "skill_curator_events",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
