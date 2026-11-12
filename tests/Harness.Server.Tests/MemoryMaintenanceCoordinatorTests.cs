@@ -244,8 +244,8 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 }
             }
         });
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryMaintenanceCoordinator.ParseConsolidationDecision(deletesKeep, pages));
+        // A group that deletes only its own keeper keeps that page: it deletes nothing (a live gemma4 replay sent one per page).
+        Assert.Empty(MemoryMaintenanceCoordinator.ParseConsolidationDecision(deletesKeep, pages));
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseConsolidationDecision(
                 "{\"groups\":[],\"operations\":[]}", pages));
@@ -256,8 +256,8 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 JsonSerializer.Serialize(new { groups }), pages)).Message;
         var one = "p1";
         var two = "p2";
-        Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[0] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
-            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { one } } }));
+        Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[1] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two, one } } }));
         Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
                 new { keepPageId = two, deletePageIds = new[] { "p3" } } }));
@@ -432,18 +432,31 @@ public sealed class MemoryMaintenanceCoordinatorTests
         string Plan(object groups, params object[] updates) => JsonSerializer.Serialize(new { groups, updates });
         var plan = MemoryMaintenanceCoordinator.ParseConsolidationPlan(
             Plan(new[] { new { keepPageId = "p1", deletePageIds = new[] { "p2" } } },
-                new { pageId = "p3", title = "Three", markdown = "Reorganized." }), pages);
+                new { pageId = "p3", title = "Title", markdown = "# Body\n\nReorganized." }), pages);
         Assert.Equal([pages[1].Id], plan.Deletes);
         Assert.Equal(pages[2].Id, Assert.Single(plan.Updates).PageId);
 
         string Rejection(string json) => Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseConsolidationPlan(json, pages)).Message;
+
+        // A live gemma4 replay (2026-11-12) "reorganized" 16 KiB and 53 KiB pages into 5 KiB and 3 KiB summaries and
+        // proposed deleting large pages into a 3 KiB keeper; both rules then passed. An update keeps every word of its
+        // page, and a deleted page's numbers, dates and versions must be on its keeper.
+        var rich = new[] { Page("game", markdown: "Level cap 60. Prestige unlocks at level 50 in v2.3."), Page("short", markdown: "Prestige exists.") };
+        Assert.Equal("Consolidation updates[0] drops 9 distinct words of p1 (51 bytes became 17). An update only reorganizes a page: keep every sentence, word, number and qualification of the source, or leave the page out of updates.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(
+                Plan(Array.Empty<object>(), new { pageId = "p1", title = "Game", markdown = "# Game\n\nPrestige." }), rich)).Message);
+        Assert.Equal("Consolidation groups[0] deletes p1, but 4 distinct numbers, dates or versions on it are not on its keeper p2; delete a page only when the unchanged keeper already states all of its knowledge, otherwise keep both pages.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(
+                Plan(new[] { new { keepPageId = "p2", deletePageIds = new[] { "p1" } } }), rich)).Message);
+        Assert.Equal([rich[1].Id], MemoryMaintenanceCoordinator.ParseConsolidationPlan(
+            Plan(new[] { new { keepPageId = "p1", deletePageIds = new[] { "p2" } } }), rich).Deletes);
         var deletion = new[] { new { keepPageId = "p1", deletePageIds = new[] { "p2" } } };
         Assert.Equal("Consolidation updates[0] pageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
             Rejection(Plan(Array.Empty<object>(), new { pageId = "p5", title = "T", markdown = "M" })));
         Assert.Equal("Consolidation updates[1] updates the same page as an earlier update.",
-            Rejection(Plan(Array.Empty<object>(), new { pageId = "p3", title = "T", markdown = "M" },
-                new { pageId = "p3", title = "T", markdown = "N" })));
+            Rejection(Plan(Array.Empty<object>(), new { pageId = "p3", title = "T", markdown = "Body M" },
+                new { pageId = "p3", title = "T", markdown = "Body N" })));
         Assert.Equal("Consolidation updates[0] updates a page this batch deletes.",
             Rejection(Plan(deletion, new { pageId = "p2", title = "T", markdown = "M" })));
         Assert.Equal("Consolidation updates[0] must contain exactly a string pageId, title and markdown.",

@@ -103,7 +103,7 @@ public sealed class MemoryWikiEditorialTests
     {
         var one = Page("systems/database", "Investigated PostgreSQL; selected PostgreSQL; migration is not deployed.");
         var two = Page("systems/notes", "The migration has not been deployed.");
-        var replacement = "# Database\n\n## Current state\nPostgreSQL was selected. Production migration is not deployed.";
+        var replacement = "# Database\n\n## Current state\nInvestigated PostgreSQL; selected PostgreSQL.\n\n## Open\nMigration is not deployed.";
         string Decision(object[] groups) => JsonSerializer.Serialize(new { groups, updates = new[] { new { pageId = "p1", title = "Database", markdown = replacement } } });
         var result = MemoryMaintenanceCoordinator.ParseConsolidationPlan(Decision([]), [one, two]);
         Assert.Empty(result.Deletes);
@@ -117,10 +117,10 @@ public sealed class MemoryWikiEditorialTests
     [Fact]
     public void OversizedLegacyPageCannotBeReplacedFromARestrictedEditorialOperation()
     {
-        var page = Page("legacy/large", new string('a', 65537));
+        var page = Page("legacy/large", new string('a', 32769));
         var json = JsonSerializer.Serialize(new { groups = Array.Empty<object>(), updates = new[] { new { pageId = "p1", title = "New title", markdown = "Not a complete representation." } } });
         var oversized = Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(json, [page]));
-        Assert.Equal("Consolidation updates[0] updates a source page larger than 65536 bytes.", oversized.Message);
+        Assert.Equal("Consolidation updates[0] updates a source page larger than 32768 bytes.", oversized.Message);
     }
 
     [Fact]

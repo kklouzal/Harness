@@ -200,6 +200,47 @@ public sealed class MemoryCuratorAppendTests
         Assert.Equal(ExistingBody + "\n\nThe new fact.", decision.Operations[1].Markdown);
     }
 
+    // Production 2026-11-07..11-12 (an explicit revise failed ten attempts) and a replay of it: gemma4 rewrote a page as
+    // append, delete, then upsert of the same path. Applied in order that leaves the upsert's complete body, which one
+    // upsert does while keeping the page's identity; the rejection's correction instead deleted the page.
+    [Fact]
+    public void ADeleteFollowedByAnUpsertOfTheSamePathIsOneReplacementThatKeepsThePage()
+    {
+        var context = Context(ExistingBody);
+        const string rewritten = "# Deployment\n\nNever deploy without approval. Rewritten with the correction.";
+        var replacement = new { action = "upsert", path = "systems/deployment", title = "Deployment", markdown = rewritten };
+        var created = new { action = "upsert", path = "systems/audit", title = "Audit", markdown = "A new page." };
+        foreach (var proposal in new[]
+        {
+            Decision(created, new { action = "delete", path = "systems/deployment" }, replacement),
+            Decision(created, new { action = "append", path = "systems/deployment", markdown = "An addition." },
+                new { action = "delete", path = "systems/deployment" }, replacement)
+        })
+        {
+            var decision = MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: true);
+            Assert.Equal(2, decision.Operations.Count);
+            var page = decision.Operations[1];
+            Assert.Equal(CuratorPageAction.Upsert, page.Action);
+            Assert.Equal("systems/deployment", page.Path);
+            Assert.Equal(rewritten, page.Markdown);
+            Assert.Equal(context[0].PageId, page.ExistingPageId);
+            Assert.Equal(context[0].PageUpdatedAt, page.ExistingUpdatedAt);
+            Assert.DoesNotContain(decision.Operations, operation => operation.Action == CuratorPageAction.Delete);
+        }
+        // Any other shape on a shared path keeps its rejection; one involving a delete says how to rewrite instead.
+        foreach (var proposal in new[]
+        {
+            Decision(replacement, new { action = "delete", path = "systems/deployment" }),
+            Decision(new { action = "delete", path = "systems/deployment" }, replacement,
+                new { action = "append", path = "systems/deployment", markdown = "After the rewrite." }),
+            Decision(new { action = "delete", path = "systems/deployment" }, new { action = "append", path = "systems/deployment", markdown = "x" })
+        })
+        {
+            var error = Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: true));
+            Assert.Contains("give one upsert with its complete new body at the same path", error.Message);
+        }
+    }
+
     private static MemoryCuratorWorker.SelectedContextPage[] Context(string markdown)
     {
         var id = Guid.NewGuid();

@@ -1394,7 +1394,7 @@ internal sealed partial class MemoryMaintenanceStore
                 || string.IsNullOrWhiteSpace(update.Title) || update.Title.EnumerateRunes().Count() > MemoryWikiValidation.MaxTitleLength
                 || !TextBounds.IsPersistable(update.Title) || string.IsNullOrWhiteSpace(update.Markdown)
                 || !TextBounds.IsPersistable(update.Markdown) || Encoding.UTF8.GetByteCount(update.Markdown) > 32_768
-                || Encoding.UTF8.GetByteCount(supplied[update.PageId].Markdown) > 65_536)) return false;
+                || Encoding.UTF8.GetByteCount(supplied[update.PageId].Markdown) > MemoryMaintenanceCoordinator.MaxConsolidationRewriteSourceBytes)) return false;
         var operations = ConsolidationOperations(suppliedPages, deletePageIds, updates);
         await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, run.OwnerUserId, run.AgentId, operations, false, cancellationToken);
         foreach (var update in updates.OrderBy(item => supplied[item.PageId].Path, StringComparer.Ordinal))
