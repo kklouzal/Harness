@@ -760,6 +760,7 @@ app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapProviderOutages();
 app.MapSkills();
+app.MapSkillOutcomes();
 app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();

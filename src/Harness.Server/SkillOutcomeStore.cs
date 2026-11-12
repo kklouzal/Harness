@@ -19,6 +19,10 @@ internal enum SkillMissCause { Vocabulary, Timing, Mode, Cap, NotSelected }
 internal sealed record SkillWindow(string Key, Guid ConversationId, Guid? RunId, DateTimeOffset At)
 {
     internal static SkillWindow ForRun(Guid run, Guid conversation, DateTimeOffset at) => new($"run:{run:D}", conversation, run, at);
+
+    // A learning job's window (SkillLearningWorker's SkillWindowReference: job, conversation, sources); a window inside one
+    // run is keyed by that run, so the evaluation and the post-run pass record one observation per (run, skill).
+    internal static SkillWindow ForJob(Guid job, Guid conversation, Guid? run, DateTimeOffset at) => new($"job:{job:D}", conversation, run, at);
 }
 
 /// <summary>One delivery of a skill and what followed it. Outcome fields are null until the run is evaluated.</summary>
@@ -156,6 +160,16 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         );
         CREATE INDEX IF NOT EXISTS skill_curator_events_owner_idx ON skill_curator_events(owner_user_id,at);
         CREATE INDEX IF NOT EXISTS skill_curator_events_skill_idx ON skill_curator_events(skill_id) WHERE skill_id IS NOT NULL;
+        -- A skill_save request marks its scope (skill learning reads it to freeze that scope's window at once, flag 'requested').
+        ALTER TABLE skill_learning_scopes ADD COLUMN IF NOT EXISTS requested_at timestamptz;
+        ALTER TABLE skill_learning_scopes ADD COLUMN IF NOT EXISTS request_note text;
+        DO $skill_request$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_learning_scopes'::regclass
+                AND conname='skill_learning_scopes_request_check') THEN
+                ALTER TABLE skill_learning_scopes ADD CONSTRAINT skill_learning_scopes_request_check CHECK(
+                    request_note IS NULL OR requested_at IS NOT NULL AND char_length(request_note) BETWEEN 1 AND 2000);
+            END IF;
+        END $skill_request$;
         -- No learning effects from a multi-user channel conversation unless its binding allows memory lookups
         -- (MultiUserMemoryLookups): a skill's uses, misses, recurrences and aliases come from the owner's own work.
         CREATE OR REPLACE FUNCTION harness_skill_learning_excluded(p_owner uuid, p_conversation uuid)
@@ -171,21 +185,40 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
 
     internal static string TriggerName(SkillTrigger trigger) => trigger switch
     {
-        SkillTrigger.Task => "task", SkillTrigger.JustInTime => "just_in_time", SkillTrigger.Error => "error",
-        SkillTrigger.Attached => "attached", SkillTrigger.Lookup => "lookup",
+        SkillTrigger.Task => "task",
+        SkillTrigger.JustInTime => "just_in_time",
+        SkillTrigger.Error => "error",
+        SkillTrigger.Attached => "attached",
+        SkillTrigger.Lookup => "lookup",
         _ => throw new ArgumentOutOfRangeException(nameof(trigger)),
     };
 
     internal static string TriageName(SkillUseTriage triage) => triage switch
     {
-        SkillUseTriage.Clean => "clean", SkillUseTriage.Learnable => "learnable", SkillUseTriage.Ignored => "ignored",
+        SkillUseTriage.Clean => "clean",
+        SkillUseTriage.Learnable => "learnable",
+        SkillUseTriage.Ignored => "ignored",
         _ => throw new ArgumentOutOfRangeException(nameof(triage)),
+    };
+
+    /// <summary>A cause by its stored name (the evaluation reports causes as text); null for an unknown one.</summary>
+    internal static SkillMissCause? ParseCause(string? cause) => cause switch
+    {
+        "vocabulary" => SkillMissCause.Vocabulary,
+        "timing" => SkillMissCause.Timing,
+        "mode" => SkillMissCause.Mode,
+        "cap" => SkillMissCause.Cap,
+        "not_selected" => SkillMissCause.NotSelected,
+        _ => null,
     };
 
     internal static string CauseName(SkillMissCause cause) => cause switch
     {
-        SkillMissCause.Vocabulary => "vocabulary", SkillMissCause.Timing => "timing", SkillMissCause.Mode => "mode",
-        SkillMissCause.Cap => "cap", SkillMissCause.NotSelected => "not_selected",
+        SkillMissCause.Vocabulary => "vocabulary",
+        SkillMissCause.Timing => "timing",
+        SkillMissCause.Mode => "mode",
+        SkillMissCause.Cap => "cap",
+        SkillMissCause.NotSelected => "not_selected",
         _ => throw new ArgumentOutOfRangeException(nameof(cause)),
     };
 

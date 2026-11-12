@@ -15,7 +15,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyEightPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentySevenSql = """
+    internal const string RestoreSchemaTwentySevenSql = SchemaVersionTwentyNinePostgreSqlTests.RestoreSchemaTwentyEightSql + """
         UPDATE harness_schema_version SET version = 27;
         ALTER TABLE runs DROP COLUMN IF EXISTS request_skill_ids;
         ALTER TABLE channel_bindings DROP CONSTRAINT IF EXISTS channel_bindings_native_conversation_name_miss_check,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
-import {
+import { decodeSkillOutcomes, describeSkillOutcome, describeSkillReport,
   SKILL_LIBRARY_PATH, libraryListPath, librarySkillPath, decodeSkillPage,
   decodeSkillDetail, decodeSkillMode, decodeMiningStatus, canActivateSkill, emptySkillPageMessage,
   describeMiningFailure, describeMiningRetry, describeSkillRetention, miningIsMoving, skillStatusMeaning, skillTextSegments,
@@ -152,7 +152,7 @@ test('skill text shows code spans as code and leaves everything else literal', (
 test('a status says what agents receive under the current mode', () => {
   assert.match(skillStatusMeaning('active', 'active'), /can receive/)
   for (const mode of ['disabled', 'shadow'] as const) assert.match(skillStatusMeaning('active', mode), /no agent receives skills/)
-  assert.match(skillStatusMeaning('shadow', 'active'), /until you activate it/)
+  assert.match(skillStatusMeaning('shadow', 'active'), /Learning: not given to agents until its procedure recurs in another conversation/)
   assert.match(skillStatusMeaning('retired', 'active'), /no longer/)
 })
 
@@ -246,4 +246,21 @@ test('out of date is explained without blaming a mode change, which restarts a w
   assert.match(MINING_STALE_MEANING, /changed, was reset or was removed/)
   assert.match(MINING_STALE_MEANING, /read again by itself/)
   assert.doesNotMatch(MINING_STALE_MEANING, /mode/)
+})
+
+test('skill outcomes decode and read as sentences', () => {
+  const outcomes = decodeSkillOutcomes({
+    skills: [{ id: 's1', verdict: null, uses: 4, clean: 2, learnable: 1, ignored: 1, corrected: 1, missed: 2, recurrences: 0,
+      pendingRecurrences: 1, pitfallHits: 0, benefit: { with: { runs: 3, toolCalls: 6, errors: 0.3 }, without: { runs: 2, toolCalls: 11, errors: 2 } } }],
+    report: { days: 30, missesByCause: { vocabulary: 2 }, usesByTrigger: { task: 3, just_in_time: 1 }, usesByTriage: { clean: 2, ignored: 1 },
+      lifecycle: { promoted: 1 }, recurrences: { pending: 1 }, usageReviews: {}, providerCallsAdded: 0 },
+  })
+  assert.equal(describeSkillOutcome(outcomes.skills.get('s1')),
+    'used 4 times: followed 3, corrected after 1 · missed 2 times · 1 possible recurrence to confirm · with it 6 calls and 0.3 errors per use, without it 11 and 2')
+  assert.equal(describeSkillOutcome(undefined), null)
+  const report = describeSkillReport(outcomes.report)
+  assert.match(report[0], /3 task match, 1 just in time/)
+  assert.match(report[2], /2 task worded differently/)
+  assert.equal(report[4], 'Model calls added by this tracking: 0.')
+  assert.throws(() => decodeSkillOutcomes({ skills: [{ id: 1 }], report: {} }), /Invalid Skill Library outcomes/)
 })

@@ -66,8 +66,6 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
                 sources.Select(item => runs[item.Run].Conversation).ToHashSet(),
                 sources.Select(item => (runs[item.Run].Conversation, item.At)).ToList()));
         }
-        var candidates = skills.Select(skill => new SkillCandidate(new StoredSkill(skill.Id, 1, "", skill.Document, "", ""), [], skill.Signature)).ToArray();
-        var library = new SkillRelevance.Library(candidates.Select(candidate => candidate.Words));
         var deliveries = Lines(Path.Combine(directory, "receipts.jsonl"))
             .Select(node => (Skill: node["skill"]!.GetValue<Guid>(), Run: node["run"]?.GetValue<Guid?>()))
             .Where(item => item.Run is not null).Select(item => (item.Skill, item.Run!.Value)).ToHashSet();
@@ -76,12 +74,10 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
         var pairs = new List<JsonObject>();
         foreach (var run in runs.Values.Where(run => run.Steps.Count > 0 || run.Task.Length > 0).OrderBy(run => run.Created))
         {
-            var words = SkillRelevance.Words(run.Task);
-            foreach (var (skill, candidate) in skills.Zip(candidates))
+            foreach (var skill in skills)
             {
                 if (run.Created < skill.FirstSource.AddMinutes(-1) && !skill.SourceRuns.Contains(run.Id)) continue; // skill did not exist yet
                 var match = SkillProcedure.Match(skill.Signature, run.Steps);
-                var relevance = SkillRelevance.Score(words, candidate.Words, library);
                 int? jit = null, error = null;
                 for (var index = 1; index <= run.Steps.Count && (jit is null || error is null); index++)
                 {
@@ -97,19 +93,48 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
                     && run.Created >= skill.FirstSource + SkillOutcomeStore.RecurrenceGap;
                 pairs.Add(new JsonObject
                 {
-                    ["skill"] = skill.Id, ["run"] = run.Id, ["status"] = skill.Status, ["source"] = source, ["independent"] = independent, ["laterSame"] = laterSameConversation,
-                    ["score"] = Math.Round(match.Score, 3), ["steps"] = Math.Round(match.StepCoverage, 3), ["keywords"] = Math.Round(match.KeywordCoverage, 3),
-                    ["start"] = match.Start, ["relevance"] = Math.Round(relevance.Score, 3), ["terms"] = relevance.Terms,
-                    ["relevant"] = SkillRelevance.Relevant(relevance), ["jit"] = jit, ["error"] = error,
-                    ["delivered"] = deliveries.Contains((skill.Id, run.Id)), ["calls"] = run.Steps.Count,
+                    ["skill"] = skill.Id,
+                    ["run"] = run.Id,
+                    ["status"] = skill.Status,
+                    ["source"] = source,
+                    ["independent"] = independent,
+                    ["laterSame"] = laterSameConversation,
+                    ["score"] = Math.Round(match.Score, 3),
+                    ["steps"] = Math.Round(match.StepCoverage, 3),
+                    ["keywords"] = Math.Round(match.KeywordCoverage, 3),
+                    ["start"] = match.Start,
+                    ["confirmed"] = SkillProcedure.ConfirmedMatch(skill.Signature, match),
+                    ["jit"] = jit,
+                    ["error"] = error,
+                    ["delivered"] = deliveries.Contains((skill.Id, run.Id)),
+                    ["calls"] = run.Steps.Count,
                 });
             }
         }
+        // Hot-path cost: what a tool boundary adds (SkillContextSession.Trigger: RunSteps plus every signature's prefix and
+        // error checks), measured on every boundary of every replayed run, after a warm-up pass.
+        var signatures = skills.Select(skill => skill.Signature).Where(signature => !signature.Empty).ToArray();
+        var timings = new List<double>();
+        for (var pass = 0; pass < 2; pass++)
+            foreach (var run in runs.Values.Where(run => run.Steps.Count > 0))
+                for (var index = 1; index <= run.Steps.Count; index++)
+                {
+                    var prefix = run.Steps.GetRange(0, index);
+                    var timer = System.Diagnostics.Stopwatch.StartNew();
+                    var hits = 0;
+                    foreach (var signature in signatures)
+                        if (SkillProcedure.ErrorMatches(signature, prefix[^1]) || SkillProcedure.PrefixStarted(signature, prefix)) hits++;
+                    if (pass == 1) timings.Add(timer.Elapsed.TotalMicroseconds);
+                    GC.KeepAlive(hits);
+                }
+        timings.Sort();
+        output.WriteLine($"boundary matching over {signatures.Length} signatures: {timings.Count} boundaries, median {timings[timings.Count / 2]:F1} us, p99 {timings[(int)(timings.Count * 0.99)]:F1} us, max {timings[^1]:F1} us");
+        File.WriteAllText(Path.Combine(directory, "latency.txt"), $"boundaries {timings.Count} median_us {timings[timings.Count / 2]:F1} p99_us {timings[(int)(timings.Count * 0.99)]:F1} max_us {timings[^1]:F1}\n");
         File.WriteAllLines(Path.Combine(directory, "pairs.jsonl"), pairs.Select(pair => pair.ToJsonString()));
         File.WriteAllLines(Path.Combine(directory, "signatures.jsonl"), skills.Select(skill =>
             JsonSerializer.Serialize(new { skill.Id, skill.Document.Title, skill.Signature })));
         // The pool to label: every pair any method flags, and the recorded deliveries.
-        var pool = pairs.Where(pair => !(bool)pair["source"]! && ((double)pair["score"]! >= 0.25 || (bool)pair["relevant"]!
+        var pool = pairs.Where(pair => !(bool)pair["source"]! && ((double)pair["score"]! >= 0.25
             || pair["jit"] is not null || pair["error"] is not null || (bool)pair["delivered"]!)).ToArray();
         var skillById = skills.ToDictionary(skill => skill.Id);
         File.WriteAllLines(Path.Combine(directory, "pool.jsonl"), pool.Select(pair =>
@@ -118,7 +143,8 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
             var run = runs[(Guid)pair["run"]!];
             return new JsonObject
             {
-                ["skill"] = skill.Id, ["run"] = run.Id,
+                ["skill"] = skill.Id,
+                ["run"] = run.Id,
                 ["skillText"] = $"{skill.Document.Title}\nUse when: {skill.Document.UseWhen}\nProcedure: {string.Join(" | ", skill.Document.Procedure)}",
                 ["task"] = run.Task.Length > 700 ? run.Task[..700] : run.Task,
                 ["calls"] = new JsonArray(run.Summaries.Take(60).Select(summary => (JsonNode)summary).ToArray()),
@@ -136,28 +162,27 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
         var labelled = labels.Select(Key).ToHashSet();
         var text = new StringBuilder();
         var byKey = pairs.ToDictionary(pair => ((Guid)pair["skill"]!, (Guid)pair["run"]!));
-        foreach (var threshold in new[] { 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7 })
+        // The pass's own decision: confirmed (counts at once) or a candidate (score >= Candidate, needs confirmation).
+        foreach (var (name, decide) in new (string, Func<JsonObject, bool>)[] {
+            ("confirmed", pair => (bool)pair["confirmed"]!), ("candidate", pair => (double)pair["score"]! >= SkillProcedure.Candidate) })
         {
             // Recurrence: independent later occurrences of the procedure that register.
             var positives = byKey.Where(item => performed.Contains(item.Key) && (bool)item.Value["independent"]!).ToArray();
-            var predicted = byKey.Where(item => (bool)item.Value["independent"]! && (double)item.Value["score"]! >= threshold).ToArray();
+            var predicted = byKey.Where(item => (bool)item.Value["independent"]! && decide(item.Value)).ToArray();
             var truePositive = predicted.Count(item => performed.Contains(item.Key));
             var unlabelled = predicted.Count(item => !labelled.Contains(item.Key));
             var skillsWithLater = positives.Select(item => item.Key.Item1).Distinct().ToArray();
             var skillsRegistered = skillsWithLater.Count(skill => predicted.Any(item => item.Key.Item1 == skill && performed.Contains(item.Key)));
-            text.AppendLine($"recurrence threshold {threshold}: occurrences {truePositive}/{positives.Length} recall, precision {truePositive}/{predicted.Length} (unlabelled {unlabelled}), skills {skillsRegistered}/{skillsWithLater.Length}");
+            text.AppendLine($"recurrence {name}: occurrences {truePositive}/{positives.Length} recall, precision {truePositive}/{predicted.Length} (unlabelled {unlabelled}), skills {skillsRegistered}/{skillsWithLater.Length}");
         }
-        foreach (var floor in new[] { 0.06, 0.08, 0.1, 0.12, 0.15, 0.2, 0.25 })
+        var applicablePairs = byKey.Count(item => applicable.Contains(item.Key) && !(bool)item.Value["source"]!);
+        foreach (var name in new[] { "jit", "error", "delivered", "any" })
         {
-            var relevant = byKey.Where(item => (double)item.Value["relevance"]! >= floor && (int)item.Value["terms"]! >= SkillRelevance.MinimumTerms && !(bool)item.Value["source"]!).ToArray();
-            var good = relevant.Count(item => applicable.Contains(item.Key));
-            var positives = byKey.Count(item => applicable.Contains(item.Key) && !(bool)item.Value["source"]!);
-            text.AppendLine($"task selection floor {floor}: precision {good}/{relevant.Length} (unlabelled {relevant.Count(item => !labelled.Contains(item.Key))}), recall {good}/{positives}");
-        }
-        foreach (var name in new[] { "jit", "error", "delivered" })
-        {
-            var fired = byKey.Where(item => !(bool)item.Value["source"]! && (name == "delivered" ? (bool)item.Value[name]! : item.Value[name] is not null)).ToArray();
-            text.AppendLine($"{name}: precision {fired.Count(item => applicable.Contains(item.Key))}/{fired.Length} (unlabelled {fired.Count(item => !labelled.Contains(item.Key))})");
+            bool Fired(JsonObject pair, string trigger) => trigger == "delivered" ? (bool)pair[trigger]! : pair[trigger] is not null;
+            var fired = byKey.Where(item => !(bool)item.Value["source"]! && (name == "any"
+                ? Fired(item.Value, "jit") || Fired(item.Value, "error") || Fired(item.Value, "delivered") : Fired(item.Value, name))).ToArray();
+            var labelledFired = fired.Where(item => labelled.Contains(item.Key)).ToArray();
+            text.AppendLine($"{name}: fired {fired.Length}, precision {labelledFired.Count(item => applicable.Contains(item.Key))}/{labelledFired.Length} labelled, recall {fired.Count(item => applicable.Contains(item.Key))}/{applicablePairs}");
         }
         File.WriteAllText(Path.Combine(directory, "report.txt"), text.ToString());
         output.WriteLine(text.ToString());

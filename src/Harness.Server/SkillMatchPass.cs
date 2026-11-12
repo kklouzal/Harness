@@ -42,7 +42,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
     }
 
     private sealed record Catalog(Guid Id, int Revision, string Status, string Origin, SkillDocument Document, SkillSignature Signature,
-        string[] Aliases, string? Verdict);
+        string[] Aliases, string? Verdict, DateTimeOffset Created, Guid[] SourceRuns);
 
     private sealed record RunRecord(Guid Id, Guid Conversation, DateTimeOffset Completed, string Task, string? NextUser,
         List<SkillToolStep> Steps, List<SkillWindowSignal> Signals, HashSet<Guid> LookedUp);
@@ -107,7 +107,8 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
                         "hindsight", match.Score, cancellationToken) ? 1 : 0;
                 continue;
             }
-            if (match.Score < SkillProcedure.Candidate) continue;
+            // The runs a skill was learned from, and runs before it existed, are its history, not misses or recurrences.
+            if (match.Score < SkillProcedure.Candidate || skill.SourceRuns.Contains(run.Id) || run.Completed <= skill.Created) continue;
             if (skill.Status == "shadow")
             {
                 if (skill.Origin == "learned" && await outcomes.RecordRecurrenceAsync(owner, skill.Id, window, "hindsight", match.Score,
@@ -247,7 +248,10 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT s.id,r.revision,s.status,s.origin,r.document::text,g.signature::text,
-                COALESCE((SELECT array_agg(a.term ORDER BY a.added_at,a.term) FROM skill_aliases a WHERE a.skill_id=s.id),'{}'),s.owner_verdict
+                COALESCE((SELECT array_agg(a.term ORDER BY a.added_at,a.term) FROM skill_aliases a WHERE a.skill_id=s.id),'{}'),s.owner_verdict,
+                (SELECT min(created_at) FROM skill_revisions WHERE skill_id=s.id),
+                COALESCE((SELECT array_agg(DISTINCT t.run_id) FROM skill_revision_sources src JOIN tool_executions t ON t.id=src.source_id
+                    AND src.kind='tool' WHERE src.skill_id=s.id),'{}')
             FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
             JOIN skill_signatures g ON g.skill_id=r.skill_id AND g.revision=r.revision AND g.version=@version
             WHERE s.owner_user_id=@owner AND s.status IN ('active','shadow') ORDER BY s.id;
@@ -259,7 +263,8 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
             if (SkillOutcomeStore.Deserialize(reader.GetString(5)) is { Empty: false } signature)
                 result.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3),
                     JsonSerializer.Deserialize<SkillDocument>(reader.GetString(4), SkillContract.Json)!, signature,
-                    reader.GetFieldValue<string[]>(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
+                    reader.GetFieldValue<string[]>(6), reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.GetFieldValue<DateTimeOffset>(8), reader.GetFieldValue<Guid[]>(9)));
         return result;
     }
 
