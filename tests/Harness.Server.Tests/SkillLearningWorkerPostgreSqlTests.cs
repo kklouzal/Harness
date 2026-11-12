@@ -472,7 +472,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
             Assert.Equal(SkillContractTests.Example.Title, input.RootElement.GetProperty("skill").GetProperty("title").GetString());
             Assert.Equal(2, input.RootElement.GetProperty("evidence").GetArrayLength());
-            return JsonSerializer.Serialize(new { reason = "The run listed the archive members before extracting.", performed, evidenceRefs = performed ? new[] { "e2" } : [], readRequests = Array.Empty<object>() });
+            return JsonSerializer.Serialize(new { reason = "The run listed the archive members before extracting.", sameTask = true, performed, evidenceRefs = performed ? new[] { "e2" } : [], readRequests = Array.Empty<object>() });
         },
         async (context, ct) =>
         {
