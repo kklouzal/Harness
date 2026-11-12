@@ -365,7 +365,7 @@ export const ChatComposer = memo(function ChatComposer({
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
         <button aria-expanded={moreShown} className="composer-more" onClick={() => setMoreShown((shown) => !shown)}
-          onMouseDown={(event) => event.preventDefault()} title="Show the view toggles, the Runtime strip and the way back to the list while typing" type="button">
+          onMouseDown={(event) => event.preventDefault()} title="Show the top bar, the view toggles, the Runtime strip and the way back to the list while typing" type="button">
           More
         </button>
         <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}

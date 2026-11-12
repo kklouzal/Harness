@@ -2885,6 +2885,19 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .workspace-frame:has(.message-form:focus-within:not([data-composer-more])) > :is(.workspace-pane-switch, .jobs-inspector) { position: absolute; width: 1px; height: 1px; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) .composer-actions > .composer-view-toggles { display: none; }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) > label[for="message"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) textarea { margin-top: var(--space-2); }
   :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more { display: inline-flex; margin-block: var(--space-1); }
+  /* The keyboard leaves a phone about 320-420 px: while typing the top bar steps aside as the pane switch does (out of
+     sight, still in the Tab order and the accessibility tree; focus there leaves the composer and shows it again, and so
+     does More), the conversation header keeps its one row (title, settings, MCP, Stop) without padding, and the composer
+     keeps only thin margins. The message box shows two lines and grows with its text up to about a third of the visible
+     height (never less than the two lines), so Send and the action row stay above the keyboard however long the draft. */
+  :root[data-viewport-short] .app-shell:has(.message-form:focus-within:not([data-composer-more])) > .topbar { position: absolute; width: 1px; height: 1px; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :root[data-viewport-short] .app-shell:has(.message-form:focus-within:not([data-composer-more])) { padding-bottom: 0; }
+  :root[data-viewport-short] .workspace-frame:has(.message-form:focus-within:not([data-composer-more])) .workspace-content > .workspace-header { padding-block: 0; }
+  :root[data-viewport-short] .workspace-frame:has(.message-form:focus-within:not([data-composer-more])) .workspace-content > .workspace-header > .workspace-toolbar > .run-button { height: 2rem; min-height: 0; }
+  :root[data-viewport-short] .message-form:focus-within { margin-bottom: 0.125rem; }
+  :root[data-viewport-short] .message-form:focus-within textarea { min-height: calc(3.2em + 2 * var(--space-1)); max-height: max(calc(3.2em + 2 * var(--space-1)), min(18rem, var(--visual-viewport-height, 100dvh) * 0.3)); }
+  :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) textarea { margin-top: var(--space-1); }
+  :root[data-viewport-short] .message-form:focus-within .composer-actions > :is(.manual-compaction, .message-submit, .composer-more), :root[data-viewport-short] .message-form:focus-within .composer-actions > .confirm-action > button, :root[data-viewport-short] .message-form:focus-within > .attachment-controls :is(button, label) { min-height: 2.25rem; }
+  :root[data-viewport-short] .message-form:focus-within .composer-actions > :is(.manual-compaction, .message-submit, .composer-more), :root[data-viewport-short] .message-form:focus-within .composer-actions > .confirm-action > button, :root[data-viewport-short] .message-form:focus-within > .attachment-controls { margin-block: 0.125rem; }
 }

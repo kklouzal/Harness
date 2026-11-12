@@ -269,8 +269,8 @@ try {
 
   async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
     { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
-  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null, channels = null } = {}) {
-    const context = await browser.newContext({ viewport, locale: 'en-US' })
+  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null, channels = null, touch = false } = {}) {
+    const context = await browser.newContext({ viewport, locale: 'en-US', hasTouch: touch })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
       reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map(), authenticationEvents: new EventEmitter(), providersFail: false,
@@ -3440,31 +3440,32 @@ try {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     await page.goto(origin)
     await page.locator('#message').waitFor()
-    await check('phone typing with a short visible height sets aside the view toggles, pane switch and Runtime strip; More brings them back', async () => {
+    await check('phone typing with a short visible height sets aside the top bar, view toggles, pane switch and Runtime strip; More brings them back', async () => {
       const layout = () => page.evaluate(() => {
         const seen = (selector) => { const element = document.querySelector(selector); return element !== null && element.getBoundingClientRect().height > 2 }
         const more = document.querySelector('.composer-more')
-        return { toggles: seen('.composer-view-toggles label'), paneSwitch: seen('.workspace-frame[data-view="chat"] > .workspace-pane-switch'),
+        return { topbar: seen('.topbar'), toggles: seen('.composer-view-toggles label'), paneSwitch: seen('.workspace-frame[data-view="chat"] > .workspace-pane-switch'),
           runtime: seen('.workspace-frame[data-view="chat"] > .jobs-inspector'), more: seen('.composer-more'), expanded: more?.getAttribute('aria-expanded') ?? null,
           send: seen('.message-submit'), attach: seen('.message-form > .attachment-controls button'), transcript: Math.round(document.querySelector('.messages').getBoundingClientRect().height) }
       })
       // A tall phone: nothing changes while typing, and More is not offered.
       await page.locator('#message').focus()
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
       // The keyboard shrinks the layout (Android) to a short height; the composer keeps focus.
       await page.setViewportSize({ width: 390, height: 480 })
       await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
       const typing = await layout()
-      assert.deepEqual({ ...typing, transcript: 0 }, { toggles: false, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
-      // Out of sight, not out of reach: the box keeps its name, and the pane switch and Runtime stay in the accessibility tree.
+      assert.deepEqual({ ...typing, transcript: 0 }, { topbar: false, toggles: false, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
+      // Out of sight, not out of reach: the box keeps its name, and the top bar, pane switch and Runtime stay in the accessibility tree.
       assert.equal(await page.getByRole('combobox', { name: 'New user message' }).count() + await page.getByRole('textbox', { name: 'New user message' }).count(), 1)
       assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch button').isVisible(), true)
+      assert.equal(await page.locator('.topbar .palette-button').isVisible(), true)
       // More is in the Tab order beside the toggles it shows; activating it keeps focus in the composer.
       for (let index = 0; index < 4 && !await page.locator('.composer-more').evaluate((button) => button === document.activeElement); index++) await page.keyboard.press('Tab')
       assert.equal(await page.locator('.composer-more').evaluate((button) => button === document.activeElement), true, 'More is reached by Tab from the message box')
       await page.keyboard.press('Enter')
       const shown = await layout()
-      assert.deepEqual({ ...shown, transcript: 0 }, { toggles: true, paneSwitch: true, runtime: true, more: true, expanded: 'true', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...shown, transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: true, expanded: 'true', send: true, attach: true, transcript: 0 })
       assert.ok(typing.transcript > shown.transcript, `typing keeps more transcript (${typing.transcript} px) than with More (${shown.transcript} px)`)
       await page.keyboard.press('Tab')
       assert.equal(await page.evaluate(() => document.activeElement?.closest('.composer-view-toggles') != null), true, 'Tab after More reaches the view toggles')
@@ -3476,13 +3477,58 @@ try {
       // Leaving the composer brings everything back and forgets More.
       await page.locator('.composer-more').click()
       await page.evaluate(() => document.activeElement.blur())
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { toggles: false, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: false, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
       await page.locator('#message').focus()
       assert.equal((await layout()).toggles, false, 'More starts closed on the next focus')
       // The keyboard closes with focus still in the box: the full layout is back.
       await page.setViewportSize({ width: 390, height: 844 })
       await page.waitForFunction(() => !document.documentElement.hasAttribute('data-viewport-short'))
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    // A touch phone (coarse pointer: the larger targets) with the keyboard up: an iPhone 15 leaves about 323 px.
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    await page.goto(origin)
+    await page.locator('#message').waitFor()
+    await check('phone typing keeps a readable transcript (180 px at 323 px visible, 230 px at 380 px) with the box, attach, More and Send on screen', async () => {
+      const measure = () => page.evaluate(() => {
+        const box = (selector) => document.querySelector(selector)?.getBoundingClientRect() ?? null
+        const onScreen = (selector) => { const rect = box(selector); return rect !== null && rect.height > 2 && rect.top >= 0 && rect.bottom <= innerHeight + 0.5 }
+        const textarea = document.querySelector('#message'), line = parseFloat(getComputedStyle(textarea).lineHeight)
+        return { transcript: Math.round(box('.messages').height), boxLines: Math.round((box('#message').height / line) * 10) / 10,
+          box: onScreen('#message'), attach: onScreen('.message-form > .attachment-controls button'), more: onScreen('.composer-more'), send: onScreen('.message-submit'),
+          header: onScreen('[data-view="chat"] .workspace-content > .workspace-header'), topbar: (box('.topbar')?.height ?? 0) > 2 }
+      })
+      await page.locator('#message').focus()
+      const minimums = { 323: 180, 380: 230 }
+      for (const height of [323, 380]) {
+        await page.setViewportSize({ width: 390, height })
+        await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
+        const typing = await measure()
+        assert.ok(typing.transcript >= minimums[height], `at ${height} px the transcript keeps ${typing.transcript} px while typing (at least ${minimums[height]})`)
+        assert.ok(typing.boxLines >= 2, `the message box shows two lines (${typing.boxLines})`)
+        assert.deepEqual({ ...typing, transcript: 0, boxLines: 0 }, { transcript: 0, boxLines: 0, box: true, attach: true, more: true, send: true, header: true, topbar: false })
+        // A long draft grows the box only so far: Send and the action row stay above the keyboard.
+        await page.locator('#message').fill(Array.from({ length: 14 }, (_, index) => `line ${index + 1} of a long draft`).join('\n'))
+        const drafting = await measure()
+        assert.ok(drafting.boxLines > typing.boxLines, `the box grows with the draft (${typing.boxLines} → ${drafting.boxLines} lines)`)
+        assert.deepEqual({ ...drafting, transcript: 0, boxLines: 0 }, { transcript: 0, boxLines: 0, box: true, attach: true, more: true, send: true, header: true, topbar: false })
+        await page.locator('#message').fill('')
+      }
+      // The top bar is out of sight, not out of reach: still in the accessibility tree, and focus there (Shift+Tab, a
+      // screen reader) leaves the composer, so it shows again.
+      assert.equal(await page.getByRole('button', { name: 'Go to', exact: true }).count(), 1)
+      await page.locator('.topbar .palette-button').focus()
+      assert.equal((await measure()).topbar, true)
+      // The keyboard closes: the tall phone layout is back.
+      await page.locator('#message').focus()
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.waitForFunction(() => !document.documentElement.hasAttribute('data-viewport-short'))
+      assert.equal((await measure()).topbar, true)
       assert.deepEqual(state.errors, [])
     })
     await context.close()
