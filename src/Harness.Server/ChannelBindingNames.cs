@@ -202,7 +202,7 @@ internal static class ChannelBindingNames
         Guid accountId, CancellationToken cancellationToken)
     {
         var due = new List<(Guid Owner, Guid Id, Stored Stored)>();
-        foreach (var owner in await OwnersAsync(configuration, accountId, cancellationToken))
+        foreach (var owner in await OwnersAsync(configuration, cancellationToken))
             due.AddRange((await ReadDueAsync(configuration, owner, accountId, cancellationToken))
                 .Select(binding => (owner, binding.Id, binding.Stored)));
         int filled = 0, unchanged = 0, failed = 0;
@@ -239,18 +239,13 @@ internal static class ChannelBindingNames
         return new(filled, unchanged, failed);
     }
 
-    // Active Administrators with a server-channel binding on the account: only they hold channel authority (spec 10.1).
-    private static async Task<IReadOnlyList<Guid>> OwnersAsync(IConfiguration configuration, Guid accountId, CancellationToken cancellationToken)
+    // Active Administrators, who alone hold channel authority (spec 10.1); each one's bindings are then read under their
+    // own scope (row security hides bindings from a system read).
+    private static async Task<IReadOnlyList<Guid>> OwnersAsync(IConfiguration configuration, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT u.id FROM users u
-            WHERE u.state='active' AND u.role='Administrator'
-              AND EXISTS (SELECT 1 FROM channel_bindings b
-                          WHERE b.owner_user_id=u.id AND b.account_id=@account AND b.native_scope_id IS NOT NULL)
-            ORDER BY u.id;
-            """, connection);
-        command.Parameters.AddWithValue("account", accountId);
+        await using var command = new NpgsqlCommand(
+            "SELECT id FROM users WHERE state='active' AND role='Administrator' ORDER BY id;", connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var owners = new List<Guid>();
         while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));

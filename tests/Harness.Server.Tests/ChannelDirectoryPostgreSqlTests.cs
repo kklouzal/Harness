@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -33,6 +34,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         internal Guid AccountId { get; private set; }
         internal ControlledDirectoryPlugin Plugin { get; }
         internal HttpClient Client => _client ?? throw new InvalidOperationException("Directory client has not started.");
+        internal IServiceProvider Services => _factory.Services;
 
         private DirectoryEndpointFixture(string connectionString, CurrentUser owner, ControlledDirectoryPlugin plugin)
         {
@@ -91,8 +93,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(1, await command.ExecuteNonQueryAsync());
         }
 
-        // A group binding of the fixture owner in scope-one, written directly: these tests need its row, not a save.
-        internal async Task<Guid> InsertBindingAsync(string channel, string? scope = "scope-one")
+        // A group binding of the fixture owner (or another) in scope-one, written directly: these tests need its row, not a save.
+        internal async Task<Guid> InsertBindingAsync(string channel, string? scope = "scope-one", Guid? owner = null, Guid? account = null)
         {
             var (agent, conversation, binding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             await SchemaVersionFivePostgreSqlTests.ExecuteAsync(_connectionString, """
@@ -102,8 +104,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                         native_scope_id,native_conversation_id)
                     VALUES(@binding,@owner,@account,@agent,@conversation,'Harness name',
                         CASE WHEN @scope::text IS NULL THEN 'direct' ELSE 'group' END,@scope,@channel);
-                """, ("agent", agent), ("conversation", conversation), ("binding", binding), ("owner", OwnerId),
-                ("account", AccountId), ("scope", (object?)scope ?? DBNull.Value), ("channel", channel));
+                """, ("agent", agent), ("conversation", conversation), ("binding", binding), ("owner", owner ?? OwnerId),
+                ("account", account ?? AccountId), ("scope", (object?)scope ?? DBNull.Value), ("channel", channel));
             return binding;
         }
 
@@ -511,6 +513,135 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     { throw new AggregateException("Channel name owner isolation test and cleanup failed.", primary, cleanup); }
                 }
             });
+        }
+
+        // After a connection becomes ready, the names opening would read are filled in with one directory read per
+        // server, for every owner's bindings on that account and no other's; a fresh name, a binding within its miss
+        // hold, and a direct binding cause no read. A second backfill finds nothing due.
+        [PostgreSqlFact]
+        public async Task AReadyConnectionFillsInItsAccountsMissingAndStaleNamesOncePerServer()
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                    connectionString, $"backfill-other-{Guid.NewGuid():N}", "Other backfill owner"));
+                Exception? primary = null;
+                try
+                {
+                    using var create = await fixture.Client.PostAsJsonAsync("/api/channel-accounts", new
+                    {
+                        name = "Other connection",
+                        type = ControlledDirectoryPlugin.Type,
+                        configuration = new { endpoint = "https://channels.example/other/" }
+                    });
+                    Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                    var otherAccount = (await Json(create)).GetProperty("id").GetGuid();
+                    await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString,
+                        "UPDATE channel_accounts SET enabled=TRUE, authentication_state='authenticated' WHERE id=@id", ("id", otherAccount));
+
+                    var missing = await fixture.InsertBindingAsync("voice-room");
+                    // One server with two owners' bindings: one read serves both, each owner's written under their own scope.
+                    var unlisted = await fixture.InsertBindingAsync("gone-room", scope: "scope-two");
+                    var othersMissing = await fixture.InsertBindingAsync("voice-room", scope: "scope-two", owner: other.Id);
+                    var stale = await fixture.InsertBindingAsync("voice-room", scope: "scope-five");
+                    var fresh = await fixture.InsertBindingAsync("voice-room", scope: "scope-three");
+                    var held = await fixture.InsertBindingAsync("voice-room", scope: "scope-four");
+                    var direct = await fixture.InsertBindingAsync("direct-room", scope: null);
+                    var otherConnection = await fixture.InsertBindingAsync("voice-room", account: otherAccount);
+                    await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_name='Old name', "
+                        + "native_conversation_name_observed_at=clock_timestamp()-interval '2 hours' WHERE id=@binding", stale);
+                    await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_name='Fresh name', "
+                        + "native_conversation_name_observed_at=clock_timestamp()-interval '10 minutes' WHERE id=@binding", fresh);
+                    await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_name_miss='offline', "
+                        + "native_conversation_name_missed_at=clock_timestamp() WHERE id=@binding", held);
+                    var freshObservedAt = await ObservedAtAsync(connectionString, fresh);
+
+                    Assert.Equal(new ChannelBindingNames.BackfillOutcome(Filled: 3, Unchanged: 1, Failed: 0), await BackfillAsync(fixture));
+                    Assert.Equal(["scope-five", "scope-one", "scope-two"], fixture.Plugin.Calls.Select(call => call.ScopeId).Order(StringComparer.Ordinal));
+                    Assert.All(fixture.Plugin.Calls, call => Assert.Equal(fixture.AccountId, call.Account.Id));
+                    foreach (var named in new[] { missing, othersMissing, stale })
+                        Assert.Equal((Name: "Known fixture channel", Observed: true), await fixture.StoredNameAsync(named));
+                    Assert.Equal((Name: "Fresh name", Observed: true), await fixture.StoredNameAsync(fresh));
+                    Assert.Equal(freshObservedAt, await ObservedAtAsync(connectionString, fresh));
+                    foreach (var untouched in new[] { held, direct, otherConnection, unlisted })
+                        Assert.Equal((Name: null, Observed: false), await fixture.StoredNameAsync(untouched));
+                    // The channel the directory did not list is held as an opening's miss is.
+                    Assert.Equal("unlisted", await MissAsync(connectionString, unlisted));
+                    Assert.Null(await MissAsync(connectionString, missing));
+                    Assert.Null(await MissAsync(connectionString, otherConnection));
+
+                    // Nothing is due any more: no read, nothing to log.
+                    Assert.Equal(new ChannelBindingNames.BackfillOutcome(0, 0, 0), await BackfillAsync(fixture));
+                    Assert.Equal(3, fixture.Plugin.Calls.Count);
+                }
+                catch (Exception failure) { primary = failure; throw; }
+                finally
+                {
+                    try { await PostgresTestSupport.DeleteUsers(connectionString, other.Id); }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Channel name backfill test and cleanup failed.", primary, cleanup); }
+                }
+            });
+        }
+
+        // A read that fails changes no name. The account being unreachable ends the backfill after one read and holds
+        // every due binding as offline; a refusal is per server, so each server is read once and held as unlisted.
+        [PostgreSqlFact]
+        public async Task AFailedBackfillChangesNoNameAndHoldsTheBindingsAsAnOpeningWould()
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                var missing = await fixture.InsertBindingAsync("voice-room");
+                var stale = await fixture.InsertBindingAsync("voice-room", scope: "scope-two");
+                await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_name='Old name', "
+                    + "native_conversation_name_observed_at=clock_timestamp()-interval '2 hours' WHERE id=@binding", stale);
+                var staleObservedAt = await ObservedAtAsync(connectionString, stale);
+
+                fixture.Plugin.Failure = new ChannelAuthenticationUnavailableException("bridge down");
+                Assert.Equal(new ChannelBindingNames.BackfillOutcome(0, 0, 2), await BackfillAsync(fixture));
+                Assert.Single(fixture.Plugin.Calls);
+                Assert.Equal((Name: null, Observed: false), await fixture.StoredNameAsync(missing));
+                Assert.Equal((Name: "Old name", Observed: true), await fixture.StoredNameAsync(stale));
+                Assert.Equal(staleObservedAt, await ObservedAtAsync(connectionString, stale));
+                Assert.Equal("offline", await MissAsync(connectionString, missing));
+                Assert.Equal("offline", await MissAsync(connectionString, stale));
+                // Within the hold nothing is due.
+                Assert.Equal(new ChannelBindingNames.BackfillOutcome(0, 0, 0), await BackfillAsync(fixture));
+                Assert.Single(fixture.Plugin.Calls);
+
+                const string AgeMiss = "UPDATE channel_bindings SET native_conversation_name_missed_at=clock_timestamp()-interval '61 seconds' WHERE id=@binding";
+                await fixture.ExecuteAsync(AgeMiss, missing);
+                await fixture.ExecuteAsync(AgeMiss, stale);
+                fixture.Plugin.Failure = new ChannelManagementValidationException("not visible");
+                Assert.Equal(new ChannelBindingNames.BackfillOutcome(0, 0, 2), await BackfillAsync(fixture));
+                Assert.Equal(3, fixture.Plugin.Calls.Count);
+                Assert.Equal((Name: null, Observed: false), await fixture.StoredNameAsync(missing));
+                Assert.Equal((Name: "Old name", Observed: true), await fixture.StoredNameAsync(stale));
+                Assert.Equal(staleObservedAt, await ObservedAtAsync(connectionString, stale));
+                Assert.Equal("unlisted", await MissAsync(connectionString, missing));
+                Assert.Equal("unlisted", await MissAsync(connectionString, stale));
+            });
+        }
+
+        private static Task<ChannelBindingNames.BackfillOutcome> BackfillAsync(DirectoryEndpointFixture fixture) =>
+            ChannelBindingNames.BackfillAsync(fixture.Services.GetRequiredService<IConfiguration>(),
+                fixture.Services.GetRequiredService<ChannelAdapterCatalog>(), fixture.AccountId, CancellationToken.None);
+
+        private static async Task<DateTime?> ObservedAtAsync(string connectionString, Guid binding) =>
+            await BindingScalarAsync(connectionString, "SELECT native_conversation_name_observed_at FROM channel_bindings WHERE id=@id", binding) as DateTime?;
+
+        private static async Task<string?> MissAsync(string connectionString, Guid binding) =>
+            await BindingScalarAsync(connectionString, "SELECT native_conversation_name_miss FROM channel_bindings WHERE id=@id", binding) as string;
+
+        private static async Task<object?> BindingScalarAsync(string connectionString, string sql, Guid binding)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("id", binding);
+            return await command.ExecuteScalarAsync();
         }
 
         [PostgreSqlTheory]
