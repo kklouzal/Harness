@@ -2320,7 +2320,8 @@ try {
     await check('Skill Library opens without any agent', async () => {
       await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
       await page.locator('[data-view="skill-library"]').waitFor()
-      assert.ok(requested(/^\/api\/skills$/).length >= 1)
+      // The Library opens on its Mine tab (the person's own skills).
+      assert.ok(requested(/^\/api\/skills\?origin=user$/).length >= 1)
       assert.equal(requested(/^\/api\/agents\/.+/).length, 0)
       assert.deepEqual(state.errors, [])
     })
