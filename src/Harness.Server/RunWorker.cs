@@ -212,7 +212,7 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -843,8 +843,12 @@ internal sealed class RunWorker(
         NodeToolService? nodeTools = null,
         SshService? ssh = null,
         RunProviderPauses? pauses = null,
-        ActiveMemoryService? activeMemory = null)
+        ActiveMemoryService? activeMemory = null,
+        IOwnerRuntimes? ownerRuntimes = null)
     {
+        // Before anything of the run: a turn resumed after a restart must not edit its worktree (Harness-side file and coding
+        // tools need no Pod) beside a command of the run it continues, which only the owner's startup recovery joins.
+        if (ownerRuntimes is not null) await ownerRuntimes.WaitStartupRecoveredAsync(claim.OwnerUserId, cancellationToken);
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
         var resume = claim.Resume;

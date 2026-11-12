@@ -37,6 +37,9 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     public IExecRuntime? TryRunning(Guid owner) => Stopped ? null : runtime;
     public INativeWorkerClient? TryRunningNative(Guid owner) => Stopped || runtime is null && native is null ? null : _native;
     public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(Status);
+    /// <summary>What a run waits for before it starts (the owner's startup recovery); a test holds it open or fails it.</summary>
+    internal Task StartupRecovered { get; set; } = Task.CompletedTask;
+    public Task WaitStartupRecoveredAsync(Guid owner, CancellationToken cancellationToken) => StartupRecovered.WaitAsync(cancellationToken);
     public void MarkActivity(Guid owner) { }
 
     /// <summary>Owners a test's lifecycle asked to stop, in order.</summary>

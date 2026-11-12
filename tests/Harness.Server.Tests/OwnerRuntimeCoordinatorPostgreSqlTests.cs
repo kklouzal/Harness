@@ -794,6 +794,49 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(other, CancellationToken.None))!.State);
     }
 
+    // A run waits for its owner's startup recovery before it touches anything (RunWorker.ExecuteClaimedRunAsync): until this
+    // server's pass has reconnected and recovered the owner's live generation, or that generation is proved stopped. An owner with
+    // no generation never waits, and once settled the wait is free.
+    [PostgreSqlFact]
+    public async Task ARunWaitsForItsOwnersStartupRecoveryOrForItsGenerationToBeProvedStopped()
+    {
+        await using var fixture = await StartAsync();
+        var live = await fixture.OwnerAsync();
+        var frozen = await fixture.OwnerAsync();
+        var none = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(live, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        await using (await fixture.Coordinator.AcquireAsync(frozen, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
+        OwnerRuntimeCoordinator Restart() => new(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        // Before the pass: the owners with a live generation wait for it, an owner without one does not.
+        var restarted = Restart();
+        await restarted.WaitStartupRecoveredAsync(none, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        var waiting = restarted.WaitStartupRecoveredAsync(live, CancellationToken.None);
+        await Task.Delay(200);
+        Assert.False(waiting.IsCompleted);
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully); // Reconnected and recovered.
+
+        // A generation the pass could not reconnect is not recovered: its owner's runs are refused, after the start deadline,
+        // until its end is proved. Another owner is not held by it.
+        fixture.Connector.UnansweringOwner = frozen;
+        restarted = Restart();
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(fixture.Settings.StartupDeadline + TimeSpan.FromSeconds(10));
+        Assert.True(restarted.WaitStartupRecoveredAsync(live, CancellationToken.None).IsCompletedSuccessfully);
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).WaitAsync(fixture.Settings.StartupDeadline + TimeSpan.FromSeconds(10)));
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, refused.Code);
+        var proved = restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None);
+        for (var pass = 0; pass < 5 && (await fixture.Store.GetAsync(frozen, CancellationToken.None))!.State != OwnerRuntimeStates.Stopped; pass++)
+            await restarted.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(frozen, CancellationToken.None))!.State);
+        await proved.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully);
+    }
+
     [PostgreSqlFact]
     public async Task ConcurrentRequestsJoinOneStart()
     {

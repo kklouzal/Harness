@@ -9,6 +9,59 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ForegroundRunSettlementPostgreSqlCases
     {
+        // A turn resumed after a restart starts nothing (no provider call, so no file tool either) until its owner's startup recovery
+        // has joined what the interrupted run may have left running; a recovery that never completes fails the run with its reason.
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AResumedRunWaitsForItsOwnersStartupRecoveryBeforeAnything(bool recoveryFails)
+        {
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            Task? running = null;
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var calls = 0;
+                var executor = new DelegateTurnExecutor((_, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(new HarnessTurnResult("thread", "turn", "Finished", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed));
+                });
+                var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var runtimes = new TestOwnerRuntimes { StartupRecovered = recovered.Task };
+                using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException("Unexpected remote request")));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                running = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                    providerTurnExecutor: executor, ownerRuntimes: runtimes,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+                Assert.False(running.IsCompleted);
+                Assert.Equal(0, Volatile.Read(ref calls));
+
+                if (recoveryFails)
+                {
+                    recovered.SetException(new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined, "not yet confirmed stopped"));
+                    var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => running.WaitAsync(TimeSpan.FromSeconds(30), token));
+                    Assert.Contains("not yet confirmed stopped", RunWorker.FailureText(refused), StringComparison.Ordinal);
+                    Assert.Equal(0, Volatile.Read(ref calls));
+                }
+                else
+                {
+                    recovered.SetResult();
+                    await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+                    Assert.Equal(1, Volatile.Read(ref calls));
+                    Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                }
+            }
+            finally
+            {
+                if (running is not null) await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None));
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         // A context capture is deliberately not awaited, so it can still be inserting as the native turn settles. Its
         // foreign keys take key-share on the conversation and then the run; settling must not need the opposite order.
         [PostgreSqlFact]
