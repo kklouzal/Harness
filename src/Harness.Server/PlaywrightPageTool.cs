@@ -872,7 +872,8 @@ internal static partial class PlaywrightPageTool
 
     internal static string SessionLabel(Arguments arguments) => arguments.Session ?? "default";
 
-    internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null)
+    internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null,
+        PlaywrightWorktreeMirror.Outcome? mirror = null)
     {
         // A null result or error says nothing and stays in the conversation, so neither is written.
         var payload = new Dictionary<string, object?>
@@ -886,7 +887,18 @@ internal static partial class PlaywrightPageTool
         var note = string.Join(" ", new[] { argumentCorrection, result.Note }
             .Where(value => !string.IsNullOrWhiteSpace(value)));
         if (note.Length > 0) payload["note"] = note;
-        var guidance = Guidance(result);
+        // A worktree-rooted conversation's copies (PlaywrightWorktreeMirror): its file tools do not see the agent workspace.
+        var mirrored = mirror is { Paths.Count: > 0 };
+        if (mirror is { Paths: [var only] }) payload["worktree_path"] = only;
+        else if (mirrored) payload["worktree_paths"] = mirror!.Paths;
+        if (mirror?.Note is { } mirrorNote) payload["worktree_note"] = mirrorNote;
+        else if (mirrored)
+            payload["worktree_note"] = "The browser saves in the agent workspace; worktree_path is the copy media_view, file tools " +
+                                       "and exec see here. .playwright-cli/ is git-excluded: in Build mode move a file out with exec " +
+                                       "to keep it in the project.";
+        if (mirror is { Failures.Count: > 0 })
+            payload["mirror_error"] = "Not copied into the worktree, so file tools here cannot read it: " + string.Join("; ", mirror.Failures);
+        var guidance = Guidance(result, mirrored);
         if (guidance is not null) payload["guidance"] = guidance;
         return payload;
     }
@@ -894,11 +906,12 @@ internal static partial class PlaywrightPageTool
     // Translates recurring pinned-CLI failure shapes into the next correct Harness call.
     // Matching is on the CLI's own fixed wording; page-originated errors (prefixed
     // "page.evaluate:") are never attributed to the run_code sandbox.
-    private static string? Guidance(PlaywrightPageResult result)
+    private static string? Guidance(PlaywrightPageResult result, bool mirrored = false)
     {
         if (result.Status == "succeeded")
             return result.Action is "screenshot" or "video_stop"
-                ? "Artifact captured; its pixels have not been supplied to you. For visual inspection, call media_view with the returned workspace path; do not encode media into text."
+                ? "Artifact captured; its pixels have not been supplied to you. For visual inspection, call media_view with the returned "
+                  + (mirrored ? "worktree_path" : "workspace path") + "; do not encode media into text."
                 : null;
         var error = result.Error ?? "";
         var specific =
