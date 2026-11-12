@@ -182,7 +182,8 @@ export function removeConversationsFromComposerSession(
   const drafts = Object.fromEntries(Object.entries(state.drafts).filter(([id]) => !removed.has(id)))
   const queues = Object.fromEntries(Object.entries(state.queues).filter(([id]) => !removed.has(id)))
   const conversations = Object.fromEntries(Object.entries(state.conversations).filter(([id]) => !removed.has(id)))
-  return normalizeComposerSession({ drafts, queues, conversations })
+  const skills = Object.fromEntries(Object.entries(state.skills ?? {}).filter(([id]) => !removed.has(id)))
+  return normalizeComposerSession({ drafts, queues, conversations, skills })
 }
 
 export function removeAgentFromComposerSession(

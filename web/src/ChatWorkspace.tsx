@@ -218,6 +218,7 @@ const EMPTY_SERVER_QUEUE: { conversationId: string | null; entries: ServerQueued
 const EMPTY_SERVER_QUEUE_BUSY: ReadonlyMap<string, string> = new Map()
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_SKILLS: SkillChip[] = []
+const EMPTY_STAGED_SKILLS: Record<string, SkillChip[]> = {}
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const EMPTY_PARKED_BRANCHES: readonly ParkedBranch[] = []
 const EMPTY_SUBAGENTS: Subagent[] = []
@@ -366,7 +367,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [stagedAttachments, setStagedAttachmentState] = useState<Attachment[]>([])
   // Skills attached in the composer, per conversation, until the message is sent (this tab only). While a sent message
   // is edited they are that message's, and the ones it replaced come back when the edit ends.
-  const [stagedSkillsByConversation, setStagedSkillsByConversation] = useState<Record<string, SkillChip[]>>({})
+  // Kept in the composer session (composerSession.ts), so a reload restores them with the draft text.
+  const stagedSkillsByConversation = composerSession.skills ?? EMPTY_STAGED_SKILLS
   const skillsBeforeEditRef = useRef<{ conversationId: string; skills: SkillChip[] } | null>(null)
   const stagedAttachmentsRef = useRef<Attachment[]>([])
   const stagedOwnerRef = useRef<string | null>(null)
@@ -711,7 +713,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
   const stagedSkills = (selectedConversationId ? stagedSkillsByConversation[selectedConversationId] : undefined) ?? EMPTY_SKILLS
   const setStagedSkills = (conversationId: string, skills: SkillChip[]) =>
-    setStagedSkillsByConversation((current) => {
+    controls.setComposerSkills((current) => {
       const { [conversationId]: _replaced, ...rest } = current
       return skills.length > 0 ? { ...rest, [conversationId]: skills } : rest
     })
@@ -2137,6 +2139,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setComposerConversations((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, conversations: current }, ids,
     ).conversations)
+    controls.setComposerSkills((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, skills: current }, ids,
+    ).skills ?? {})
     const agentId = selectedAgentIdRef.current
     if (deleted.some(item => item.agentId === agentId))
       setConversations((current) => current.filter((item) => !deleted.some(gone => gone.conversationId === item.id && gone.agentId === agentId)))

@@ -102,3 +102,15 @@ test('attached skills travel with the turn: queue and turn requests, the saved s
   assert.equal(renderedMessageEqual(message, { ...message, skills: [chip(2)] }), false)
   assert.equal(renderedMessageEqual(message, { ...message, skills: undefined }), false)
 })
+
+test('unsent skill pills are kept in the composer session like the draft, and leave with their conversation', async () => {
+  const { encodeComposerSession } = await import('./composerSession.ts')
+  const { removeConversationsFromComposerSession } = await import('./unsentWork.ts')
+  const session = { drafts: { c1: 'Draft' }, queues: {}, conversations: { c1: { agentId: 'a1', title: 'Talk' } }, skills: { c1: [chip(1), chip(2)], c2: [] } }
+  const restored = decodeComposerSession(encodeComposerSession(session))
+  assert.deepEqual(restored.skills, { c1: [chip(1), chip(2)] })
+  assert.equal(restored.drafts.c1, 'Draft')
+  assert.deepEqual(decodeComposerSession(JSON.stringify({ version: 2, drafts: {}, queues: {}, conversations: {},
+    skills: { c1: [chip(1), { id: 'x' }, chip(2), chip(3), chip(4)] } })).skills, { c1: [chip(1), chip(2), chip(3)] })
+  assert.equal(removeConversationsFromComposerSession(restored, ['c1']).skills, undefined)
+})

@@ -41,7 +41,7 @@ function Agents() {
     selectedAgentIdRef: { current: fixture.agents[0].id }, conversationsRef: { current: [] },
     composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } }, agentMutationsRef, setAgents,
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
-    setComposerConversations() {}, resetConversationState() {}, setPendingAttachmentWork() {}, acknowledgeContextControlChange() {},
+    setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {}, setPendingAttachmentWork() {}, acknowledgeContextControlChange() {},
     tryAcquireAgentMutation(id) {
       if (agentMutationsRef.current.has(id)) return false
       agentMutationsRef.current = new Set([...agentMutationsRef.current, id]); setAgentMutations(agentMutationsRef.current); return true

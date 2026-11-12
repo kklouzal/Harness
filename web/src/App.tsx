@@ -319,6 +319,9 @@ export function App({ session }: { session: AccountSession }) {
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
     () => composerRecovery.session.drafts,
   )
+  const [composerSkills, setComposerSkills] = useState<NonNullable<ComposerSessionState['skills']>>(
+    () => composerRecovery.session.skills ?? {},
+  )
   const [contextControlRevision, setContextControlRevision] = useState(0)
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [agentsLoadFailed, setAgentsLoadFailed] = useState(false)
@@ -335,9 +338,11 @@ export function App({ session }: { session: AccountSession }) {
     drafts: composerDrafts,
     queues: queuedTurnsByConversation,
     conversations: composerConversations,
+    skills: composerSkills,
   }, conversations), [
     composerConversations,
     composerDrafts,
+    composerSkills,
     conversations,
     queuedTurnsByConversation,
   ])
@@ -1061,6 +1066,9 @@ export function App({ session }: { session: AccountSession }) {
     setComposerConversations((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, conversations: current }, [conversationId],
     ).conversations)
+    setComposerSkills((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, skills: current }, [conversationId],
+    ).skills ?? {})
   }
 
   const rememberWikiPage = useCallback((agentId: string, pageId: string) =>
@@ -1168,7 +1176,7 @@ export function App({ session }: { session: AccountSession }) {
     selectedAgentIdRef, selectedConversationIdRef, agentsRef, conversationsRef, composerSessionRef,
     explicitNavigationGenerationRef, pendingUnsentNavigationRef, unsentNavigationGenerationRef,
     setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
-    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, invalidateAttention, setPendingAttachmentWork,
+    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setComposerSkills, invalidateAttention, setPendingAttachmentWork,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
     tryAcquireAgentMutation, releaseAgentMutation,
     agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,

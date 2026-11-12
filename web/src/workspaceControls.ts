@@ -43,6 +43,7 @@ export type WorkspaceControls = Readonly<{
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>
   setQueuedTurnsByConversation: Dispatch<SetStateAction<Record<string, QueuedTurn[]>>>
   setComposerConversations: Dispatch<SetStateAction<ComposerSessionState['conversations']>>
+  setComposerSkills: Dispatch<SetStateAction<NonNullable<ComposerSessionState['skills']>>>
   /** Rereads the bounded attention page (after a dismissal the server also invalidates it). */
   invalidateAttention: () => void
   setPendingAttachmentWork: Dispatch<SetStateAction<PendingAttachmentWork | null>>
