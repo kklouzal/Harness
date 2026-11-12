@@ -1128,6 +1128,8 @@ internal static partial class ChannelManagementEndpoints
                 native_conversation_name_observed_at = CASE WHEN @native_conversation_name IS NOT NULL THEN clock_timestamp()
                     WHEN native_scope_id IS NOT DISTINCT FROM @native_scope_id AND native_conversation_id = @native_conversation_id
                         THEN native_conversation_name_observed_at END,
+                native_conversation_name_miss = NULL,
+                native_conversation_name_missed_at = NULL,
                 project_id = @project_id,
                 attach_diff = @project_id IS NOT NULL AND COALESCE(@attach_diff, attach_diff),
                 enabled = @enabled,

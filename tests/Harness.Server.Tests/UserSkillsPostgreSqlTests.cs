@@ -261,6 +261,71 @@ public sealed class UserSkillsPostgreSqlTests
         Assert.Equal((b, "Skill B"), Unavailable(refused).Single());
     }
 
+    // A lost response's retry is the same request when it sends what the original sent, whatever joined or left the
+    // message since: steering adds its skills to the run's message, and deleting a skill removes its attachment.
+    [PostgreSqlFact]
+    public async Task AReplayIsComparedWithTheSkillsItSentNotWithWhatJoinedOrLeftTheMessage()
+    {
+        await using var fixture = await Fixture.CreateAsync("user-skills-replay");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var a = await CreateAsync(client, "Skill A");
+        var b = await CreateAsync(client, "Skill B");
+        var c = await CreateAsync(client, "Skill C");
+        var d = await CreateAsync(client, "Skill D");
+        var turnsPath = $"/api/conversations/{conversation.Id}/turns";
+        async Task<Guid> AcceptedRunAsync(Task<HttpResponseMessage> request)
+        {
+            using var response = await request;
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(response.StatusCode == HttpStatusCode.Accepted, body.ToString());
+            return body.GetProperty("run").GetProperty("id").GetGuid();
+        }
+        async Task SteerAndDeliverAsync(Guid run, string requestId, Guid skill)
+        {
+            await fixture.SetRunningAsync(run);
+            using (var steer = await client.PostAsJsonAsync($"/api/runs/{run}/steer", new { content = "More", requestId, skillIds = new[] { skill } }))
+                Assert.Equal("pending", (await steer.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("disposition").GetString());
+            var claim = new RunWorker.RunClaim(run, fixture.Owner, conversation.Id, Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+                null, "model", null, TimeSpan.FromSeconds(30));
+            Assert.NotNull(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, TestContext.Current.CancellationToken));
+        }
+
+        var first = await AcceptedRunAsync(client.PostAsJsonAsync(turnsPath, new { content = "Start", requestId = "turn-1", skillIds = new[] { a, b } }));
+        await SteerAndDeliverAsync(first, "steer-1", c);
+        Assert.Equal($"{a},{b},{c}", await AttachedAsync(cs, first));
+        // Steering joined a skill: the retry is still the same request.
+        Assert.Equal(first, await AcceptedRunAsync(client.PostAsJsonAsync(turnsPath, new { content = "Start", requestId = "turn-1", skillIds = new[] { a, b } })));
+        // One of the skills it sent was deleted since: still the same request (its retry sends the deleted ID).
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/skills/{b}")).StatusCode);
+        Assert.Equal($"{a},{c}", await AttachedAsync(cs, first));
+        Assert.Equal(first, await AcceptedRunAsync(client.PostAsJsonAsync(turnsPath, new { content = "Start", requestId = "turn-1", skillIds = new[] { a, b } })));
+        // Other skills with the same ID are another request: fewer, the message's current ones, another order, none.
+        foreach (var other in new[] { new[] { a }, new[] { a, c }, new[] { a, b, c }, new[] { b, a }, Array.Empty<Guid>() })
+            await ConflictAsync(client.PostAsJsonAsync(turnsPath, new { content = "Start", requestId = "turn-1", skillIds = other }), "skill_unavailable");
+
+        // Edit and resend replays the same way.
+        await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", first);
+        var editPath = $"/api/conversations/{conversation.Id}/edit-turn";
+        var edited = await AcceptedRunAsync(client.PostAsJsonAsync(editPath, new { runId = first, content = "Start again", requestId = "edit-1", skillIds = new[] { d } }));
+        await SteerAndDeliverAsync(edited, "steer-2", a);
+        Assert.Equal($"{d},{a}", await AttachedAsync(cs, edited));
+        Assert.Equal(edited, await AcceptedRunAsync(client.PostAsJsonAsync(editPath, new { runId = first, content = "Start again", requestId = "edit-1", skillIds = new[] { d } })));
+        await ConflictAsync(client.PostAsJsonAsync(editPath, new { runId = first, content = "Start again", requestId = "edit-1", skillIds = new[] { d, a } }), "skill_unavailable");
+        Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id AND request_id='edit-1'", conversation.Id));
+
+        // A queued message promoted to a turn records what it sent on its queue entry: a retry of it as a turn (the web
+        // sends a failed queued message to /turns when nothing runs) is the same request after steering joined a skill.
+        using (var queued = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/queue", new { content = "Queued", requestId = "queue-1", skillIds = new[] { c } }))
+            Assert.Equal(HttpStatusCode.Accepted, queued.StatusCode);
+        await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", edited);
+        var promoted = await Scalar<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND request_id='queue-1'", conversation.Id);
+        Assert.True(await Scalar<bool>(cs, "SELECT request_skill_ids IS NULL FROM runs WHERE id=@id", promoted));
+        await SteerAndDeliverAsync(promoted, "steer-3", a);
+        Assert.Equal($"{c},{a}", await AttachedAsync(cs, promoted));
+        Assert.Equal(promoted, await AcceptedRunAsync(client.PostAsJsonAsync(turnsPath, new { content = "Queued", requestId = "queue-1", skillIds = new[] { c } })));
+        await ConflictAsync(client.PostAsJsonAsync(turnsPath, new { content = "Queued", requestId = "queue-1", skillIds = new[] { c, a } }), "skill_unavailable");
+    }
+
     private static object Revised(string title) => new
     {
         title,

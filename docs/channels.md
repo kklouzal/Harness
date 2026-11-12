@@ -77,7 +77,9 @@ Edit form, the one place an Administrator needs them). The name is stored on the
 `channel_bindings.native_conversation_name` with the time it was read), so showing a binding asks Cloak nothing
 while the name is less than an hour old. It is refreshed from the channel lookup a save already makes, from **Load
 channels** in the binding form (for the Administrator's own bindings in that server), and, when a binding is opened
-with a name an hour old or older, by one directory read (`GET /api/channel-bindings/{id}/channel-name`). A name is
+with a name an hour old or older, by one directory read (`GET /api/channel-bindings/{id}/channel-name`); a read that
+gives no current name (offline or unlisted, below) is not repeated for a minute, so opening the binding again meanwhile
+gives the same answer without asking Cloak (schema 28; saving the binding clears it). A name is
 only ever matched to the binding's current channel ID, so a binding moved to another channel never shows the old
 channel's name.
 
