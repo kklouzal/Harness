@@ -650,9 +650,16 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(0, status.Pending);
             Assert.Equal(expectedCalls, status.Calls);
             Assert.Equal(expectedCalls * 100, status.PromptTokens);
-            // Published under the stamp of the mode it was learned in: inert in Shadow, supplied in Active.
-            if (switchMode) Assert.Equal("active", Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct)).Status);
-            else Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            // Published under the stamp of the mode it was learned in: inert in Shadow; in Active a new skill incubates (shadow,
+            // not delivered) until it recurs in an independent window or the owner activates it.
+            Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            if (switchMode)
+            {
+                var incubating = Assert.Single(await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct));
+                Assert.Equal("shadow", incubating.Status);
+                Assert.Equal(SkillActivationOutcome.Activated, await catalog.ActivateAsync(owner.Id, agent, incubating.Id, incubating.Revision, ct));
+                Assert.Equal("active", Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct)).Status);
+            }
             var related = await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct);
             Assert.Equal(candidate ? 1 : 0, related.Count);
             if (refine)

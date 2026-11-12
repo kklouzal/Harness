@@ -737,7 +737,7 @@ internal sealed class SkillStore
 
     internal async Task<StoredSkill?> PublishAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid agent, SkillDocument document, IReadOnlyList<SkillSourceProof> sources, bool shadow,
-        CancellationToken cancellationToken = default, Guid? existingSkillId = null, int? expectedRevision = null)
+        CancellationToken cancellationToken = default, Guid? existingSkillId = null, int? expectedRevision = null, bool incubate = false)
     {
         var body = SkillContract.Render(document);
         if (sources.Count is < 1 or > 64 || sources.Select(s => (s.Kind, s.Id)).Distinct().Count() != sources.Count)
@@ -828,7 +828,8 @@ internal sealed class SkillStore
                 VALUES(@id,@owner,@agent,1,@status,@key,@evidence) ON CONFLICT(owner_user_id,agent_id,source_key) DO NOTHING;
                 """, connection, transaction);
             Scope(insert, owner, agent); insert.Parameters.AddWithValue("id", id);
-            insert.Parameters.AddWithValue("status", shadow ? "shadow" : "active"); insert.Parameters.AddWithValue("key", sourceKey); insert.Parameters.AddWithValue("evidence", evidenceKey);
+            // An incubating new skill learned in Active mode is stored as shadow until it recurs or the owner activates it.
+            insert.Parameters.AddWithValue("status", shadow || incubate ? "shadow" : "active"); insert.Parameters.AddWithValue("key", sourceKey); insert.Parameters.AddWithValue("evidence", evidenceKey);
             if (await insert.ExecuteNonQueryAsync(cancellationToken) == 0) return null;
         }
         await using (var insert = new NpgsqlCommand(RevisionInsertSql, connection, transaction))
@@ -954,13 +955,14 @@ internal sealed class SkillStore
         await using (var reason = new NpgsqlCommand("SELECT set_config('harness.skill_cleanup','retention',true)", connection, transaction))
             await reason.ExecuteNonQueryAsync(cancellationToken);
         var removed = 0;
-        // Stale tier: an active learned skill never used in its first UnusedRetirementDays while the owner's mode was Active
-        // is retired (recoverable with Restore or Keep); the inactivity sweep below still removes it at its usual date.
+        // Stale tier: an active learned skill never used, or an incubating (shadow) one that never recurred, in its first
+        // UnusedRetirementDays while the owner's mode was Active is retired (recoverable with Restore or Keep); the
+        // inactivity sweep below still removes it at its usual date.
         await using (var unused = new NpgsqlCommand("""
             UPDATE skills s SET active_revision=NULL,status='retired',retirement_reason='unused'
             FROM user_skill_settings settings
             WHERE s.owner_user_id=@owner AND settings.owner_user_id=@owner AND settings.mode='active'
-              AND s.origin='learned' AND s.status='active' AND s.last_used_at IS NULL
+              AND s.origin='learned' AND (s.status='active' AND s.last_used_at IS NULL OR s.status='shadow')
               AND GREATEST(s.activated_at,settings.updated_at)<@unused
               AND NOT EXISTS(SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                   WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id);

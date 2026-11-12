@@ -721,6 +721,31 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             covered < source.Length, origin);
     }
 
+    // A recurrence promotes an incubating skill only from an independent window: none of the skill's current-revision
+    // sources is in this job's conversation, and the revision is at least RecurrenceGap old.
+    internal static readonly TimeSpan RecurrenceGap = TimeSpan.FromHours(6);
+
+    internal async Task<bool> IndependentRecurrenceAsync(SkillLearningJob job, Guid skill, int revision, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
+        await using var command = new NpgsqlCommand("""
+            SELECT r.created_at<=clock_timestamp()-@gap AND NOT EXISTS(
+                SELECT 1 FROM skill_revision_sources p
+                LEFT JOIN messages m ON p.kind='message' AND m.id=p.source_id
+                LEFT JOIN tool_executions t ON p.kind='tool' AND t.id=p.source_id
+                LEFT JOIN exec_jobs j ON p.kind='job' AND j.id=p.source_id
+                LEFT JOIN runs jr ON jr.id=j.originating_run_id
+                WHERE p.skill_id=r.skill_id AND p.revision=r.revision
+                  AND COALESCE(m.conversation_id,t.conversation_id,jr.conversation_id)=@conversation)
+            FROM skill_revisions r JOIN skills s ON s.id=r.skill_id
+            WHERE r.skill_id=@skill AND r.revision=@revision AND s.owner_user_id=@owner AND s.status='shadow' AND s.active_revision=@revision;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("gap", RecurrenceGap); command.Parameters.AddWithValue("conversation", job.Conversation);
+        command.Parameters.AddWithValue("skill", skill); command.Parameters.AddWithValue("revision", revision);
+        command.Parameters.AddWithValue("owner", job.Owner);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
     // What the deterministic evidence gate reads of each frozen source (SkillLearningWorker.EvidenceGate), in source order.
     internal async Task<IReadOnlyList<SkillWindowSignal>> WindowSignalsAsync(SkillLearningJob job, CancellationToken token)
     {
@@ -1057,7 +1082,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             var proofs = job.State.Sources.Where(s => refs.Contains(s.Id.ToString("D")))
                 .Select(s => new SkillSourceProof(s.Kind, s.Id, s.Hash)).ToArray();
             if (!await SkillStore.TryShareLockSourcesAsync(connection, transaction, proofs, token)) return false;
-            published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token, job.State.ExistingSkillId, job.State.ExpectedRevision);
+            // A new skill learned in Active mode incubates (shadow, not delivered) until a later independent window shows the
+            // same procedure again or the owner activates it; a refinement keeps its skill's status.
+            published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token,
+                job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null);
         }
         var next = NextRoutine(job.State);
         if (restartMode is not null) next = ("discovery", Restarted(job.State));

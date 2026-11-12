@@ -17,11 +17,11 @@ public sealed class SkillLearningUsePostgreSqlTests
             await PostgresTestSupport.DeleteUsers(ConnectionString, Owner);
         }
 
-        internal async Task<StoredSkill> PublishAsync(SkillDocument document, CancellationToken ct)
+        internal async Task<StoredSkill> PublishAsync(SkillDocument document, CancellationToken ct, bool incubate = false)
         {
             await using var transaction = await Connection.BeginTransactionAsync(ct);
             var stored = await Catalog.PublishAsync(Connection, transaction, Owner, Agent, document,
-                [new("message", Message, SkillContract.HashContent("Extract the archive safely."))], false, ct);
+                [new("message", Message, SkillContract.HashContent("Extract the archive safely."))], false, ct, incubate: incubate);
             await transaction.CommitAsync(ct);
             return Assert.IsType<StoredSkill>(stored);
         }
@@ -143,5 +143,44 @@ public sealed class SkillLearningUsePostgreSqlTests
             """, ct, ("stale", stale.Id), ("owner", f.Owner));
         await f.Catalog.RetireInactiveAsync(ct);
         Assert.Equal(("active", null), await StateAsync(stale.Id));
+    }
+
+    // A new skill learned in Active mode incubates as shadow; a later window promotes it only when independent: another
+    // conversation, at least six hours after the revision. An incubating skill that never recurs retires as unused.
+    [PostgreSqlFact]
+    public async Task IncubatingSkillsPromoteOnlyOnAnIndependentRecurrenceAndOtherwiseRetire()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var f = await CreateAsync(ct);
+        var incubating = await f.PublishAsync(SkillContractTests.Example, ct, incubate: true);
+        Assert.Equal("shadow", Assert.Single(await f.Catalog.SearchForLearningAsync(f.Owner, f.Agent, "zebra archive", ct)).Status);
+        Assert.Empty(await f.Catalog.LookupAsync(f.Owner, f.Agent, "zebra archive", ct));
+        var other = Guid.NewGuid();
+        await f.ExecuteAsync("INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@id,@owner,@agent,'Later')", ct,
+            ("id", other), ("owner", f.Owner), ("agent", f.Agent));
+        SkillLearningJob Job(Guid conversation) => new(Guid.NewGuid(), f.Owner, f.Agent, conversation, f.Scope, 0, "distill", 0, new([], [], 0, null, [], []), "active");
+        // Same conversation, or too soon: not independent.
+        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(f.Conversation), incubating.Id, 1, ct));
+        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 1, ct));
+        await f.ExecuteAsync("UPDATE skill_revisions SET created_at=clock_timestamp()-interval '7 hours' WHERE skill_id=@id", ct, ("id", incubating.Id));
+        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(f.Conversation), incubating.Id, 1, ct));
+        Assert.True(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 1, ct));
+        Assert.False(await f.Store.IndependentRecurrenceAsync(Job(other), incubating.Id, 2, ct));
+
+        // Never recurred in 30 days of Active mode: retired as unused, restorable as an active skill.
+        await f.ExecuteAsync("""
+            UPDATE user_skill_settings SET updated_at=clock_timestamp()-interval '40 days' WHERE owner_user_id=@owner;
+            UPDATE skills SET activated_at=clock_timestamp()-interval '31 days' WHERE id=@id;
+            """, ct, ("owner", f.Owner), ("id", incubating.Id));
+        await f.Catalog.RetireInactiveAsync(ct);
+        await using (var read = new NpgsqlCommand("SELECT status,retirement_reason FROM skills WHERE id=@id", f.Connection))
+        {
+            read.Parameters.AddWithValue("id", incubating.Id);
+            await using var reader = await read.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal(("retired", "unused"), (reader.GetString(0), reader.GetString(1)));
+        }
+        Assert.True(await f.Catalog.RestoreUserSkillAsync(f.Owner, incubating.Id, ct));
+        Assert.Equal("active", Assert.Single(await f.Catalog.LookupAsync(f.Owner, f.Agent, "zebra archive", ct)).Status);
     }
 }

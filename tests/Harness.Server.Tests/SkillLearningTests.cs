@@ -698,6 +698,30 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
+    public void RecurrenceNamesOnlyAnIncubatingSkillAndCarriesNoCandidate()
+    {
+        var id = Guid.NewGuid();
+        string Json(object recurrenceOf, object? candidates = null) => JsonSerializer.Serialize(new
+        {
+            candidates = candidates ?? Array.Empty<object>(),
+            evidenceRefs = new[] { Source.ToString("D") },
+            refinement = Array.Empty<object>(),
+            recurrenceOf,
+            readRequests = Array.Empty<SkillLearningRead>()
+        }, SkillContract.Json);
+        var recurred = SkillLearningWorker.ParseCandidate(Json(new[] { id.ToString("D") }), References, incubating: new HashSet<Guid> { id });
+        Assert.Equal(id, recurred.RecurrenceOf);
+        Assert.Null(recurred.Candidate);
+        Assert.Equal([Source.ToString("D")], recurred.Refs);
+        Assert.Null(SkillLearningWorker.ParseCandidate(Json(Array.Empty<string>()), References, incubating: new HashSet<Guid> { id }).RecurrenceOf);
+        var unknown = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Json(new[] { Guid.NewGuid().ToString("D") }), References, incubating: new HashSet<Guid> { id }));
+        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.recurrenceOf[0]; reason=recurrence_not_incubating", unknown.Diagnostic("distill"));
+        Assert.Contains(id.ToString("D"), unknown.Message);
+        Assert.Equal("recurrence_with_candidate", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
+            Json(new[] { id.ToString("D") }, new[] { SkillContractTests.Candidate(SkillContractTests.Example) }), References, incubating: new HashSet<Guid> { id })).Reason);
+    }
+
+    [Fact]
     public void RewordingNeedsSameWordsAndNoNewLiteral()
     {
         Assert.True(SkillLearningWorker.IsRewording("Play the song via cloak_music.", "Via cloak_music, play the song!"));
