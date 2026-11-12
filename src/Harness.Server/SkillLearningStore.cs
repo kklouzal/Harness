@@ -448,6 +448,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             JOIN conversations c ON c.id=s.conversation_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
             WHERE s.owner_user_id=@owner AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
+              -- A multi-user channel conversation is not mined unless its binding allows memory lookups (the memory rule).
+              AND NOT harness_memory_lookups_blocked(s.owner_user_id,s.conversation_id)
               AND cursor.last_checked_at<clock_timestamp()-interval '1 minute'
               AND {UnreadEvidenceSql("cursor", "s")}
             ORDER BY cursor.last_checked_at,s.id LIMIT 1;
@@ -719,6 +721,35 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return new(source.Id.ToString("D"), source.Kind,
             (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content,
             covered < source.Length, origin);
+    }
+
+    // Requeues for discovery the finished windows the evidence gate skipped that hold any of these messages, marked with
+    // flag ("dreaming:<kind>" or "requested"), at most one per conversation scope and only while that scope has no window in
+    // progress, as RetryAsync does. Returns how many were queued.
+    internal async Task<int> FlagWindowsAsync(Guid owner, IReadOnlyCollection<Guid> messages, string flag, CancellationToken token)
+    {
+        if (messages.Count == 0) return 0;
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        await using var command = new NpgsqlCommand("""
+            WITH selected AS MATERIALIZED (
+                SELECT DISTINCT ON (j.scope_id) j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j
+                JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN conversations c ON c.id=s.conversation_id
+                JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+                WHERE s.owner_user_id=@owner AND j.stage='done' AND j.state->>'Flag' LIKE 'gated:%'
+                  AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages))
+                  AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
+                ORDER BY j.scope_id,j.created_at,j.id LIMIT 100
+            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
+                state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
+                    'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
+                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0,'Flag',@flag),
+                available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
+            FROM selected WHERE j.id=selected.id AND j.stage='done';
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("messages", messages.ToArray());
+        command.Parameters.AddWithValue("flag", flag);
+        return await command.ExecuteNonQueryAsync(token);
     }
 
     // A recurrence promotes an incubating skill only from an independent window: none of the skill's current-revision
@@ -1085,7 +1116,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             // A new skill learned in Active mode incubates (shadow, not delivered) until a later independent window shows the
             // same procedure again or the owner activates it; a refinement keeps its skill's status.
             published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token,
-                job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null);
+                job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null && job.State.Flag != "requested");
         }
         var next = NextRoutine(job.State);
         if (restartMode is not null) next = ("discovery", Restarted(job.State));
@@ -1125,7 +1156,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var mode = await command.ExecuteScalarAsync(token) as string;
         return mode is null ? (false, null) : mode == job.Mode ? (true, null) : (false, mode == "disabled" ? job.Mode : mode);
     }
-    private static SkillLearningState Restarted(SkillLearningState state) => new(state.Sources, [], 0, null, [], []);
+    private static SkillLearningState Restarted(SkillLearningState state) => new(state.Sources, [], 0, null, [], [], Flag: state.Flag is "requested" or "audit" || state.Flag?.StartsWith("dreaming:", StringComparison.Ordinal) == true ? state.Flag : null);
     private static async Task<bool> FenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);

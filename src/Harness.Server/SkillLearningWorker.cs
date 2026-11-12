@@ -13,7 +13,8 @@ internal sealed class SkillLearningWorker(
     ILogger<SkillLearningWorker> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
-    OwnerWorkFence? ownerWork = null) : BackgroundService
+    OwnerWorkFence? ownerWork = null,
+    int auditSampleRate = SkillLearningWorker.AuditSampleRate) : BackgroundService
 {
     // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
     // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
@@ -260,12 +261,19 @@ internal sealed class SkillLearningWorker(
                     {
                         // Only a window with an error then a fix, a user's instruction about method, or several successful
                         // tool calls with a check reaches the model (docs/goals-and-skills.md, "Evidence gate").
-                        if (job.State.Unresolved.Length == 0 && EvidenceGate(await store.WindowSignalsAsync(job, authority)) is { } skipped)
+                        // A flagged window (Dreaming, a user request, the audit sample) is always mined. A skipped window keeps
+                        // its reason in its state, so Dreaming can flag it later (SkillLearningStore.FlagWindowsAsync).
+                        if (job.State.Flag is null && job.State.Unresolved.Length == 0
+                            && EvidenceGate(await store.WindowSignalsAsync(job, authority)) is { } skipped)
                         {
-                            if (logger.IsEnabled(LogLevel.Information))
-                                logger.LogInformation("Skill learning job {JobId} skipped discovery: {Reason}.", job.Id, skipped);
-                            await store.SaveAsync(job, "done", job.State with { Routines = [] }, token);
-                            break;
+                            if (!AuditSampled(job.Id, auditSampleRate))
+                            {
+                                if (logger.IsEnabled(LogLevel.Information))
+                                    logger.LogInformation("Skill learning job {JobId} skipped discovery: {Reason}.", job.Id, skipped);
+                                await store.SaveAsync(job, "done", job.State with { Routines = [], Flag = "gated:" + skipped }, token);
+                                break;
+                            }
+                            job = job with { State = job.State with { Flag = "audit" } };
                         }
                         var submission = await CompleteAsync(job, provider, references, DiscoveryInput(job.State, references), SkillLearningContract.DiscoveryFunction,
                             (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
@@ -337,6 +345,9 @@ internal sealed class SkillLearningWorker(
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
+                            // The audit sample measures what the evidence gate misses: every approval here is a miss.
+                            if (job.State.Flag == "audit" && logger.IsEnabled(LogLevel.Warning))
+                                logger.LogWarning("Skill learning job {JobId}: the evidence gate would have skipped a window whose skill was approved (audit sample).", job.Id);
                             var reviewedRefs = submission.Value.Refs;
                             await store.SaveAsync(job, "publish", job.State with
                             { CandidateEvidence = job.State.CandidateEvidence.Concat(reviewedRefs).Distinct().ToArray() }, token);
@@ -396,11 +407,18 @@ internal sealed class SkillLearningWorker(
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
         // Measured on gemma4-26b-a4b with production windows (review/feature-audit-20261111/skills-quality-r14.md).
-        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
+        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag),
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
         evidence = references.Evidence
     });
+
+    private static string FlagNote(string? flag) => flag switch
+    {
+        "requested" => " The user asked for a skill from this conversation: find the procedure they asked for; when they described it themselves, that description is the procedure.",
+        { } flagged when flagged.StartsWith("dreaming:", StringComparison.Ordinal) => " A review of this conversation flagged it as likely holding a procedure worth a skill (" + flagged["dreaming:".Length..] + ").",
+        _ => ""
+    };
 
     internal static string DistillInput(SkillLearningState state, SkillRoutine routine, SkillLearningReferences references,
         IReadOnlyList<StoredSkill> related, IReadOnlyDictionary<Guid, SkillInPlay>? inPlay = null, IReadOnlySet<Guid>? incubating = null) => ModelInputJson.Serialize(new
@@ -735,6 +753,11 @@ internal sealed class SkillLearningWorker(
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     private static readonly HashSet<string> DelegationTools = new(StringComparer.Ordinal)
         { "subagent", "team", "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait" };
+
+    // One window in AuditSampleRate that the gate would skip is mined anyway, chosen by its job id, so the gate's miss rate
+    // stays measured: an approval in such a window is a gate miss (logged; jobs with Flag "audit" in state).
+    internal const int AuditSampleRate = 20;
+    internal static bool AuditSampled(Guid job, int rate) => rate > 0 && job.ToByteArray()[15] % rate == 0;
 
     internal static string? EvidenceGate(IReadOnlyList<SkillWindowSignal> window)
     {

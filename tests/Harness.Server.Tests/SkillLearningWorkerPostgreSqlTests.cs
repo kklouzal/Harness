@@ -183,13 +183,41 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     [PostgreSqlFact]
     public Task ChatOnlyWindowEndsWithoutAProviderCall() => RunScriptedAsync(
         ["*leans closer* Tell me a story about the sea.", "What a lovely evening it is."],
-        (_, _) => throw new InvalidOperationException("The evidence gate admits no call for this window."),
+        (call, messages) =>
+        {
+            // Only the flagged evaluation calls; its instruction says why the window is mined.
+            Assert.Contains("flagged it as likely holding a procedure worth a skill (procedure_taught)", messages.Single(message => message.Kind == HarnessMessageKind.User).Content);
+            return Discovery();
+        },
         async (context, ct) =>
         {
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal(0, context.Plugin.Calls);
             Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            // The reason stays in the job, so Dreaming can still flag the window (SkillLearningStore.FlagWindowsAsync).
+            Assert.Equal("gated:no_tool_execution", await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct));
+            var messages = await context.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM messages WHERE conversation_id=@conversation", ct);
+            Assert.Equal(1, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
+            Assert.Equal(0, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
+            Assert.Equal(("discovery", "dreaming:procedure_taught"), ((await context.JobAsync(ct)).Stage,
+                await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct)));
+            // A flagged window passes the gate: one evaluation call.
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
         }, errorThenFix: false);
+
+    // The audit sample mines a window the gate would skip, marked "audit", so the gate's miss rate stays measured.
+    [PostgreSqlFact]
+    public Task AuditSampleMinesAWindowTheGateWouldSkip() => RunScriptedAsync(
+        ["*leans closer* Tell me a story about the sea."],
+        (call, _) => Discovery(),
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            Assert.Equal("audit", await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct));
+        }, errorThenFix: false, auditSampleRate: 1);
 
     [PostgreSqlFact]
     public Task OverlongDiscoveryFieldsReceiveCountedFeedbackAndRecover() => RunScriptedAsync(
@@ -414,7 +442,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     // in scripted output is replaced with the Nth seeded message ID before validation, and
     // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
-        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true)
+        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true, int auditSampleRate = 0)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
@@ -462,7 +490,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance,
-                ownerWork: ownerWork);
+                ownerWork: ownerWork, auditSampleRate: auditSampleRate);
             // Freeze the packet without generation, exactly as foreground pressure would defer it.
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
             var context = new ScriptedContext(connection, store, worker, plugin, owner.Id, agent, conversation);
