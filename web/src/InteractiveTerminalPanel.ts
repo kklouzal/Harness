@@ -81,6 +81,19 @@ export type TerminalSurfaceProps = {
 }
 
 const FIT_DEBOUNCE_MILLISECONDS = 120
+
+/** xterm draws on a canvas, so its colours come from tokens (styles.css) rather than from CSS rules. Both themes keep
+ *  the same dark terminal (programs choose their ANSI colours for a dark background), so they are read once. */
+function terminalTheme() {
+  const tokens = getComputedStyle(document.documentElement)
+  const token = (name: string) => tokens.getPropertyValue(name).trim()
+  return {
+    background: token('--color-terminal-bg'),
+    foreground: token('--color-terminal-text'),
+    cursor: token('--color-terminal-cursor'),
+    selectionBackground: token('--color-terminal-selection'),
+  }
+}
 const DROPPED_OUTPUT_NOTICE = '\r\n\x1b[2m[earlier output is no longer retained]\x1b[0m\r\n'
 
 /**
@@ -133,12 +146,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
           rows: dimensionsRef.current.rows,
           screenReaderMode: true,
           scrollback: 5_000,
-          theme: {
-            background: '#09110f',
-            foreground: '#dce7e4',
-            cursor: '#5eead4',
-            selectionBackground: '#244a43',
-          },
+          theme: terminalTheme(),
         })
         terminal.open(containerRef.current)
         terminalRef.current = terminal
