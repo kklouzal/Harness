@@ -1,7 +1,7 @@
 // Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
 // Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { accountPaths, decodeOwnProfile, decodeOwnSessions, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
@@ -9,7 +9,7 @@ import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
-  ConfirmButton, CountBadge, FormStatus, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
+  ConfirmButton, CountBadge, FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
   WorkspaceSurfaceHeader, type FormStatusValue,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -24,9 +24,10 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
+import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
 
 const accountPanels = [
-  { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
+  { id: 'profile', label: 'Profile and security', detail: 'Name, appearance and password' },
   { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
   { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
   { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens' },
@@ -142,6 +143,7 @@ function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
   return <>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
     <DisplayNameForm current={session.user.displayName} role={session.user.role} setUnsaved={setUnsaved} username={session.user.username} />
+    <AppearanceSection />
     <ChangePasswordForm setUnsaved={setUnsaved} username={session.user.username} />
     {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} setUnsaved={setUnsaved} />}
     {/* Without email recovery there is nothing to set up here, and the person should know before the day they need it. */}
@@ -186,6 +188,30 @@ function DisplayNameForm({ current, username, role, setUnsaved }: { current: str
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || name.trim().length === 0 || name === current} type="submit">{busy ? 'Saving…' : 'Save name'}</button></div>
     </form>
+  </section>
+}
+
+const themeOptions: readonly { value: ThemeChoice; label: string }[] = [
+  { value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' },
+]
+
+/** This browser's theme (theme.ts): applied at once, kept for the next visit, never sent to the server. */
+function AppearanceSection() {
+  const controller = useContext(ThemeContext)
+  if (!controller) return null
+  return <AppearanceChoice controller={controller} />
+}
+
+function AppearanceChoice({ controller }: { controller: ThemeController }) {
+  const { choice, resolved } = useSyncExternalStore(controller.subscribe, controller.snapshot)
+  const [unsaved, setUnsaved] = useState(false)
+  const description = choice === 'system'
+    ? `Follows this device’s setting (now ${resolved}). Kept in this browser only.`
+    : 'Kept in this browser only.'
+  return <section aria-labelledby="account-appearance-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description={description} title="Appearance" titleId="account-appearance-title" />
+    <SegmentedControl className="theme-choice" label="Theme" onChange={(next) => setUnsaved(!controller.choose(next))} options={themeOptions} value={choice} />
+    {unsaved && <p className="muted" role="status">This browser does not allow saving it, so the choice lasts until the page is reloaded.</p>}
   </section>
 }
 

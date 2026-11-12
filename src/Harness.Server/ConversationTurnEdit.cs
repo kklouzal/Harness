@@ -27,7 +27,7 @@ internal sealed class ConversationTurnEditService(
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
     internal async Task<ConversationTurnEditOutcome> EditAsync(Guid ownerUserId, Guid conversationId, Guid runId,
-        string content, string? requestId, CancellationToken cancellationToken)
+        string content, string? requestId, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -120,7 +120,7 @@ internal sealed class ConversationTurnEditService(
 
         Task<ConversationTurnAdmissionOutcome> AdmitWithinAsync(NpgsqlConnection admitting, NpgsqlTransaction within, PendingConversationRewind? rewind) =>
             admission.AdmitInTransactionAsync(admitting, within, ownerUserId, conversationId, content, requestId, [],
-                cancellationToken, editRewind: rewind, editedTurn: true);
+                cancellationToken, editRewind: rewind, editedTurn: true, skillIds: skillIds);
 
         async Task<T> ScalarAsync<T>(string sql, Action<NpgsqlCommand> bind)
         {
@@ -160,7 +160,8 @@ internal sealed class ConversationTurnEditService(
 
 internal static class ConversationTurnEditEndpoints
 {
-    internal sealed record EditTurnRequest(Guid? RunId, string? Content, string? RequestId);
+    // SkillIds: the skills the edited message carries (the web offers the original message's again).
+    internal sealed record EditTurnRequest(Guid? RunId, string? Content, string? RequestId, IReadOnlyList<Guid>? SkillIds = null);
 
     internal sealed record EditTurnResponse(MessageResponse Message, RunResponse Run, int? RestoredFiles, int? CheckpointSequence);
 
@@ -178,7 +179,7 @@ internal static class ConversationTurnEditEndpoints
         try
         {
             outcome = await edits.EditAsync(identity.User.Id, conversationId, runId, request.Content!, request.RequestId,
-                cancellationToken);
+                cancellationToken, request.SkillIds);
         }
         catch (CodingEditRestoreKeptException exception)
         {

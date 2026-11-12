@@ -556,6 +556,9 @@ try {
           return json(saved)
         }
         if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } }).catch(() => {})
+        // A binding's channel name: the Text room's is known, every other binding's account is offline with none known.
+        const named = /^\/api\/channel-bindings\/([^/]+)\/channel-name$/.exec(p)
+        if (named && request.method() === 'GET') { channels.nameReads++; return json(channels.channelNames[named[1]] ?? { name: null, observedAt: null, state: 'offline' }) }
         if (participantRead) return json(participantRead).catch(() => {})
         const match = /^\/api\/channel-bindings(?:\/([^/]+)(?:\/(voice)(?:\/(join|leave))?)?)?$/.exec(p)
         if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
@@ -1087,6 +1090,71 @@ try {
       assert.equal(state.requests.filter((request) => request.method === 'DELETE' && /\/pending-wake\//.test(request.path)).length, 1)
     })
     await check('no page errors in the timer session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // Appearance (theme.ts, public/theme-boot.js): Dark is the default whatever the OS prefers; System follows the OS live;
+  // every choice is kept in this browser and is on the page from its first frame after a reload.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    const look = () => page.evaluate(() => ({ theme: document.documentElement.dataset.theme, scheme: getComputedStyle(document.documentElement).colorScheme,
+      chrome: document.querySelector('meta[name="theme-color"]').content, meta: document.querySelector('meta[name="color-scheme"]').content,
+      stored: localStorage.getItem('harness:theme'), firstFrame: window.__firstFrameTheme }))
+    const dark = { theme: 'dark', scheme: 'dark', chrome: '#09100f', meta: 'dark' }, light = { theme: 'light', scheme: 'light', chrome: '#e9eeed', meta: 'light' }
+    // What the first frame is painted with: requestAnimationFrame callbacks run before a frame is produced.
+    await page.addInitScript(() => { requestAnimationFrame(() => { window.__firstFrameTheme = document.documentElement.dataset.theme ?? null }) })
+    const theme = () => page.getByRole('group', { name: 'Theme' })
+    const pressed = async () => theme().locator('button[aria-pressed="true"]').allTextContents()
+    const reload = async () => { await page.reload(); await theme().waitFor() }
+    await page.emulateMedia({ colorScheme: 'light' })
+    await page.goto(origin + '/#/account')
+    await theme().waitFor()
+    await check('Appearance offers Dark, Light and System; with nothing stored it is Dark from the first frame, even on a light device', async () => {
+      assert.deepEqual(await theme().getByRole('button').allTextContents(), ['Dark', 'Light', 'System'])
+      assert.deepEqual(await pressed(), ['Dark'])
+      assert.deepEqual(await look(), { ...dark, stored: null, firstFrame: 'dark' })
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await page.emulateMedia({ colorScheme: 'light' })
+      assert.deepEqual(await look(), { ...dark, stored: null, firstFrame: 'dark' })
+    })
+    await check('System follows emulateMedia both ways, live, and is kept across a reload', async () => {
+      await theme().getByRole('button', { name: 'System' }).click()
+      assert.deepEqual(await look(), { ...light, stored: 'system', firstFrame: 'dark' })
+      await page.getByText(/Follows this device’s setting \(now light\)/).waitFor()
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+      assert.deepEqual(await look(), { ...dark, stored: 'system', firstFrame: 'dark' })
+      await page.getByText(/Follows this device’s setting \(now dark\)/).waitFor()
+      await page.emulateMedia({ colorScheme: 'light' })
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
+      assert.deepEqual(await look(), { ...light, stored: 'system', firstFrame: 'dark' })
+      await reload()
+      assert.deepEqual(await look(), { ...light, stored: 'system', firstFrame: 'light' })
+      assert.deepEqual(await pressed(), ['System'])
+    })
+    await check('Light overrides a dark device, is kept and applies from the first frame after a reload', async () => {
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+      await theme().getByRole('button', { name: 'Light' }).click()
+      assert.deepEqual(await look(), { ...light, stored: 'light', firstFrame: 'light' })
+      await reload()
+      assert.deepEqual(await look(), { ...light, stored: 'light', firstFrame: 'light' })
+      assert.deepEqual(await pressed(), ['Light'])
+      // The light canvas and text, not the dark ones, are what the page shows.
+      const colours = await page.evaluate(() => [getComputedStyle(document.body).color, getComputedStyle(document.documentElement).backgroundColor])
+      assert.deepEqual(colours, ['rgb(15, 25, 24)', 'rgb(233, 238, 237)'])
+    })
+    await check('Dark again removes the stored choice and overrides a light device, from the first frame after a reload', async () => {
+      await page.emulateMedia({ colorScheme: 'light' })
+      await theme().getByRole('button', { name: 'Dark' }).click()
+      assert.deepEqual(await look(), { ...dark, stored: null, firstFrame: 'light' })
+      await reload()
+      assert.deepEqual(await look(), { ...dark, stored: null, firstFrame: 'dark' })
+      assert.deepEqual(await pressed(), ['Dark'])
+      const colours = await page.evaluate(() => [getComputedStyle(document.body).color, getComputedStyle(document.documentElement).backgroundColor])
+      assert.deepEqual(colours, ['rgb(237, 242, 241)', 'rgb(9, 12, 13)'])
+    })
+    await check('no page errors in the appearance session', async () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -2320,7 +2388,8 @@ try {
     await check('Skill Library opens without any agent', async () => {
       await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
       await page.locator('[data-view="skill-library"]').waitFor()
-      assert.ok(requested(/^\/api\/skills$/).length >= 1)
+      // The Library opens on its Mine tab (the person's own skills).
+      assert.ok(requested(/^\/api\/skills\?origin=user$/).length >= 1)
       assert.equal(requested(/^\/api\/agents\/.+/).length, 0)
       assert.deepEqual(state.errors, [])
     })
@@ -2363,6 +2432,7 @@ try {
       users: [{ nativeUserId: 'native-alice', username: 'alice', displayName: 'Alice', nickname: 'Ali', isBot: false,
         avatarUrl: 'https://avatars.invalid/alice.png' },
         { nativeUserId: 'native-bob', username: 'bob', displayName: 'Bob', nickname: null, isBot: false, avatarUrl: null }],
+      channelNames: { [binding.id]: { name: 'lobby', observedAt: stamp(5), state: 'current' } }, nameReads: 0,
       authReads: 0, voiceReads: 0, directoryReads: 0, memberReads: [], accessWrites: [], accessConflict: false, chatModels: {}, writes: [] }
   }
 
@@ -2389,6 +2459,14 @@ try {
       await page.getByLabel('Access token *', { exact: true }).fill('synthetic-secret')
       const authReads = channels.authReads
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await selectBinding('Text room')
+      await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
+      // The channel is named as Cloak lists it (read once on opening, the stored name being old), never by its ID.
+      await page.getByText('#lobby (Cloak does not send the server’s name)', { exact: true }).waitFor()
+      assert.ok(channels.nameReads >= 1)
+      assert.equal(await page.locator('.channel-binding').getByText('text-room').count(), 0)
+      await selectBinding('Voice room')
+      await page.getByText('Channel name not available while the Cloak account is offline', { exact: true }).waitFor()
       await selectBinding('Text room')
       await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
       assert.equal(new URL(page.url()).hash, '#/channel-bindings')

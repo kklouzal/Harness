@@ -4,7 +4,10 @@ import {
   accountAuthenticationReady,
   applyChannelAuthentication,
   bindingDisabledTools,
+  bindingChannelNameStale,
   bindingPlaceText,
+  channelNameLookupFor,
+  decodeBindingChannelName,
   bindingToolsSummary,
   bindingVoiceJoined,
   bindingVoiceSummary,
@@ -186,6 +189,13 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],
   ] }]))
+  // The stored channel name comes with the time it was read, or neither is known.
+  assert.deepEqual([binding.nativeConversationName, binding.nativeConversationNameObservedAt], [null, null])
+  const named = decodeChannelBindings([{ ...binding, nativeConversationName: 'general', nativeConversationNameObservedAt: timestamp }])[0]
+  assert.deepEqual([named?.nativeConversationName, named?.nativeConversationNameObservedAt], ['general', timestamp])
+  for (const invalid of [{ nativeConversationName: 'general', nativeConversationNameObservedAt: null },
+    { nativeConversationName: null, nativeConversationNameObservedAt: timestamp }, { nativeConversationName: '', nativeConversationNameObservedAt: timestamp }])
+    assert.throws(() => decodeChannelBindings([{ ...binding, ...invalid }]), /bindings response is invalid/)
 })
 
 test('multi-user bindings are group bindings with a strict boolean flag', () => {
@@ -491,9 +501,54 @@ test('channel failures decode without message text and are described in words', 
 })
 
 test('a binding detail names its place without Cloak IDs', () => {
-  const group = { displayName: 'Build room', conversationKind: 'group' as const, nativeThreadId: null }
+  const group = { displayName: 'Build room', conversationKind: 'group' as const, nativeScopeId: '1234567890', nativeThreadId: null,
+    nativeConversationName: null }
   assert.equal(bindingPlaceText(group), '“Build room” in Harness; Cloak does not send the server and channel names here (Edit shows the IDs)')
   assert.match(bindingPlaceText({ ...group, nativeThreadId: '9876543210' }), /server, channel and thread names/)
   assert.match(bindingPlaceText({ ...group, conversationKind: 'direct' }), /direct-message channel’s name/)
   for (const text of [bindingPlaceText(group), bindingPlaceText({ ...group, nativeThreadId: '9876543210' })]) assert.doesNotMatch(text, /\d{4,}/)
+})
+
+test('a binding detail shows Cloak’s channel name, and says why when it is not current', () => {
+  const named = { displayName: 'Build room', conversationKind: 'group' as const, nativeScopeId: '1234567890', nativeThreadId: null,
+    nativeConversationName: 'general' }
+  const observedAt = '2026-11-11T10:00:00.000Z'
+  // A stored name the page did not need to read again, and the answer of a read.
+  assert.equal(bindingPlaceText(named), '#general (Cloak does not send the server’s name)')
+  assert.equal(bindingPlaceText({ ...named, nativeConversationName: null }, { name: 'lounge', observedAt, state: 'current' }),
+    '#lounge (Cloak does not send the server’s name)')
+  assert.equal(bindingPlaceText({ ...named, nativeThreadId: '9876543210' }), 'a thread in #general (Cloak does not send the server’s name)')
+  // Offline: the words, with the last known name when there is one.
+  assert.equal(bindingPlaceText(named, { name: 'general', observedAt, state: 'offline' }),
+    'Channel name not available while the Cloak account is offline; last known: #general')
+  assert.equal(bindingPlaceText({ ...named, nativeConversationName: null }, { name: null, observedAt: null, state: 'offline' }),
+    'Channel name not available while the Cloak account is offline')
+  assert.equal(bindingPlaceText(named, { name: 'general', observedAt, state: 'unlisted' }),
+    'Cloak does not list this channel for the bot; last known: #general')
+  assert.equal(bindingPlaceText(named, 'checking'), '#general (checking Cloak for a newer name…)')
+  assert.equal(bindingPlaceText({ ...named, nativeConversationName: null }, 'checking'), 'Reading the channel name from Cloak…')
+  assert.equal(bindingPlaceText(named, 'failed'), 'The channel name could not be read; last known: #general')
+  // No directory for this adapter: the binding's Harness name, as before.
+  assert.match(bindingPlaceText({ ...named, nativeConversationName: null }, { name: null, observedAt: null, state: 'none' }), /“Build room” in Harness/)
+  for (const lookup of [null, 'checking', 'failed', { name: 'general', observedAt, state: 'offline' }] as const)
+    assert.doesNotMatch(bindingPlaceText(named, lookup), /\d{4,}/)
+})
+
+test('a binding’s channel name is read only when it is missing or an hour old, and a later save replaces the read', () => {
+  const now = Date.parse('2026-11-11T12:00:00.000Z')
+  const binding = { id: 'b', conversationKind: 'group' as const, nativeScopeId: 'server', nativeConversationNameObservedAt: null as string | null }
+  assert.equal(bindingChannelNameStale(binding, now), true)
+  assert.equal(bindingChannelNameStale({ ...binding, nativeConversationNameObservedAt: '2026-11-11T11:30:00.000Z' }, now), false)
+  assert.equal(bindingChannelNameStale({ ...binding, nativeConversationNameObservedAt: '2026-11-11T11:00:00.000Z' }, now), true)
+  assert.equal(bindingChannelNameStale({ ...binding, conversationKind: 'direct' }, now), false)
+  assert.equal(bindingChannelNameStale({ ...binding, nativeScopeId: null }, now), false)
+  const read = { bindingId: 'b', lookup: { name: 'general', observedAt: '2026-11-11T11:30:00.000Z', state: 'current' as const } }
+  assert.equal(channelNameLookupFor({ id: 'b', nativeConversationNameObservedAt: '2026-11-11T11:30:00.000Z' }, read), read.lookup)
+  assert.equal(channelNameLookupFor({ id: 'b', nativeConversationNameObservedAt: '2026-11-11T11:45:00.000Z' }, read), null)
+  assert.equal(channelNameLookupFor({ id: 'other', nativeConversationNameObservedAt: null }, read), null)
+  assert.equal(channelNameLookupFor({ id: 'b', nativeConversationNameObservedAt: null }, { bindingId: 'b', lookup: 'checking' }), 'checking')
+  assert.deepEqual(decodeBindingChannelName({ name: 'general', observedAt: '2026-11-11T11:30:00.000Z', state: 'current' }), read.lookup)
+  for (const invalid of [null, { name: 'general', observedAt: null, state: 'current' }, { name: null, observedAt: null, state: 'stale' },
+    { name: '', observedAt: '2026-11-11T11:30:00.000Z', state: 'current' }])
+    assert.throws(() => decodeBindingChannelName(invalid), /invalid/)
 })

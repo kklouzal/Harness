@@ -150,8 +150,10 @@ import type {
   PendingSteering,
   ReasoningMessage,
   Run,
+  SkillChip,
   ToolExecution,
 } from './appTypes.ts'
+import { editedTurnSkills, skillRefusalText, withSkill } from './skillChips.ts'
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
@@ -215,6 +217,8 @@ const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_SERVER_QUEUE: { conversationId: string | null; entries: ServerQueuedTurn[]; hold: QueueHold | null } = { conversationId: null, entries: [], hold: null }
 const EMPTY_SERVER_QUEUE_BUSY: ReadonlyMap<string, string> = new Map()
 const EMPTY_ATTACHMENTS: Attachment[] = []
+const EMPTY_SKILLS: SkillChip[] = []
+const EMPTY_STAGED_SKILLS: Record<string, SkillChip[]> = {}
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const EMPTY_PARKED_BRANCHES: readonly ParkedBranch[] = []
 const EMPTY_SUBAGENTS: Subagent[] = []
@@ -361,6 +365,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationSelectionAbortRef = useRef<AbortController | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [stagedAttachments, setStagedAttachmentState] = useState<Attachment[]>([])
+  // Skills attached in the composer, per conversation, until the message is sent (this tab only). While a sent message
+  // is edited they are that message's, and the ones it replaced come back when the edit ends.
+  // Kept in the composer session (composerSession.ts), so a reload restores them with the draft text.
+  const stagedSkillsByConversation = composerSession.skills ?? EMPTY_STAGED_SKILLS
+  const skillsBeforeEditRef = useRef<{ conversationId: string; skills: SkillChip[] } | null>(null)
+  // While a sent message is edited: which of its skills the edit left out (retired, or past the limit), or null.
+  const [editSkillNote, setEditSkillNote] = useState<{ conversationId: string; text: string } | null>(null)
   const stagedAttachmentsRef = useRef<Attachment[]>([])
   const stagedOwnerRef = useRef<string | null>(null)
   const stagedChoiceRef = useRef<{ scope: string | null; edited: boolean; ids: string[] }>({ scope: null, edited: false, ids: [] })
@@ -702,6 +713,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const currentExecutionScopeRead = executionScopeRead?.conversationId === selectedConversationId ? executionScopeRead : null
   const attachmentScope = JSON.stringify([selectedAgentId, selectedConversationId])
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
+  const stagedSkills = (selectedConversationId ? stagedSkillsByConversation[selectedConversationId] : undefined) ?? EMPTY_SKILLS
+  const setStagedSkills = (conversationId: string, skills: SkillChip[]) =>
+    controls.setComposerSkills((current) => {
+      const { [conversationId]: _replaced, ...rest } = current
+      return skills.length > 0 ? { ...rest, [conversationId]: skills } : rest
+    })
+  /** The skills of an edit that ended go; those staged before it come back. */
+  const restoreSkillsAfterEdit = (conversationId: string) => {
+    setEditSkillNote(null)
+    const before = skillsBeforeEditRef.current
+    skillsBeforeEditRef.current = null
+    setStagedSkills(conversationId, before?.conversationId === conversationId ? before.skills : [])
+  }
   const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
   const currentSubagentSnapshot = subagentSnapshot !== null && subagentSnapshot.conversationId === selectedConversationId ? subagentSnapshot : null
   // The Team messages view rereads its newest page when the team's messages changed. A snapshot without a listed team
@@ -2118,6 +2142,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setComposerConversations((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, conversations: current }, ids,
     ).conversations)
+    controls.setComposerSkills((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, skills: current }, ids,
+    ).skills ?? {})
     const agentId = selectedAgentIdRef.current
     if (deleted.some(item => item.agentId === agentId))
       setConversations((current) => current.filter((item) => !deleted.some(gone => gone.conversationId === item.id && gone.agentId === agentId)))
@@ -2585,12 +2612,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     content: string,
     attachmentIds: string[] = [],
     answerToQuestionId?: string,
+    skills: SkillChip[] = [],
   ) {
     forceMessagesScrollToBottom()
     const turn: QueuedTurn = {
       id: `queued-turn-${createRequestId()}`,
       content,
       ...(attachmentIds.length ? { attachmentIds } : {}),
+      ...(skills.length ? { skills } : {}),
       ...(answerToQuestionId ? { answerToQuestionId } : resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}),
       phase: 'pending',
     }
@@ -2662,9 +2691,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       conversationId,
       content,
       visibleStagedAttachments.map((attachment) => attachment.id),
+      undefined,
+      stagedSkills,
     )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     chooseStagedAttachments([])
+    setStagedSkills(conversationId, [])
   }
 
   /** Publishes a turn admission (`{ message, run }`) of the selected conversation. */
@@ -2999,6 +3031,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // A coding conversation (one with a project) also restores its files; the conversation says which it is.
     setEditingTurn(beginTurnEdit(message, messages, previousDraft, createRequestId(),
       selectedConversation ? selectedConversation.projectId !== null : null))
+    // The edited message offers its own skills again; those staged before come back when the edit ends.
+    if (skillsBeforeEditRef.current?.conversationId !== conversationId)
+      skillsBeforeEditRef.current = { conversationId, skills: stagedSkills }
+    const offered = editedTurnSkills(message.skills)
+    setStagedSkills(conversationId, offered.staged)
+    setEditSkillNote(offered.note === null ? null : { conversationId, text: offered.note })
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
   }
@@ -3008,6 +3046,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const { conversationId, previousDraft } = editingTurn
     setComposerDrafts((current) => setComposerDraft(current, conversationId, previousDraft))
     setEditingTurn(null)
+    restoreSkillsAfterEdit(conversationId)
   }
 
   async function sendTurnEdit(edit: TurnEdit, content: string) {
@@ -3015,21 +3054,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (sendingTurnEdit || !content.trim()) return
     setSendingTurnEdit(true)
     setChannelError('mutation', null)
+    const sentSkills = stagedSkillsByConversation[conversationId] ?? []
     try {
       // The same requestId on every attempt: a retried edit is admitted at most once.
+      const skillIds = sentSkills.map((skill) => skill.id)
       const value = await retryWhileSettling(() => api<unknown>(turnEditPath(conversationId),
-        jsonRequest(turnEditRequest(edit, content))), turnEditRetriesRef.current.signal)
+        jsonRequest(turnEditRequest(edit, content, skillIds))), turnEditRetriesRef.current.signal)
       setComposerDrafts((current) => composerDraft(current, conversationId) === content
         ? setComposerDraft(current, conversationId, edit.previousDraft)
         : current)
       setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      restoreSkillsAfterEdit(conversationId)
       if (selectedConversationIdRef.current === conversationId)
         acceptTurn(conversationId, value)
     } catch (reason) {
-      if (reason instanceof AcknowledgedResponseError) setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      if (reason instanceof AcknowledgedResponseError) {
+        setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+        restoreSkillsAfterEdit(conversationId)
+      }
       setChannelError('mutation', reason instanceof AcknowledgedResponseError
         ? 'The edited message was accepted, but the response could not be read. Reload Harness to see it; do not send it again.'
-        : reason instanceof Error ? reason.message : 'The edited message could not be sent.', { conversationId })
+        : skillRefusalText(reason, sentSkills) ?? (reason instanceof Error ? reason.message : 'The edited message could not be sent.'), { conversationId })
     } finally {
       setSendingTurnEdit(false)
     }
@@ -3113,7 +3158,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
       const held = queue.some((item) => item.id === turn.id) ? queue
-        : [...queue, { id: turn.id, content: turn.content, phase: 'pending' as const }]
+        : [...queue, { id: turn.id, content: turn.content, ...(turn.skills?.length ? { skills: turn.skills } : {}), phase: 'pending' as const }]
       return {
         ...current,
         [conversationId]: updateQueuedTurn(held, turn.id,
@@ -3123,7 +3168,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     try {
       const result = decodeSteerRunResponse(await api<unknown>(
         `/api/runs/${encodeURIComponent(runId)}/steer`,
-        jsonRequest({ content: turn.content, requestId: turn.id }),
+        // A message not yet on the server queue carries its skills itself; a queued one keeps those it was queued with.
+        jsonRequest({ content: turn.content, requestId: turn.id, ...(turn.skills?.length ? { skillIds: turn.skills.map((skill) => skill.id) } : {}) }),
       ))
       let metricsRefreshError: string | null = null
       // Every disposition except restart means Harness now owns the message:
@@ -3177,7 +3223,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             undefined,
             sendAsNextTurn
               ? undefined
-              : reason instanceof Error ? reason.message : 'Could not steer the active run.',
+              : skillRefusalText(reason, turn.skills) ?? (reason instanceof Error ? reason.message : 'Could not steer the active run.'),
             sendAsNextTurn ? undefined : runId,
           ),
         ),
@@ -3483,6 +3529,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback((files: Iterable<File> | null) => { void uploadAttachments(files) })
   const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
+  const stableAttachSkill = useStableCallback((skill: SkillChip) => {
+    if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
+  })
+  const stableRemoveStagedSkill = useStableCallback((skillId: string) => {
+    if (selectedConversationId) setStagedSkills(selectedConversationId, stagedSkills.filter((skill) => skill.id !== skillId))
+  })
   const stableRetryFailedQueuedTurn = useStableCallback(retryFailedQueuedTurn)
   const stableSteerQueuedHead = useStableCallback(steerQueuedHead)
   const stableBeginQueuedTurnEdit = useStableCallback(beginQueuedTurnEdit)
@@ -4051,6 +4103,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           queueBlocksIdleActions={queueBlocksIdleActions}
           editReplacesRewind={selectedCoding && codingSession.pendingRewind?.scope === 'files_and_conversation' ? codingSession.pendingRewind.sequence : null}
           removeStagedAttachment={stableRemoveStagedAttachment}
+          attachSkill={stableAttachSkill}
+          removeStagedSkill={stableRemoveStagedSkill}
+          stagedSkills={stagedSkills}
+          skillNote={editSkillNote?.conversationId === selectedConversationId ? editSkillNote.text : null}
           resumeRuns={resumeRuns}
           retryFailedQueuedTurn={stableRetryFailedQueuedTurn}
           selectedConversationId={selectedConversationId}

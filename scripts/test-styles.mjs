@@ -178,6 +178,25 @@ try {
     need(getComputedStyle(document.querySelector('input'), '::placeholder').color, token('color-inset'), 4.5, 'placeholder on field')
     for (const fill of ['color-accent', 'color-accent-hover']) need(token('color-on-accent'), token(fill), 4.5, `on-accent on ${fill}`)
     for (const text of ['color-danger-zone-title', 'color-danger-zone-text']) need(token(text), token('color-error-surface'), 4.5, `${text} on color-error-surface`)
+    // Accent text (links, eyebrows, role labels) on every surface; status text on its own background; the focus ring.
+    for (const text of ['color-accent', 'color-accent-soft', 'color-role-label'])
+      for (const surface of surfaces) need(token(text), token(surface), 4.5, `${text} on ${surface}`)
+    for (const [text, background] of [['color-success', 'color-positive-bg'], ['color-positive-text', 'color-steer-bg'], ['color-warning', 'color-warning-bg'],
+      ['color-attention', 'color-attention-bg'], ['color-danger', 'color-danger-bg'], ['color-error-text', 'color-job-failed-bg'], ['color-failure', 'color-failure-bg'],
+      ['color-info', 'color-info-bg'], ['color-tool-text', 'color-tool-bg'], ['color-tool-output', 'color-tool-output-bg'], ['color-on-attention', 'color-attention']])
+      need(token(text), token(background), 4.5, `${text} on ${background}`)
+    for (const surface of surfaces) need(resolve('outlineColor', 'var(--color-accent-soft)'), token(surface), 3, `focus ring on ${surface}`)
+    // Status, reasoning and usage text on any surface; tool-call and code text on their own backgrounds; the terminal.
+    for (const text of ['color-success', 'color-ready', 'color-attention', 'color-failure', 'color-warning', 'color-info', 'color-danger', 'color-error-text',
+      'color-reasoning', 'color-cache-text', 'color-goal-review', 'color-positive-text', 'color-job-terminated'])
+      for (const surface of surfaces) need(token(text), token(surface), 4.5, `${text} on ${surface}`)
+    for (const [text, background] of [['color-tool-heading', 'color-tool-bg'], ['color-tool-code', 'color-tool-bg'], ['color-tool-error-text', 'color-tool-bg'],
+      ['color-code-help', 'color-inset'], ['color-code-inline', 'color-surface-raised'], ['color-job-terminated', 'color-job-terminated-bg'],
+      ['color-terminal-text', 'color-terminal-bg'], ['color-muted', 'color-terminal-state-bg']])
+      need(token(text), token(background), 4.5, `${text} on ${background}`)
+    // Graphical objects (WCAG 1.4.11): diff bars, status dots and accent fills against the surfaces they sit on.
+    for (const mark of ['color-diff-add', 'color-diff-remove', 'color-ready', 'color-attention', 'color-failure', 'color-accent'])
+      for (const surface of ['color-frame', 'color-surface', 'color-surface-raised']) need(token(mark), token(surface), 3, `${mark} on ${surface}`)
     return failures
   })
   await check('text and field-boundary tokens meet WCAG AA on every surface', async () => assert.deepEqual(await contrastReport(), []))
@@ -185,6 +204,25 @@ try {
   await check('increased-contrast preference keeps every token pair at AA or better', async () => assert.deepEqual(await contrastReport(), []))
   await check('native controls and scrollbars render in the dark scheme', async () => {
     assert.equal(await tokenPage.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark')
+  })
+  // The light theme (Account → Appearance) redefines the same tokens, so the same pairs hold there.
+  await tokenPage.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+  await tokenPage.emulateMedia({ contrast: 'no-preference' })
+  await check('light theme: text, accent, status, focus-ring and field-boundary tokens meet WCAG AA on every surface', async () =>
+    assert.deepEqual(await contrastReport(), []))
+  await tokenPage.emulateMedia({ contrast: 'more' })
+  await check('light theme: increased-contrast preference keeps every token pair at AA or better', async () => assert.deepEqual(await contrastReport(), []))
+  await check('light theme: the interactive terminal keeps the dark theme\'s colours (InteractiveTerminalPanel reads them once)', async () => {
+    const terminal = () => tokenPage.evaluate(() => ['bg', 'text', 'cursor', 'selection'].map(name => getComputedStyle(document.documentElement).getPropertyValue(`--color-terminal-${name}`).trim()))
+    const light = await terminal()
+    await tokenPage.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+    const dark = await terminal()
+    await tokenPage.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+    assert.deepEqual(light, dark)
+  })
+  await check('light theme: native controls and scrollbars render in the light scheme, with lighter surfaces than text', async () => {
+    const values = await tokenPage.evaluate(() => [getComputedStyle(document.documentElement).colorScheme, getComputedStyle(document.documentElement).backgroundColor])
+    assert.deepEqual(values, ['light', 'rgb(233, 238, 237)'])
   })
   await tokenPage.close()
 

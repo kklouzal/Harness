@@ -212,6 +212,7 @@ test('exhausting a later page does not declare the whole library empty', () => {
   assert.equal(emptySkillPageMessage(id), 'No skills remain on this page. Return to the first page or refresh the library.')
   assert.equal(emptySkillPageMessage(null, false, true), 'No skills match this search or filter.')
   assert.equal(emptySkillPageMessage(id, false, true), 'No skills remain on this page. Return to the first page or refresh the library.')
+  assert.equal(emptySkillPageMessage(null, false, false, 'user'), 'You have not written any skills yet.')
 })
 
 test('confirmed deletion plus failed refresh does not fabricate an authoritative empty library', () => {
@@ -220,7 +221,7 @@ test('confirmed deletion plus failed refresh does not fabricate an authoritative
   const view = readFileSync(new URL('./SkillLibraryView.tsx', import.meta.url), 'utf8')
   assert.match(view, /setRefreshNeeded\(true\)[\s\S]*setSkills\(items => items\.filter/)
   assert.match(view, /setAfter\(cursor\); setFilter\(pageFilter\); setDetail\(null\); setRefreshNeeded\(false\)/)
-  assert.match(view, /emptySkillPageMessage\(after, refreshNeeded, filtered\)/)
+  assert.match(view, /emptySkillPageMessage\(after, refreshNeeded, filtered, tab\)/)
 })
 
 test('a skill removed elsewhere is told apart from other failures, and the list is said to be read again', () => {

@@ -87,6 +87,16 @@ try {
     await page.waitForFunction(() => window.__liveFixture.pending() === 0)
   }
   let reads = 0, hold = false, held = null, fail = false
+  // The skills the chat box's picker offers (GET /api/skills?attachable=true), and what each turn request carried.
+  const skillId = n => `5${n}${n}${n}${n}${n}${n}${n}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const attachable = [
+    { id: skillId(1), title: 'Deploy the web app', summary: 'Builds and rolls out the web image.', status: 'active', origin: 'user' },
+    { id: skillId(2), title: 'Rotate build logs', summary: 'Keeps the build disk from filling.', status: 'active', origin: 'user' },
+    { id: skillId(3), title: 'Check a zebra archive', summary: 'Lists members before extraction.', status: 'shadow', origin: 'learned' },
+    { id: skillId(4), title: 'Review a migration', summary: 'Reads the down SQL first.', status: 'active', origin: 'learned' },
+  ].map(skill => ({ ...skill, revision: 1, retirementReason: null, originAgentId: null, originAgentName: null,
+    deliveredBytes: skill.title === 'Deploy the web app' ? 300 : 8400 }))
+  const skillQueries = [], turnBodies = []
   const eventually = async predicate => { for (let i = 0; i < 150; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail('Fixture condition did not settle') }
   await page.route('**/*', async route => {
     const url = new URL(route.request().url()), pathname = url.pathname
@@ -133,14 +143,26 @@ try {
       ...fixtureExecJobs.find(job => job.id === 'held-exec-job'), stdoutTail: '', stderrTail: '',
       stdoutTruncated: false, stderrTruncated: false, stdoutTailAvailable: true, stderrTailAvailable: true,
     } })
+    if (pathname === '/api/skills') {
+      skillQueries.push(url.search)
+      const text = (url.searchParams.get('query') ?? '').toLowerCase(), from = url.searchParams.get('origin')
+      const skills = attachable.filter(skill => (!from || skill.origin === from)
+        && (`${skill.title} ${skill.summary}`.toLowerCase().includes(text)))
+      return route.fulfill({ json: { skills, hasMore: false, nextCursor: null } })
+    }
     if (pathname === `/api/conversations/${conversationId}/turns`) {
+      turnBodies.push(route.request().postDataJSON())
       const content = route.request().postDataJSON().content
+      const skills = (route.request().postDataJSON().skillIds ?? []).map(id => {
+        const skill = attachable.find(item => item.id === id)
+        return { id, title: skill.title, origin: skill.origin }
+      })
       const run = { id: 'accepted-local-run', ownerUserId: owner, conversationId, status: 'queued', createdAt: '2026-10-06T00:03:00Z',
         startedAt: null, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
         totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
         providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
       const message = { id: 'accepted-local-message', conversationId, runId: run.id, runSequence: 0,
-        role: 'user', content, createdAt: run.createdAt }
+        role: 'user', content, createdAt: run.createdAt, ...(skills.length ? { skills } : {}) }
       messages = [...messages, message]; fixtureRuns = [run]
       return route.fulfill({ status: 201, json: { message, run } })
     }
@@ -323,9 +345,69 @@ try {
   checks.push('A reconnect reads history once when its first snapshot is complete, and still repairs a stale read')
   // Acknowledgement can arrive before an older complete durable frame.
   const preAcknowledgement = structuredClone(snapshot(true))
+  // Skills attached from the chat box: the button on the token-count line opens a picker focused on its search box.
+  const skillButton = page.getByRole('button', { name: 'Attach a skill', exact: true })
+  const skillSearch = page.getByRole('combobox', { name: 'Search skills to attach' })
+  const options = page.locator('.skill-picker [role="option"]')
+  const pills = page.locator('.staged-skills li')
+  await skillButton.click()
+  await skillSearch.waitFor()
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('role')), 'combobox')
+  await eventually(() => skillQueries.at(-1) === '?attachable=true')
+  await options.nth(3).waitFor()
+  assert.deepEqual(await page.locator('.skill-picker-title strong').allInnerTexts(), attachable.map(skill => skill.title))
+  // The shadow skill is marked; each says whose it is.
+  assert.deepEqual(await options.nth(2).locator('.tone-badge').allInnerTexts(), ['Shadow', 'Learned'])
+  assert.deepEqual(await options.nth(0).locator('.tone-badge').allInnerTexts(), ['Mine'])
+  await page.getByRole('button', { name: 'Mine', exact: true }).click()
+  await eventually(() => skillQueries.at(-1) === '?attachable=true&origin=user')
+  await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 2)
+  await page.getByRole('button', { name: 'All', exact: true }).click()
+  await skillSearch.fill('zebra')
+  await eventually(() => skillQueries.at(-1) === '?attachable=true&query=zebra')
+  await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 1)
+  // Keyboard: the arrows move from the search box, Enter attaches, Escape closes and gives the focus back to the box.
+  await skillSearch.press('Enter')
+  await pills.first().waitFor()
+  assert.match(await pills.first().innerText(), /^Skill: Check a zebra archive/)
+  await skillSearch.fill('')
+  await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 4)
+  await skillSearch.press('ArrowDown')
+  await skillSearch.press('Enter')
+  await pills.nth(1).waitFor()
+  await skillSearch.press('Escape')
+  await skillSearch.waitFor({ state: 'detached' })
+  await page.waitForFunction(() => document.activeElement?.id === 'message')
+  // At three the rest are listed but disabled, with why, and the picker closes on the third.
+  await skillButton.click()
+  await skillSearch.waitFor()
+  await options.nth(3).waitFor()
+  assert.equal(await options.nth(2).getAttribute('aria-disabled'), 'true')
+  assert.equal(await options.nth(2).locator('.skill-picker-unavailable').innerText(), 'Already attached')
+  await options.nth(3).click()
+  await skillSearch.waitFor({ state: 'detached' })
+  assert.equal(await pills.count(), 3)
+  // Three large skills exceed what a run receives at once: the box says which one would be held back.
+  const sizeWarning = 'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Review a migration” would be held back. Remove one to send them all.'
+  await page.locator('.message-form > .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  await skillButton.click()
+  await page.getByText('A message can carry at most 3 skills. Remove one above the message box to attach another.', { exact: true }).waitFor()
+  assert.equal(await options.nth(0).getAttribute('aria-disabled'), 'true')
+  assert.match(await options.nth(0).locator('.skill-picker-unavailable').innerText(), /at most 3 skills/)
+  await page.locator('.skill-picker .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  await skillSearch.press('Escape')
+  await page.getByRole('button', { name: 'Remove skill Review a migration', exact: true }).click()
+  assert.equal(await pills.count(), 2)
+  assert.equal(await page.locator('.skill-size-warning').count(), 0)
+  assert.equal(await skillButton.innerText(), '2')
   await page.locator('#message').fill('Accepted local acknowledgement')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await page.getByText('Accepted local acknowledgement', { exact: true }).waitFor()
+  // The skills went with the message, which shows them; the pills are gone.
+  assert.deepEqual(turnBodies.at(-1).skillIds, [skillId(3), skillId(2)])
+  assert.equal(await pills.count(), 0)
+  assert.deepEqual(await page.locator('.message-skills li').allInnerTexts(), ['Skill: Check a zebra archive', 'Skill: Rotate build logs'])
+  checks.push('The chat box attaches up to three skills by search, filter and keyboard, sends them with the message and shows them on it')
   hold = true
   await emit('conversation-state', preAcknowledgement)
   await eventually(() => held !== null)

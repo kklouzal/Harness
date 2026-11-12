@@ -238,6 +238,17 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
       {cronJobId && <CronHistoryLink jobId={cronJobId} />}
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
+      {message.role === 'user' && (message.skills?.length ?? 0) > 0 && (
+        <ul className="message-skills" aria-label="Attached skills">
+          {message.skills!.map((skill) => skill.attachable === false
+            ? <li className="message-skill-retired" key={skill.id} title="Retired in the Skill Library since it was attached; a later turn does not receive it">
+              Skill: {skill.title} (retired)
+            </li>
+            : <li key={skill.id} title={skill.origin === 'user' ? 'Your skill, delivered with this message' : 'A learned skill, delivered with this message'}>
+              Skill: {skill.title}
+            </li>)}
+        </ul>
+      )}
       {attachments.length > 0 && (
         <ul className="message-attachments" aria-label="Message files">
           {attachments.map((attachment) => (

@@ -639,11 +639,11 @@ internal sealed class CloakChannelAdapter(
         var channel = await runtime.ResolveChannelAsync(account.Id, address, cancellationToken);
         return channel.Topology switch
         {
-            "text" => new("single", "text"),
-            "forum" when address.ThreadId is null => new("subconversation", "text"),
+            "text" => new("single", "text", channel.Name),
+            "forum" when address.ThreadId is null => new("subconversation", "text", channel.Name),
             "forum" => throw new ChannelManagementValidationException(
                 "A Cloak forum binding uses its parent channel ID and no fixed thread ID."),
-            "voice" when address.ThreadId is null => new("single", "voice"),
+            "voice" when address.ThreadId is null => new("single", "voice", channel.Name),
             "voice" => throw new ChannelManagementValidationException(
                 "A Cloak voice binding cannot include a thread ID."),
             _ => throw new ChannelManagementValidationException(

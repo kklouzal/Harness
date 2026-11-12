@@ -20,6 +20,7 @@ import {
   type QueuedTurn,
 } from './composerQueue.ts'
 import { createTurnRequest } from './composerSession.ts'
+import { skillRefusalText } from './skillChips.ts'
 import type { ProviderProgress } from './providerTelemetry.ts'
 import { reconcileRuns } from './runStatus.ts'
 import { queueableTurn, type ServerQueuedTurn } from './serverQueue.ts'
@@ -219,9 +220,9 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
           item,
           'failed',
           undefined,
-          reason instanceof Error
+          skillRefusalText(reason, turn.skills) ?? (reason instanceof Error
           ? reason.message
-          : 'Could not send message and start assistant.')),
+          : 'Could not send message and start assistant.'))),
     }))
     if (selectedConversationIdRef.current === conversationId) {
       setChannelError('mutation', null)

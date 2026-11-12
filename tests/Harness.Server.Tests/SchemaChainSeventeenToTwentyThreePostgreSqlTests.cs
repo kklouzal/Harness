@@ -5,8 +5,8 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// Schemas 18 to 23 (and every later step: the migration runs to the current schema and the down chain starts at it,
-/// so schema 24's checkpoint notice column and schema 25's run announcement are applied and removed on the way, with a
-/// stop at 24 for schema 25's own down-SQL over the same rows) as one sequence over a schema-17 database that
+/// so schema 24's checkpoint notice column, schema 25's run announcement, schema 26's channel names and schema 27's
+/// skill origin are applied and removed on the way, with stops at 26 and 24 for the later down-SQL over the same rows) as one sequence over a schema-17 database that
 /// holds rows in every table the six steps touch: the
 /// release applies them in one migration to production data, while each SchemaVersion* class rehearses its own step
 /// over an almost empty database. The rows are written in schema 17's shape (after the whole down chain,
@@ -183,19 +183,29 @@ public sealed class SchemaChainSeventeenToTwentyThreePostgreSqlTests
             "UPDATE coding_checkpoints SET run_id=NULL WHERE id=@id", ("id", turn)))).SqlState);
         await ExecuteAsync(cs, "UPDATE coding_checkpoints SET run_id=@run WHERE id=@id", ("id", milestone), ("run", codingRun));
 
-        // Schemas 24 and 25 are in place over these rows: the checkpoint notice column and the run announcement.
+        // Schemas 24 to 27 are in place over these rows: the checkpoint notice column, the run announcement, the channel
+        // name of a binding and the skill origin.
         const string LaterStepsSql = """
             SELECT concat(
                 (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='coding_checkpoints' AND column_name='noted_at'),
-                (SELECT count(*) FROM pg_trigger WHERE tgrelid='runs'::regclass AND tgname='runs_directory_activity'))
+                (SELECT count(*) FROM pg_trigger WHERE tgrelid='runs'::regclass AND tgname='runs_directory_activity'),
+                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='channel_bindings' AND column_name='native_conversation_name'),
+                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='skills' AND column_name='origin'))
             """;
-        Assert.Equal("11", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal("1111", await ScalarAsync<string>(cs, LaterStepsSql));
 
-        // Down to 24 first: schema 25's step alone goes, every row stays, and a turn is written as before.
+        // Down to 26 first: schema 27's step alone goes and every row stays.
         var beforeDown = await ScalarAsync<string>(cs, StateSql);
+        await ExecuteAsync(cs, SchemaVersionTwentySevenPostgreSqlTests.RestoreSchemaTwentySixSql);
+        Assert.Equal(26, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("1110", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
+
+        // Then down to 24 (the chain repeats schema 27's step, which finds nothing left): every row stays, and a turn
+        // is written as before.
         await ExecuteAsync(cs, SchemaVersionTwentyFivePostgreSqlTests.RestoreSchemaTwentyFourSql);
         Assert.Equal(24, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("10", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal("1000", await ScalarAsync<string>(cs, LaterStepsSql));
         Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
         await ExecuteAsync(cs, "INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(gen_random_uuid(),@owner,@job_conversation,'cancelled')",
             ("owner", owner), ("job_conversation", jobConversation));

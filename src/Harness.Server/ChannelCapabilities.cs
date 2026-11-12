@@ -515,7 +515,9 @@ internal interface IChannelBindingValidationCapability
 }
 internal sealed record ChannelBindingTopology(
     string RoutingMode,
-    string ChannelMode);
+    string ChannelMode,
+    // The channel's visible name, when the lookup gave one (never an ID).
+    string? ConversationName = null);
 internal interface IChannelBindingDiscoveryCapability
 {
     Task<ChannelBindingTopology> ResolveBindingTopologyAsync(

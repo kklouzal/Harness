@@ -159,7 +159,11 @@ try {
   await requests.getByRole('button',{name:'Forget this',exact:true}).click()
   await requests.getByRole('status').filter({hasText:'Queued.'}).waitFor()
   assert.deepEqual(editWrites,[{action:'forget',content:'the old VPN hint'}])
-  assert.match((await requests.getByRole('list',{name:'Recent requests'}).getByRole('listitem').allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
+  // "Queued." shows when the request is accepted; the list is read again after that (MemoryRequestList's revision), so
+  // wait for its first row before reading it.
+  const recent=requests.getByRole('list',{name:'Recent requests'}).getByRole('listitem')
+  await recent.first().waitFor()
+  assert.match((await recent.allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
   assert.equal(await requests.getByRole('textbox',{name:'Forget'}).inputValue(),'')
   checks.push('A memory request from Memory status is queued once, trimmed, and listed with its state')
 

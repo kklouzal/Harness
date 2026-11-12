@@ -250,9 +250,12 @@ public sealed class EndpointClassificationTests
         "POST /api/push/subscriptions/{subscriptionId}/test",
         "POST /api/runs/{runId}/cancel",
         "POST /api/runs/{runId}/steer",
+        "POST /api/skills",
         "POST /api/skills/mine",
         "POST /api/skills/mining/retry",
         "POST /api/skills/{skillId}/activate",
+        "POST /api/skills/{skillId}/keep",
+        "POST /api/skills/{skillId}/restore",
         "POST /api/skills/{skillId}/retire",
         "PUT /api/account/profile",
         "PUT /api/agents/{agentId}",
@@ -270,6 +273,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/projects/{projectId}/upstream",
         "PUT /api/providers/default-chat/{providerId}",
         "PUT /api/skills/settings",
+        "PUT /api/skills/{skillId}",
     ];
 
     // The account owner's own, with a fresh password check: a recovery address is a way back into the account (spec 5.3).
@@ -434,6 +438,7 @@ public sealed class EndpointClassificationTests
         "GET /api/channel-bindings",
         "GET /api/channel-bindings/conversations",
         "GET /api/channel-bindings/tools",
+        "GET /api/channel-bindings/{bindingId}/channel-name",
         "GET /api/channel-bindings/{bindingId}/voice",
         "GET /api/channel-bindings/{bindingId}/voice/activity",
         "GET /api/channel-bindings/{bindingId}/voice/context",

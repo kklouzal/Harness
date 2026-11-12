@@ -172,6 +172,9 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false, 
     if (companion) return route.fulfill({ json: companion }).catch(() => {})
     // A voice binding's details read its recent activity; a scenario that does not serve it has none.
     if (entry.path.endsWith('/voice/activity')) return route.fulfill({ json: { activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } } }).catch(() => {})
+    // A binding's details read its channel name when none is stored; a scenario that does not serve it has no directory.
+    if (entry.method === 'GET' && /^\/api\/channel-bindings\/[^/]+\/channel-name$/.test(entry.path))
+      return route.fulfill({ json: { name: null, observedAt: null, state: 'none' } }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })
@@ -1637,7 +1640,8 @@ try {
     if (request.path === '/api/skills/mining') return { json: { pending: 0, completed: 0, failed: 0, stale: 0, calls: 1, promptTokens: null, completionTokens: null, unknownUsageCalls: 1,
       lastFailure: 'invalid_response:invalid_schema; stage=review; path=$; reason=missing_field' } }
     if (request.path === '/api/skills/mine') return { json: skillState.mineResponse }
-    if (request.path === '/api/skills') return { json: request.search
+    // The tab (origin) is not a filter here: these are the learned skills.
+    if (request.path === '/api/skills') return { json: request.search.replace(/[?&]origin=(user|learned)/, '')
       ? { skills: [{ id: laterSkillId, title: 'Later procedure', status: skillState.laterStatus, revision: 1,
         retirementReason: skillState.laterStatus === 'retired' ? 'operator' : null, originAgentId: null, originAgentName: null }],
         hasMore: false, nextCursor: null }
@@ -1652,6 +1656,7 @@ try {
     const select = page.getByLabel('Skill use across all agents')
     const dialogs = []
     page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })
+    await page.getByRole('tab', { name: /^Learned/ }).click()
     await page.getByText('Fixture procedure', { exact: true }).waitFor()
     await check('a mining failure code is described in words with the code kept available', async () => {
       await page.getByText('Last failure: The learning provider returned a response that did not match the required format. It happened while reviewing the procedure.', { exact: true }).waitFor()
@@ -1744,7 +1749,7 @@ try {
       assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Retired')
       await page.getByText('Retired by you.', { exact: true }).waitFor()
       assert.equal(await page.getByText('Fixture procedure', { exact: true }).count(), 0)
-      assert.equal(requests.filter((request) => request.path === '/api/skills').at(-1).search, '?after=' + skillId)
+      assert.equal(requests.filter((request) => request.path === '/api/skills').at(-1).search, '?after=' + skillId + '&origin=learned')
     })
   })
 

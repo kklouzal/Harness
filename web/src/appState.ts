@@ -1,4 +1,5 @@
 import { validGoalDelivery } from './goalGuidance.ts'
+import { isSkillChips } from './skillChips.ts'
 import { hasServerText, isRecord, isServerTrimmed, isUuid } from './jsonValues.ts'
 import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
@@ -601,7 +602,8 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
   typeof message.content === 'string' && typeof message.createdAt === 'string' &&
   isRewoundFlag(message.rewound) &&
   (message.attachments === undefined || Array.isArray(message.attachments) &&
-    message.attachments.every(isAttachment))
+    message.attachments.every(isAttachment)) &&
+  (message.skills === undefined || isSkillChips(message.skills, 12))
 
 /** A paused run's `providerWait` (RunProviderWait on the server); the server omits it when the run is not paused. */
 const isRunProviderWait = (value: unknown): value is RunProviderWait => isRecord(value) &&
@@ -770,7 +772,8 @@ const isPendingSteering = (value: unknown): value is import('./appTypes.ts').Pen
 const isServerQueuedTurn = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn => isRecord(value) &&
   isId(value.id) && isId(value.requestId) && isId(value.runId) && typeof value.content === 'string' &&
   value.content.length > 0 && value.content.length <= COMPOSER_MAX_LENGTH && isTimestamp(value.createdAt) &&
-  Array.isArray(value.attachments) && value.attachments.length <= 6 && value.attachments.every(isAttachment)
+  Array.isArray(value.attachments) && value.attachments.length <= 6 && value.attachments.every(isAttachment) &&
+  (value.skills === undefined || isSkillChips(value.skills, 3))
 
 /** `queuedTurns` of the live state: 1 to 20 entries, each once. */
 const isServerQueue = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn[] => Array.isArray(value) &&

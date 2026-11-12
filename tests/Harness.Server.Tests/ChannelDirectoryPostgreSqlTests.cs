@@ -91,6 +91,37 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(1, await command.ExecuteNonQueryAsync());
         }
 
+        // A group binding of the fixture owner in scope-one, written directly: these tests need its row, not a save.
+        internal async Task<Guid> InsertBindingAsync(string channel, string? scope = "scope-one")
+        {
+            var (agent, conversation, binding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(_connectionString, """
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Namer','Namer');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Named');
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                        native_scope_id,native_conversation_id)
+                    VALUES(@binding,@owner,@account,@agent,@conversation,'Harness name',
+                        CASE WHEN @scope::text IS NULL THEN 'direct' ELSE 'group' END,@scope,@channel);
+                """, ("agent", agent), ("conversation", conversation), ("binding", binding), ("owner", OwnerId),
+                ("account", AccountId), ("scope", (object?)scope ?? DBNull.Value), ("channel", channel));
+            return binding;
+        }
+
+        internal Task ExecuteAsync(string sql, Guid binding) =>
+            SchemaVersionFivePostgreSqlTests.ExecuteAsync(_connectionString, sql, ("binding", binding));
+
+        internal async Task<(string? Name, bool Observed)> StoredNameAsync(Guid binding)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT native_conversation_name, native_conversation_name_observed_at IS NOT NULL FROM channel_bindings WHERE id=@id", connection);
+            command.Parameters.AddWithValue("id", binding);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetBoolean(1));
+        }
+
         internal async Task DeleteAccountAsync()
         {
             await using var connection = new NpgsqlConnection(_connectionString);
@@ -380,6 +411,89 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.False(json.TryGetProperty("users", out _));
                 Assert.DoesNotContain("hidden native transport marker", json.GetRawText(), StringComparison.Ordinal);
                 Assert.Single(fixture.Plugin.Calls);
+            });
+        }
+
+        [PostgreSqlFact]
+        public async Task BindingChannelNameIsReadOncePerHourAndSaysWhyWhenItIsNotCurrent()
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                var binding = await fixture.InsertBindingAsync("voice-room");
+                var direct = await fixture.InsertBindingAsync("direct-room", scope: null);
+                async Task<(string State, string? Name)> ReadAsync(Guid id, HttpClient? client = null)
+                {
+                    using var response = await (client ?? fixture.Client).GetAsync($"/api/channel-bindings/{id}/channel-name");
+                    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                    Assert.True(response.Headers.CacheControl?.NoStore);
+                    var json = await Json(response);
+                    var name = json.GetProperty("name");
+                    Assert.Equal(name.ValueKind == JsonValueKind.Null, json.GetProperty("observedAt").ValueKind == JsonValueKind.Null);
+                    return (json.GetProperty("state").GetString()!, name.ValueKind == JsonValueKind.Null ? null : name.GetString());
+                }
+
+                // Unknown: one directory read names it; within the hour it is answered from the binding alone.
+                Assert.Equal(("current", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(("current", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal("scope-one", Assert.Single(fixture.Plugin.Calls).ScopeId);
+                // A direct-message binding has no server channel to name, and asks nothing.
+                Assert.Equal(("none", (string?)null), await ReadAsync(direct));
+
+                // Older than an hour while the account cannot be asked: the last known name, said to be offline.
+                const string Age = "UPDATE channel_bindings SET native_conversation_name_observed_at=clock_timestamp()-interval '2 hours' WHERE id=@binding";
+                await fixture.ExecuteAsync(Age, binding);
+                await fixture.UpdateAccountAsync("enabled=FALSE");
+                Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Single(fixture.Plugin.Calls);
+                await fixture.UpdateAccountAsync("enabled=TRUE");
+                fixture.Plugin.Failure = new ChannelAuthenticationUnavailableException("bridge down");
+                Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
+                // A refusal from the channel (no directory visibility) is not "offline": the channel is not listed.
+                fixture.Plugin.Failure = new ChannelManagementValidationException("not visible");
+                Assert.Equal(("unlisted", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal((Name: "Known fixture channel", Observed: true), await fixture.StoredNameAsync(binding));
+                fixture.Plugin.Failure = null;
+                Assert.Equal(("current", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(4, fixture.Plugin.Calls.Count);
+
+                // A channel the directory does not list keeps no name it never had; nothing is invented.
+                await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_id='gone-room', native_conversation_name=NULL, "
+                    + "native_conversation_name_observed_at=NULL WHERE id=@binding", binding);
+                Assert.Equal(("unlisted", (string?)null), await ReadAsync(binding));
+
+                // The binding form's directory read names the caller's bindings in that server, without an open.
+                await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_id='voice-room' WHERE id=@binding", binding);
+                using (var directory = await fixture.Client.GetAsync(fixture.Path(false)))
+                    Assert.Equal(HttpStatusCode.OK, directory.StatusCode);
+                Assert.Equal((Name: "Known fixture channel", Observed: true), await fixture.StoredNameAsync(binding));
+                // ...in that server only.
+                await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_name=NULL, native_conversation_name_observed_at=NULL WHERE id=@binding", binding);
+                using (var elsewhere = await fixture.Client.GetAsync(fixture.Path(false, scope: "scope-two")))
+                    Assert.Equal(HttpStatusCode.OK, elsewhere.StatusCode);
+                Assert.Equal((Name: null, Observed: false), await fixture.StoredNameAsync(binding));
+
+                // Another Administrator reads the same directory: this owner's binding is not theirs to name or read.
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                    connectionString, $"names-other-{Guid.NewGuid():N}", "Other names owner"));
+                Exception? primary = null;
+                try
+                {
+                    await using var factory = DirectoryEndpointFixture.Factory(connectionString, other, fixture.Plugin);
+                    using var client = factory.CreateClient();
+                    using (var shared = await client.GetAsync(fixture.Path(false)))
+                        Assert.Equal(HttpStatusCode.OK, shared.StatusCode);
+                    Assert.Equal((Name: null, Observed: false), await fixture.StoredNameAsync(binding));
+                    using var foreign = await client.GetAsync($"/api/channel-bindings/{binding}/channel-name");
+                    Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+                }
+                catch (Exception failure) { primary = failure; throw; }
+                finally
+                {
+                    try { await PostgresTestSupport.DeleteUsers(connectionString, other.Id); }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Channel name owner isolation test and cleanup failed.", primary, cleanup); }
+                }
             });
         }
 

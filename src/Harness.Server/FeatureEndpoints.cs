@@ -1668,6 +1668,9 @@ internal static class FeatureEndpoints
               AND attachment.message_id IS NOT NULL
               {(narrowed ? "AND attachment.message_id = ANY(@page_ids)" : "")}
             ORDER BY attachment.message_id, attachment.ordinal;
+
+            {MessageSkillChips.MessagesSql(narrowed ? "a.message_id = ANY(@page_ids)"
+                : "a.message_id IN (SELECT id FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id)")}
             """;
 
         var messages = new List<MessageResponse>();
@@ -1691,6 +1694,7 @@ internal static class FeatureEndpoints
         }
 
         Dictionary<Guid, List<AttachmentMetadata>> attachments;
+        Dictionary<Guid, List<MessageSkillChip>> skills;
         if (narrowed)
         {
             await reader.DisposeAsync();
@@ -1700,16 +1704,21 @@ internal static class FeatureEndpoints
             pageAttachments.Parameters.AddWithValue("page_ids", messages.Select(message => message.Id).ToArray());
             await using var attachmentReader = await pageAttachments.ExecuteReaderAsync(cancellationToken);
             attachments = await AttachmentMetadata.ReadByMessageAsync(attachmentReader, cancellationToken);
+            await attachmentReader.NextResultAsync(cancellationToken);
+            skills = await MessageSkillChips.ReadAsync(attachmentReader, cancellationToken);
         }
         else
         {
             await reader.NextResultAsync(cancellationToken);
             attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
+            await reader.NextResultAsync(cancellationToken);
+            skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
         }
 
         return Results.Ok(messages.Select(message => message with
         {
-            Attachments = attachments.GetValueOrDefault(message.Id) ?? []
+            Attachments = attachments.GetValueOrDefault(message.Id) ?? [],
+            Skills = skills.GetValueOrDefault(message.Id)
         }));
     }
 
@@ -2764,7 +2773,7 @@ internal static class FeatureEndpoints
         var outcome = await turnAdmission.AdmitAsync(
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
-            cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
+            cancellationToken, request.AnswerToQuestionId, request.ResumeRunId, skillIds: request.SkillIds);
         if (AdmissionFailure(outcome) is { } failure) return failure;
         return Results.Json(
             await ReadAdmittedTurnAsync(configuration, currentIdentity.User.Id, outcome, cancellationToken),
@@ -2801,6 +2810,13 @@ internal static class FeatureEndpoints
         ConversationTurnAdmissionStatus.AttachmentConflict => Results.Conflict(new
         {
             error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
+        }),
+        // Names the refused skills (unavailableSkills: id and title, null for one that no longer exists).
+        ConversationTurnAdmissionStatus.SkillConflict => Results.Conflict(new
+        {
+            error = SkillStore.UnavailableText(outcome.UnavailableSkills),
+            code = "skill_unavailable",
+            unavailableSkills = (outcome.UnavailableSkills ?? []).Select(skill => new { id = skill.Id, title = skill.Title }).ToArray()
         }),
         // Names the provider, the cause and the fix (a disabled personal default keeps applying to new conversations).
         ConversationTurnAdmissionStatus.ProviderDisabled or ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
@@ -2883,7 +2899,16 @@ internal static class FeatureEndpoints
             await ReadMessageAttachmentsAsync(
                 configuration, ownerUserId, outcome.MessageId.Value,
                 cancellationToken));
-        return new TurnResponse(message, RunResponse.Read(reader, 7));
+        var run = RunResponse.Read(reader, 7);
+        await reader.DisposeAsync();
+        await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql("a.message_id=@message_id"), connection))
+        {
+            chips.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            chips.Parameters.AddWithValue("message_id", outcome.MessageId.Value);
+            await using var chipReader = await chips.ExecuteReaderAsync(cancellationToken);
+            message = message with { Skills = (await MessageSkillChips.ReadAsync(chipReader, cancellationToken)).GetValueOrDefault(outcome.MessageId.Value) };
+        }
+        return new TurnResponse(message, run);
     }
 
     private static async Task<IResult> GetRunAsync(
@@ -3213,7 +3238,7 @@ internal static class FeatureEndpoints
 
         var outcome = await steeringService.ApplyAsync(
             currentIdentity.User.Id, runId, request.RequestId, request.Content,
-            cancellationToken);
+            cancellationToken, request.SkillIds);
         return outcome.Status switch
         {
             RunSteeringRequestStatus.Steered => Results.Accepted(
@@ -3242,6 +3267,7 @@ internal static class FeatureEndpoints
                 error = "The current turn cannot accept more steering text; send the queued message as a new turn.",
                 code = "transcript_limit"
             }),
+            RunSteeringRequestStatus.SkillUnavailable => AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict, UnavailableSkills: outcome.UnavailableSkills))!,
             RunSteeringRequestStatus.QueuedWithFiles => Results.Conflict(new
             {
                 error = "This queued message has files, and files are sent with a turn of their own, not as steering. It stays queued.",
@@ -3411,8 +3437,11 @@ internal static class FeatureEndpoints
     internal sealed record CreateConversationRequest(string? Title);
     internal sealed record CreateMessageRequest(string? Content);
     internal sealed record CreateTurnRequest(
-        string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
-    internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
+        string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null,
+        IReadOnlyList<Guid>? SkillIds = null);
+    // SkillIds: skills attached to the instruction (at most three), joined to the run's message when it is delivered.
+    internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null,
+        IReadOnlyList<Guid>? SkillIds = null);
     internal sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     internal sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
     internal sealed record ProviderMutationRequest(

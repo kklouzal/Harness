@@ -6,9 +6,12 @@ import { AccountSessionBoundary } from './AccountSessionBoundary'
 import { createBrowserSessionController, retireLegacyBrowserState } from './accountSessionBrowser.ts'
 import { captureCapabilityFragment } from './capabilityFragment.ts'
 import { retireWithClearSiteData, takeUpgradeReloadFlag, upgradeReloadAddress } from './clientUpgrade.ts'
+import { ThemeContext, ThemeController } from './theme.ts'
 import { installViewportFit } from './viewportFit.ts'
 import './styles.css'
 
+// public/theme-boot.js put the stored theme on the page before its first paint; from here the controller owns it.
+const theme = new ThemeController(window)
 // Before anything else can observe the address or storage.
 const arrivedHash = window.location.hash
 const upgradeReloaded = takeUpgradeReloadFlag(window)
@@ -32,7 +35,9 @@ void retireWithClearSiteData({
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <AccountSessionBoundary controller={controller} />
+      <ThemeContext value={theme}>
+        <AccountSessionBoundary controller={controller} />
+      </ThemeContext>
     </StrictMode>,
   )
 })

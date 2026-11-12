@@ -328,7 +328,16 @@ export type Message = {
   completionTokens?: number | null
   /** Hidden by an applied files-and-conversation rewind; shown collapsed. */
   rewound?: boolean
+  /** Skills the person attached to this user message; absent when none. */
+  skills?: SkillChip[]
 }
+
+/** A skill attached to a message (or staged in the composer): its id, title and whether it is the person's own. */
+export type SkillChip = { id: string; title: string; origin: 'user' | 'learned'
+  /** What one delivery occupies of the run's delivery window, when known (staged from the picker). */
+  bytes?: number
+  /** False once the skill was retired in the Skill Library (a message's chip); absent or true while it can be attached. */
+  attachable?: boolean }
 
 /** One durable reasoning row. Live snapshots (and servers without content-less listing)
  * carry its text; the REST list read with `includeContent=false` carries only the UTF-8

@@ -42,7 +42,7 @@ function Fixture() {
     conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } },
     agentMutationsRef, setAgents,
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
-    setComposerConversations() {}, resetConversationState() {},
+    setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {},
     setPendingAttachmentWork() {},
     selectAgent(id) { setNavigation(value => [...value, 'agent:' + id]) }, selectView(view) { setNavigation(value => [...value, 'view:' + view]) },
     acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },

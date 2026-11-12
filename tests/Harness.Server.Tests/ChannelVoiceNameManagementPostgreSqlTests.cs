@@ -204,6 +204,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         internal TestChannelPlugin Inner { get; } = new();
         internal string Mode { get; set; } = "voice";
         internal int Calls { get; private set; }
+        internal string? ChannelName { get; set; }
         public ChannelPluginDescriptor Descriptor => Inner.Descriptor with
         {
             Type = "test-voice-name-discovery",
@@ -214,7 +215,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             string conversationKind, ChannelNativeAddress address, CancellationToken cancellationToken)
         {
             Calls++;
-            return Task.FromResult(new ChannelBindingTopology("single", Mode));
+            return Task.FromResult(new ChannelBindingTopology("single", Mode, ChannelName));
         }
 
         public Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(ChannelAccountContext account,
@@ -315,6 +316,38 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
                 Assert.False(await fixture.StoredAsync(bindingId));
             });
+        }
+
+        [PostgreSqlFact]
+        public async Task ASaveTakesTheChannelNameItsLookupReturnedAndKeepsItOnlyForTheSameChannel()
+        {
+            var discovery = new VoiceNameDiscoveryPlugin { ChannelName = "Lounge" };
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                static string? Name(JsonElement binding) => binding.GetProperty("nativeConversationName").ValueKind == JsonValueKind.Null
+                    ? null : binding.GetProperty("nativeConversationName").GetString();
+                var body = fixture.Binding("named-voice");
+                using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var binding = await Json(create);
+                Assert.Equal("Lounge", Name(binding));
+                Assert.NotEqual(JsonValueKind.Null, binding.GetProperty("nativeConversationNameObservedAt").ValueKind);
+
+                // The lookup gave no name (blank is none): the same channel keeps the one it had...
+                discovery.ChannelName = "   ";
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal("Lounge", Name(binding));
+                // ...a new name replaces it...
+                discovery.ChannelName = "Hall";
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal("Hall", Name(binding));
+                // ...and another channel never inherits it.
+                discovery.ChannelName = null;
+                body["nativeConversationId"] = "named-voice-two";
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Null(Name(binding));
+                Assert.Equal(JsonValueKind.Null, binding.GetProperty("nativeConversationNameObservedAt").ValueKind);
+            }, discovery);
         }
 
         [PostgreSqlFact]

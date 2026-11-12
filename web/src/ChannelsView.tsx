@@ -9,10 +9,13 @@ import {
   accountAuthenticationReady,
   applyChannelAuthentication,
   bindingDisabledTools,
+  bindingChannelNameStale,
+  channelNameLookupFor,
   bindingPlaceText,
   bindingToolsSummary,
   bindingVoiceJoined,
   bindingVoiceSummary,
+  decodeBindingChannelName,
   decodeBindingToolCatalog,
   decodeChannelAuthentication,
   decodeChannelAccounts,
@@ -30,6 +33,7 @@ import {
   DEFAULT_VOICE_STOP_PHRASES,
   pluginSupportsInboundKind,
   projectBindingDefaults,
+  type BindingChannelNameLookup,
   type BindingTool,
   type ChannelAccount,
   type ChannelBinding,
@@ -463,6 +467,28 @@ export function ChannelSettings({
   }, [active, bindingsActive, request, toolCatalogAttempt])
 
   const selectedBinding = bindings.find((binding) => binding.id === selectedBindingId) ?? null
+  // The open binding's channel name, read only when the stored one is missing or an hour old (the server then reads Cloak once).
+  const [channelName, setChannelName] = useState<{ bindingId: string; lookup: BindingChannelNameLookup } | null>(null)
+  const channelNameBindingId = active && bindingsActive && selectedBinding && bindingChannelNameStale(selectedBinding, Date.now())
+    ? selectedBinding.id : null
+  // A save that moves the binding to another channel asks again.
+  const channelNameAddress = selectedBinding ? `${selectedBinding.nativeScopeId ?? ''}\n${selectedBinding.nativeConversationId}` : ''
+  useEffect(() => {
+    if (!channelNameBindingId) return
+    const controller = new AbortController()
+    setChannelName({ bindingId: channelNameBindingId, lookup: 'checking' })
+    void request<unknown>(`/api/channel-bindings/${encodeURIComponent(channelNameBindingId)}/channel-name`, { signal: controller.signal })
+      .then(decodeBindingChannelName).then((lookup) => {
+        if (controller.signal.aborted) return
+        setChannelName({ bindingId: channelNameBindingId, lookup })
+        // The list keeps what the server stored, so the binding is not read again within the hour and search finds it.
+        setBindings((current) => current.map((binding) => binding.id === channelNameBindingId
+          ? { ...binding, nativeConversationName: lookup.name, nativeConversationNameObservedAt: lookup.observedAt } : binding))
+      }).catch(() => {
+        if (!controller.signal.aborted) setChannelName({ bindingId: channelNameBindingId, lookup: 'failed' })
+      })
+    return () => controller.abort()
+  }, [channelNameBindingId, channelNameAddress, request])
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
   const selectedPlugin = plugins.find((plugin) => plugin.type === selectedAccount?.type)
   useEffect(() => {
@@ -1256,7 +1282,7 @@ export function ChannelSettings({
   const query = bindingQuery.trim().toLocaleLowerCase()
   const filteredBindings = bindings.filter((binding) => {
     return !query || [binding.displayName, binding.accountName, binding.agentName, binding.nativeConversationId,
-      binding.nativeScopeId ?? '', binding.channelType, binding.channelMode, binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
+      binding.nativeScopeId ?? '', binding.nativeConversationName ?? '', binding.channelType, binding.channelMode, binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
   })
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
@@ -1414,7 +1440,7 @@ export function ChannelSettings({
                 const kind = bindingPresentation?.[binding.conversationKind]
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : binding.suspendedReason ? `suspended (${binding.suspendedReason.replaceAll('_', ' ')}); re-enable to resume` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} channel</dt><dd>{bindingPlaceText(binding)}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.multiUser && <div><dt>Memory lookups</dt><dd>{binding.allowMemoryLookups ? 'allowed · people here may learn what the agent remembers' : 'off · the agent cannot search or read its memory here'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'text' && binding.conversationKind === 'group' && <div><dt>Responds to</dt><dd>{binding.requireAgentName ? `Only messages that mention the bot or name ${binding.agentName}` : 'Every message from allowed users'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Stop words</dt><dd>{binding.voiceStopPhrases.map((phrase) => `“${phrase}”`).join(', ')}</dd></div>}<div><dt>Tools</dt><dd>{bindingToolsSummary(binding.disabledTools, toolCatalog)}</dd></div><div><dt>Active memory</dt><dd>{bindingActiveMemorySummary(binding)}</dd></div><div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Shown in replies</dt><dd>{binding.showThinking ? 'thinking' : 'no thinking'} · {binding.showTokenUsage ? 'token usage' : 'no token usage'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} channel</dt><dd>{bindingPlaceText(binding, channelNameLookupFor(binding, channelName))}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.multiUser && <div><dt>Memory lookups</dt><dd>{binding.allowMemoryLookups ? 'allowed · people here may learn what the agent remembers' : 'off · the agent cannot search or read its memory here'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'text' && binding.conversationKind === 'group' && <div><dt>Responds to</dt><dd>{binding.requireAgentName ? `Only messages that mention the bot or name ${binding.agentName}` : 'Every message from allowed users'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Stop words</dt><dd>{binding.voiceStopPhrases.map((phrase) => `“${phrase}”`).join(', ')}</dd></div>}<div><dt>Tools</dt><dd>{bindingToolsSummary(binding.disabledTools, toolCatalog)}</dd></div><div><dt>Active memory</dt><dd>{bindingActiveMemorySummary(binding)}</dd></div><div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Shown in replies</dt><dd>{binding.showThinking ? 'thinking' : 'no thinking'} · {binding.showTokenUsage ? 'token usage' : 'no token usage'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}
