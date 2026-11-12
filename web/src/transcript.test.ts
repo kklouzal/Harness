@@ -214,6 +214,8 @@ test('a wake turn input written by Harness is a notice, not the user’s message
   assert.equal(harnessNoticeLabel(opening('[Harness background job completed]\nJob: 1'), wake), 'Background job finished')
   assert.equal(harnessNoticeLabel(opening('[Harness subagent result]\nSubagent: scout'), wake), 'Subagent result')
   assert.equal(harnessNoticeLabel(opening('[Harness team wait] Timed out after 5 min.'), wake), 'Team wait ended')
+  assert.equal(harnessNoticeLabel(opening('[Harness run interrupted]\nHarness stopped or restarted before this turn finished.'), wake),
+    'Resumed after interruption')
   assert.equal(harnessNoticeLabel(opening('[Harness something this page has never heard of]\nDetails'), wake), 'Harness notice')
   // A person who types a message that opens with such a header wrote it: their turn is no wake, so it stays theirs
   // (a USER bubble with Edit), as does any other text of theirs.

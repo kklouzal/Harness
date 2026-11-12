@@ -212,6 +212,8 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   ['[Harness agent message]', 'Agent message'],
   ['[Harness team wait]', 'Team wait ended'],
   ['[Harness execution runtime started]', 'Execution runtime restarted'],
+  // RunWorker's recovery wake: a server stop or restart interrupted the previous turn, and this one continues it by itself.
+  ['[Harness run interrupted]', 'Resumed after interruption'],
   [CRON_RESULT_HEADER, 'Scheduled job result'],
 ]
 

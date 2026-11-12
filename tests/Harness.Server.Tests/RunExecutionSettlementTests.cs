@@ -1476,6 +1476,100 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // A release stops the server while a run holds its owner's runtime (production 2026-11-09 and 2026-11-10: the model was
+        // answering, no command ran). The close of the run's scope is still sent at shutdown and confirmed, so nothing records a
+        // cleanup failure and the conversation is not held for an execution environment that has nothing of the run.
+        [PostgreSqlFact]
+        public async Task AServerStopStillClosesTheRunsScopeSoNothingRecordsACleanupFailure()
+        {
+            var fixture = await CreateFixture();
+            var settlement = new RunExecutionSettlement();
+            try
+            {
+                var releases = 0;
+                var execution = Assert.IsType<RunExecutionSettlement.Execution>(
+                    await settlement.ClaimAsync(fixture.ConnectionString, () => releases++));
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync();
+                await using (var command = new NpgsqlCommand("""
+                    UPDATE runs SET status = 'failed', completed_at = clock_timestamp(), error = 'Server stopped while this run was executing.'
+                    WHERE id = @run;
+                    """, connection))
+                {
+                    command.Parameters.AddWithValue("run", fixture.RunId);
+                    await command.ExecuteNonQueryAsync();
+                }
+                var scope = new ShutdownScopeRuntime();
+                var runtimes = new TestOwnerRuntimes(scope);
+                runtimes.Status = new(OwnerRuntimeStates.Ready, runtimes.Generation, null, null, false);
+                var runtime = new RetainedExecRuntime(runtimes, fixture.UserId, OwnerRuntimePurpose.Run);
+                await runtime.ReadyAsync(CancellationToken.None); // The run used its owner's runtime: it holds a lease.
+                using var stopping = new CancellationTokenSource();
+                await stopping.CancelAsync();
+
+                await settlement.RetireAsync(execution,
+                    token => RunWorker.CloseRunResourcesAsync(execution.Claim, runtime, null, null, token),
+                    TimeSpan.FromSeconds(7), stopping.Token,
+                    () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not deferred."),
+                    failure => RunWorker.SettleFailedCleanupAsync(fixture.ConnectionString, settlement, runtimes, null,
+                        new AssistantDeltaBroadcaster(), Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                        execution.Claim, execution, runtime.Generation, failure, serverStopping: true));
+                execution.Dispose();
+
+                Assert.Equal([(fixture.AgentId, fixture.RunId)], scope.Closed);
+                Assert.Equal(0, runtimes.LiveLeases);
+                Assert.Equal(1, releases);
+                await using var inspect = new NpgsqlCommand("SELECT error FROM runs WHERE id = @run", connection);
+                inspect.Parameters.AddWithValue("run", fixture.RunId);
+                Assert.Equal("Server stopped while this run was executing.", (string)(await inspect.ExecuteScalarAsync())!);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
+        // When the close does fail while the server stops, the hold ends with the process and the next start's generation
+        // recovery proves the commands stopped; what is recorded says so instead of claiming the conversation waits.
+        [PostgreSqlFact]
+        public async Task ACleanupThatFailsWhileTheServerStopsRecordsThatTheNextStartConfirmsIt()
+        {
+            var fixture = await CreateFixture();
+            var settlement = new RunExecutionSettlement();
+            try
+            {
+                var execution = Assert.IsType<RunExecutionSettlement.Execution>(
+                    await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync();
+                await using (var command = new NpgsqlCommand(
+                    "UPDATE runs SET status = 'failed', completed_at = clock_timestamp() WHERE id = @run;", connection))
+                {
+                    command.Parameters.AddWithValue("run", fixture.RunId);
+                    await command.ExecuteNonQueryAsync();
+                }
+                var runtimes = new TestOwnerRuntimes(new NoopExecRuntime());
+                runtimes.Status = new(OwnerRuntimeStates.Ready, runtimes.Generation, null, null, false);
+                await settlement.RetireAsync(execution, _ => Task.FromException(new HttpRequestException("The runtime did not answer.")),
+                    TimeSpan.Zero, CancellationToken.None,
+                    () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not proof."),
+                    failure => RunWorker.SettleFailedCleanupAsync(fixture.ConnectionString, settlement, runtimes, null,
+                        new AssistantDeltaBroadcaster(), Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                        execution.Claim, execution, runtimes.Generation, failure, serverStopping: true));
+                execution.Dispose();
+
+                await using var inspect = new NpgsqlCommand("SELECT error FROM runs WHERE id = @run", connection);
+                inspect.Parameters.AddWithValue("run", fixture.RunId);
+                var error = (string)(await inspect.ExecuteScalarAsync())!;
+                Assert.Contains("when the server starts again", error, StringComparison.Ordinal);
+                Assert.DoesNotContain("proved stopped", error, StringComparison.Ordinal);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task SettlementCancelledClaimDoesNotRetainAdmissionGate()
         {
@@ -1496,5 +1590,89 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
             }
         }
+    }
+
+    // Stands in for ExecRuntime's scope close, which refuses a cancelled token before sending anything.
+    private sealed class ShutdownScopeRuntime : IExecRuntime
+    {
+        internal List<(Guid Agent, Guid Run)> Closed { get; } = [];
+        public ExecFileFence? FileExecutionFence => null;
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Closed.Add((agentId, runId));
+            return Task.CompletedTask;
+        }
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
+            PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+}
+
+// A shutdown leaves a run's scope close a bounded budget instead of cancelling it (RunWorker.CloseRunScopeAsync).
+public sealed class RunScopeCloseTests
+{
+    [Fact]
+    public async Task ACloseThatStartsAfterShutdownIsSentWithALiveToken()
+    {
+        var runtime = new ObservedClose();
+        using var stopping = new CancellationTokenSource();
+        await stopping.CancelAsync();
+        var close = RunWorker.CloseRunScopeAsync(runtime, Guid.NewGuid(), Guid.NewGuid(), stopping.Token, Timeout.InfiniteTimeSpan);
+        Assert.False(runtime.Token.IsCancellationRequested);
+        runtime.Finish();
+        await close;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AShutdownDuringACloseLeavesItTheBudgetThenCancelsIt(bool budgetSpent)
+    {
+        var runtime = new ObservedClose();
+        using var stopping = new CancellationTokenSource();
+        var close = RunWorker.CloseRunScopeAsync(runtime, Guid.NewGuid(), Guid.NewGuid(), stopping.Token,
+            budgetSpent ? TimeSpan.Zero : Timeout.InfiniteTimeSpan);
+        Assert.False(runtime.Token.IsCancellationRequested);
+        await stopping.CancelAsync();
+        // A spent budget cancels the close on its timer; an unspent one never does.
+        if (budgetSpent)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Delay(TimeSpan.FromSeconds(10), runtime.Token));
+        else Assert.False(runtime.Token.IsCancellationRequested);
+        runtime.Finish();
+        await close;
+    }
+
+    private sealed class ObservedClose : IExecRuntime
+    {
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal CancellationToken Token { get; private set; }
+        internal void Finish() => _finished.TrySetResult();
+        public ExecFileFence? FileExecutionFence => null;
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Token = cancellationToken;
+            return _finished.Task;
+        }
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
+            PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 }

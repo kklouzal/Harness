@@ -39,6 +39,14 @@ internal interface IOwnerRuntimes
         TryRunning(owner) is null ? throw OwnerRuntimeUnavailableException.NotRunning() : AcquireAsync(owner, purpose, cancellationToken);
     IExecRuntime? TryRunning(Guid owner);
     INativeWorkerClient? TryRunningNative(Guid owner);
+    /// <summary>
+    /// Completes once nothing an earlier server left running in this owner's environment can still be running unobserved: this
+    /// server's startup pass has reconnected the owner's live generation and recovered it (OwnerGenerationRecovery joined its
+    /// commands), or that generation was proved stopped, or the owner had none. A run awaits it before it does anything, so a
+    /// turn resumed after a restart never edits the worktree beside a command of the run it continues. Bounded by the start
+    /// deadline, then refused with <see cref="OwnerRuntimeUnavailableException"/>. Free once settled.
+    /// </summary>
+    Task WaitStartupRecoveredAsync(Guid owner, CancellationToken cancellationToken) => Task.CompletedTask;
     /// <summary>Owners with a connected generation right now, for passive observation. Never wakes anything.</summary>
     IReadOnlyCollection<Guid> RunningOwners { get; }
     Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken);
@@ -175,6 +183,12 @@ internal sealed class OwnerRuntimeCoordinator(
 
     private sealed record UnclaimedPods(OwnerPodObservation[] Pods, DateTimeOffset Since);
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Generations an earlier server left admitting work (ready or starting) that the startup pass could not reconnect and recover,
+    // by owner, until each is proved stopped (SettleStoppedAsync). These are where the runs a restart interrupted were working: a
+    // run's work goes to its owner's row generation, while a draining, unavailable or quarantined one was already refusing new work
+    // in the earlier server (and unclaimed Pods name no row's generation). Written only by the startup pass, before _reconciled completes.
+    private readonly ConcurrentDictionary<Guid, StartupHeld> _startupHeld = new();
+    private sealed record StartupHeld(Guid Generation, TaskCompletionSource Settled);
 
     /// <summary>Completes when startup reconciliation has finished and acquisitions are admitted.</summary>
     internal Task StartupReconciled => _reconciled.Task;
@@ -246,6 +260,29 @@ internal sealed class OwnerRuntimeCoordinator(
         if (!await SettleUnclaimedAsync(entry.Owner, delete: false, cancellationToken))
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
                 "This execution environment is waiting for a Pod an earlier server left to be confirmed stopped.");
+    }
+
+    public async Task WaitStartupRecoveredAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        if (_reconciled.Task.IsCompleted && !_startupHeld.ContainsKey(owner)) return;
+        using var deadline = new CancellationTokenSource(settings.StartupDeadline, timeProvider);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        try
+        {
+            if (!_reconciled.Task.IsCompleted)
+            {
+                // Before the pass: only an owner whose row names a generation can have anything left running.
+                if (await store.GetAsync(owner, bounded.Token) is null or { State: OwnerRuntimeStates.Stopped }) return;
+                await _reconciled.Task.WaitAsync(bounded.Token);
+            }
+            if (_startupHeld.TryGetValue(owner, out var held)) await held.Settled.Task.WaitAsync(bounded.Token);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
+                "This conversation's execution environment from before the server restarted is not yet confirmed stopped, so " +
+                "nothing runs until it is. Try again shortly; if it persists, an Administrator has to end that Pod.");
+        }
     }
 
     private async Task WaitForReconciliationAsync(CancellationToken cancellationToken)
@@ -717,6 +754,8 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
     {
         if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
+        if (_startupHeld.TryGetValue(owner, out var held) && held.Generation == generation
+            && _startupHeld.TryRemove(new(owner, held))) held.Settled.TrySetResult();
         // Stopped is proved and recorded; a leaf left behind is the next pass's sweep (RemoveStaleControlLeavesAsync).
         try { files.RetireGeneration(owner, generation); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -823,15 +862,20 @@ internal sealed class OwnerRuntimeCoordinator(
                     }
                 }
                 await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "reconnect_failed", null, cancellationToken);
+                HoldUntilStopped(row.OwnerUserId, generation);
             }
             else if (row.State == OwnerRuntimeStates.Starting && row.Generation is { } starting)
             {
                 await store.TransitionAsync(row.OwnerUserId, starting, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "server_restarted", null, cancellationToken);
+                HoldUntilStopped(row.OwnerUserId, starting);
             }
         }
         await ReconcileOnceAsync(cancellationToken);
         _reconciled.TrySetResult();
     }
+
+    private void HoldUntilStopped(Guid owner, Guid generation) =>
+        _startupHeld[owner] = new(generation, new(TaskCreationOptions.RunContinuationsAsynchronously));
 
     // The generations whose control leaves something may still use: the owner's live row, an unclaimed Pod not yet proved gone, and a sign-in.
     private HashSet<Guid> LiveGenerations(Guid owner, OwnerRuntimeRow? row)

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Npgsql;
 using Xunit;
 
@@ -9,6 +10,76 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ForegroundRunSettlementPostgreSqlCases
     {
+        // A turn resumed after a restart acts on nothing of its owner's workspace or Pod until the owner's startup recovery has
+        // joined what the interrupted run may have left running: each tool waits for it, and one that does not complete in time is
+        // refused like any execution-environment admission (execution_quarantined), the run going on. A turn that only talks to its
+        // provider never waits, so an unreachable cluster does not fail it.
+        public enum StartupRecovery { ChatOnly, ToolWaitsThenRuns, ToolRefused }
+
+        [PostgreSqlTheory]
+        [InlineData(StartupRecovery.ChatOnly)]
+        [InlineData(StartupRecovery.ToolWaitsThenRuns)]
+        [InlineData(StartupRecovery.ToolRefused)]
+        public async Task AResumedRunsToolsWaitForItsOwnersStartupRecoveryWhileChatGoesOn(StartupRecovery scenario)
+        {
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            Task? running = null;
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var providerCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                HarnessToolResult? toolResult = null;
+                var executor = new DelegateTurnExecutor(async (_, request, callToken) =>
+                {
+                    providerCalled.TrySetResult();
+                    if (scenario != StartupRecovery.ChatOnly)
+                    {
+                        await request.ToolCallStartedCallback!(new HarnessToolCallStart("resumed-tool", ExecTool.Name));
+                        toolResult = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                            new HarnessToolCall("resumed-tool", ExecTool.Name, JsonSerializer.Serialize(new { command = "true" })), []),
+                            callToken);
+                    }
+                    return new HarnessTurnResult("thread", "turn", "Finished", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+                });
+                var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var runtimes = new TestOwnerRuntimes { StartupRecovered = recovered.Task };
+                using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException("Unexpected remote request")));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                running = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                    providerTurnExecutor: executor, ownerRuntimes: runtimes,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
+
+                // The provider is asked at once, recovery or not.
+                await providerCalled.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+                if (scenario == StartupRecovery.ChatOnly)
+                {
+                    await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+                    Assert.False(recovered.Task.IsCompleted);
+                }
+                else
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+                    Assert.Null(toolResult);
+                    Assert.False(running.IsCompleted);
+                    if (scenario == StartupRecovery.ToolWaitsThenRuns) recovered.SetResult();
+                    else recovered.SetException(new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined, "not yet confirmed stopped"));
+                    await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+                    Assert.NotNull(toolResult);
+                    Assert.Equal(scenario == StartupRecovery.ToolWaitsThenRuns, toolResult.Success);
+                    if (scenario == StartupRecovery.ToolRefused)
+                        Assert.Contains(OwnerRuntimeUnavailableException.Quarantined, toolResult.Content, StringComparison.Ordinal);
+                }
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally
+            {
+                if (running is not null) await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None));
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         // A context capture is deliberately not awaited, so it can still be inserting as the native turn settles. Its
         // foreign keys take key-share on the conversation and then the run; settling must not need the opposite order.
         [PostgreSqlFact]
