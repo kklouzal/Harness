@@ -1852,13 +1852,15 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .composer-skill-button { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
 .composer-skill-button[aria-expanded="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }
-.skill-picker { position: absolute; right: var(--space-2); bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
+.skill-picker { position: absolute; right: var(--space-2); bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: flex; flex-direction: column; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
 .skill-picker-head { display: grid; gap: var(--space-2); }
 .skill-picker-head input { width: 100%; margin: 0; }
 .skill-picker-origins { display: inline-flex; gap: 0; justify-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); overflow: hidden; }
 .skill-picker-origins button { min-height: var(--control-height-sm); padding: 0 var(--space-3); border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: var(--text-xs); }
 .skill-picker-origins button + button { border-left: 1px solid var(--color-border); }
 .skill-picker-origins button[aria-pressed="true"] { color: var(--color-text); background: var(--color-surface-raised); }
+.skill-picker > * { flex: none; }
+.skill-picker > .skill-picker-list { flex: 0 1 auto; }
 .skill-picker-list { min-height: 0; margin: var(--space-2) 0 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
 .skill-picker-option { display: grid; gap: 0.125rem; padding: var(--space-2); border-radius: var(--radius-control); cursor: pointer; }
 .skill-picker-option[aria-selected="true"] { background: var(--color-surface-raised); outline: 1px solid var(--color-border-interactive); }
