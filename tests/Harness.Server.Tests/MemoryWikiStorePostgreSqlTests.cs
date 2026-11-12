@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class MemoryWikiStorePostgreSqlTests
+public sealed partial class MemoryWikiStorePostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task ExplicitWriteReceiptsSurviveNoOpCurationWithoutRecallingOriginalText()
