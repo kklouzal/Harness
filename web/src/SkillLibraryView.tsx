@@ -491,11 +491,11 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                 {skill.revisedAt !== undefined && <> · updated {formatDate(Date.parse(skill.revisedAt))}</>}
                 {skill.lastUsedAt !== undefined && skill.status !== 'shadow' && <> · {skill.lastUsedAt === null ? 'never used' : `last used ${formatDate(Date.parse(skill.lastUsedAt))}`}</>}
               </p>
-              {describeSkillOutcome(outcomes?.skills.get(skill.id)) && <p className="skill-library-note">{describeSkillOutcome(outcomes?.skills.get(skill.id))}.</p>}
-              {outcomes?.skills.get(skill.id)?.verdict === 'not_helpful' && <p className="skill-library-note">You marked it not helpful.</p>}
               {skill.retirementReason && <p className="skill-library-note">{retirementLabels[skill.retirementReason] ?? `Retired: ${skill.retirementReason.replaceAll('_', ' ')}.`}</p>}
               {retention && <p className={`skill-library-note${retention.soon ? ' skill-library-expiring' : ''}`}>{retention.text}.</p>}
               {skill.origin === 'user' && <p className="skill-library-note">Never removed automatically.</p>}
+              {describeSkillOutcome(outcomes?.skills.get(skill.id)) && <p className="skill-library-note">{describeSkillOutcome(outcomes?.skills.get(skill.id))}.</p>}
+              {outcomes?.skills.get(skill.id)?.verdict === 'not_helpful' && <p className="skill-library-note">You marked it not helpful.</p>}
               <div className={workspaceClasses.toolbar}>
                 {open
                   ? <button aria-controls={`skill-detail-${skill.id}`} aria-expanded="true" aria-label={`Hide ${skill.title}`} id={readButtonId(skill.id)} type="button" disabled={busy} onClick={() => setDetail(null)}>Hide</button>
