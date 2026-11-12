@@ -77,6 +77,19 @@ internal static partial class SkillProcedure
     internal static bool ConfirmedMatch(SkillSignature signature, SkillProcedureMatch match) =>
         match.Score >= Confirmed && signature.Steps.Length + signature.Keywords.Length >= MinimumConfirmedTerms;
 
+    // Delivery floors measured on the labelled production replay (review/feature-audit-20261111/skills-precision-r14.md):
+    // a skill is delivered when the run's latest calls perform its procedure to at least DeliveryFloor, or to at least
+    // NominatedFloor when the task's words also selected it. Task words alone, without the calls, were relevant in
+    // about one delivery in twenty-five.
+    internal const double DeliveryFloor = 0.45;
+    internal const double NominatedFloor = 0.25;
+
+    private static int WindowLength(SkillSignature signature) => Math.Max(6, 3 * signature.Steps.Length);
+
+    /// <summary>How well the latest calls perform the signature: <see cref="Match"/> over the last window only.</summary>
+    internal static double Recent(SkillSignature signature, IReadOnlyList<SkillToolStep> calls) =>
+        Match(signature, calls, Math.Max(0, calls.Count - WindowLength(signature))).Score;
+
     // Calls that run no procedure of their own: skill retrieval, memory and context bookkeeping, status polls.
     private static readonly HashSet<string> Bookkeeping = new(StringComparer.Ordinal)
     {
@@ -338,7 +351,7 @@ internal static partial class SkillProcedure
         if (signature.Empty || from >= to) return SkillProcedureMatch.None;
         var total = signature.StepWeight + signature.KeywordWeight;
         if (total <= 0) return SkillProcedureMatch.None;
-        var window = Math.Max(6, 3 * signature.Steps.Length);
+        var window = WindowLength(signature);
         var stride = Math.Max(1, window / 3);
         var best = SkillProcedureMatch.None;
         for (var start = from; start < to; start += stride)
@@ -384,14 +397,17 @@ internal static partial class SkillProcedure
     }
 
     /// <summary>
-    /// Just-in-time trigger: the latest calls have begun this procedure. Its first two steps (one for a two-step
-    /// signature) were performed in order among the last calls, the procedure is not yet complete there, and the
-    /// window names at least one of its keywords when it has any.
+    /// Just-in-time trigger: the latest calls have begun this procedure. Its first two steps were performed in order
+    /// among the last calls, the procedure is not yet complete there, and, when it has keywords, a call performing one
+    /// of its steps names one of them (the tool with its arguments, not the tool alone). A signature of fewer than three
+    /// steps has no such prefix; <see cref="Recent"/> delivers it. Measured on the replay
+    /// (review/feature-audit-20261111/skills-precision-r14.md): one step, or a keyword on any call, fired more often
+    /// for runs it did not help.
     /// </summary>
     internal static bool PrefixStarted(SkillSignature signature, IReadOnlyList<SkillToolStep> calls)
     {
-        if (signature.Steps.Length < 2 || calls.Count == 0) return false;
-        var need = signature.Steps.Length == 2 ? 1 : 2;
+        const int need = 2;
+        if (signature.Steps.Length <= need || calls.Count == 0) return false;
         var window = Math.Max(6, 2 * signature.Steps.Length);
         var start = Math.Max(0, calls.Count - window);
         var next = 0;
@@ -400,13 +416,15 @@ internal static partial class SkillProcedure
         if (next < need || next >= signature.Steps.Length) return false;
         if (signature.Keywords.Length == 0) return true;
         for (var index = start; index < calls.Count; index++)
-            if (signature.Keywords.Any(keyword => calls[index].Identifiers.Contains(keyword.Term))) return true;
+            if (signature.Steps.Any(step => step.Core == calls[index].Core)
+                && signature.Keywords.Any(keyword => calls[index].Identifiers.Contains(keyword.Term))) return true;
         return false;
     }
 
     /// <summary>
-    /// Error trigger: a failed call whose error words include this skill's error terms (weighted share at least half,
-    /// and at least two terms or one rare one), on a tool the procedure uses.
+    /// Pitfall hit (the post-run pass's triage): a failed call whose error words include this skill's error terms
+    /// (weighted share at least half, and at least two terms or one rare one), on a tool the procedure uses. Not a
+    /// delivery trigger: on the replay it delivered a relevant skill in 7 of 27 firings.
     /// </summary>
     internal static bool ErrorMatches(SkillSignature signature, SkillToolStep failed)
     {

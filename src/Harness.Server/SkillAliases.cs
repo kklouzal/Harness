@@ -1,7 +1,7 @@
 using System.Text.RegularExpressions;
 
 /// <summary>A skill with its learned aliases and stored procedure signature (null until the maintenance pass derives it).</summary>
-internal sealed record SkillCandidate(StoredSkill Skill, IReadOnlyList<string> Aliases, SkillSignature? Signature);
+internal sealed record SkillCandidate(StoredSkill Skill, IReadOnlyList<string> Aliases, SkillSignature? Signature, bool Learned);
 
 /// <summary>
 /// Alias self-repair for vocabulary misses (docs/goals-and-skills.md "Missed opportunities"): when a skill's procedure
