@@ -721,6 +721,50 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             covered < source.Length, origin);
     }
 
+    // A revision is refined only after it was used and has stood for a day: 111 of 131 production refinements came within
+    // 24 h of the revision they replaced (76 within an hour) and only 23 followed any use of it; requiring both would have
+    // allowed 12 (review/feature-audit-20261111/skills-quality-r14.md). A tool failure after the use lifts the wait.
+    internal static readonly TimeSpan RefinementCooldown = TimeSpan.FromHours(24);
+
+    // Learned skills used (a qualifying-use receipt, which delivery and skill_lookup record) in a run that produced one of
+    // this window's sources, at their current revision. A window may refine only these (docs/goals-and-skills.md).
+    internal async Task<IReadOnlyDictionary<Guid, SkillInPlay>> InPlayAsync(SkillLearningJob job, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
+        await using var command = new NpgsqlCommand("""
+            WITH window_runs AS (
+                SELECT m.run_id FROM messages m WHERE m.id=ANY(@messages) AND m.execution_scope_id=@scope AND m.run_id IS NOT NULL
+                UNION SELECT t.run_id FROM tool_executions t WHERE t.id=ANY(@tools)
+                UNION SELECT j.originating_run_id FROM exec_jobs j WHERE j.id=ANY(@jobs)
+            ), used AS (
+                SELECT u.skill_id,max(u.created_at) AS used_at FROM skill_use_receipts u
+                WHERE u.run_id IN (SELECT run_id FROM window_runs WHERE run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope))
+                GROUP BY u.skill_id)
+            SELECT s.id,s.active_revision,used.used_at>r.created_at,
+              r.created_at<=clock_timestamp()-@cooldown,
+              EXISTS(SELECT 1 FROM tool_executions t WHERE t.id=ANY(@tools) AND t.status<>'succeeded' AND t.completed_at>used.used_at)
+            FROM used JOIN skills s ON s.id=used.skill_id
+            JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
+            WHERE s.owner_user_id=@owner AND s.origin='learned' AND s.status<>'retired'
+            ORDER BY used.used_at DESC,s.id LIMIT 3;
+            """, ownerDb.Connection);
+        string[] Ids(string kind) => job.State.Sources.Where(source => source.Kind == kind).Select(source => source.Id.ToString("D")).ToArray();
+        command.Parameters.AddWithValue("messages", Ids("message").Select(Guid.Parse).ToArray());
+        command.Parameters.AddWithValue("tools", Ids("tool").Select(Guid.Parse).ToArray());
+        command.Parameters.AddWithValue("jobs", Ids("job").Select(Guid.Parse).ToArray());
+        command.Parameters.AddWithValue("scope", job.Scope);
+        command.Parameters.AddWithValue("owner", job.Owner);
+        command.Parameters.AddWithValue("cooldown", RefinementCooldown);
+        var result = new Dictionary<Guid, SkillInPlay>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token))
+        {
+            var failed = reader.GetBoolean(4);
+            result[reader.GetGuid(0)] = new(reader.GetGuid(0), reader.GetInt32(1), reader.GetBoolean(2) && (reader.GetBoolean(3) || failed), failed);
+        }
+        return result;
+    }
+
     // A source that changed or left the transcript without the source trigger reaching this job (a retried failure, or a
     // visibility change such as a rewind) makes it stale as the trigger would, so the changed-packet reconciliation reads
     // the window again from its surviving sources instead of the evidence being dropped.

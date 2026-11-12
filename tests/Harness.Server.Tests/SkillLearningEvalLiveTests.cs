@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
-using Distilled = (SkillDocument? Candidate, string[] Refs, System.Guid? ExistingSkillId, int? ExpectedRevision);
 using Reviewed = (bool Approved, string[] Refs);
 
 namespace Harness.Server.Tests;
@@ -60,6 +59,10 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
                     .Select(read => (read.Offset, Slice(position, read.Offset))).ToArray(), item.Origin)).ToArray();
         var related = root.TryGetProperty("related", out var stored)
             ? stored.Deserialize<StoredSkill[]>(SkillContract.Json)! : [];
+        // Optional "inPlay": [{"id","revision","refinable","failedAfterUse"}], as SkillLearningStore.InPlayAsync reports them.
+        var inPlay = root.TryGetProperty("inPlay", out var used)
+            ? used.Deserialize<SkillInPlay[]>(SkillContract.Json)!.ToDictionary(item => item.Id) : new Dictionary<Guid, SkillInPlay>();
+        var refinable = inPlay.Values.Where(item => item.Refinable).Select(item => item.Id).ToHashSet();
 
         Assert.True(ProviderConfig.TryNormalizeBaseUrl(endpoint, out var baseUrl));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Skill eval", ProviderTypes.TensorFold,
@@ -160,14 +163,14 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
             for (var position = 0; position < state.Routines.Length; position++)
             {
                 var routine = state.Routines[position];
-                var entry = new JsonObject { ["operation"] = routine.Operation, ["avoidedDiscovery"] = routine.AvoidedDiscovery };
+                var entry = new JsonObject { ["operation"] = routine.Operation, ["kind"] = routine.Kind, ["avoidedDiscovery"] = routine.AvoidedDiscovery };
                 outcome.Add(entry);
                 var current = state with { RoutineIndex = position };
-                (bool Ok, Distilled Value, SkillLearningState? Expansion) distill;
+                (bool Ok, DistilledCandidate Value, SkillLearningState? Expansion) distill;
                 while (true)
                 {
-                    distill = await StageAsync("distill", current, SkillLearningWorker.DistillInput(current, routine, new SkillLearningReferences(Load(current)), related),
-                        SkillLearningWorker.DistillationFunction, (text, references, corrections) => SkillLearningWorker.ParseCandidate(text, references, corrections, related));
+                    distill = await StageAsync("distill", current, SkillLearningWorker.DistillInput(current, routine, new SkillLearningReferences(Load(current)), related, inPlay),
+                        SkillLearningWorker.DistillationFunction, (text, references, corrections) => SkillLearningWorker.ParseCandidate(text, references, corrections, related, refinable));
                     if (distill.Expansion is not null) { current = distill.Expansion; continue; }
                     break;
                 }
@@ -176,6 +179,12 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
                 var decision = SkillLearningWorker.Admit(parsed, related, Load(current));
                 entry["candidate"] = parsed.Candidate is null ? null : JsonSerializer.SerializeToNode(parsed.Candidate, SkillContract.Json);
                 entry["refinementOf"] = parsed.ExistingSkillId?.ToString();
+                entry["candidateKind"] = parsed.Kind;
+                entry["nonObvious"] = parsed.NonObvious;
+                entry["rewordingOps"] = parsed.RewordingOps;
+                var cited = Load(current).Where(item => parsed.Refs.Contains(item.Ref)).ToArray();
+                entry["citedExecutions"] = cited.Count(item => item.Kind is "tool" or "job");
+                entry["citedMessages"] = cited.Count(item => item.Kind == "message");
                 if (decision is not null) { entry["distill"] = decision; continue; }
                 var reviewState = current with { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs, ExistingSkillId = parsed.ExistingSkillId, ExpectedRevision = parsed.ExpectedRevision };
                 (bool Ok, Reviewed Value, SkillLearningState? Expansion) review;

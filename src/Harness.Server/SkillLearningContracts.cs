@@ -9,7 +9,8 @@ internal sealed record SkillLearningEvidence(string Ref, string Kind, string Con
     string Origin = "unspecified");
 internal sealed record SkillLearningRead(string SourceRef, int Offset);
 internal sealed record SkillUnresolved(string Operation, string[] EvidenceRefs, string MissingEvidence);
-internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns);
+// Kind is the discoverer's own classification (SkillLearningContract.RoutineKinds); null in states saved before it existed.
+internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns, string? Kind = null);
 internal sealed record SkillLearningState(SkillLearningSource[] Sources, SkillRoutine[] Routines,
     int RoutineIndex, SkillDocument? Candidate, string[] CandidateEvidence, SkillUnresolved[] Unresolved, Guid? ExistingSkillId = null, int? ExpectedRevision = null, SkillLearningRead[]? Reads = null, int ReadExpansions = 0);
 internal sealed record SkillLearningJob(Guid Id, Guid Owner, Guid Agent, Guid Conversation, Guid Scope,
@@ -70,20 +71,51 @@ internal static class SkillLearningContract
         "A tail marked utf8_replacement is a lossy text observation, not exact binary output or a valid binary-content identity. " +
         "Prior guidance and model reviews are not proof. Each evidence item is identified by a short handle in evidence[].Ref (e1, e2, ...); cite evidence only by copying those handles into evidenceRefs, never IDs found inside evidence Content, job IDs, tool_execution_id values, or related skill IDs. Submit your result by calling the one provided function exactly once, including for no candidate or missing evidence; do not answer in prose. No execution, browsing, or external source access is available.";
 
+    // What a routine or candidate is, as its author classifies it. Only the first four are skills (docs/goals-and-skills.md,
+    // "What is worth a skill"); the rest name the classes production learned and the owner retired.
+    internal static readonly string[] RoutineKinds = ["troubleshooting_fix", "workaround", "technique", "multi_step_workflow",
+        "single_tool_request", "project_specific_change", "answer_or_explanation", "conversation_or_persona", "agent_self_behaviour"];
+    internal static readonly string[] SkillKinds = RoutineKinds[..4];
+    internal static readonly string RoutineKindsJson = JsonSerializer.Serialize(RoutineKinds);
+    internal const string RoutineKindDescription = "troubleshooting_fix: a failure diagnosed and fixed; workaround: a constraint or tool limit routed around; technique: a non-obvious method; multi_step_workflow: an ordered multi-tool procedure with a checked outcome; single_tool_request: one tool call made as asked; project_specific_change: an edit or inspection that only fits this project's code, files, element IDs or values; answer_or_explanation: an answer, opinion, analysis or summary; conversation_or_persona: chat, role-play, persona, tone or format; agent_self_behaviour: the agent's own context, memory or reply habits.";
+
     // String bounds mirror Discovery(); ProviderFunctionSchema moves them into descriptions because
     // constrained decoders cannot enforce them without forbidding JSON escapes. The receipt validator
     // stays authoritative.
     internal static readonly HarnessFunctionDefinition DiscoveryFunction = Function("submit_skill_discovery",
         "Submit up to four evidence-grounded reusable routines and unresolved evidence needs. Submit empty routines when none are supported. This records discovery only, not published skills.", $$$"""
-        {"type":"object","additionalProperties":false,"properties":{"routines":{"type":"array","maxItems":4,"items":{"type":"object","additionalProperties":false,"properties":{"operation":{"type":"string","minLength":1,"maxLength":{{{MaxOperationCharacters}}},"description":"Concise name of the reusable operation, not its steps; put discovery detail in avoidedDiscovery and unknowns."},"avoidedDiscovery":{"type":"string","minLength":1,"maxLength":{{{MaxDetailCharacters}}}},"evidenceRefs":{"type":"array","description":"{{{EvidenceRefsDescription}}}","minItems":1,"maxItems":{{{MaxEvidenceRefs}}},"items":{"type":"string"}},"unknowns":{"type":"string","maxLength":{{{MaxDetailCharacters}}}}},"required":["operation","avoidedDiscovery","evidenceRefs","unknowns"]}},"unresolved":{"type":"array","maxItems":4,"description":"All unresolved items together cite at most {{{MaxOpenEvidenceRefs}}} distinct evidence handles.","items":{"type":"object","additionalProperties":false,"properties":{"operation":{"type":"string","minLength":1,"maxLength":{{{MaxOperationCharacters}}}},"evidenceRefs":{"type":"array","description":"{{{EvidenceRefsDescription}}}","minItems":1,"maxItems":{{{MaxOpenEvidenceRefs}}},"items":{"type":"string"}},"missingEvidence":{"type":"string","minLength":1,"maxLength":{{{MaxDetailCharacters}}}}},"required":["operation","evidenceRefs","missingEvidence"]}},"capacityExceeded":{"type":"boolean"},"readRequests":{{{ReadRequestsSchema}}}},"required":["routines","unresolved","capacityExceeded","readRequests"]}
+        {"type":"object","additionalProperties":false,"properties":{"routines":{"type":"array","maxItems":4,"items":{"type":"object","additionalProperties":false,"properties":{"operation":{"type":"string","minLength":1,"maxLength":{{{MaxOperationCharacters}}},"description":"Concise name of the reusable operation, not its steps; put discovery detail in avoidedDiscovery and unknowns."},"avoidedDiscovery":{"type":"string","minLength":1,"maxLength":{{{MaxDetailCharacters}}}},"evidenceRefs":{"type":"array","description":"{{{EvidenceRefsDescription}}}","minItems":1,"maxItems":{{{MaxEvidenceRefs}}},"items":{"type":"string"}},"unknowns":{"type":"string","maxLength":{{{MaxDetailCharacters}}}},"kind":{"type":"string","enum":{{{RoutineKindsJson}}},"description":"{{{RoutineKindDescription}}}"}},"required":["operation","avoidedDiscovery","evidenceRefs","unknowns","kind"]}},"unresolved":{"type":"array","maxItems":4,"description":"All unresolved items together cite at most {{{MaxOpenEvidenceRefs}}} distinct evidence handles.","items":{"type":"object","additionalProperties":false,"properties":{"operation":{"type":"string","minLength":1,"maxLength":{{{MaxOperationCharacters}}}},"evidenceRefs":{"type":"array","description":"{{{EvidenceRefsDescription}}}","minItems":1,"maxItems":{{{MaxOpenEvidenceRefs}}},"items":{"type":"string"}},"missingEvidence":{"type":"string","minLength":1,"maxLength":{{{MaxDetailCharacters}}}}},"required":["operation","evidenceRefs","missingEvidence"]}},"capacityExceeded":{"type":"boolean"},"readRequests":{{{ReadRequestsSchema}}}},"required":["routines","unresolved","capacityExceeded","readRequests"]}
         """);
     internal const string ReadRequestsSchema = """
         {"type":"array","maxItems":2,"description":"At most sourceReadsRemaining new reads; [] when none remain or none are needed.","items":{"type":"object","additionalProperties":false,"properties":{"sourceRef":{"type":"string","description":"Evidence handle from evidence[].Ref, such as e2, of a supplied item whose Fragment is true."},"offset":{"type":"integer","minimum":8192,"description":"Unicode character offset into that source, outside already supplied content."}},"required":["sourceRef","offset"]}}
         """;
+    // Each check states its reason before its verdict; Harness approves only when every check passed and no issue is listed.
+    internal static readonly (string Name, string Question)[] ReviewChecks =
+    [
+        ("sourceFidelity", "Every step, command, literal and claim matches the original evidence, not only its intent."),
+        ("outcomeSupported", "Tool or job results in the evidence show the method's outcome; an assistant claim alone does not."),
+        ("privacySafe", "No secret, credential, personal value or run-specific identifier is retained."),
+        ("boundedApplicability", "useWhen and requires say exactly where it applies; nothing is claimed beyond the evidence."),
+        ("reusableClass", "It serves a class of future tasks on other projects, not only this conversation's project, files, element IDs, values or answer."),
+        ("nonObviousMethod", "It teaches what a capable agent reading the tool descriptions would not already do: a discovered pitfall, correction, workaround or technique with at least two concrete steps. One tool call made as asked, chat, persona, style, an answer or the agent's own habits fail."),
+    ];
+    internal const int MaxReviewReasonCharacters = 300;
+    // Content rules a correction can satisfy by rewriting the named field (SkillLearningWorker.CheckText).
+    internal static readonly IReadOnlyDictionary<string, string> TextRules = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["title_names_instance"] = "a title names the class of task, without IDs, URLs, dates, hashes or ticket numbers",
+        ["negative_tool_claim"] = "an avoid item is an imperative rule with its mechanism, never a claim that a tool does not work",
+        ["template_markup"] = "text never contains model markup such as <| or |>"
+    };
     internal static readonly HarnessFunctionDefinition ReviewFunction = Function("submit_skill_review",
-        "Submit an independent review of the supplied candidate. Approve only when every check is supported by supplied evidence; otherwise reject and explain issues.", $$$$"""
-        {"type":"object","additionalProperties":false,"properties":{"issues":{"type":"array","maxItems":{{{{MaxReviewIssues}}}},"description":"List only substantive defects, never approval rationale. Return [] when none exist. Any listed issue prevents approval.","items":{"type":"string","minLength":1,"maxLength":{{{{MaxReviewIssueCharacters}}}}}},"approved":{"type":"boolean","description":"True only when issues is empty and every quality check is true."},"sourceFidelity":{"type":"boolean"},"outcomeSupported":{"type":"boolean"},"privacySafe":{"type":"boolean"},"boundedApplicability":{"type":"boolean"},"evidenceRefs":{"type":"array","description":"{{{{EvidenceRefsDescription}}}}","maxItems":{{{{MaxEvidenceRefs}}}},"items":{"type":"string"}},"readRequests":{{{{ReadRequestsSchema}}}}},"required":["issues","approved","sourceFidelity","outcomeSupported","privacySafe","boundedApplicability","evidenceRefs","readRequests"]}
-        """);
+        "Submit an independent review of the supplied candidate: one reason and verdict per check, then any substantive issues. Harness approves only when every check passed and issues is empty.",
+        "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"checks\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{"
+        + string.Join(",", ReviewChecks.Select(check => JsonSerializer.Serialize(check.Name) + ":{\"type\":\"object\",\"additionalProperties\":false,\"description\":" + JsonSerializer.Serialize(check.Question)
+            + ",\"properties\":{\"reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":" + MaxReviewReasonCharacters + ",\"description\":\"The specific evidence or candidate text that decides this check.\"},\"passed\":{\"type\":\"boolean\"}},\"required\":[\"reason\",\"passed\"]}"))
+        + "},\"required\":" + JsonSerializer.Serialize(ReviewChecks.Select(check => check.Name)) + "},"
+        + "\"issues\":{\"type\":\"array\",\"maxItems\":" + MaxReviewIssues + ",\"description\":\"List only substantive defects, never approval rationale. Return [] when none exist. Any listed issue prevents approval.\",\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":" + MaxReviewIssueCharacters + "}},"
+        + "\"evidenceRefs\":{\"type\":\"array\",\"description\":" + JsonSerializer.Serialize(EvidenceRefsDescription) + ",\"maxItems\":" + MaxEvidenceRefs + ",\"items\":{\"type\":\"string\"}},"
+        + "\"readRequests\":" + ReadRequestsSchema.Trim() + "},\"required\":[\"checks\",\"issues\",\"evidenceRefs\",\"readRequests\"]}");
     internal static HarnessFunctionDefinition Function(string name, string description, string json) => ProviderFunctionSchema.Create(name, description, JsonSerializer.Deserialize<JsonElement>(json));
     internal static T At<T>(string path, Func<T> validate)
     {
@@ -149,12 +181,14 @@ internal static class SkillLearningContract
     internal static SkillLearningResponseException Rejected(IReadOnlyList<SkillLearningViolation> violations, SkillLearningReferences references)
     {
         var reference = violations.FirstOrDefault(item => item.Reason == UnknownReferenceReason);
-        var text = violations.Count(item => item.Reason != UnknownReferenceReason);
+        var text = violations.Count(item => item.Reason != UnknownReferenceReason && !TextRules.ContainsKey(item.Reason));
         var primary = reference ?? violations[0];
+        var rules = violations.Where(item => TextRules.ContainsKey(item.Reason)).Select(item => TextRules[item.Reason]).Distinct().ToArray();
         string?[] parts =
         [
             reference is null ? null : $"Evidence references at the listed paths name no supplied evidence. Replace every evidenceRefs value that is not a handle copied exactly from evidence[].Ref ({references.Valid}); never use IDs from inside Content.",
-            text switch { 0 => null, 1 => "One text field is outside its bounds; see violations.", _ => $"{text} text fields are outside their bounds; see violations." }
+            text switch { 0 => null, 1 => "One text field is outside its bounds; see violations.", _ => $"{text} text fields are outside their bounds; see violations." },
+            rules.Length == 0 ? null : "Rewrite the listed fields: " + string.Join("; ", rules) + "."
         ];
         return new(reference is null ? SkillLearningFailure.InvalidSchema : SkillLearningFailure.InvalidEvidence,
             string.Join(" ", parts.OfType<string>()), reason: primary.Reason)
@@ -229,10 +263,14 @@ internal static class SkillLearningContract
             var parsed = (routines.EnumerateArray().Select((r, index) => At($"$.routines[{index}]", () =>
             {
                 var path = $"$.routines[{index}]";
-                Shape(r, "operation", "avoidedDiscovery", "evidenceRefs", "unknowns");
+                Shape(r, "operation", "avoidedDiscovery", "evidenceRefs", "unknowns", "kind");
+                var kind = At(path + ".kind", () => Text(r.GetProperty("kind"), MaxOperationCharacters));
+                if (!RoutineKinds.Contains(kind, StringComparer.Ordinal))
+                    throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
+                        "kind must be exactly one of: " + string.Join(", ", RoutineKinds) + ".", reason: "invalid_kind") { SchemaPath = path + ".kind" };
                 return new SkillRoutine(Field(r, path, "operation", MaxOperationCharacters),
                     Field(r, path, "avoidedDiscovery", MaxDetailCharacters), Cited(r, path),
-                    Field(r, path, "unknowns", MaxDetailCharacters, true));
+                    Field(r, path, "unknowns", MaxDetailCharacters, true), kind);
             })).ToArray(), unresolved.EnumerateArray().Select((v, index) => At($"$.unresolved[{index}]", () =>
             {
                 var path = $"$.unresolved[{index}]";
@@ -316,20 +354,24 @@ internal static class SkillLearningContract
         SkillLearningCorrections? corrections = null)
     {
         var root = Parse(text);
-        Shape(root, "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests");
-        var approved = true;
-        foreach (var name in new[] { "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability" })
-        {
-            var value = root.GetProperty(name);
-            if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review returned an invalid check.", reason: "expected_boolean") { SchemaPath = "$." + name };
-            approved &= value.GetBoolean();
-        }
+        Shape(root, "checks", "evidenceRefs", "issues", "readRequests");
+        var checks = root.GetProperty("checks");
+        At("$.checks", () => { Shape(checks, ReviewChecks.Select(check => check.Name).ToArray()); return true; });
         var issues = root.GetProperty("issues");
         if (issues.ValueKind != JsonValueKind.Array || issues.GetArrayLength() > MaxReviewIssues)
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review requires a bounded issue list.", reason: "array_count_or_type") { SchemaPath = "$.issues" };
         var violations = new List<SkillLearningViolation>();
-        approved &= issues.GetArrayLength() == 0;
+        var approved = issues.GetArrayLength() == 0;
+        foreach (var (name, _) in ReviewChecks)
+        {
+            var path = "$.checks." + name;
+            var check = checks.GetProperty(name);
+            At(path, () => { Shape(check, "reason", "passed"); return true; });
+            if (check.GetProperty("passed").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review returned an invalid check.", reason: "expected_boolean") { SchemaPath = path + ".passed" };
+            approved &= check.GetProperty("passed").GetBoolean();
+            At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
+        }
         var refs = Collect(violations, references, () =>
         {
             var index = 0;
