@@ -504,7 +504,8 @@ internal sealed class CloakRuntimeHost(
     ILogger<CloakRuntimeHost> logger,
     ChannelVoiceActivityLog? voiceActivity = null,
     ChannelLifecycleWakeSignal? lifecycleWake = null,
-    ChannelMcpElicitationCardWakeSignal? cardWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter,
+    ChannelMcpElicitationCardWakeSignal? cardWake = null,
+    ChannelBindingNameBackfillSignal? nameBackfill = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter,
     IChannelVoicePlayer
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -530,6 +531,9 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, string> _transportErrors = [];
     private readonly Dictionary<Guid, string> _voiceIngressWarnings = [];
     private readonly Dictionary<Guid, string> _voiceSpeechWarnings = [];
+    // Accounts whose current connection has asked for its channel names (ChannelBindingNames.BackfillAsync): once per
+    // connection, so a transport reconnect within it does not ask again. Cleared when a connection starts or stops.
+    private readonly HashSet<Guid> _namesRequested = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
@@ -683,6 +687,7 @@ internal sealed class CloakRuntimeHost(
             _transportErrors.Remove(accountId);
             _voiceIngressWarnings.Remove(accountId);
             _voiceSpeechWarnings.Remove(accountId);
+            _namesRequested.Remove(accountId);
         }
         finally { _gate.Release(); }
         // Native playback owns transferred leases. Join it before awaiting those
@@ -734,10 +739,19 @@ internal sealed class CloakRuntimeHost(
 
     // Work that found the account not connected waits for it without using attempts: sends deferred as AccountUnavailable,
     // and question cards waiting to be retired. Once it is ready again neither waits out its delay. A storage failure here
-    // loses nothing: the sends are claimed after their delay.
+    // loses nothing: the sends are claimed after their delay. The connection's first ready also asks for its bindings'
+    // missing channel names, which a background worker fills in.
     private async Task AccountReadyAsync(Guid accountId)
     {
         cardWake?.AccountConnected(accountId);
+        if (nameBackfill is not null)
+        {
+            bool first;
+            await _gate.WaitAsync();
+            try { first = _namesRequested.Add(accountId); }
+            finally { _gate.Release(); }
+            if (first) nameBackfill.AccountConnected(accountId);
+        }
         try { await outbox.ReleaseAccountAsync(accountId, CancellationToken.None); }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
         {
@@ -1165,6 +1179,7 @@ internal sealed class CloakRuntimeHost(
                         _transportErrors.Remove(id);
                         _voiceIngressWarnings.Remove(id);
                         _voiceSpeechWarnings.Remove(id);
+                        _namesRequested.Remove(id);
                     }
                 }
             }
@@ -1290,6 +1305,7 @@ internal sealed class CloakRuntimeHost(
             _transportErrors.Remove(account.Context.Id);
             _voiceIngressWarnings.Remove(account.Context.Id);
             _voiceSpeechWarnings.Remove(account.Context.Id);
+            _namesRequested.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
         await WriteStatusAsync(

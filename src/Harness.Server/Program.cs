@@ -203,6 +203,7 @@ builder.Services.AddSingleton<ChannelVoiceActivityWakeSignal>();
 builder.Services.AddSingleton<ChannelVoiceActivityLog>();
 builder.Services.AddSingleton<ChannelKnownNames>();
 builder.Services.AddSingleton<ChannelMcpElicitationCardWakeSignal>();
+builder.Services.AddSingleton<ChannelBindingNameBackfillSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();
 builder.Services.AddSingleton<RunActivityTracker>();
 builder.Services.AddSingleton<ChannelInboxStore>();
@@ -254,6 +255,8 @@ builder.Services.AddHostedService<ChannelActivityWorker>();
 builder.Services.AddSingleton<ChannelOutageNotices>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelOutageNotices>());
 builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
+// Channel names filled in after a connection becomes ready (ChannelBindingNames.BackfillAsync).
+builder.Services.AddHostedService<ChannelBindingNameBackfill>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();
 builder.Services.AddHostedService<ChannelLifecycleWorker>();
