@@ -686,9 +686,9 @@ internal sealed class SkillStore
 
     /// <summary>
     /// The skills automatic selection weighs (docs/goals-and-skills.md "Selection and placement"): every active, unexpired
-    /// skill of the owner's while the mode is Active, at its current revision, with its learned aliases and stored
-    /// procedure signature (null until the maintenance pass derives it). Empty in any other mode. One identity per
-    /// identical body, as retrieval keeps.
+    /// skill of the owner's while the mode is Active, at its current revision, with its learned aliases, stored
+    /// procedure signature (null until the maintenance pass derives it) and whether it was learned. Empty in any other
+    /// mode. One identity per identical body, as retrieval keeps.
     /// </summary>
     internal async Task<IReadOnlyList<SkillCandidate>> SelectionCatalogAsync(Guid owner, Guid agent, CancellationToken cancellationToken = default)
     {
@@ -696,7 +696,8 @@ internal sealed class SkillStore
         await using var command = new NpgsqlCommand("""
             SELECT DISTINCT ON (r.content_hash,r.body) r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason,
                 (SELECT array_agg(a.term ORDER BY a.added_at,a.term) FROM skill_aliases a WHERE a.skill_id=s.id),
-                (SELECT g.signature::text FROM skill_signatures g WHERE g.skill_id=r.skill_id AND g.revision=r.revision AND g.version=@version)
+                (SELECT g.signature::text FROM skill_signatures g WHERE g.skill_id=r.skill_id AND g.revision=r.revision AND g.version=@version),
+                s.origin='learned'
             FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
             WHERE s.owner_user_id=@owner AND s.status='active'
               AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
@@ -715,7 +716,7 @@ internal sealed class SkillStore
                 reader.GetString(4), reader.GetString(5))
             { Status = reader.GetString(6), RetirementReason = reader.IsDBNull(7) ? null : reader.GetString(7) };
             result.Add(new(skill, reader.IsDBNull(8) ? [] : reader.GetFieldValue<string[]>(8),
-                reader.IsDBNull(9) ? null : SkillOutcomeStore.Deserialize(reader.GetString(9))));
+                reader.IsDBNull(9) ? null : SkillOutcomeStore.Deserialize(reader.GetString(9)), reader.GetBoolean(10)));
         }
         return result;
     }

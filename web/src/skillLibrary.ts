@@ -368,7 +368,7 @@ const causeLabels: Record<string, string> = {
   cap: 'other skills ranked first', not_selected: 'selectable but not sent',
 }
 const triggerLabels: Record<string, string> = {
-  task: 'task match', just_in_time: 'just in time', error: 'after an error', attached: 'attached', lookup: 'looked up',
+  task: 'task match', just_in_time: 'just in time', attached: 'attached', lookup: 'looked up',
 }
 function listCounts(values: Record<string, number>, labels: Record<string, string>): string {
   const entries = Object.entries(values).filter(([, count]) => count > 0)

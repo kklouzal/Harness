@@ -95,7 +95,40 @@ public sealed class SkillProcedureTests
         Assert.False(SkillProcedure.PrefixStarted(three, started), "a completed procedure needs no delivery");
         var withoutWords = new List<SkillToolStep> { Call("playwright_page", """{"action":"open","url":"http://x"}"""), Call("playwright_inspect", """{"action":"evaluate","code":"1"}""") };
         Assert.False(SkillProcedure.PrefixStarted(three, withoutWords), "the window must name one of its keywords");
+        var wordOnOtherCall = new List<SkillToolStep>(withoutWords) { Call("exec", """{"command":"grep -rn getBoundingClientRect src"}""") };
+        Assert.False(SkillProcedure.PrefixStarted(three, wordOnOtherCall), "the keyword must be named by a call performing a step");
         GC.KeepAlive(weights);
+    }
+
+    [Fact]
+    public void RecentScoresOnlyTheLatestWindowOfCalls()
+    {
+        var three = new SkillSignature(1, [new("playwright_page:open", 1), new("playwright_inspect:evaluate", 1), new("exec:python3", 1)],
+            [new("getboundingclientrect", 1)], []);
+        var unrelated = Enumerable.Range(0, 20).Select(index => Call("exec", $$"""{"command":"ls {{index}}"}""")).ToList();
+        Assert.Equal(0.75, SkillProcedure.Recent(three, [.. unrelated, Sources[0], Sources[1]]), 3);
+        // Performed long ago, outside the latest window (nine calls for three steps): no longer the current work.
+        Assert.Equal(0, SkillProcedure.Recent(three, [Sources[0], Sources[1], .. unrelated]));
+        Assert.Equal(0, SkillProcedure.Recent(three, []));
+    }
+
+    [Fact]
+    public void RunStepsReuseParsedCallsWhileTheSameMessagesRemain()
+    {
+        var call = new HarnessToolCall("a", "exec", """{"command":"ls"}""");
+        var result = HarnessMessage.ToolResult("a", """{"status":"succeeded"}""");
+        var messages = new List<HarnessMessage> { HarnessMessage.User("list"), HarnessMessage.Assistant(null, [call]), result };
+        var cache = new List<SkillContextSession.RunStep>();
+        var first = SkillContextSession.RunSteps(messages, cache);
+        var second = SkillContextSession.RunSteps([.. messages, HarnessMessage.Assistant(null, [new HarnessToolCall("b", "exec", """{"command":"node a.js"}""")]),
+            HarnessMessage.ToolResult("b", """{"status":"failed"}""")], cache);
+        Assert.Same(first[0], second[0]);
+        Assert.Equal(["exec:ls", "exec:node"], second.Select(step => step.Core));
+        // A rewritten transcript (another result object at the same position) is parsed again, and the cache follows it.
+        var rewritten = SkillContextSession.RunSteps([HarnessMessage.User("list"), HarnessMessage.Assistant(null, [call]),
+            HarnessMessage.ToolResult("a", """{"status":"failed"}""")], cache);
+        Assert.True(rewritten[0].Failed);
+        Assert.Single(cache);
     }
 
     [Fact]

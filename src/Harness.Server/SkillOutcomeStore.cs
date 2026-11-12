@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>How a skill reached a run (docs/goals-and-skills.md "Delivery timing").</summary>
-internal enum SkillTrigger { Task, JustInTime, Error, Attached, Lookup }
+internal enum SkillTrigger { Task, JustInTime, Attached, Lookup }
 
 /// <summary>Deterministic triage of one use (design revision 4): clean → a success record; learnable → one batched
 /// model review; ignored → counted for ranking and demotion.</summary>
@@ -96,7 +96,7 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
             run_id uuid REFERENCES runs(id) ON DELETE SET NULL,
             conversation_id uuid REFERENCES conversations(id) ON DELETE SET NULL,
             window_key text NOT NULL CHECK(char_length(window_key) BETWEEN 1 AND 200),
-            trigger text NOT NULL CHECK(trigger IN ('task','just_in_time','error','attached','lookup')),
+            trigger text NOT NULL CHECK(trigger IN ('task','just_in_time','attached','lookup')),
             tool_index integer NOT NULL CHECK(tool_index >= 0),
             delivered_at timestamptz NOT NULL,
             triage text CHECK(triage IN ('clean','learnable','ignored')),
@@ -187,7 +187,6 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
     {
         SkillTrigger.Task => "task",
         SkillTrigger.JustInTime => "just_in_time",
-        SkillTrigger.Error => "error",
         SkillTrigger.Attached => "attached",
         SkillTrigger.Lookup => "lookup",
         _ => throw new ArgumentOutOfRangeException(nameof(trigger)),
