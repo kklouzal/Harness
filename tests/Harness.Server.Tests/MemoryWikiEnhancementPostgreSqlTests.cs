@@ -304,6 +304,34 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", admitted.Id)));
     }
 
+    // Production 2026-11-11/12: one request asked to load pages whose complete bodies were already supplied. The
+    // expansion loaded nothing, so the next prompt was the same and so was the reply, until every retry ran out with
+    // "One context expansion is allowed; it must contain no edits or outcomes". The fixture model answers the same
+    // prompt the same way and finishes only when told the pages are already supplied.
+    [PostgreSqlFact]
+    public async Task ALoadRequestForAlreadySuppliedPagesIsAnsweredWithAPreciseCorrection()
+    {
+        await using var f = await Fixture.Create();
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the deployment guard.", f.Token);
+        var request = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "The runtime pacing interval is 0.25 s.", f.Token);
+        var calls = 0;
+        var worker = f.Worker((messages, source) =>
+        {
+            calls++;
+            Assert.Contains(source.GetProperty("existingPages").EnumerateArray(), item => item.GetProperty("id").GetGuid() == page.Id);
+            var told = messages.GetArrayLength() == 4 && messages[3].GetProperty("content").GetString()!.Contains("wiki_context_supplied", StringComparison.Ordinal);
+            if (told)
+                Assert.Contains("Every requested page (systems/runtime) is already supplied in full", messages[3].GetProperty("content").GetString());
+            return Task.FromResult(told
+                ? Decision(source, [New(page.Path, page.Title, "The runtime pacing interval is 0.25 s.")], append: true)
+                : new { operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), outcomes = Array.Empty<object>(), loadPageIds = new[] { page.Id.ToString("D") } });
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(2, calls);
+        Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request.Id)));
+        Assert.Equal(page.Markdown + "\n\nThe runtime pacing interval is 0.25 s.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
+    }
+
     [PostgreSqlFact]
     public async Task ReorganizationKeepsPageIdentityAndMarksItsProducedRevisionReviewed()
     {

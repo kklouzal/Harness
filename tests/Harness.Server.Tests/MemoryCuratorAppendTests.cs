@@ -176,10 +176,28 @@ public sealed class MemoryCuratorAppendTests
         var create = new { action = "create", path = "systems/new", title = "New subject", markdown = "The supported new fact." };
         foreach (var proposal in new[]
         {
-            Decision(create, create),
+            Decision(create, create with { markdown = "A second, different body for the same new path." }),
             Decision(create, new { action = "append", path = "systems/new", markdown = "Must not assume the create was published or supplied." })
         })
-            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: false));
+        {
+            var error = Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: false));
+            Assert.StartsWith("operations[1] (", error.Message);
+            Assert.Contains("and operations[0] (create) both target path systems/new.", error.Message);
+        }
+    }
+
+    // A verbatim repeat of an operation adds nothing, so it is dropped rather than failing the whole decision
+    // (production 2026-11-07: an explicit revise failed all five attempts on a shared path).
+    [Fact]
+    public void AVerbatimRepeatedOperationIsCollapsedLosslessly()
+    {
+        var context = Context(ExistingBody);
+        var create = new { action = "create", path = "systems/new", title = "New subject", markdown = "The supported new fact." };
+        var append = new { action = "append", path = "systems/deployment", markdown = "The new fact." };
+        var decision = MemoryCuratorWorker.ParseDecision(Decision(create, append, create), context, allowReplacement: false);
+        Assert.Equal(2, decision.Operations.Count);
+        Assert.Equal("The supported new fact.", decision.Operations[0].Markdown);
+        Assert.Equal(ExistingBody + "\n\nThe new fact.", decision.Operations[1].Markdown);
     }
 
     private static MemoryCuratorWorker.SelectedContextPage[] Context(string markdown)
