@@ -256,11 +256,21 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 JsonSerializer.Serialize(new { groups }), pages)).Message;
         var one = "p1";
         var two = "p2";
-        Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[0] already appears earlier in this decision; each page may be kept or deleted once.",
+        Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[0] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { one } } }));
-        Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId already appears earlier in this decision; each page may be kept or deleted once.",
+        Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
                 new { keepPageId = two, deletePageIds = new[] { "p3" } } }));
+        Assert.Equal("Memory consolidation returned an invalid page id: groups[1].deletePageIds[0] is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
+                new { keepPageId = "p3", deletePageIds = new[] { one } } }));
+        // A repeated keeper or deletion restates the same plan (production 2026-11-11/12: "groups[1].deletePageIds[0]
+        // already appears earlier" kept a target unchanged and once failed its run); it is merged, not rejected.
+        Assert.Equal([pages[1].Id, pages[2].Id], MemoryMaintenanceCoordinator.ParseConsolidationDecision(JsonSerializer.Serialize(new
+        {
+            groups = new[] { new { keepPageId = one, deletePageIds = new[] { two, two } },
+                new { keepPageId = one, deletePageIds = new[] { "p3", two } } }
+        }), pages));
         Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
             Rejection(new[] { new { keepPageId = "p4", deletePageIds = new[] { two } } }));
         Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
@@ -269,6 +279,20 @@ public sealed class MemoryMaintenanceCoordinatorTests
             Rejection(new[] { new { keepPageId = one, deletePageIds = Array.Empty<string>() } }));
         Assert.Equal("Memory consolidation returned an invalid group: groups[0] must contain exactly keepPageId and deletePageIds.",
             Rejection(new[] { new { keepPageId = one } }));
+    }
+
+    // The plan's output reserve fits the replacements it may write: the fixed 4,096 tokens could not hold one
+    // replacement of a 16 KiB page (production: one agent's consolidation exhausted it on every attempt for a week).
+    [Fact]
+    public void ConsolidationPlanReserveFitsItsLargestPossibleReplacements()
+    {
+        MemoryWikiStore.WikiPage Sized(int bytes) => Page("p", markdown: new string('x', bytes));
+        Assert.Equal(MemoryMaintenanceCoordinator.ConsolidationCompletionTokens,
+            MemoryMaintenanceCoordinator.ConsolidationPlanReserve([Sized(100), Sized(200)]));
+        Assert.Equal(2048 + 9_000 + 8_000 + 7_000,
+            MemoryMaintenanceCoordinator.ConsolidationPlanReserve([Sized(9_000), Sized(8_000), Sized(7_000), Sized(6_000), Sized(70_000)]));
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxConsolidationPlanCompletionTokens,
+            MemoryMaintenanceCoordinator.ConsolidationPlanReserve([Sized(52_830), Sized(16_218), Sized(15_727)]));
     }
 
     [Fact]

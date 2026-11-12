@@ -349,6 +349,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, invalidateAttention, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
+    openMemoryStatus,
   } = controls
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
   const conversationListSignal = useMemo(() => conversations.map((conversation) => conversation.id).join(','), [conversations])
@@ -3805,6 +3806,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectConversation={selectConversation}
         selectAgent={selectAgent}
         openChannelConversation={openChannelConversation}
+        openMemoryStatus={openMemoryStatus}
         openMessageHit={openMessageHit}
         modeSwitch={chatModeSwitch}
       />}

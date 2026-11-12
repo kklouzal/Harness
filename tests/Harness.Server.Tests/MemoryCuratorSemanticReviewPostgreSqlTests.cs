@@ -151,6 +151,52 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedCalls, handler.Generations);
     }
 
+    // Production 2026-11-05..12: 55 of 64 semantic_review_blocked rows were members of multi-request batches that
+    // failed together on one flagged operation. The batch now takes one counted attempt and each member is curated
+    // alone: the supported one is published, the unsupported one still fails terminally on its own review.
+    [PostgreSqlFact]
+    public async Task AnUnresolvedSemanticConcernInABatchRetriesEachRequestAloneInsteadOfFailingEveryMember()
+    {
+        await using var f = await Fixture.Create();
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the deployment guard.", f.Token);
+        var supported = await EnqueueSemanticSourceAsync(f, MemoryEditAction.Remember, dream: true, "Alpha: the guard is a preference.");
+        var unsupported = await EnqueueSemanticSourceAsync(f, MemoryEditAction.Remember, dream: true, "Beta: an unsupported claim.");
+        var batches = new List<int>();
+        var handler = new SemanticNativeHandler((review, _, source) =>
+        {
+            if (review)
+                return Task.FromResult(source.GetProperty("proposedAdditions").EnumerateArray()
+                    .Any(item => item.GetProperty("operation").GetProperty("markdown").GetString()!.Contains("Beta", StringComparison.Ordinal))
+                    ? (object)new { assessment = new { approved = false, issues = new[] { new { operationIndex = 0, code = "unsupported_claim" } } } }
+                    : SemanticApproval());
+            var requests = source.GetProperty("editRequests").EnumerateArray().ToArray();
+            batches.Add(requests.Length);
+            return Task.FromResult(Decision(source, [New(original.Path, original.Title,
+                string.Join(" ", requests.Select(request => request.GetProperty("content").GetString())))], append: true));
+        });
+        var worker = SemanticWorker(f, handler);
+        Assert.Equal(2, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal([2, 2], batches);
+        foreach (var id in new[] { supported, unsupported })
+        {
+            Assert.Equal("pending", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", id)));
+            Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", id)));
+            Assert.Equal("semantic_review_blocked: " + MemoryCuratorWorker.SemanticBatchIsolationDiagnostic,
+                await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", id)));
+        }
+        Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
+
+        await f.Sql("UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE owner_user_id=@owner AND agent_id=@agent");
+        // Each member is now claimed alone: the supported proposal is approved, the other is rejected twice.
+        Assert.Equal(2, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal([2, 2, 1, 1, 1], batches);
+        Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", supported)));
+        Assert.Equal("failed", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", unsupported)));
+        Assert.Equal("semantic_review_blocked: Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests.",
+            await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", unsupported)));
+        Assert.Equal(original.Markdown + "\n\nAlpha: the guard is a preference.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!.Markdown);
+    }
+
     [PostgreSqlTheory]
     [InlineData(false, "wiki_context_missing")]
     [InlineData(true, "wiki_context_capacity")]

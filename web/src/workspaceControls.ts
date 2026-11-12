@@ -65,4 +65,6 @@ export type WorkspaceControls = Readonly<{
   setContextEstimate: (value: null) => void
   /** Opens Settings → Rules filtered to one coding project; null for a User, who has no Settings. */
   openProjectRules: ((project: { id: string; name: string }) => void) | null
+  /** Opens Memory Wiki → Memory status for one agent (a failed memory request in the attention summary). */
+  openMemoryStatus: (agentId: string) => void
 }>

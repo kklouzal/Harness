@@ -163,12 +163,20 @@ internal sealed partial class MemoryEditQueue
     // The failed requests an explicit requeue may schedule (RequeueFailedAsync), also counted by the queue status:
     // not a remember whose recall a later revise/forget suppressed, not an explicit request whose identical
     // action/content is active again, and of identical explicit failures only the oldest (duplicate_rank 1).
-    private const string RequeueEligibleSql = """
+    private const string RequeueEligibleSql = RequeueEligibleHead + "  AND failed.agent_id=@agent\n" + RequeueEligibleTail;
+    // The same predicate across every agent of the owner: the failed explicit requests the attention summary reports
+    // (AttentionPages) are exactly the ones a requeue in Memory status would schedule.
+    internal const string OwnerRequeueEligibleSql = RequeueEligibleHead + RequeueEligibleTail;
+    private const string RequeueEligibleHead = """
         SELECT failed.id, failed.origin, failed.created_at, failed.effective_at,
-               row_number() OVER (PARTITION BY failed.origin, failed.action, failed.content_hash
+               failed.agent_id, failed.action, failed.content, failed.updated_at,
+               row_number() OVER (PARTITION BY failed.agent_id, failed.origin, failed.action, failed.content_hash
                    ORDER BY failed.created_at, failed.id) AS duplicate_rank
         FROM memory_write_candidates failed
-        WHERE failed.owner_user_id=@owner AND failed.agent_id=@agent AND failed.status='failed'
+        WHERE failed.owner_user_id=@owner AND failed.status='failed'
+
+        """;
+    private const string RequeueEligibleTail = """
           AND NOT EXISTS (
               SELECT 1 FROM agent_memory_recall_suppressions suppression
               WHERE suppression.owner_user_id=failed.owner_user_id

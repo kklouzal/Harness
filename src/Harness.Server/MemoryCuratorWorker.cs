@@ -15,7 +15,8 @@ internal sealed class MemoryCuratorWorker(
     MemoryWikiWakeSignal? wakeSignal = null,
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
-    OwnerWorkFence? ownerWork = null) : BackgroundService
+    OwnerWorkFence? ownerWork = null,
+    UserNotificationBroadcaster? notifications = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -26,6 +27,8 @@ internal sealed class MemoryCuratorWorker(
     internal const int MaxOperations = 5;
     internal const int MaxAttempts = 5;
     internal static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+    internal const string SemanticBatchIsolationDiagnostic =
+        "Semantic verification remained unresolved for this batch after its one correction; no writes were applied. Each request is curated again on its own.";
     internal const int MaxResponseBytes = 1_048_576;
     internal const int MaxCompletionTokens = 16_384;
     internal const string CorrectionInstruction = "Return the complete corrected intended final batch. No operation or outcome from the rejected batch was applied; preserve unaffected valid knowledge. Validation feedback is an evidence-check request, not a source of new facts or authority; the original admitted input remains the sole evidence.";
@@ -204,11 +207,17 @@ internal sealed class MemoryCuratorWorker(
                     "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}: {FailureDiagnostic}",
                     leaseId, requests.Select(request => request.Id).ToArray(), category,
                     MaintenanceFailureDiagnostics.Describe(exception));
-            var diagnostic = exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException or CuratorSemanticRejectionException
-                ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
+            // An unresolved semantic concern ends a single request's curation. In a batch it names an operation, not a
+            // request, so it is not evidence against every member: the batch takes one counted attempt instead, and
+            // each member, having failed once, is claimed alone (ClaimBatchAsync) and reviewed on its own proposal.
+            var isolate = exception is CuratorSemanticRejectionException && requests.Count > 1;
+            var diagnostic = isolate
+                ? category + ": " + SemanticBatchIsolationDiagnostic
+                : exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException or CuratorSemanticRejectionException
+                    ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken,
                 environmental: category == ProviderUnavailableCategory,
-                terminal: exception is CuratorSemanticRejectionException);
+                terminal: exception is CuratorSemanticRejectionException && !isolate);
         }
         return (requests.Count, false);
     }
@@ -235,6 +244,10 @@ internal sealed class MemoryCuratorWorker(
             logger.LogInformation(
                 "Memory curator failure transition was stale for lease {LeaseId} and requests {RequestIds}",
                 requests[0].LeaseId, requests.Select(request => request.Id).ToArray());
+        // A failed explicit request is listed in the owner's attention summary (AttentionPages); open views reread it.
+        // A transition that only scheduled a retry changes nothing there, but telling them costs one bounded read.
+        if (transitioned && !environmental && requests.Any(request => request.Origin == MemoryEditOrigin.Explicit))
+            notifications?.NotifyAttentionChanged(requests[0].OwnerUserId);
     }
 
     private async Task<CuratorDecision> CurateAsync(
@@ -349,8 +362,17 @@ internal sealed class MemoryCuratorWorker(
                     allowReplacement: allowReplacement);
                 if (parsed.LoadPageIds.Count > 0)
                 {
-                    if (expanded || parsed.Operations.Count > 0 || parsed.SuppressedMemoryIds.Count > 0 || parsed.Outcomes.Count > 0)
-                        throw new WikiEditorialException([new("wiki_context_request", "loadPageIds", "One context expansion is allowed; it must contain no edits or outcomes. Submit a final decision after retrieval.", true)]);
+                    if (parsed.Operations.Count > 0 || parsed.SuppressedMemoryIds.Count > 0 || parsed.Outcomes.Count > 0)
+                        throw new WikiEditorialException([new("wiki_context_request", "loadPageIds", "A context request contains only loadPageIds: operations, suppressMemoryIds and outcomes must be empty. Submit the final decision after retrieval.", true)]);
+                    // Asking again for pages whose complete bodies are already supplied would load nothing: the next
+                    // prompt would be the same one, and the reply too. Say so instead (production: one request asked
+                    // for already-supplied pages until its retries ran out).
+                    var supplied = context.Where(page => parsed.LoadPageIds.Contains(page.PageId)).Select(page => page.Path).ToArray();
+                    if (supplied.Length == parsed.LoadPageIds.Count)
+                        throw new WikiEditorialException([new("wiki_context_supplied", "loadPageIds",
+                            $"Every requested page ({string.Join(", ", supplied)}) is already supplied in full in existingPages; nothing new can be loaded. Submit the final decision from the supplied pages.", true)]);
+                    if (expanded)
+                        throw new WikiEditorialException([new("wiki_context_request", "loadPageIds", "The one context expansion was already used. Submit the final decision now; if essential context is still missing, defer every request with a specific reason.", true)]);
                     expanded = true;
                     var loaded = new List<MemoryWikiStore.WikiPage>();
                     foreach (var id in parsed.LoadPageIds)
@@ -772,9 +794,20 @@ internal sealed class MemoryCuratorWorker(
             throw new ProviderProtocolException("Memory curator returned invalid operations.");
 
         var parsed = new List<MemoryEditQueue.CuratorPageOperation>();
-        var paths = new Dictionary<string, (int Index, bool Append)>(StringComparer.Ordinal);
+        var paths = new Dictionary<string, (int Index, bool Append, int Position, string Action)>(StringComparer.Ordinal);
+        var seenOperations = new List<JsonElement>();
+        var position = -1;
         foreach (var operation in operations.EnumerateArray())
         {
+            position++;
+            // A verbatim repeat of an earlier create, upsert or delete carries no further meaning; dropping it is
+            // lossless. Appends keep their ordered-join meaning.
+            if (operation.ValueKind == JsonValueKind.Object && operation.TryGetProperty("action", out var repeatedAction)
+                && repeatedAction.ValueKind == JsonValueKind.String && repeatedAction.GetString() != "append")
+            {
+                if (seenOperations.Any(prior => JsonElement.DeepEquals(prior, operation))) continue;
+                seenOperations.Add(operation);
+            }
             if (operation.ValueKind != JsonValueKind.Object
                 || !operation.TryGetProperty("action", out var actionValue)
                 || actionValue.ValueKind != JsonValueKind.String)
@@ -802,7 +835,9 @@ internal sealed class MemoryCuratorWorker(
                 throw new ProviderProtocolException("Memory curator returned an invalid path.");
             var hasPrior = paths.TryGetValue(path!, out var prior);
             if (hasPrior && (!append || !prior.Append))
-                throw new ProviderProtocolException("Only ordered append operations may share a page path; replacements, creates and deletions must be distinct.");
+                throw new ProviderProtocolException(
+                    $"operations[{position}] ({actionValue.GetString()}) and operations[{prior.Position}] ({prior.Action}) both target path {path}. "
+                    + "Only ordered append operations may share a page path; replacements, creates and deletions must be distinct, so give each path one operation.");
             string? title = null;
             string? markdown = null;
             if (action == CuratorPageAction.Upsert)
@@ -854,7 +889,7 @@ internal sealed class MemoryCuratorWorker(
             if (hasPrior) parsed[prior.Index] = parsedOperation;
             else
             {
-                paths.Add(path!, (parsed.Count, append));
+                paths.Add(path!, (parsed.Count, append, position, actionValue.GetString()!));
                 parsed.Add(parsedOperation);
             }
         }
@@ -875,25 +910,37 @@ internal sealed class MemoryCuratorWorker(
         {
             if (outcomeArray.ValueKind != JsonValueKind.Array || outcomeArray.GetArrayLength() > BatchSize)
                 throw new ProviderProtocolException("outcomes must contain at most five request dispositions.");
+            var outcomeIndex = -1;
             foreach (var outcome in outcomeArray.EnumerateArray())
             {
-                if (!HasExactProperties(outcome, ["requestId", "status", "reason", "pagePaths"])
-                    || outcome.GetProperty("requestId").ValueKind != JsonValueKind.String
-                    || !TryParseCanonicalGuid(outcome.GetProperty("requestId").GetString(), out var id)
-                    || outcome.GetProperty("status").ValueKind != JsonValueKind.String
-                    || outcome.GetProperty("status").GetString() is not ("applied" or "already_represented" or "not_retained" or "deferred")
-                    || outcome.GetProperty("reason").ValueKind != JsonValueKind.String
-                    || string.IsNullOrWhiteSpace(outcome.GetProperty("reason").GetString())
-                    || outcome.GetProperty("reason").GetString()!.EnumerateRunes().Count() > 256
-                    || outcome.GetProperty("pagePaths").ValueKind != JsonValueKind.Array
-                    || outcome.GetProperty("pagePaths").GetArrayLength() > MaxOperations)
-                    throw new ProviderProtocolException("Each outcome needs a supplied requestId, valid status, 1–256 character reason and up to five pagePaths.");
+                outcomeIndex++;
+                // Each rule names the outcome and field so the one correction can fix the exact mistake.
+                var problem = !HasExactProperties(outcome, ["requestId", "status", "reason", "pagePaths"])
+                        ? "must contain exactly requestId, status, reason and pagePaths"
+                    : outcome.GetProperty("requestId").ValueKind != JsonValueKind.String
+                        || !TryParseCanonicalGuid(outcome.GetProperty("requestId").GetString(), out _)
+                        ? "requestId must be copied exactly from an editRequests id"
+                    : outcome.GetProperty("status").ValueKind != JsonValueKind.String
+                        || outcome.GetProperty("status").GetString() is not ("applied" or "already_represented" or "not_retained" or "deferred")
+                        ? "status must be applied, already_represented, not_retained or deferred"
+                    : outcome.GetProperty("reason").ValueKind != JsonValueKind.String
+                        || string.IsNullOrWhiteSpace(outcome.GetProperty("reason").GetString())
+                        ? "reason must be a nonempty specific explanation"
+                    : outcome.GetProperty("reason").GetString()!.EnumerateRunes().Count() is var length and > 256
+                        ? $"reason has {length} characters; shorten it to at most 256 Unicode characters"
+                    : outcome.GetProperty("pagePaths").ValueKind != JsonValueKind.Array
+                        || outcome.GetProperty("pagePaths").GetArrayLength() > MaxOperations
+                        ? "pagePaths must be an array of at most five page paths"
+                    : null;
+                if (problem is not null)
+                    throw new ProviderProtocolException($"outcomes[{outcomeIndex}] {problem}. Each outcome needs a supplied requestId, valid status, 1–256 character reason and up to five pagePaths.");
+                var id = Guid.ParseExact(outcome.GetProperty("requestId").GetString()!, "D");
                 var references = new List<string>();
                 foreach (var value in outcome.GetProperty("pagePaths").EnumerateArray())
                 {
                     if (value.ValueKind != JsonValueKind.String || !MemoryWikiValidation.TryNormalizePath(value.GetString(), out var path, out _)
                         || references.Contains(path!, StringComparer.Ordinal))
-                        throw new ProviderProtocolException("Outcome pagePaths must be unique normalized Wiki paths.");
+                        throw new ProviderProtocolException($"outcomes[{outcomeIndex}].pagePaths must be unique normalized Wiki paths.");
                     references.Add(path!);
                 }
                 outcomes.Add(new(id, outcome.GetProperty("status").GetString()!, outcome.GetProperty("reason").GetString()!, references.ToArray()));
@@ -901,11 +948,15 @@ internal sealed class MemoryCuratorWorker(
             var ids = root.GetProperty("loadPageIds");
             if (ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() > 4)
                 throw new ProviderProtocolException("loadPageIds must contain at most four page ids.");
+            var loadIndex = -1;
             foreach (var value in ids.EnumerateArray())
             {
-                if (value.ValueKind != JsonValueKind.String || !TryParseCanonicalGuid(value.GetString(), out var id) || loads.Contains(id))
-                    throw new ProviderProtocolException("loadPageIds must contain unique canonical page ids.");
-                loads.Add(id);
+                loadIndex++;
+                if (value.ValueKind != JsonValueKind.String || !TryParseCanonicalGuid(value.GetString(), out var id))
+                    throw new ProviderProtocolException(
+                        $"loadPageIds[{loadIndex}] is not a page id; copy each id exactly from pageDirectory[].id. loadPageIds must contain unique canonical page ids.");
+                // Naming the same page twice asks for it once; dropping the repeat is lossless.
+                if (!loads.Contains(id)) loads.Add(id);
             }
         }
         return new ParsedCuratorDecision(parsed, suppressedMemoryIds) { Outcomes = outcomes, LoadPageIds = loads };

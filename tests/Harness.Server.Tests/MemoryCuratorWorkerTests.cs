@@ -171,6 +171,81 @@ public sealed class MemoryCuratorWorkerTests
     private static JsonElement OutcomeIdentity(JsonElement schema) =>
         schema.GetProperty("properties").GetProperty("outcomes").GetProperty("items").GetProperty("properties").GetProperty("requestId");
 
+    // Production 2026-11-05..12: 11 requests failed five attempts each on the one generic outcome message and 5 on the
+    // generic loadPageIds message; the one correction could not tell which outcome or field to fix.
+    [Fact]
+    public void OutcomeAndLoadRejectionsNameTheOutcomeFieldAndMeasuredLength()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        string Outcome(object outcome) => JsonSerializer.Serialize(new
+        {
+            operations = Array.Empty<object>(),
+            suppressMemoryIds = Array.Empty<string>(),
+            outcomes = new[] { new { requestId = request, status = "not_retained", reason = "Transient chatter.", pagePaths = Array.Empty<string>() }, outcome },
+            loadPageIds = Array.Empty<string>()
+        });
+        Assert.Equal("outcomes[1] reason has 300 characters; shorten it to at most 256 Unicode characters. Each outcome needs a supplied requestId, valid status, 1–256 character reason and up to five pagePaths.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
+                new { requestId = request, status = "applied", reason = new string('é', 300), pagePaths = Array.Empty<string>() }))).Message);
+        Assert.StartsWith("outcomes[1] reason must be a nonempty specific explanation.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
+                new { requestId = request, status = "applied", reason = " ", pagePaths = Array.Empty<string>() }))).Message);
+        Assert.StartsWith("outcomes[1] requestId must be copied exactly from an editRequests id.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
+                new { requestId = request.ToUpperInvariant(), status = "applied", reason = "Applied.", pagePaths = Array.Empty<string>() }))).Message);
+        Assert.StartsWith("outcomes[1] must contain exactly requestId, status, reason and pagePaths.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
+                new { requestId = request, status = "applied", reason = "Applied." }))).Message);
+        Assert.Equal(256, MemoryCuratorWorker.ParseDecision(Outcome(
+            new { requestId = request, status = "applied", reason = new string('é', 256), pagePaths = Array.Empty<string>() })).Outcomes[1].Reason.Length);
+
+        var page = Guid.NewGuid().ToString("D");
+        string Load(params string[] ids) => JsonSerializer.Serialize(new
+        {
+            operations = Array.Empty<object>(),
+            suppressMemoryIds = Array.Empty<string>(),
+            outcomes = Array.Empty<object>(),
+            loadPageIds = ids
+        });
+        // The same page named twice asks for it once.
+        Assert.Equal([Guid.Parse(page)], MemoryCuratorWorker.ParseDecision(Load(page, page)).LoadPageIds);
+        Assert.Equal("loadPageIds[1] is not a page id; copy each id exactly from pageDirectory[].id. loadPageIds must contain unique canonical page ids.",
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Load(page, "notes/page"))).Message);
+    }
+
+    // The rejection names what made the deferral partial (production: 5 requests failed five attempts each on the
+    // generic wiki_deferred_batch message), and a misdirected outcome names the pages the batch actually writes.
+    [Fact]
+    public void PartialDeferralAndMisdirectedOutcomesAreRejectedWithTheirExactCause()
+    {
+        var lease = Guid.NewGuid();
+        MemoryEditQueue.MemoryEditRequest[] batch = [.. Enumerable.Range(0, 2).Select(index => new MemoryEditQueue.MemoryEditRequest(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), MemoryEditAction.Remember, $"Durable fact {index}.", 0,
+            DateTime.UtcNow, DateTime.UtcNow, lease))];
+        var create = new MemoryEditQueue.CuratorPageOperation(CuratorPageAction.Upsert, "facts/new", "New", "Durable fact 0.", null, null);
+        var partial = Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes(batch,
+            new MemoryCuratorWorker.ParsedCuratorDecision([create], [])
+            {
+                Outcomes = [new(batch[0].Id, "applied", "Added.", ["facts/new"]), new(batch[1].Id, "deferred", "Needs context.", [])]
+            }, []));
+        Assert.Equal($"wiki_deferred_batch (outcomes): Some requests are deferred while others are not ({batch[0].Id:D} is applied). Either give every request a final outcome, or defer all of them. An unfinished ordered batch must defer every request with a reason and no page writes, suppressions or destination paths.",
+            partial.Message);
+        var misdirected = Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes(batch,
+            new MemoryCuratorWorker.ParsedCuratorDecision([create], [])
+            {
+                Outcomes = [new(batch[0].Id, "applied", "Added.", ["facts/new"]), new(batch[1].Id, "applied", "Added.", ["facts/other"])]
+            }, []));
+        Assert.StartsWith($"wiki_outcome_target ({batch[1].Id}): pagePaths names facts/other, which is neither a supplied existing page nor written by this batch (this batch writes facts/new).",
+            misdirected.Message);
+        var unwritten = Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes(batch,
+            new MemoryCuratorWorker.ParsedCuratorDecision([create], [])
+            {
+                Outcomes = [new(batch[0].Id, "applied", "Added.", ["facts/new"]), new(batch[1].Id, "applied", "Added.", ["facts/old"])]
+            }, [new("facts/old", Guid.NewGuid(), DateTime.UtcNow)]));
+        Assert.StartsWith($"wiki_outcome_target ({batch[1].Id}): applied, but its pagePaths [facts/old] name no page written by this batch (this batch writes facts/new).",
+            unwritten.Message);
+    }
+
     [Fact]
     public void CompletionContractEnforcesTerminalContentAndByteBounds()
     {
@@ -250,8 +325,9 @@ public sealed class MemoryCuratorWorkerTests
             .Select(index => OperationObject($"page-{index}"))) + "],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[" + OperationObject("Mixed/Path") + "," +
             OperationObject("mixed/path") + "],\"suppressMemoryIds\":[]}");
+        // A verbatim repeat collapses (MemoryCuratorAppendTests); two different bodies for one path still conflict.
         AssertInvalid("{\"operations\":[" + OperationObject("same") + "," +
-            OperationObject("same") + "],\"suppressMemoryIds\":[]}");
+            OperationObject("same", markdown: "A different body.") + "],\"suppressMemoryIds\":[]}");
     }
 
     [Fact]

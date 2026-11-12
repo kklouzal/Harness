@@ -122,14 +122,28 @@ internal static class MemoryWikiEditorial
         var outcomes = decision.Outcomes;
         if (outcomes.Count != requests.Count || outcomes.Select(item => item.RequestId).Distinct().Count() != requests.Count
             || outcomes.Any(outcome => requests.All(request => request.Id != outcome.RequestId)))
-            throw new WikiEditorialException([new("wiki_request_coverage", "outcomes", "Supply exactly one outcome for every admitted editRequest; no request was applied.", true)]);
+        {
+            var missing = requests.Where(request => outcomes.All(outcome => outcome.RequestId != request.Id)).Select(request => request.Id.ToString("D"));
+            var repeated = outcomes.GroupBy(outcome => outcome.RequestId).Where(group => group.Count() > 1).Select(group => group.Key.ToString("D"));
+            throw new WikiEditorialException([new("wiki_request_coverage", "outcomes",
+                $"Supply exactly one outcome for every admitted editRequest; no request was applied. Missing: [{string.Join(", ", missing)}]; repeated: [{string.Join(", ", repeated)}].", true)]);
+        }
         if (outcomes.Any(outcome => outcome.Status == "deferred"))
         {
-            if (decision.Operations.Count != 0 || decision.SuppressedMemoryIds.Count != 0
-                || outcomes.Any(outcome => outcome.Status != "deferred" || outcome.PagePaths is null || outcome.PagePaths.Length != 0
-                    || string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
-                    || outcome.Reason.EnumerateRunes().Count() > 256))
-                throw new WikiEditorialException([new("wiki_deferred_batch", "outcomes", "An unfinished ordered batch must defer every request with a reason and no page writes, suppressions or destination paths.", true)]);
+            // Name what makes this deferral partial, so the correction either finishes every request or defers them all.
+            var undeferred = outcomes.Where(outcome => outcome.Status != "deferred").Select(outcome => $"{outcome.RequestId:D} is {outcome.Status}").ToArray();
+            var problem = undeferred.Length > 0
+                    ? $"Some requests are deferred while others are not ({string.Join("; ", undeferred)}). Either give every request a final outcome, or defer all of them"
+                : decision.Operations.Count != 0 || decision.SuppressedMemoryIds.Count != 0
+                    ? $"A deferred batch has {decision.Operations.Count} page operations and {decision.SuppressedMemoryIds.Count} suppressions; a deferral applies nothing, so return empty arrays or give final outcomes instead"
+                : outcomes.Any(outcome => outcome.PagePaths is null || outcome.PagePaths.Length != 0)
+                    ? "Deferred outcomes name no destination pages; return empty pagePaths"
+                : outcomes.Any(outcome => string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
+                    || outcome.Reason.EnumerateRunes().Count() > 256)
+                    ? "Each deferred outcome needs a specific reason of 1–256 characters"
+                : null;
+            if (problem is not null)
+                throw new WikiEditorialException([new("wiki_deferred_batch", "outcomes", problem + ". An unfinished ordered batch must defer every request with a reason and no page writes, suppressions or destination paths.", true)]);
             throw new MemoryCurationDeferredException("No requests or pages were changed: "
                 + string.Join("; ", outcomes.Select(outcome => outcome.RequestId.ToString("D") + ": " + outcome.Reason)));
         }
@@ -145,14 +159,26 @@ internal static class MemoryWikiEditorial
                 || outcome.PagePaths.Length > MemoryCuratorWorker.MaxOperations
                 || outcome.PagePaths.Distinct(StringComparer.Ordinal).Count() != outcome.PagePaths.Length
                 || outcome.Status is ("not_retained" or "deferred") && outcome.PagePaths.Length != 0)
-                throw new WikiEditorialException([new("wiki_outcome_shape", "outcomes", "Supply valid distinct page paths and a specific reason; not_retained and deferred have no destination pages.", true)]);
-            if (outcome.PagePaths.Any(path => removed.Contains(path) || !known.Contains(path) && !writes.Contains(path))
-                || outcome.Status == "already_represented" && (outcome.PagePaths.Any(path => !known.Contains(path))
-                    || request.Action == MemoryEditAction.Remember && outcome.PagePaths.Length == 0)
-                || outcome.Status == "applied" && (decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
-                    || request.Action == MemoryEditAction.Remember && !outcome.PagePaths.Any(writes.Contains)))
+                throw new WikiEditorialException([new("wiki_outcome_shape", outcome.RequestId.ToString(),
+                    (outcome.Status is "not_retained" && outcome.PagePaths is { Length: > 0 } ? "not_retained names destination pages; return empty pagePaths. " : "")
+                    + "Supply valid distinct page paths and a specific reason; not_retained and deferred have no destination pages.", true)]);
+            var written = writes.Count == 0 ? "this batch writes no page" : $"this batch writes {string.Join(", ", writes)}";
+            var problem = outcome.PagePaths.FirstOrDefault(removed.Contains) is { } deleted
+                    ? $"pagePaths names {deleted}, which this batch deletes"
+                : outcome.PagePaths.FirstOrDefault(path => !known.Contains(path) && !writes.Contains(path)) is { } unknown
+                    ? $"pagePaths names {unknown}, which is neither a supplied existing page nor written by this batch ({written})"
+                : outcome.Status == "already_represented" && outcome.PagePaths.FirstOrDefault(path => !known.Contains(path)) is { } fresh
+                    ? $"already_represented names {fresh}, which is not a supplied existing page; mark a request whose page this batch writes applied"
+                : outcome.Status == "already_represented" && request.Action == MemoryEditAction.Remember && outcome.PagePaths.Length == 0
+                    ? "already_represented needs the supplied existing page that represents it"
+                : outcome.Status == "applied" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
+                    ? "applied, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
+                : outcome.Status == "applied" && request.Action == MemoryEditAction.Remember && !outcome.PagePaths.Any(writes.Contains)
+                    ? $"applied, but its pagePaths [{string.Join(", ", outcome.PagePaths)}] name no page written by this batch ({written})"
+                : null;
+            if (problem is not null)
                 throw new WikiEditorialException([new("wiki_outcome_target", outcome.RequestId.ToString(),
-                    "Outcome references must identify actual retained pages; applied remembers need a page written by this batch, and already_represented remembers need a supplied existing page.", true)]);
+                    problem + ". Outcome references must identify actual retained pages; applied remembers need a page written by this batch, and already_represented remembers need a supplied existing page.", true)]);
         }
     }
 

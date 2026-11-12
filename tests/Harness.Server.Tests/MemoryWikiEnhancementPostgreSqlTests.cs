@@ -304,6 +304,76 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", admitted.Id)));
     }
 
+    // Production 2026-11-11/12: one request asked to load pages whose complete bodies were already supplied. The
+    // expansion loaded nothing, so the next prompt was the same and so was the reply, until every retry ran out with
+    // "One context expansion is allowed; it must contain no edits or outcomes". The fixture model answers the same
+    // prompt the same way and finishes only when told the pages are already supplied.
+    [PostgreSqlFact]
+    public async Task ALoadRequestForAlreadySuppliedPagesIsAnsweredWithAPreciseCorrection()
+    {
+        await using var f = await Fixture.Create();
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the deployment guard.", f.Token);
+        var request = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "The runtime pacing interval is 0.25 s.", f.Token);
+        var calls = 0;
+        var worker = f.Worker((messages, source) =>
+        {
+            calls++;
+            Assert.Contains(source.GetProperty("existingPages").EnumerateArray(), item => item.GetProperty("id").GetGuid() == page.Id);
+            var told = messages.GetArrayLength() == 4 && messages[3].GetProperty("content").GetString()!.Contains("wiki_context_supplied", StringComparison.Ordinal);
+            if (told)
+                Assert.Contains("Every requested page (systems/runtime) is already supplied in full", messages[3].GetProperty("content").GetString());
+            return Task.FromResult(told
+                ? Decision(source, [New(page.Path, page.Title, "The runtime pacing interval is 0.25 s.")], append: true)
+                : new { operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), outcomes = Array.Empty<object>(), loadPageIds = new[] { page.Id.ToString("D") } });
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(2, calls);
+        Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request.Id)));
+        Assert.Equal(page.Markdown + "\n\nThe runtime pacing interval is 0.25 s.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
+    }
+
+    // A failed explicit request appeared only inside Memory Wiki → Memory status. The attention summary (the Chat badge
+    // and rail) now lists the ones a requeue would schedule, across agents, and a requeue removes them.
+    [PostgreSqlFact]
+    public async Task FailedExplicitMemoryRequestsAreInTheAttentionSummaryUntilRequeued()
+    {
+        await using var f = await Fixture.Create();
+        var remember = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "The user prefers tea. " + new string('x', 200), f.Token);
+        var revise = await f.Queue.EnqueueAsync(f.Owner, f.OtherAgent, MemoryEditAction.Revise, "The deploy window moved to Friday.", f.Token);
+        var dream = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "A Dreaming finding.", f.Token);
+        var curated = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "Already curated.", f.Token);
+        await f.Sql("""
+            UPDATE memory_write_candidates SET origin='dream', evidence_message_ids=ARRAY[gen_random_uuid()] WHERE id=@dream;
+            UPDATE memory_write_candidates SET status='failed', attempts=5, last_error='invalid_provider_response'
+                WHERE id IN (@remember, @revise, @dream);
+            UPDATE memory_write_candidates SET status='curated' WHERE id=@curated;
+            """, ("remember", remember.Id), ("revise", revise.Id), ("dream", dream.Id), ("curated", curated.Id));
+
+        var page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        Assert.Equal(2, page.MemoryRequests.TotalCount);
+        Assert.Equal([remember.Id, revise.Id], page.MemoryRequests.Requests.Select(item => item.Id).Order());
+        var first = page.MemoryRequests.Requests.Single(item => item.Id == remember.Id);
+        Assert.Equal((f.Agent, "A", "remember", true), (first.AgentId, first.AgentName, first.Action, first.Truncated));
+        Assert.Equal(AttentionPages.MemoryRequestSnippetLength, first.Snippet.Length);
+        var second = page.MemoryRequests.Requests.Single(item => item.Id == revise.Id);
+        Assert.Equal((f.OtherAgent, "B", "revise", "The deploy window moved to Friday.", false),
+            (second.AgentId, second.AgentName, second.Action, second.Snippet, second.Truncated));
+
+        // The wire names the web decodes (notifications.ts MemoryRequestAttention).
+        using (var wire = JsonDocument.Parse(JsonSerializer.Serialize(page, JsonSerializerOptions.Web)))
+        {
+            var section = wire.RootElement.GetProperty("memoryRequests");
+            Assert.Equal(2, section.GetProperty("totalCount").GetInt64());
+            Assert.Equal(["id", "agentId", "agentName", "action", "snippet", "truncated", "failedAt"],
+                section.GetProperty("requests")[0].EnumerateObject().Select(property => property.Name));
+        }
+
+        Assert.Equal(MemoryEditQueue.CurationRequeueOutcome.Requeued, (await f.Queue.RequeueFailedAsync(f.Owner, f.Agent, f.Token)).Outcome);
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        Assert.Equal(revise.Id, Assert.Single(page.MemoryRequests.Requests).Id);
+        Assert.Equal(1, page.MemoryRequests.TotalCount);
+    }
+
     [PostgreSqlFact]
     public async Task ReorganizationKeepsPageIdentityAndMarksItsProducedRevisionReviewed()
     {

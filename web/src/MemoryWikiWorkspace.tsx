@@ -31,11 +31,14 @@ type MemoryWikiWorkspaceProps = {
   rememberWikiPage: (agentId: string, pageId: string) => void
   /** Shows a conversation in Chat (a subagent child inside its parent). */
   openConversation: (agentId: string, conversationId: string) => void
+  /** Increments when another view asks for Memory status (a failed memory request in the attention summary). */
+  statusRequest?: number
 }
 
 /** Owner of Memory Wiki directory, page and maintenance requests. */
 export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   active, agents, loadingAgents, agentsLoadFailed = false, chatAgentId, wikiAgentId: chosenAgentId, setWikiAgentId, agentPlacesRef, rememberWikiPage, openConversation,
+  statusRequest = 0,
 }: MemoryWikiWorkspaceProps) {
   // None until the agents have loaded, so no request can name a deleted agent. Inactive (no requests),
   // the choice is left unresolved: its first show after that takes the Chat agent of that moment.
@@ -47,6 +50,11 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
   // The status page replaces the article until a page is chosen; it survives agent changes and leaving the view.
   const [statusShown, setStatusShown] = useState(false)
+  const [shownStatusRequest, setShownStatusRequest] = useState(statusRequest)
+  if (shownStatusRequest !== statusRequest) {
+    setShownStatusRequest(statusRequest)
+    setStatusShown(true)
+  }
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
   const [wikiAfter, setWikiAfter] = useState<string | null>(null)

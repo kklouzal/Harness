@@ -31,7 +31,11 @@ internal sealed class MemoryMaintenanceCoordinator(
     internal const int MaxSourceUtf8Bytes = 1024 * 1024;
     internal const int MaxDreamCompletionTokens = 16_384;
     internal const string DreamCorrectionInstruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate.";
-    internal const int MaxConsolidationCompletionTokens = 4_096;
+    // The chunk decision's reserve ({covered}), and the least a plan reserves.
+    internal const int ConsolidationCompletionTokens = 4_096;
+    // A plan may replace up to three complete pages of at most 32768 bytes each. A fixed 4,096-token reserve could
+    // not hold even one replacement of a 16 KiB page: one agent's consolidation hit it on every attempt for a week.
+    internal const int MaxConsolidationPlanCompletionTokens = 32_768;
     internal const int MaxResponseBytes = 131_072;
     // A prompt uses the provider's whole advertised context except its completion
     // allowance and this margin for chat framing. A validation correction runs only
@@ -556,9 +560,10 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (target.ChunkOffset == 0 && (admitted.Count >= 2 || admitted.Count == 1 && needsEditorialReview))
         {
             var source = SerializeConsolidationSource(admitted);
+            var reserve = ConsolidationPlanReserve(admitted);
             var completion = await CompleteVerifiedAsync(
                 run, provider, ConsolidationSystemPrompt, source,
-                MaxConsolidationCompletionTokens, ConsolidationCountOptions,
+                reserve, ConsolidationCountOptions,
                 cancellationToken);
             var repaired = false;
             while (true)
@@ -579,7 +584,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                     try
                     {
                         completion = await CompleteVerifiedAsync(completion.Run, provider, ConsolidationSystemPrompt, source,
-                            MaxConsolidationCompletionTokens, ConsolidationCountOptions, cancellationToken,
+                            reserve, ConsolidationCountOptions, cancellationToken,
                             [HarnessMessage.Assistant(completion.Content), HarnessMessage.User(JsonSerializer.Serialize(new
                             {
                                 origin = "harness_wiki_validation", applied = false,
@@ -593,7 +598,10 @@ internal sealed class MemoryMaintenanceCoordinator(
                         break;
                     }
                 }
-                catch (Exception exception) when (repaired && exception is ProviderProtocolException or WikiEditorialException)
+                // Corrected and still invalid, or invalid with no provider call left for its correction: either way no
+                // valid plan came back, which keeps the target (an invalid plan on the run's last call used to fail
+                // the whole run instead).
+                catch (Exception exception) when (exception is ProviderProtocolException or WikiEditorialException)
                 {
                     await KeepConsolidationTargetAsync(exception);
                     break;
@@ -642,7 +650,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var chunkCompletion = await CompleteVerifiedAsync(
             run, provider, ConsolidationChunkSystemPrompt,
             SerializeConsolidationChunkSource(target, keep, chunk),
-            MaxConsolidationCompletionTokens, ConsolidationChunkCountOptions,
+            ConsolidationCompletionTokens, ConsolidationChunkCountOptions,
             cancellationToken);
         var covered = ParseConsolidationChunkDecision(chunkCompletion.Content);
         try
@@ -947,7 +955,8 @@ internal sealed class MemoryMaintenanceCoordinator(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(ConsolidationSystemPrompt, source),
                     ConsolidationCountOptions, cancellationToken));
-            return tokens <= promptLimit;
+            // promptLimit holds the least reserve; a prefix with larger pages also needs room for their replacements.
+            return (long)tokens + ConsolidationPlanReserve(candidates.Take(length)) - ConsolidationCompletionTokens <= promptLimit;
         }
         var count = candidates.Count;
         if (!await Fits(count))
@@ -988,12 +997,20 @@ internal sealed class MemoryMaintenanceCoordinator(
                 provider, Prompt(systemPrompt, emptySource),
                 systemPrompt == ConsolidationChunkSystemPrompt
                     ? ConsolidationChunkCountOptions : ConsolidationCountOptions, cancellationToken));
-        var promptLimit = PromptTokenLimit(contextMaximum, MaxConsolidationCompletionTokens);
+        var promptLimit = PromptTokenLimit(contextMaximum, ConsolidationCompletionTokens);
         if (promptLimit <= emptyTokens)
             throw new ProviderContextUnavailableException(
                 "Consolidation instructions did not leave room for source content and completion output.");
         return promptLimit;
     }
+
+    // The output a plan over these pages may need: a conservative bytes-for-tokens bound (as the curator's reserve), for
+    // the three largest replaceable pages (no larger than 65536 bytes, each replaced by at most 32768), plus room for
+    // the groups. Admission (LargestTokenBoundedPagePrefixAsync) and generation use this same value.
+    internal static int ConsolidationPlanReserve(IEnumerable<MemoryWikiStore.WikiPage> pages) =>
+        (int)Math.Clamp(2048 + pages.Select(page => Encoding.UTF8.GetByteCount(page.Markdown)).Where(bytes => bytes <= 65_536)
+            .OrderDescending().Take(3).Sum(bytes => (long)Math.Min(bytes, 32_768)),
+            ConsolidationCompletionTokens, MaxConsolidationPlanCompletionTokens);
 
     internal static int PromptTokenLimit(int contextMaximum, int completionTokens) =>
         (int)Math.Max(0, (long)contextMaximum - completionTokens - CorrectionFeedbackReserveTokens);
@@ -1300,6 +1317,8 @@ internal sealed class MemoryMaintenanceCoordinator(
         return edits;
     }
 
+    private const string Contradiction = "is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page";
+
     internal static IReadOnlyList<Guid> ParseConsolidationDecision(
         string json,
         IReadOnlyList<MemoryWikiStore.WikiPage> suppliedPages)
@@ -1311,7 +1330,9 @@ internal sealed class MemoryMaintenanceCoordinator(
             || root.GetProperty("groups").GetArrayLength() > MaxConsolidationGroups)
             throw new ProviderProtocolException("Memory consolidation returned an invalid decision shape.");
         var handles = ConsolidationHandles(suppliedPages);
-        var used = new HashSet<Guid>();
+        // A page may be kept by several groups or deleted by several, which only restates the same plan (merged
+        // losslessly: production plans repeated a keeper or a deletion); kept and deleted at once is a contradiction.
+        var kept = new HashSet<Guid>();
         var deletes = new List<Guid>();
         var index = -1;
         foreach (var group in root.GetProperty("groups").EnumerateArray())
@@ -1324,6 +1345,10 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (PageIdProblem(group.GetProperty("keepPageId"), out var keep) is { } keepProblem)
                 throw new ProviderProtocolException(
                     $"Memory consolidation returned an invalid group: groups[{index}].keepPageId {keepProblem}.");
+            if (deletes.Contains(keep))
+                throw new ProviderProtocolException(
+                    $"Memory consolidation returned an invalid group: groups[{index}].keepPageId {Contradiction}.");
+            kept.Add(keep);
             if (group.GetProperty("deletePageIds") is not { ValueKind: JsonValueKind.Array } targets
                 || targets.GetArrayLength() == 0)
                 throw new ProviderProtocolException(
@@ -1332,10 +1357,10 @@ internal sealed class MemoryMaintenanceCoordinator(
             foreach (var value in targets.EnumerateArray())
             {
                 target++;
-                if (PageIdProblem(value, out var id) is { } problem)
+                if ((PageIdProblem(value, out var id) ?? (kept.Contains(id) ? Contradiction : null)) is { } problem)
                     throw new ProviderProtocolException(
                         $"Memory consolidation returned an invalid page id: groups[{index}].deletePageIds[{target}] {problem}.");
-                deletes.Add(id);
+                if (!deletes.Contains(id)) deletes.Add(id);
             }
         }
         if (deletes.Count > MaxConsolidationDeletes)
@@ -1348,7 +1373,6 @@ internal sealed class MemoryMaintenanceCoordinator(
             return value.ValueKind != JsonValueKind.String ? "is not a string"
                 : !handles.TryGetValue(value.GetString()!, out id)
                     ? "is not the id of a supplied page; copy one of pages[].id, such as p1"
-                : !used.Add(id) ? "already appears earlier in this decision; each page may be kept or deleted once"
                 : null;
         }
     }

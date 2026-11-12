@@ -1095,6 +1095,13 @@ export function App({ session }: { session: AccountSession }) {
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableOpenProjectRules = useStableCallback(openProjectRules)
+  // Each request reopens Memory status, also when the view already shows that agent's Wiki.
+  const [wikiStatusRequest, setWikiStatusRequest] = useState(0)
+  const stableOpenMemoryStatus = useStableCallback((agentId: string) => whenLeaveAllowed('memory-wiki', () => {
+    setWikiAgentId(agentId)
+    setWikiStatusRequest((value) => value + 1)
+    setActiveView('memory-wiki')
+  }))
   const stableOpenHttpsSettings = useStableCallback(openHttpsSettings)
   // Devices → Used by: a conversation set to a device opens in Chat, as a notification's does.
   const stableOpenDeviceConversation = useStableCallback(openChannelConversation)
@@ -1184,8 +1191,9 @@ export function App({ session }: { session: AccountSession }) {
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
     openProjectRules: administrator ? stableOpenProjectRules : null,
+    openMemoryStatus: stableOpenMemoryStatus,
   }), [administrator, acknowledgeContextControlChange, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
-    stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
+    stableOpenMemoryStatus, stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
     <FeedbackProvider administrator={administrator}>
@@ -1323,6 +1331,7 @@ export function App({ session }: { session: AccountSession }) {
         openConversation={stableOpenChannelConversation}
         rememberWikiPage={rememberWikiPage}
         setWikiAgentId={setWikiAgentId}
+        statusRequest={wikiStatusRequest}
         wikiAgentId={wikiAgentId}
       />
       {/* Mounted at its first visit, then kept for the session so a native sign-in survives other views. */}

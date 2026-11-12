@@ -3,7 +3,7 @@ import { api } from './appApi.ts'
 import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
 import { formatDateTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
-import type { AttentionPage } from './notifications.ts'
+import { memoryRequestAttentionText, type AttentionPage } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
 import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
@@ -62,6 +62,8 @@ type ConversationRailProps = {
   selectConversation: (conversationId: string) => void
   selectAgent: (agentId: string) => void
   openChannelConversation: (agentId: string, conversationId: string) => void
+  /** Opens Memory Wiki → Memory status for an agent whose memory request failed. */
+  openMemoryStatus: (agentId: string) => void
   /** Opens a message-search hit's conversation at that message. */
   openMessageHit: (hit: MessageSearchHit) => void
   /** The Chat page's Conversation/Coding switch. */
@@ -77,7 +79,7 @@ export const ConversationRail = memo(function ConversationRail({
   conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
-  selectConversation, selectAgent, openChannelConversation, openMessageHit, modeSwitch,
+  selectConversation, selectAgent, openChannelConversation, openMemoryStatus, openMessageHit, modeSwitch,
 }: ConversationRailProps) {
   const page = attention.page
   // Badges come from the selected agent's pending set, never from page membership.
@@ -88,6 +90,9 @@ export const ConversationRail = memo(function ConversationRail({
   const approvalConversations = useMemo(() => new Set((page?.deviceConfirmations.conversations ?? [])
     .filter((item) => item.agentId === selectedAgent?.id).map((item) => item.conversationId)), [page, selectedAgent?.id])
   const approvalTotal = page?.deviceConfirmations.totalCount ?? 0
+  // Failed explicit memory requests, across agents (the newest 50 listed).
+  const failedMemory = page?.memoryRequests.requests ?? []
+  const failedMemoryTotal = page?.memoryRequests.totalCount ?? 0
   const totalCount = page?.totalCount ?? 0
   // Without a provider a new conversation is refused: the hint replaces the ways to start one.
   const providerNeeded = setup === 'provider' || setup === 'provider-choice'
@@ -122,6 +127,27 @@ export const ConversationRail = memo(function ConversationRail({
               <span className="needs-input-label">{item.count === 1 ? 'Needs approval' : `${item.count} approvals`}</span>
             </button>
           ))}
+        </div>
+      </>}
+      {failedMemoryTotal > 0 && <>
+        <p className="context-label">Memory requests failed ({failedMemoryTotal})</p>
+        <div aria-label="Memory requests that failed" className={workspaceClasses.list}>
+          {failedMemory.map((request) => {
+            const text = memoryRequestAttentionText(request)
+            return <button
+              className={`${workspaceClasses.row} conversation-needs-input`}
+              key={request.id}
+              onClick={() => openMemoryStatus(request.agentId)}
+              title={text.next}
+              type="button"
+            >
+              <span className="agent-list-copy">
+                <strong>{text.title}</strong>
+                <small>{request.agentName} · {text.next}</small>
+              </span>
+              <span className="needs-input-label">Review</span>
+            </button>
+          })}
         </div>
       </>}
       {(totalCount > 0 || attention.cursor !== null) && page && <>
