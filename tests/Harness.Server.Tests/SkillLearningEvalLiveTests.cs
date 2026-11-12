@@ -57,8 +57,10 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
             SkillLearningStore.ComposeEvidence(item.Source, Slice(position, 0),
                 (state.Reads ?? []).Where(read => read.SourceRef == item.Source.Id.ToString("D")).OrderBy(read => read.Offset)
                     .Select(read => (read.Offset, Slice(position, read.Offset))).ToArray(), item.Origin)).ToArray();
-        var related = root.TryGetProperty("related", out var stored)
-            ? stored.Deserialize<StoredSkill[]>(SkillContract.Json)! : [];
+        // A related skill exported without its rendered body gets the one Harness would store.
+        var related = (root.TryGetProperty("related", out var stored)
+            ? stored.Deserialize<StoredSkill[]>(SkillContract.Json)! : [])
+            .Select(item => item.Body.Length == 0 ? item with { Body = SkillContract.Render(item.Document) } : item).ToArray();
         // Optional "used": ids of related skills used in the window; a related shadow skill is learning (incubating).
         var used = root.TryGetProperty("used", out var usedIds) ? usedIds.Deserialize<Guid[]>()!.ToHashSet() : [];
         var incubating = related.Where(item => item.Status == "shadow").Select(item => item.Id).ToHashSet();
@@ -160,6 +162,32 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
         report["gate"] = gate ?? "admitted";
         report["hints"] = new JsonArray(SkillSignals.Hints(signals).Select(hint => (JsonNode)hint!).ToArray());
         var state = new SkillLearningState(sources.Select(item => item.Source).ToArray(), [], 0, null, [], [], Flag: flag);
+        // Fixture "confirm": {"kind":"recurrence","skill":stored} or {"kind":"duplicate","skill":newer,"other":keeper}: one
+        // confirmation (SkillConfirmation) with the worker's own input, function and parser instead of the learning stages.
+        if (root.TryGetProperty("confirm", out var confirmFixture))
+        {
+            var skill = confirmFixture.GetProperty("skill").Deserialize<StoredSkill>(SkillContract.Json)!;
+            var other = confirmFixture.TryGetProperty("other", out var otherValue) ? otherValue.Deserialize<StoredSkill>(SkillContract.Json) : null;
+            var confirm = new SkillConfirmation(confirmFixture.GetProperty("kind").GetString()!, skill.Id, skill.Revision, OtherSkillId: other?.Id, OtherRevision: other?.Revision);
+            var confirmState = state with { Confirm = confirm };
+            while (true)
+            {
+                var input = confirm.Kind == SkillConfirmation.Recurrence
+                    ? SkillConfirmation.RecurrenceInput(confirmState, skill, new SkillLearningReferences(Load(confirmState)))
+                    : SkillConfirmation.DuplicateInput(skill, other!);
+                var (ok, value, expansion) = await StageAsync("distill", confirmState, input, confirm.Function,
+                    (text, references, corrections) => confirm.Parse(text, references, corrections));
+                if (expansion is not null) { confirmState = expansion; continue; }
+                report["confirmed"] = ok ? value.Confirmed : null;
+                break;
+            }
+            report["gate"] = "confirm";
+            Directory.CreateDirectory(outputPath);
+            await File.WriteAllTextAsync(Path.Combine(outputPath, root.GetProperty("name").GetString() + ".json"),
+                report.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), token);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{calls.Count} calls, confirmed {report["confirmed"]}"));
+            return;
+        }
         (SkillRoutine[] Routines, SkillUnresolved[] Unresolved)? discovery = null;
         while (gate is null)
         {

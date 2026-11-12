@@ -98,6 +98,14 @@ internal static class SkillOutcomeEndpoints
         var events = await CountsAsync("SELECT action,count(*) FROM skill_curator_events WHERE owner_user_id=@owner AND at>=@since GROUP BY action");
         var recurrences = await CountsAsync("SELECT confirmation,count(*) FROM skill_observations WHERE owner_user_id=@owner AND kind='recurrence' AND observed_at>=@since GROUP BY confirmation");
         var reviews = await CountsAsync("SELECT status,count(*) FROM skill_usage_reviews WHERE owner_user_id=@owner GROUP BY status");
+        // Model calls the outcomes cause: recurrence and duplicate confirmations and usage reviews (SkillCurationQueue), made by
+        // skill learning behind the background gate. The match pass and the delivery triggers make none.
+        var added = (await CountsAsync("""
+            SELECT 'calls',count(*) FROM skill_learning_calls c JOIN skill_learning_jobs j ON j.id=c.job_id
+            JOIN execution_scopes s ON s.id=j.scope_id
+            WHERE s.owner_user_id=@owner AND c.created_at>=@since AND c.status<>'deferred'
+              AND (jsonb_typeof(j.state->'Confirm')='object' OR jsonb_typeof(j.state->'Usage')='object')
+            """)).GetValueOrDefault("calls");
         return new
         {
             days = ReportDays,
@@ -107,9 +115,7 @@ internal static class SkillOutcomeEndpoints
             lifecycle = events,
             recurrences,
             usageReviews = reviews,
-            // The match pass and delivery triggers are deterministic; model work happens only in the evaluation's own
-            // confirmation and usage reviews, accounted by skill learning (GET /api/skills/mining).
-            providerCallsAdded = 0,
+            providerCallsAdded = added,
         };
     }
 

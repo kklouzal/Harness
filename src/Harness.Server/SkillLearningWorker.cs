@@ -377,7 +377,7 @@ internal sealed class SkillLearningWorker(
             var window = await store.ObservationWindowAsync(job, authority);
             var recorded = await outcomes.RecordRecurrenceAsync(job.Owner, skill.Id, window, "evaluator", modelConfirmed: true, cancellationToken: authority);
             var promoted = recorded && await outcomes.PromoteRecurredAsync(job.Owner, skill.Id, authority);
-            outcome = promoted ? "recurred; activated" : recorded ? "recurred; still learning" : "seen again in a dependent window; still learning";
+            outcome = promoted ? "recurred; activated" : recorded ? "recurred; still learning" : "seen again (dependent window or already recorded)";
         }
         else if (!used && skill.Status == "active")
         {
@@ -443,7 +443,8 @@ internal sealed class SkillLearningWorker(
         await store.SaveAsync(job, "done", job.State, token);
     }
 
-    // A usage review: one call over a batch of a skill's learnable uses, proposing delta operations on its current revision
+    // A usage review: one call over a batch of a skill's learnable uses (the finished job keeps its batch: SkillCurationQueue
+    // reads its runs so an occurrence is reviewed once), proposing delta operations on its current revision
     // (the only source of refinements). An empty or rewording-only result ends the job; otherwise review and publication
     // follow as for any candidate.
     private async Task ReviewUsageAsync(SkillLearningJob job, ProviderConfig provider, SkillLearningReferences references,
@@ -452,7 +453,7 @@ internal sealed class SkillLearningWorker(
         var skill = await catalog.GetRevisionAsync(job.Owner, job.Agent, usage.SkillId, usage.Revision, authority);
         if (skill is null || skill.Status == "retired")
         {
-            await store.SaveAsync(job, "done", job.State with { Usage = null }, token);
+            await store.SaveAsync(job, "done", job.State, token);
             return;
         }
         var submission = await CompleteAsync(job, provider, references, SkillUsageReview.Input(job.State, usage, skill, references),
@@ -464,7 +465,7 @@ internal sealed class SkillLearningWorker(
             if (logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Skill learning job {JobId}: the usage review of skill {SkillId} revision {Revision} changes nothing ({Rewording} rewording operations discarded).",
                     job.Id, skill.Id, skill.Revision, parsed.RewordingOps);
-            await store.SaveAsync(job, "done", job.State with { Usage = null }, token);
+            await store.SaveAsync(job, "done", job.State, token);
             return;
         }
         await store.SaveAsync(job, "review", job.State with

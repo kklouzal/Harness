@@ -490,7 +490,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             unresolved = JsonSerializer.Deserialize<SkillUnresolved[]>(reader.GetString(4))!;
             historical = reader.GetBoolean(5); historyBefore = reader.GetDateTime(6);
             openSources = JsonSerializer.Deserialize<SkillLearningSource[]>(reader.GetString(7))!; mode = reader.GetString(8);
-            requested = reader.GetBoolean(9); requestNote = reader.IsDBNull(10) ? null : reader.GetString(10);
+            // A pass over past conversations reads older windows first; the request waits for this scope's current one.
+            requested = reader.GetBoolean(9) && !historical; requestNote = requested && !reader.IsDBNull(10) ? reader.GetString(10) : null;
         }
         // A completed member of an unfinished group is not yet an iteration boundary.
         // Stop before its first receipt rather than skipping it and losing it behind the cursor.
@@ -656,11 +657,12 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                   history_after_at=CASE WHEN @historical THEN @frontier ELSE history_after_at END,
                   history_after_kind=CASE WHEN @historical THEN @kind ELSE history_after_kind END,
                   history_after_id=CASE WHEN @historical THEN @source ELSE history_after_id END,
-                  requested_at=NULL,request_note=NULL
+                  requested_at=CASE WHEN @requested THEN NULL ELSE requested_at END,
+                  request_note=CASE WHEN @requested THEN NULL ELSE request_note END
                 WHERE scope_id=@scope;
                 """, connection, transaction);
             insert.Parameters.AddWithValue("mode", mode);
-            insert.Parameters.AddWithValue("historical", historical);
+            insert.Parameters.AddWithValue("historical", historical); insert.Parameters.AddWithValue("requested", requested);
             insert.Parameters.AddWithValue("id", jobId); insert.Parameters.AddWithValue("scope", scope);
             insert.Parameters.AddWithValue("epoch", epoch); insert.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
             insert.Parameters.AddWithValue("frontier", sources[^1].At); insert.Parameters.AddWithValue("conversation", conversation);
@@ -788,10 +790,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 SELECT t.run_id,'tool',t.provider_tool_name,t.status,left(coalesce(t.command,'')||' '||coalesce(t.provider_arguments_json,''),2000),
                     t.completed_at,t.run_sequence
                 FROM tool_executions t WHERE t.run_id=ANY(@runs) AND t.owner_user_id=@owner AND t.completed_at IS NOT NULL) s
-            ORDER BY run_id,at,sequence LIMIT 20000;
+            ORDER BY run_id,at,sequence LIMIT 5000;
             """, ownerDb.Connection))
         {
-            command.Parameters.AddWithValue("runs", runs.Take(1000).ToArray()); command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("runs", runs.Take(200).ToArray()); command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {
@@ -840,7 +842,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                     UNION ALL
                     SELECT item,1000+position FROM (
                         SELECT item,position FROM jsonb_array_elements((SELECT j.state->'Sources' FROM skill_learning_jobs j
-                            WHERE j.scope_id=@scope AND j.stage='done' ORDER BY j.created_at DESC,j.id DESC LIMIT 1)) WITH ORDINALITY AS p(item,position)
+                            WHERE j.scope_id=@scope AND j.stage='done' AND jsonb_typeof(j.state->'Usage') IS DISTINCT FROM 'object'
+                              AND jsonb_typeof(j.state->'Confirm') IS DISTINCT FROM 'object'
+                            ORDER BY j.created_at DESC,j.id DESC LIMIT 1)) WITH ORDINALITY AS p(item,position)
                         WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(cursor.open_sources) o WHERE o->>'Id'=p.item->>'Id')
                           AND NOT COALESCE((p.item->>'RelatedContext')::boolean,false)
                         ORDER BY position DESC LIMIT @carried) last) carried),'[]'::jsonb)

@@ -37,6 +37,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     internal const int MaxDreamSkillSignalEvidence = 8;
     internal const int MaxDreamSkillSignalNoteRunes = 200;
     internal const int MaxDreamSkillHints = 16;
+    internal const int MaxDreamHintMessages = 512;
     internal static readonly string[] DreamSkillSignalKinds = ["explicit_request", "procedure_taught", "error_fix", "correction", "recurring_workflow"];
     internal const string DreamCorrectionInstruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate.";
     // The chunk decision's reserve ({covered}), and the least a plan reserves.
@@ -212,7 +213,8 @@ internal sealed class MemoryMaintenanceCoordinator(
         var systemPrompt = skillSignals ? DreamStageTwoSkillSystemPrompt : DreamPrompt(page.Stage);
         var remaining = page.Messages.Skip(page.StageItemCursor).ToArray();
         var hints = skillSignals
-            ? await skillLearning!.DreamHintsAsync(run.OwnerUserId, remaining.Select(message => message.RunId).OfType<Guid>().Distinct().ToArray(), cancellationToken)
+            // Hints are optional input: the runs of the next MaxDreamHintMessages messages are read, later ones get none.
+            ? await skillLearning!.DreamHintsAsync(run.OwnerUserId, remaining.Take(MaxDreamHintMessages).Select(message => message.RunId).OfType<Guid>().Distinct().ToArray(), cancellationToken)
             : null;
         if (page.StageCharacterOffset > 0)
         {
