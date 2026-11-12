@@ -3236,7 +3236,7 @@ internal static class FeatureEndpoints
 
         var outcome = await steeringService.ApplyAsync(
             currentIdentity.User.Id, runId, request.RequestId, request.Content,
-            cancellationToken);
+            cancellationToken, request.SkillIds);
         return outcome.Status switch
         {
             RunSteeringRequestStatus.Steered => Results.Accepted(
@@ -3265,6 +3265,7 @@ internal static class FeatureEndpoints
                 error = "The current turn cannot accept more steering text; send the queued message as a new turn.",
                 code = "transcript_limit"
             }),
+            RunSteeringRequestStatus.SkillUnavailable => AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict))!,
             RunSteeringRequestStatus.QueuedWithFiles => Results.Conflict(new
             {
                 error = "This queued message has files, and files are sent with a turn of their own, not as steering. It stays queued.",
@@ -3436,7 +3437,9 @@ internal static class FeatureEndpoints
     internal sealed record CreateTurnRequest(
         string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null,
         IReadOnlyList<Guid>? SkillIds = null);
-    internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
+    // SkillIds: skills attached to the instruction (at most three), joined to the run's message when it is delivered.
+    internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null,
+        IReadOnlyList<Guid>? SkillIds = null);
     internal sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     internal sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
     internal sealed record ProviderMutationRequest(

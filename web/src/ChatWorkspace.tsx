@@ -3152,7 +3152,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
       const held = queue.some((item) => item.id === turn.id) ? queue
-        : [...queue, { id: turn.id, content: turn.content, phase: 'pending' as const }]
+        : [...queue, { id: turn.id, content: turn.content, ...(turn.skills?.length ? { skills: turn.skills } : {}), phase: 'pending' as const }]
       return {
         ...current,
         [conversationId]: updateQueuedTurn(held, turn.id,
@@ -3162,7 +3162,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     try {
       const result = decodeSteerRunResponse(await api<unknown>(
         `/api/runs/${encodeURIComponent(runId)}/steer`,
-        jsonRequest({ content: turn.content, requestId: turn.id }),
+        // A message not yet on the server queue carries its skills itself; a queued one keeps those it was queued with.
+        jsonRequest({ content: turn.content, requestId: turn.id, ...(turn.skills?.length ? { skillIds: turn.skills.map((skill) => skill.id) } : {}) }),
       ))
       let metricsRefreshError: string | null = null
       // Every disposition except restart means Harness now owns the message:

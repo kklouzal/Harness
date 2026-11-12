@@ -13,7 +13,9 @@ internal enum RunSteeringRequestStatus
     ContentConflict,
     TranscriptLimit,
     // The request is a queued message that holds files; it stays queued and is sent as a turn of its own.
-    QueuedWithFiles
+    QueuedWithFiles,
+    // A skill sent with the steering cannot be attached (retired, deleted, not the owner's, more than three).
+    SkillUnavailable
 }
 
 internal sealed record RunSteeringRequestOutcome(
@@ -53,8 +55,12 @@ internal sealed class RunSteeringService(
         Guid runId,
         string requestId,
         string content,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        // Skills attached to the instruction (a message the web had not yet handed to the server queue). A queued
+        // message that is steered keeps the skills it was queued with instead.
+        IReadOnlyList<Guid>? skillIds = null)
     {
+        var skills = skillIds?.ToArray() ?? [];
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -130,6 +136,8 @@ internal sealed class RunSteeringService(
         // instead of inserting one. On an ended run (its queue is held) it stays as it is: the run is terminal below.
         var queued = replayDisposition == "queued";
         if (queued) replayDisposition = null;
+        if (replayDisposition is null && !queued && !await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
+            return new(RunSteeringRequestStatus.SkillUnavailable, conversationId);
 
         // Boundary requests replay their recorded outcome, whatever the run's state.
         switch (replayDisposition, replayDeliveryStatus)
@@ -193,7 +201,7 @@ internal sealed class RunSteeringService(
             else
                 await InsertRequestAsync(
                     connection, transaction, ownerUserId, conversationId, runId,
-                    requestId, content, "boundary", "pending", cancellationToken);
+                    requestId, content, "boundary", "pending", cancellationToken, skills);
             await transaction.CommitAsync(cancellationToken);
             broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             return new(RunSteeringRequestStatus.Pending, conversationId);
@@ -211,7 +219,7 @@ internal sealed class RunSteeringService(
             else if (!queued)
                 await InsertRequestAsync(
                     connection, transaction, ownerUserId, conversationId, runId,
-                    requestId, content, "restart", "delivered", cancellationToken);
+                    requestId, content, "restart", "delivered", cancellationToken, skills);
             await transaction.CommitAsync(cancellationToken);
 
             if (cancellation.StartedAt is not null)
@@ -230,7 +238,7 @@ internal sealed class RunSteeringService(
             else
                 await InsertRequestAsync(
                     connection, transaction, ownerUserId, conversationId, runId,
-                    requestId, content, "steer", "pending", cancellationToken);
+                    requestId, content, "steer", "pending", cancellationToken, skills);
         }
         await transaction.CommitAsync(cancellationToken);
 
@@ -317,19 +325,22 @@ internal sealed class RunSteeringService(
         string content,
         string disposition,
         string deliveryStatus,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid[] skills)
     {
+        // The skills join the run's message when the steering is delivered (run_steering_requests_skills_delivered).
         const string sql = """
             INSERT INTO run_steering_requests (
                 id, owner_user_id, conversation_id, run_id, request_id, content,
-                disposition, delivery_status, delivered_at)
+                disposition, delivery_status, delivered_at, skill_ids)
             VALUES (gen_random_uuid(), @owner, @conversation, @run, @request_id,
                     @content, @disposition, @delivery_status,
                     CASE WHEN @delivery_status='delivered'
-                         THEN clock_timestamp() ELSE NULL END)
+                         THEN clock_timestamp() ELSE NULL END, @skills)
             ON CONFLICT (run_id, request_id) DO NOTHING;
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("skills", skills);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);

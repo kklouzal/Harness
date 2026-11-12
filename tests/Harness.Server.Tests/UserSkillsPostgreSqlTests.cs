@@ -211,7 +211,14 @@ public sealed class UserSkillsPostgreSqlTests
             null, "model", null, TimeSpan.FromSeconds(30));
         Assert.NotNull(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, TestContext.Current.CancellationToken));
         Assert.Equal($"{c},{d},{a}", await AttachedAsync(cs, second));
-        Assert.Equal([c, d, a], (await new SkillStore(cs).AttachedForRunAsync(fixture.Owner, second, TestContext.Current.CancellationToken)).Select(skill => skill.Id));
+        // Steering sent directly (a message the web had not yet queued) carries its own skills the same way.
+        await ConflictAsync(client.PostAsJsonAsync($"/api/runs/{second}/steer",
+            new { content = "Unknown skill", requestId = "steer-0", skillIds = new[] { Guid.NewGuid() } }), "skill_unavailable");
+        using (var steer = await client.PostAsJsonAsync($"/api/runs/{second}/steer", new { content = "And this", requestId = "steer-1", skillIds = new[] { b } }))
+            Assert.Equal("pending", (await steer.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("disposition").GetString());
+        Assert.NotNull(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, TestContext.Current.CancellationToken));
+        Assert.Equal($"{c},{d},{a},{b}", await AttachedAsync(cs, second));
+        Assert.Equal([c, d, a, b], (await new SkillStore(cs).AttachedForRunAsync(fixture.Owner, second, TestContext.Current.CancellationToken)).Select(skill => skill.Id));
 
         // Edit and resend: the new message carries the skills the edit sends, not the old message's.
         await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", second);
