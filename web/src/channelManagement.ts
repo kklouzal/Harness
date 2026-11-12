@@ -152,6 +152,9 @@ export type ChannelBinding = NodeAssignment & {
   nativeAvailabilityReason: string | null
   suspendedReason: 'owner_ineligible' | 'connection_deleted' | 'connection_identity_changed' | null
   nativeObservedAt: string | null
+  /** The channel's visible name as the channel last listed it, and when it was read (both null when unknown). */
+  nativeConversationName: string | null
+  nativeConversationNameObservedAt: string | null
   revision: number
   createdAt: string
   updatedAt: string
@@ -456,6 +459,10 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
           || item.suspendedReason === 'owner_ineligible' || item.suspendedReason === 'connection_deleted'
           || item.suspendedReason === 'connection_identity_changed')
         || item.nativeObservedAt !== null && !timestamp(item.nativeObservedAt)
+        || item.nativeConversationName !== undefined && !nullableString(item.nativeConversationName, 500)
+        || item.nativeConversationNameObservedAt !== undefined && item.nativeConversationNameObservedAt !== null
+          && !timestamp(item.nativeConversationNameObservedAt)
+        || (item.nativeConversationName ?? null) === null !== ((item.nativeConversationNameObservedAt ?? null) === null)
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)
         || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))
@@ -519,6 +526,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       nativeAvailabilityReason: item.nativeAvailabilityReason,
       suspendedReason: item.suspendedReason ?? null,
       nativeObservedAt: item.nativeObservedAt,
+      nativeConversationName: (item.nativeConversationName ?? null) as string | null,
+      nativeConversationNameObservedAt: (item.nativeConversationNameObservedAt ?? null) as string | null,
       revision: item.revision,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
@@ -851,13 +860,61 @@ export const channelFailureSummary = (failure: ChannelFailure): string => failur
   : failure.status === 'indeterminate' ? 'A reply may not have been delivered (no confirmation)'
     : failure.status === 'rejected' ? 'A reply was refused by the channel' : 'A reply could not be sent'
 
+/** How current a binding's channel name is (`GET /api/channel-bindings/{id}/channel-name`). */
+export type BindingChannelName = { name: string | null; observedAt: string | null; state: 'current' | 'offline' | 'unlisted' | 'none' }
+/** A channel-name read in the page: its answer, still waiting, or failed. */
+export type BindingChannelNameLookup = BindingChannelName | 'checking' | 'failed'
+
+/** The server reads Cloak again when the stored name is this old; until then opening a binding asks nothing. */
+export const BINDING_CHANNEL_NAME_FRESH_MS = 60 * 60_000
+
+export function decodeBindingChannelName(value: unknown): BindingChannelName {
+  const item = object(value)
+  if (!item || !nullableString(item.name, 500) || !(item.observedAt === null || timestamp(item.observedAt))
+      || (item.name === null) !== (item.observedAt === null)
+      || !['current', 'offline', 'unlisted', 'none'].includes(String(item.state)))
+    throw new Error('Channel name response is invalid.')
+  return { name: item.name, observedAt: item.observedAt as string | null, state: item.state as BindingChannelName['state'] }
+}
+
+/** Whether opening this binding should ask the server for its channel name: a server channel with no name, or one an hour old. */
+export function bindingChannelNameStale(binding: Pick<ChannelBinding, 'conversationKind' | 'nativeScopeId' | 'nativeConversationNameObservedAt'>,
+  now: number): boolean {
+  if (binding.conversationKind !== 'group' || binding.nativeScopeId === null) return false
+  const observed = binding.nativeConversationNameObservedAt === null ? Number.NaN : Date.parse(binding.nativeConversationNameObservedAt)
+  return !(now - observed < BINDING_CHANNEL_NAME_FRESH_MS)
+}
+
 /**
- * Where a saved binding is, for its detail. Visible names only, never IDs (the owner's rule): Cloak sends no server or
- * channel names for a saved binding, so the text says so and names the binding as Harness knows it; the IDs stay in the
- * binding's Edit form, the one place an Administrator needs them.
+ * The page's read for this binding, while it still describes the stored name: a later save (which stores the name its
+ * own lookup found, or none for another channel) replaces an answer read before it.
  */
-export function bindingPlaceText(binding: Pick<ChannelBinding, 'displayName' | 'conversationKind' | 'nativeThreadId'>): string {
-  const what = binding.conversationKind === 'direct' ? 'the direct-message channel’s name'
-    : binding.nativeThreadId ? 'the server, channel and thread names' : 'the server and channel names'
-  return `“${binding.displayName}” in Harness; Cloak does not send ${what} here (Edit shows the IDs)`
+export function channelNameLookupFor(binding: Pick<ChannelBinding, 'id' | 'nativeConversationNameObservedAt'>,
+  read: { bindingId: string; lookup: BindingChannelNameLookup } | null): BindingChannelNameLookup | null {
+  if (read?.bindingId !== binding.id) return null
+  return typeof read.lookup === 'object' && read.lookup.observedAt !== binding.nativeConversationNameObservedAt ? null : read.lookup
+}
+
+/**
+ * Where a saved binding is, for its detail. Visible names only, never IDs (the owner's rule): the channel's name as Cloak
+ * last listed it, or why there is none now with the last known one; Cloak sends no server names, so the text says so.
+ * The IDs stay in the binding's Edit form, the one place an Administrator needs them. `lookup` is this page's read of
+ * the name (null when none was needed: the stored name is current).
+ */
+export function bindingPlaceText(binding: Pick<ChannelBinding, 'displayName' | 'conversationKind' | 'nativeScopeId' | 'nativeThreadId'
+  | 'nativeConversationName'>, lookup: BindingChannelNameLookup | null = null): string {
+  const unnamed = (what: string) => `“${binding.displayName}” in Harness; Cloak does not send ${what} here (Edit shows the IDs)`
+  if (binding.conversationKind === 'direct') return unnamed('the direct-message channel’s name')
+  const known = typeof lookup === 'object' && lookup !== null ? lookup.name : binding.nativeConversationName
+  const place = (name: string) => binding.nativeThreadId ? `a thread in #${name}` : `#${name}`
+  const lastKnown = known === null ? '' : `; last known: ${place(known)}`
+  const state = lookup === null ? known === null ? 'none' : 'current' : typeof lookup === 'object' ? lookup.state : lookup
+  switch (state) {
+    case 'current': if (known !== null) return `${place(known)} (Cloak does not send the server’s name)`; break
+    case 'checking': return known === null ? 'Reading the channel name from Cloak…' : `${place(known)} (checking Cloak for a newer name…)`
+    case 'offline': return `Channel name not available while the Cloak account is offline${lastKnown}`
+    case 'unlisted': return `Cloak does not list this channel for the bot${lastKnown}`
+    case 'failed': return `The channel name could not be read${lastKnown}`
+  }
+  return unnamed(binding.nativeThreadId ? 'the server, channel and thread names' : 'the server and channel names')
 }

@@ -328,6 +328,8 @@ async function runScenario(index, name, view, body, configure = () => {}) {
       return json(state.accounts.map(account => ({ ...account, bindingCount: state.bindings.filter(binding => binding.accountId === account.id).length })))
     }
     if (p === '/api/channel-bindings' && method === 'GET') return json(state.bindings)
+    // Opening a binding reads its channel name; this fixture's adapter has no directory.
+    if (/^\/api\/channel-bindings\/[^/]+\/channel-name$/.test(p) && method === 'GET') return json({ name: null, observedAt: null, state: 'none' })
     if (p === '/api/channel-bindings' && method === 'POST' || p.startsWith('/api/channel-bindings/') && method === 'PUT') {
       const values = request.postDataJSON(), current = state.bindings.find(binding => binding.id === p.split('/').at(-1))
       if (method === 'PUT' && values.expectedRevision !== current.revision)

@@ -70,6 +70,24 @@ new draft resets its address/editor. Write-only credential drafts are cleared
 when leaving account settings. All discovery and binding operations retain the Administrator and binding-owner
 checks, native visibility and revision guards.
 
+### Channel names
+
+A binding's detail names its channel the way Cloak shows it, `#general`, never by ID (the IDs stay in the binding's
+Edit form, the one place an Administrator needs them). The name is stored on the binding (schema 26,
+`channel_bindings.native_conversation_name` with the time it was read), so showing a binding asks Cloak nothing
+while the name is less than an hour old. It is refreshed from the channel lookup a save already makes, from **Load
+channels** in the binding form (for the Administrator's own bindings in that server), and, when a binding is opened
+with a name an hour old or older, by one directory read (`GET /api/channel-bindings/{id}/channel-name`). A name is
+only ever matched to the binding's current channel ID, so a binding moved to another channel never shows the old
+channel's name.
+
+When no current name can be read the detail says why, with the last known name if there is one: "Channel name not
+available while the Cloak account is offline" (the account is disabled, not signed in, or its bridge did not answer)
+or "Cloak does not list this channel for the bot" (the directory answered without it). Cloak sends no server names
+(SDK 0.7.1 lists the bot's servers by ID only, and names a server only in a rename event), so the detail says so
+rather than showing the server's ID. A direct-message binding has no channel name to read; a fixed-thread binding
+shows its parent channel's name. The bindings search also matches the stored channel name.
+
 ### Channel conversations in Chat
 
 In Chat, a conversation that a binding writes to carries a badge in the conversation list (`Cloak`, `Cloak voice`, `Cloak forum post`, `Cloak forum defaults`) and a line under its title naming the binding, with a link to Channel Bindings (`GET /api/channel-bindings/conversations`, the caller's own, read when Chat opens and whenever its conversation list changes). The line says whose messages they are and that what is typed in Chat is answered in Chat only: web turns are never sent to, or spoken in, the channel.

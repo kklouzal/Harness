@@ -36,54 +36,76 @@ internal static class ChannelDirectoryInput
 
 internal static class ChannelDirectoryEndpoints
 {
-    internal static Task<IResult> ReadAsync(Guid accountId, string? scopeId, HttpContext httpContext,
-        IConfiguration configuration, ChannelAdapterCatalog adapters, CancellationToken cancellationToken) =>
-        ExecuteAsync(accountId, scopeId, null, null, false, httpContext, configuration, adapters, cancellationToken);
-
-    internal static Task<IResult> SearchUsersAsync(Guid accountId, string? scopeId, string? query, string? channelId,
-        HttpContext httpContext, IConfiguration configuration, ChannelAdapterCatalog adapters,
-        CancellationToken cancellationToken) =>
-        ExecuteAsync(accountId, scopeId, query, channelId, true, httpContext, configuration, adapters, cancellationToken);
-
-    private static async Task<IResult> ExecuteAsync(Guid accountId, string? scopeId, string? query, string? channelId,
-        bool search, HttpContext httpContext, IConfiguration configuration,
-        ChannelAdapterCatalog adapters, CancellationToken token)
+    internal static async Task<IResult> ReadAsync(Guid accountId, string? scopeId, HttpContext httpContext,
+        IConfiguration configuration, CurrentIdentity identity, ChannelAdapterCatalog adapters, CancellationToken cancellationToken)
     {
         httpContext.Response.Headers.CacheControl = "no-store";
-        string scope, prefix = "";
+        string scope;
+        try { scope = ChannelDirectoryInput.Normalize(scopeId, "Server ID", 500); }
+        catch (ChannelManagementValidationException exception)
+        { return Results.BadRequest(new { error = exception.Message }); }
+        var read = await DiscoverAsync(configuration, adapters, accountId,
+            (discovery, account) => discovery.ReadDirectoryAsync(account, scope, cancellationToken), cancellationToken);
+        if (read.Value is not { } snapshot) return read.Refusal!;
+        // A refreshed directory also refreshes the channel names the caller's own bindings in this server show.
+        await ChannelBindingNames.RecordAsync(configuration, identity.User.Id, accountId, scope, snapshot.Channels, cancellationToken);
+        return Results.Ok(snapshot);
+    }
+
+    internal static async Task<IResult> SearchUsersAsync(Guid accountId, string? scopeId, string? query, string? channelId,
+        HttpContext httpContext, IConfiguration configuration, ChannelAdapterCatalog adapters,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        string scope, prefix;
         string? channel = null;
         try
         {
             scope = ChannelDirectoryInput.Normalize(scopeId, "Server ID", 500);
-            if (search)
-            {
-                prefix = ChannelDirectoryInput.Normalize(query, "Member name prefix", 256);
-                if (!string.IsNullOrEmpty(channelId)) channel = ChannelDirectoryInput.Normalize(channelId, "Channel ID", 500);
-            }
+            prefix = ChannelDirectoryInput.Normalize(query, "Member name prefix", 256);
+            if (!string.IsNullOrEmpty(channelId)) channel = ChannelDirectoryInput.Normalize(channelId, "Channel ID", 500);
         }
         catch (ChannelManagementValidationException exception)
         { return Results.BadRequest(new { error = exception.Message }); }
+        var read = await DiscoverAsync(configuration, adapters, accountId,
+            (discovery, account) => discovery.SearchDirectoryUsersAsync(account, scope, prefix, channel, cancellationToken), cancellationToken);
+        return read.Value is { } users ? Results.Ok(users) : read.Refusal!;
+    }
+
+    /// <summary>Why a directory read gave no metadata: the account is gone, cannot be asked now, has no directory, or Cloak refused the request.</summary>
+    internal enum Failure { None, Missing, Offline, Unsupported, Refused }
+
+    internal sealed record Read<T>(T? Value, Failure Failure, IResult? Refusal) where T : class;
+
+    /// <summary>
+    /// One directory read for a ready account, discarded when the account changed while it ran. Never throws for an
+    /// account that cannot answer: the failure says why and carries the HTTP refusal the directory routes return.
+    /// </summary>
+    internal static async Task<Read<T>> DiscoverAsync<T>(IConfiguration configuration, ChannelAdapterCatalog adapters, Guid accountId,
+        Func<IChannelDirectoryDiscoveryCapability, ChannelAccountContext, Task<T>> read, CancellationToken token) where T : class
+    {
         var account = await ReadAccountAsync(configuration, accountId, token);
-        if (account is null) return ApiErrors.NotFound("channel account");
+        if (account is null) return new(null, Failure.Missing, ApiErrors.NotFound("channel account"));
         if (!account.Enabled || !account.Authentication.IsReady())
-            return Results.Conflict(new { error = "Enable and authenticate this channel account before discovering its directory." });
+            return new(null, Failure.Offline, Results.Conflict(new { error = "Enable and authenticate this channel account before discovering its directory." }));
         if (!adapters.TryResolveCapability<IChannelDirectoryDiscoveryCapability>(account.Context.Type, out var discovery))
-            return Results.Conflict(new { error = "This channel adapter does not provide directory discovery." });
+            return new(null, Failure.Unsupported, Results.Conflict(new { error = "This channel adapter does not provide directory discovery." }));
         try
         {
-            object response = search
-                ? await discovery!.SearchDirectoryUsersAsync(account.Context, scope, prefix, channel, token)
-                : await discovery!.ReadDirectoryAsync(account.Context, scope, token);
+            var response = await read(discovery!, account.Context);
             var current = await ReadAccountAsync(configuration, accountId, token);
             if (current is null || !current.Enabled || !current.Authentication.IsReady() || current.Revision != account.Revision)
-                return Results.Conflict(new { error = "The channel account changed during discovery. Refresh and try again." });
-            return Results.Ok(response);
+                return new(null, Failure.Offline, Results.Conflict(new { error = "The channel account changed during discovery. Refresh and try again." }));
+            return new(response, Failure.None, null);
         }
         catch (ChannelManagementValidationException exception)
-        { return Results.BadRequest(new { error = exception.Message }); }
+        { return new(null, Failure.Refused, Results.BadRequest(new { error = exception.Message })); }
         catch (Exception exception) when (exception is ChannelAuthenticationUnavailableException or ChannelProtocolException
             || exception is OperationCanceledException && !token.IsCancellationRequested)
-        { return Results.Json(new { error = "The channel directory is temporarily unavailable. Check the account connection and server access, then retry." }, statusCode: 503); }
+        {
+            return new(null, Failure.Offline, Results.Json(new { error = "The channel directory is temporarily unavailable. Check the account connection and server access, then retry." },
+                statusCode: 503));
+        }
     }
 
     // Connections are instance configuration that every Administrator manages (the routes require Administrator), so

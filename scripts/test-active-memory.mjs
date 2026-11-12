@@ -391,6 +391,8 @@ try {
     if (request.path === '/api/channel-accounts') return { json: [account] }
     if (request.path === '/api/channel-bindings/tools') return { json: toolCatalog }
     if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: bindings }
+    // Opening the binding reads its channel name; this fixture's adapter has no directory.
+    if (request.path === `/api/channel-bindings/${bindingId}/channel-name`) return { json: { name: null, observedAt: null, state: 'none' } }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
     if (request.path.endsWith('/runtime')) return { json: { accountId, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
       connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,

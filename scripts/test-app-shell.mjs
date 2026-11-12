@@ -556,6 +556,9 @@ try {
           return json(saved)
         }
         if (p.endsWith('/voice/activity')) return json({ activity: [], limit: 40, retentionDays: 30, pauses: { spokenInParts: 0, withAudiblePause: 0, audibleMs: 300 } }).catch(() => {})
+        // A binding's channel name: the Text room's is known, every other binding's account is offline with none known.
+        const named = /^\/api\/channel-bindings\/([^/]+)\/channel-name$/.exec(p)
+        if (named && request.method() === 'GET') { channels.nameReads++; return json(channels.channelNames[named[1]] ?? { name: null, observedAt: null, state: 'offline' }) }
         if (participantRead) return json(participantRead).catch(() => {})
         const match = /^\/api\/channel-bindings(?:\/([^/]+)(?:\/(voice)(?:\/(join|leave))?)?)?$/.exec(p)
         if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
@@ -2363,6 +2366,7 @@ try {
       users: [{ nativeUserId: 'native-alice', username: 'alice', displayName: 'Alice', nickname: 'Ali', isBot: false,
         avatarUrl: 'https://avatars.invalid/alice.png' },
         { nativeUserId: 'native-bob', username: 'bob', displayName: 'Bob', nickname: null, isBot: false, avatarUrl: null }],
+      channelNames: { [binding.id]: { name: 'lobby', observedAt: stamp(5), state: 'current' } }, nameReads: 0,
       authReads: 0, voiceReads: 0, directoryReads: 0, memberReads: [], accessWrites: [], accessConflict: false, chatModels: {}, writes: [] }
   }
 
@@ -2389,6 +2393,14 @@ try {
       await page.getByLabel('Access token *', { exact: true }).fill('synthetic-secret')
       const authReads = channels.authReads
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await selectBinding('Text room')
+      await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
+      // The channel is named as Cloak lists it (read once on opening, the stored name being old), never by its ID.
+      await page.getByText('#lobby (Cloak does not send the server’s name)', { exact: true }).waitFor()
+      assert.ok(channels.nameReads >= 1)
+      assert.equal(await page.locator('.channel-binding').getByText('text-room').count(), 0)
+      await selectBinding('Voice room')
+      await page.getByText('Channel name not available while the Cloak account is offline', { exact: true }).waitFor()
       await selectBinding('Text room')
       await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
       assert.equal(new URL(page.url()).hash, '#/channel-bindings')

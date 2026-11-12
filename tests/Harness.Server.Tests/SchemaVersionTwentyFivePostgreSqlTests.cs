@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyFivePostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyFourSql = """
+    internal const string RestoreSchemaTwentyFourSql = SchemaVersionTwentySixPostgreSqlTests.RestoreSchemaTwentyFiveSql + """
         UPDATE harness_schema_version SET version = 24;
         DROP TRIGGER IF EXISTS runs_directory_activity ON runs;
         DROP FUNCTION IF EXISTS harness_notify_conversation_activity();

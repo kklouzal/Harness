@@ -28,6 +28,7 @@ internal static partial class ChannelManagementEndpoints
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-bindings", ListBindingsAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/channel-name", ChannelBindingNames.ReadAsync).RequireAdministrator();
         ChannelInsightEndpoints.Map(endpoints);
         endpoints.MapGet("/api/channel-bindings/tools", () => Results.Ok(new
         {
@@ -1120,6 +1121,13 @@ internal static partial class ChannelManagementEndpoints
                     THEN CASE WHEN @voice_stop_phrases_set THEN @voice_stop_phrases ELSE voice_stop_phrases END END,
                 show_thinking = COALESCE(@show_thinking, show_thinking),
                 show_token_usage = COALESCE(@show_token_usage, show_token_usage),
+                -- The save's own lookup names the channel; without one, a name is kept only while the channel stays the same.
+                native_conversation_name = CASE WHEN @native_conversation_name IS NOT NULL THEN @native_conversation_name
+                    WHEN native_scope_id IS NOT DISTINCT FROM @native_scope_id AND native_conversation_id = @native_conversation_id
+                        THEN native_conversation_name END,
+                native_conversation_name_observed_at = CASE WHEN @native_conversation_name IS NOT NULL THEN clock_timestamp()
+                    WHEN native_scope_id IS NOT DISTINCT FROM @native_scope_id AND native_conversation_id = @native_conversation_id
+                        THEN native_conversation_name_observed_at END,
                 project_id = @project_id,
                 attach_diff = @project_id IS NOT NULL AND COALESCE(@attach_diff, attach_diff),
                 enabled = @enabled,
@@ -1656,7 +1664,8 @@ internal static partial class ChannelManagementEndpoints
             var resolved = input with
             {
                 RoutingMode = topology.RoutingMode,
-                ChannelMode = topology.ChannelMode
+                ChannelMode = topology.ChannelMode,
+                ConversationName = ChannelBindingNames.Visible(topology.ConversationName)
             };
             if (resolved.RoutingMode == "subconversation"
                 && (resolved.ConversationKind != "group"
@@ -2120,7 +2129,8 @@ internal static partial class ChannelManagementEndpoints
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
                 project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted, disabled_tools,
-                active_memory, active_memory_summarize, allow_memory_lookups, voice_stop_phrases)
+                active_memory, active_memory_summarize, allow_memory_lookups, voice_stop_phrases,
+                native_conversation_name, native_conversation_name_observed_at)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -2135,7 +2145,8 @@ internal static partial class ChannelManagementEndpoints
                     AND NOT ('memory_search' = ANY (COALESCE(@disabled_tools, '{}'))),
                 CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize END,
                 COALESCE(@allow_memory_lookups, FALSE) AND COALESCE(@multi_user, FALSE),
-                CASE WHEN @channel_mode = 'voice' THEN @voice_stop_phrases END);
+                CASE WHEN @channel_mode = 'voice' THEN @voice_stop_phrases END,
+                @native_conversation_name, CASE WHEN @native_conversation_name IS NOT NULL THEN clock_timestamp() END);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -2191,6 +2202,8 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("voice_stop_phrases_set", input.VoiceStopPhrases is not null);
         command.Parameters.Add("voice_stop_phrases", NpgsqlDbType.Array | NpgsqlDbType.Text).Value =
             (object?)input.VoiceStopPhrases?.Stored ?? DBNull.Value;
+        command.Parameters.Add("native_conversation_name", NpgsqlDbType.Text).Value =
+            (object?)input.ConversationName ?? DBNull.Value;
     }
 
     private static async Task ReplaceAllowedUsersAsync(
@@ -2249,7 +2262,8 @@ internal static partial class ChannelManagementEndpoints
                    b.native_observed_at, b.require_agent_name,
                    b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted,
                    b.suspended_reason, b.disabled_tools, b.active_memory, b.active_memory_summarize,
-                   b.allow_memory_lookups, b.voice_stop_phrases
+                   b.allow_memory_lookups, b.voice_stop_phrases,
+                   b.native_conversation_name, b.native_conversation_name_observed_at
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id
@@ -2306,7 +2320,9 @@ internal static partial class ChannelManagementEndpoints
                 reader.GetBoolean(39),
                 reader.GetString(13) == "voice"
                     ? reader.IsDBNull(40) ? ChannelVoiceStopWord.DefaultPhrases : reader.GetFieldValue<string[]>(40)
-                    : []));
+                    : [],
+                reader.IsDBNull(41) ? null : reader.GetString(41),
+                reader.IsDBNull(42) ? null : reader.GetDateTime(42)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2334,7 +2350,9 @@ internal static partial class ChannelManagementEndpoints
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted, SuspendedReason: row.SuspendedReason,
             DisabledTools: row.DisabledTools, ActiveMemory: row.ActiveMemory, ActiveMemorySummarize: row.ActiveMemorySummarize,
-            AllowMemoryLookups: row.AllowMemoryLookups, VoiceStopPhrases: row.VoiceStopPhrases)).ToArray();
+            AllowMemoryLookups: row.AllowMemoryLookups, VoiceStopPhrases: row.VoiceStopPhrases,
+            NativeConversationName: row.NativeConversationName,
+            NativeConversationNameObservedAt: row.NativeConversationNameObservedAt)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2623,7 +2641,9 @@ internal static partial class ChannelManagementEndpoints
         StoredSummarize? ActiveMemorySummarize,
         bool? AllowMemoryLookups,
         // Null: keep; otherwise the stored list (null is the default list).
-        StoredStopPhrases? VoiceStopPhrases);
+        StoredStopPhrases? VoiceStopPhrases,
+        // The channel's visible name from the save's own channel lookup; null when the adapter gave none.
+        string? ConversationName = null);
 
     private sealed record StoredSummarize(string? Stored);
 
@@ -2706,7 +2726,10 @@ internal static partial class ChannelManagementEndpoints
         string ActiveMemorySummarize = ActiveMemorySettings.SummarizeAgent,
         bool AllowMemoryLookups = false,
         // A voice binding's stop words in order (the default list when it has none of its own); empty for text.
-        IReadOnlyList<string>? VoiceStopPhrases = null);
+        IReadOnlyList<string>? VoiceStopPhrases = null,
+        // The channel's visible name as the channel last listed it (ChannelBindingNames), and when; both null when unknown.
+        string? NativeConversationName = null,
+        DateTime? NativeConversationNameObservedAt = null);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2770,7 +2793,9 @@ internal static partial class ChannelManagementEndpoints
         bool ActiveMemory,
         string ActiveMemorySummarize,
         bool AllowMemoryLookups,
-        string[] VoiceStopPhrases);
+        string[] VoiceStopPhrases,
+        string? NativeConversationName,
+        DateTime? NativeConversationNameObservedAt);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,
