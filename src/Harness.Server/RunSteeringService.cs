@@ -21,7 +21,9 @@ internal enum RunSteeringRequestStatus
 internal sealed record RunSteeringRequestOutcome(
     RunSteeringRequestStatus Status,
     Guid? ConversationId = null,
-    Guid? NextRunId = null);
+    Guid? NextRunId = null,
+    // With SkillUnavailable: the skills refused (SkillStore.UnattachableAsync).
+    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null);
 
 // Provider-neutral policy for an explicit in-flight user instruction. Native
 // steering is used when the claimed provider advertises it. A provider whose
@@ -136,8 +138,9 @@ internal sealed class RunSteeringService(
         // instead of inserting one. On an ended run (its queue is held) it stays as it is: the run is terminal below.
         var queued = replayDisposition == "queued";
         if (queued) replayDisposition = null;
-        if (replayDisposition is null && !queued && !await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
-            return new(RunSteeringRequestStatus.SkillUnavailable, conversationId);
+        if (replayDisposition is null && !queued
+            && await SkillStore.UnattachableAsync(connection, transaction, ownerUserId, skills, cancellationToken) is { } unavailable)
+            return new(RunSteeringRequestStatus.SkillUnavailable, conversationId, UnavailableSkills: unavailable);
 
         // Boundary requests replay their recorded outcome, whatever the run's state.
         switch (replayDisposition, replayDeliveryStatus)

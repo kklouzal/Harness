@@ -50,6 +50,8 @@ type ChatComposerProps = {
   stagedAttachments: Attachment[]
   /** Skills attached to the message being written (at most three), shown as pills above the box. */
   stagedSkills: SkillChip[]
+  /** While a sent message is edited: the skills the edit left out and why (skillChips.editedTurnSkills), or null. */
+  skillNote: string | null
   attachSkill: (skill: SkillChip) => void
   removeStagedSkill: (skillId: string) => void
   uploadingAttachments: boolean
@@ -94,7 +96,7 @@ type ChatComposerProps = {
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
-  stagedSkills, attachSkill, removeStagedSkill, uploadingAttachments,
+  stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -205,6 +207,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </ul>
       )}
+      {skillNote && <p className="attachment-notice" role="status">{skillNote}</p>}
       {stagedSkills.length > 0 && heldBackWarning(stagedSkills) && (
         <p className="attachment-notice skill-size-warning" role="status">{heldBackWarning(stagedSkills)}</p>
       )}

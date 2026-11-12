@@ -1847,6 +1847,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .staged-skills button { min-width: 1.5rem; min-height: 1.5rem; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; box-shadow: none; font-size: var(--text-sm); line-height: 1; }
 .message-skills { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .message-skills li { padding: 0.125rem var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); font-size: var(--text-2xs); overflow-wrap: anywhere; }
+.message-skills li.message-skill-retired { border-style: dashed; border-color: var(--color-border-strong); color: var(--color-muted); }
 .message-form > .queue-status { position: relative; }
 .composer-skill-attach { margin-left: auto; }
 .composer-skill-button { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }

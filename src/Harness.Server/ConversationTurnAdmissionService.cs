@@ -31,7 +31,9 @@ internal sealed record ConversationTurnAdmissionOutcome(
     Guid? MessageId = null,
     Guid? RunId = null,
     // Set with ProviderDisabled and ProviderUnsupported, for the surface that words the refusal.
-    RefusedConversationProvider? RefusedProvider = null);
+    RefusedConversationProvider? RefusedProvider = null,
+    // Set with SkillConflict when particular skills were refused (SkillStore.UnattachableAsync).
+    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null);
 
 /// <summary>
 /// The conversation's provider that admission refused: disabled, or (after its Use for changed) no longer for
@@ -472,8 +474,8 @@ internal sealed class ConversationTurnAdmissionService(
                 return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
 
-        if (!await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
-            return new(ConversationTurnAdmissionStatus.SkillConflict);
+        if (await SkillStore.UnattachableAsync(connection, transaction, ownerUserId, skills, cancellationToken) is { } unavailable)
+            return new(ConversationTurnAdmissionStatus.SkillConflict, UnavailableSkills: unavailable);
 
         var runId = Guid.NewGuid();
         var messageId = Guid.NewGuid();

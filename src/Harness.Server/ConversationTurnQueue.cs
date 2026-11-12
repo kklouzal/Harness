@@ -69,6 +69,9 @@ internal sealed class ConversationTurnQueueService(
 
     private static readonly string StagedAttachmentSql = AttachmentProvenance.WebStaged.Replace("source_", "a.source_", StringComparison.Ordinal);
 
+    private static TurnQueueOutcome SkillRefusal(UnavailableSkill[] unavailable) =>
+        new(TurnQueueStatus.SkillConflict, Admission: new(ConversationTurnAdmissionStatus.SkillConflict, UnavailableSkills: unavailable));
+
     internal async Task<TurnQueueOutcome> EnqueueAsync(Guid ownerUserId, Guid conversationId, string content, string requestId,
         IReadOnlyList<Guid> attachmentIds, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null)
     {
@@ -290,8 +293,8 @@ internal sealed class ConversationTurnQueueService(
         }
         if (!await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId, attachments, null, cancellationToken))
             return new(TurnQueueStatus.AttachmentConflict);
-        if (!await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
-            return new(TurnQueueStatus.SkillConflict);
+        if (await SkillStore.UnattachableAsync(connection, transaction, ownerUserId, skills, cancellationToken) is { } unavailable)
+            return SkillRefusal(unavailable);
         var id = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content,
@@ -329,8 +332,8 @@ internal sealed class ConversationTurnQueueService(
             if (attachments is not null && !await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId,
                     attachments, entryId, cancellationToken))
                 return new(TurnQueueStatus.AttachmentConflict);
-            if (skills is not null && !await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
-                return new(TurnQueueStatus.SkillConflict);
+            if (skills is not null && await SkillStore.UnattachableAsync(connection, transaction, ownerUserId, skills, cancellationToken) is { } unavailable)
+                return SkillRefusal(unavailable);
             await using var update = new NpgsqlCommand("""
                 UPDATE run_steering_requests
                 SET content=CASE WHEN @blank THEN @files_only ELSE @content END,
@@ -665,7 +668,7 @@ internal static class ConversationTurnQueueEndpoints
                 error = "This message was already sent to the active run as steering.",
                 code = "request_conflict"
             }),
-            _ => Failure(outcome.Status)
+            _ => Failure(outcome)
         };
     }
 
@@ -677,7 +680,7 @@ internal static class ConversationTurnQueueEndpoints
             return Results.BadRequest(new { error = invalid });
         var outcome = await queue.EditAsync(identity.User.Id, conversationId, entryId, request.Content, request.AttachmentIds,
             cancellationToken, request.SkillIds);
-        return outcome.Status == TurnQueueStatus.Queued ? Results.Ok(outcome.Entry) : Failure(outcome.Status);
+        return outcome.Status == TurnQueueStatus.Queued ? Results.Ok(outcome.Entry) : Failure(outcome);
     }
 
     private static async Task<IResult> DeleteAsync(Guid conversationId, Guid entryId, CurrentIdentity identity,
@@ -686,10 +689,10 @@ internal static class ConversationTurnQueueEndpoints
         var outcome = await queue.DeleteAsync(identity.User.Id, conversationId, entryId, cancellationToken);
         return outcome.Status == TurnQueueStatus.Queued
             ? Results.Ok(new { attachmentIds = outcome.ReleasedAttachmentIds })
-            : Failure(outcome.Status);
+            : Failure(outcome);
     }
 
-    private static IResult Failure(TurnQueueStatus status) => status switch
+    private static IResult Failure(TurnQueueOutcome outcome) => outcome.Status switch
     {
         TurnQueueStatus.Gone => Results.NotFound(new
         {
@@ -703,8 +706,8 @@ internal static class ConversationTurnQueueEndpoints
         }),
         TurnQueueStatus.ContentConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.ContentConflict))!,
         TurnQueueStatus.AttachmentConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.AttachmentConflict))!,
-        TurnQueueStatus.SkillConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict))!,
+        TurnQueueStatus.SkillConflict => FeatureEndpoints.AdmissionFailure(outcome.Admission ?? new(ConversationTurnAdmissionStatus.SkillConflict))!,
         TurnQueueStatus.InvalidContent => Results.BadRequest(new { error = "A queued message needs text or at least one file." }),
-        _ => throw new InvalidOperationException($"Unexpected queue outcome '{status}'.")
+        _ => throw new InvalidOperationException($"Unexpected queue outcome '{outcome.Status}'.")
     };
 }

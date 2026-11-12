@@ -2811,10 +2811,12 @@ internal static class FeatureEndpoints
         {
             error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
         }),
+        // Names the refused skills (unavailableSkills: id and title, null for one that no longer exists).
         ConversationTurnAdmissionStatus.SkillConflict => Results.Conflict(new
         {
-            error = $"One or more attached skills can no longer be attached (retired or deleted in the Skill Library), there are more than {SkillStore.MaximumAttachedSkills}, or they differ from the original request. Remove them and send again.",
-            code = "skill_unavailable"
+            error = SkillStore.UnavailableText(outcome.UnavailableSkills),
+            code = "skill_unavailable",
+            unavailableSkills = (outcome.UnavailableSkills ?? []).Select(skill => new { id = skill.Id, title = skill.Title }).ToArray()
         }),
         // Names the provider, the cause and the fix (a disabled personal default keeps applying to new conversations).
         ConversationTurnAdmissionStatus.ProviderDisabled or ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
@@ -3265,7 +3267,7 @@ internal static class FeatureEndpoints
                 error = "The current turn cannot accept more steering text; send the queued message as a new turn.",
                 code = "transcript_limit"
             }),
-            RunSteeringRequestStatus.SkillUnavailable => AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict))!,
+            RunSteeringRequestStatus.SkillUnavailable => AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict, UnavailableSkills: outcome.UnavailableSkills))!,
             RunSteeringRequestStatus.QueuedWithFiles => Results.Conflict(new
             {
                 error = "This queued message has files, and files are sent with a turn of their own, not as steering. It stays queued.",

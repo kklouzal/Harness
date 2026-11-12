@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
   decodeSkillPage, describeSkillRetention, documentFromForm, emptySkillForm, formFromDocument, libraryListPath, renderSkillBody,
   SKILL_BODY_MAX_BYTES, skillParts, validateSkillForm, type SkillDocument,
@@ -125,4 +126,42 @@ test('the picker says which attached skill the 24 KiB delivery window would hold
   // As the server: a skill that does not fit is skipped and a later smaller one still fits.
   assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400), sized(4, 500)]), [sized(3, 8400)])
   assert.equal(heldBackWarning([chip(1), chip(2), chip(3)]), null)
+})
+
+test('Edit and resend offers a sent message’s attachable skills, at most three, and names what it left out', async () => {
+  const { editedTurnSkills } = await import('./skillChips.ts')
+  // Steering delivered to the run joined a fourth and fifth skill to the message the person now edits.
+  const sent = [chip(1), chip(2), chip(3), chip(4), chip(5)]
+  assert.deepEqual(editedTurnSkills(sent), { staged: [chip(1), chip(2), chip(3)],
+    note: '“Skill 4” and “Skill 5” are left out: a message carries at most 3 skills.' })
+  // A skill retired since it was attached is not offered again, and the note says so.
+  const retired = { ...chip(2), attachable: false }
+  assert.deepEqual(editedTurnSkills([chip(1), retired, { ...chip(3), attachable: true }]), { staged: [chip(1), { ...chip(3), attachable: true }],
+    note: '“Skill 2” was retired in the Skill Library, so the edited message does not carry it.' })
+  assert.deepEqual(editedTurnSkills([chip(1)]), { staged: [chip(1)], note: null })
+  assert.deepEqual(editedTurnSkills(undefined), { staged: [], note: null })
+  const workspace = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
+  assert.match(workspace, /const offered = editedTurnSkills\(message\.skills\)\n\s*setStagedSkills\(conversationId, offered\.staged\)/)
+  assert.match(readFileSync(new URL('./ChatComposer.tsx', import.meta.url), 'utf8'), /\{skillNote && <p className="attachment-notice" role="status">\{skillNote\}<\/p>\}/)
+})
+
+test('a skill_unavailable refusal names every refused skill, a deleted one by its pill', async () => {
+  const { skillRefusalText, isSkillChip } = await import('./skillChips.ts')
+  const { ApiError } = await import('./appApi.ts')
+  const refusal = (unavailableSkills: unknown) => new ApiError('server words', 409, 'skill_unavailable', { code: 'skill_unavailable', unavailableSkills })
+  // Retired: the server's title; deleted: none on the server, so the pill's.
+  assert.equal(skillRefusalText(refusal([{ id: chip(1).id, title: 'Skill 1' }, { id: chip(2).id, title: null }]), [chip(1), chip(2)]),
+    '“Skill 1” and “Skill 2” can no longer be attached (retired or deleted in the Skill Library). Remove them and send again.')
+  assert.equal(skillRefusalText(refusal([{ id: chip(3).id, title: null }]), [chip(3)]),
+    '“Skill 3” can no longer be attached (retired or deleted in the Skill Library). Remove it and send again.')
+  // Nothing to name (too many, or a title nobody knows): the server's own words stand.
+  assert.equal(skillRefusalText(refusal([]), [chip(1)]), null)
+  assert.equal(skillRefusalText(refusal([{ id: chip(4).id, title: null }]), [chip(1)]), null)
+  assert.equal(skillRefusalText(new ApiError('busy', 409, 'conversation_busy'), [chip(1)]), null)
+  // A message chip says whether its skill can still be attached.
+  assert.equal(isSkillChip({ ...chip(1), attachable: false }), true)
+  assert.equal(isSkillChip({ ...chip(1), attachable: 'no' }), false)
+  for (const file of ['./ChatWorkspace.tsx', './queuedTurnDispatch.ts'])
+    assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /skillRefusalText\(reason, /)
+  assert.match(readFileSync(new URL('./ChatTranscript.tsx', import.meta.url), 'utf8'), /Skill: \{skill\.title\} \(retired\)/)
 })
