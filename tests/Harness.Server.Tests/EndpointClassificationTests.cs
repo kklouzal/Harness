@@ -434,6 +434,7 @@ public sealed class EndpointClassificationTests
         "GET /api/channel-bindings",
         "GET /api/channel-bindings/conversations",
         "GET /api/channel-bindings/tools",
+        "GET /api/channel-bindings/{bindingId}/channel-name",
         "GET /api/channel-bindings/{bindingId}/voice",
         "GET /api/channel-bindings/{bindingId}/voice/activity",
         "GET /api/channel-bindings/{bindingId}/voice/context",
