@@ -246,7 +246,8 @@ internal sealed class ConversationTurnAdmissionService(
                 CASE WHEN r.request_content_sha256 IS NULL THEN m.content=@content
                      ELSE r.request_content_sha256=sha256(convert_to(@content, 'UTF8')) END,
                 r.id, r.request_answer_to_question_id IS NOT DISTINCT FROM @question_id
-                    AND r.request_resume_run_id IS NOT DISTINCT FROM @resume_run_id
+                    AND r.request_resume_run_id IS NOT DISTINCT FROM @resume_run_id,
+                r.request_skill_ids
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -258,9 +259,10 @@ internal sealed class ConversationTurnAdmissionService(
               AND r.request_id = @request_id;
             """;
         const string runSql = """
-            INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, request_answer_to_question_id, request_resume_run_id, execution_scope_id, status)
+            INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, request_skill_ids, request_answer_to_question_id, request_resume_run_id, execution_scope_id, status)
             VALUES (@id, @owner_user_id, @conversation_id, @request_id,
                 CASE WHEN @request_id IS NULL THEN NULL ELSE sha256(convert_to(@content, 'UTF8')) END,
+                CASE WHEN @request_id IS NULL THEN NULL ELSE @skills END,
                 @question_id, @resume_run_id, @scope_id, 'queued');
             """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content)";
@@ -304,13 +306,19 @@ internal sealed class ConversationTurnAdmissionService(
                         return new(ConversationTurnAdmissionStatus.RequestConflict);
                     var replayMessageId = replayReader.GetGuid(0);
                     var replayRunId = replayReader.GetGuid(2);
+                    var replaySkills = replayReader.IsDBNull(4) ? null : replayReader.GetFieldValue<Guid[]>(4);
                     await replayReader.DisposeAsync();
                     var replayAttachments = await ReadAttachmentIdsAsync(
                         connection, transaction, ownerUserId, conversationId,
                         replayMessageId, cancellationToken);
                     if (!replayAttachments.SequenceEqual(attachments))
                         return new(ConversationTurnAdmissionStatus.AttachmentConflict);
-                    if (!(await SkillStore.AttachedAsync(connection, transaction, replayMessageId, cancellationToken)).SequenceEqual(skills))
+                    // The skills this request sent, as recorded with it: steering that joined skills to the message
+                    // since, or a sent skill deleted since, leaves the request the same. A run admitted before schema 28
+                    // (or a queued message promoted to a turn, whose queue entry keeps its skills) recorded none, and is
+                    // compared with its message's attachments, as that schema did.
+                    replaySkills ??= await SkillStore.AttachedAsync(connection, transaction, replayMessageId, cancellationToken);
+                    if (!replaySkills.SequenceEqual(skills))
                         return new(ConversationTurnAdmissionStatus.SkillConflict);
                     return new(ConversationTurnAdmissionStatus.Replayed, conversationId,
                         replayMessageId, replayRunId);
@@ -488,6 +496,7 @@ internal sealed class ConversationTurnAdmissionService(
             run.Parameters.AddWithValue("conversation_id", conversationId);
             run.Parameters.Add("request_id", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)requestId ?? DBNull.Value;
             run.Parameters.AddWithValue("content", content);
+            run.Parameters.Add("skills", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid).Value = skills;
             run.Parameters.Add("question_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)expectedQuestionId ?? DBNull.Value;
             run.Parameters.Add("resume_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
             run.Parameters.AddWithValue("scope_id", executionScopeId);

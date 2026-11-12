@@ -183,29 +183,37 @@ public sealed class SchemaChainSeventeenToTwentyThreePostgreSqlTests
             "UPDATE coding_checkpoints SET run_id=NULL WHERE id=@id", ("id", turn)))).SqlState);
         await ExecuteAsync(cs, "UPDATE coding_checkpoints SET run_id=@run WHERE id=@id", ("id", milestone), ("run", codingRun));
 
-        // Schemas 24 to 27 are in place over these rows: the checkpoint notice column, the run announcement, the channel
-        // name of a binding and the skill origin.
+        // Schemas 24 to 28 are in place over these rows: the checkpoint notice column, the run announcement, the channel
+        // name of a binding, the skill origin and a request's own skills.
         const string LaterStepsSql = """
             SELECT concat(
                 (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='coding_checkpoints' AND column_name='noted_at'),
                 (SELECT count(*) FROM pg_trigger WHERE tgrelid='runs'::regclass AND tgname='runs_directory_activity'),
                 (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='channel_bindings' AND column_name='native_conversation_name'),
-                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='skills' AND column_name='origin'))
+                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='skills' AND column_name='origin'),
+                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='runs' AND column_name='request_skill_ids'))
             """;
-        Assert.Equal("1111", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal("11111", await ScalarAsync<string>(cs, LaterStepsSql));
 
-        // Down to 26 first: schema 27's step alone goes and every row stays.
+        // Down to 27 first: schema 28's step alone goes and every row stays.
         var beforeDown = await ScalarAsync<string>(cs, StateSql);
-        await ExecuteAsync(cs, SchemaVersionTwentySevenPostgreSqlTests.RestoreSchemaTwentySixSql);
-        Assert.Equal(26, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("1110", await ScalarAsync<string>(cs, LaterStepsSql));
+        await ExecuteAsync(cs, SchemaVersionTwentyEightPostgreSqlTests.RestoreSchemaTwentySevenSql);
+        Assert.Equal(27, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("11110", await ScalarAsync<string>(cs, LaterStepsSql));
         Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
 
-        // Then down to 24 (the chain repeats schema 27's step, which finds nothing left): every row stays, and a turn
-        // is written as before.
+        // Then down to 26 (the chain repeats schema 28's step, which finds nothing left): schema 27's step goes and
+        // every row stays.
+        await ExecuteAsync(cs, SchemaVersionTwentySevenPostgreSqlTests.RestoreSchemaTwentySixSql);
+        Assert.Equal(26, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("11100", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
+
+        // Then down to 24 (the chain repeats the steps of schemas 28 and 27, which find nothing left): every row stays,
+        // and a turn is written as before.
         await ExecuteAsync(cs, SchemaVersionTwentyFivePostgreSqlTests.RestoreSchemaTwentyFourSql);
         Assert.Equal(24, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("1000", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal("10000", await ScalarAsync<string>(cs, LaterStepsSql));
         Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
         await ExecuteAsync(cs, "INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(gen_random_uuid(),@owner,@job_conversation,'cancelled')",
             ("owner", owner), ("job_conversation", jobConversation));

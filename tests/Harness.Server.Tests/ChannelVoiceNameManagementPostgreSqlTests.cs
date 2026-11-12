@@ -162,6 +162,29 @@ public sealed partial class ChannelManagementPostgreSqlTests
             return updated;
         }
 
+        // Why the last channel-name read missed and whether its time is set ("offline:t"), or ":f" when nothing is recorded.
+        internal async Task<string> NameMissAsync(Guid binding)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT concat(native_conversation_name_miss, ':', native_conversation_name_missed_at IS NOT NULL) FROM channel_bindings WHERE id=@id",
+                connection);
+            command.Parameters.AddWithValue("id", binding);
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+
+        internal async Task MissNameAsync(Guid binding)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(
+                "UPDATE channel_bindings SET native_conversation_name_miss='offline', native_conversation_name_missed_at=clock_timestamp() WHERE id=@id",
+                connection);
+            command.Parameters.AddWithValue("id", binding);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+
         internal async Task<bool> StoredAsync(Guid binding)
         {
             await using var connection = new NpgsqlConnection(_connectionString);
@@ -341,12 +364,14 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 discovery.ChannelName = "Hall";
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.Equal("Hall", Name(binding));
-                // ...and another channel never inherits it.
+                // ...and another channel never inherits it, nor the last read's miss (a save made its own lookup).
+                await fixture.MissNameAsync(binding.GetProperty("id").GetGuid());
                 discovery.ChannelName = null;
                 body["nativeConversationId"] = "named-voice-two";
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.Null(Name(binding));
                 Assert.Equal(JsonValueKind.Null, binding.GetProperty("nativeConversationNameObservedAt").ValueKind);
+                Assert.Equal(":f", await fixture.NameMissAsync(binding.GetProperty("id").GetGuid()));
             }, discovery);
         }
 

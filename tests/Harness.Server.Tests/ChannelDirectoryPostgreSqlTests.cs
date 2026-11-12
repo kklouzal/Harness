@@ -446,13 +446,27 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
                 Assert.Single(fixture.Plugin.Calls);
                 await fixture.UpdateAccountAsync("enabled=TRUE");
+                // Within a minute of a read that gave no current name, an opening gives that answer without asking again,
+                // so repeated opens cannot keep reading the directory; after it, the next opening reads once more.
+                Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Single(fixture.Plugin.Calls);
+                const string AgeMiss = "UPDATE channel_bindings SET native_conversation_name_missed_at=clock_timestamp()-interval '61 seconds' WHERE id=@binding";
+                await fixture.ExecuteAsync(AgeMiss, binding);
                 fixture.Plugin.Failure = new ChannelAuthenticationUnavailableException("bridge down");
                 Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(2, fixture.Plugin.Calls.Count);
+                for (var open = 0; open < 3; open++)
+                    Assert.Equal(("offline", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(2, fixture.Plugin.Calls.Count);
                 // A refusal from the channel (no directory visibility) is not "offline": the channel is not listed.
+                await fixture.ExecuteAsync(AgeMiss, binding);
                 fixture.Plugin.Failure = new ChannelManagementValidationException("not visible");
                 Assert.Equal(("unlisted", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(("unlisted", "Known fixture channel"), await ReadAsync(binding));
+                Assert.Equal(3, fixture.Plugin.Calls.Count);
                 Assert.Equal((Name: "Known fixture channel", Observed: true), await fixture.StoredNameAsync(binding));
                 fixture.Plugin.Failure = null;
+                await fixture.ExecuteAsync(AgeMiss, binding);
                 Assert.Equal(("current", "Known fixture channel"), await ReadAsync(binding));
                 Assert.Equal(4, fixture.Plugin.Calls.Count);
 
@@ -460,6 +474,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_id='gone-room', native_conversation_name=NULL, "
                     + "native_conversation_name_observed_at=NULL WHERE id=@binding", binding);
                 Assert.Equal(("unlisted", (string?)null), await ReadAsync(binding));
+                Assert.Equal(("unlisted", (string?)null), await ReadAsync(binding));
+                Assert.Equal(5, fixture.Plugin.Calls.Count);
 
                 // The binding form's directory read names the caller's bindings in that server, without an open.
                 await fixture.ExecuteAsync("UPDATE channel_bindings SET native_conversation_id='voice-room' WHERE id=@binding", binding);

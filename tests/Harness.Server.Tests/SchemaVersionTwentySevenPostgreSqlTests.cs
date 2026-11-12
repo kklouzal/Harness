@@ -14,7 +14,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentySevenPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentySixSql = """
+    internal const string RestoreSchemaTwentySixSql = SchemaVersionTwentyEightPostgreSqlTests.RestoreSchemaTwentySevenSql + """
         UPDATE harness_schema_version SET version = 26;
         DROP TRIGGER IF EXISTS run_steering_requests_skills_delivered ON run_steering_requests;
         DROP FUNCTION IF EXISTS harness_steering_skills_delivered();

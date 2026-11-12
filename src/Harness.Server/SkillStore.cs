@@ -367,6 +367,13 @@ internal sealed class SkillStore
             EXECUTE FUNCTION harness_steering_skills_delivered();
         """;
 
+    // Schema 28: the skills a turn's request sent, in order, recorded with it (request_id set) so that a replay of the
+    // request is compared with them and not with the message's attachments, which steering adds to and a deleted skill
+    // leaves. Null on a run admitted before this step and on a promoted queued message (its entry's skill_ids).
+    internal const string RequestSkillsSchemaSql = """
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_skill_ids uuid[];
+        """;
+
     internal const int MaximumAttachedSkills = 3;
 
     // Null when every id names one of the owner's skills that can be attached now (active or shadow). Otherwise the ones
@@ -418,7 +425,7 @@ internal sealed class SkillStore
         return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    // The skills attached to a message, in order (replays compare them).
+    // The skills attached to a message, in order (a replay of a run that recorded no request skills compares them).
     internal static async Task<Guid[]> AttachedAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid message,
         CancellationToken cancellationToken)
     {
