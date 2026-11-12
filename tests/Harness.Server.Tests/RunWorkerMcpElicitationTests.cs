@@ -83,7 +83,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var pending = await PendingAsync(fixture);
                 McpWireContract.Elicitation(JsonSerializer.SerializeToElement(pending, SnapshotJson));
                 Assert.Equal(("ref", "ask", "form", "Which branch should be deployed?"), (pending.ServerName, pending.ToolName, pending.Mode, pending.Message));
-                Assert.True(subscription.DurableStateChanges.TryRead(out _));
+                // The change is signalled after its commit, so the row can be visible a moment before the signal.
+                Assert.True(await subscription.DurableStateChanges.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token));
                 foreach (var (content, field) in new[] { ("""{"count":2}""", "content.branch"), ("""{"branch":"prod"}""", "content.branch"),
                     ("""{"branch":"main","count":7}""", "content.count"), ("""{"branch":"main","extra":1}""", "content") })
                 {
