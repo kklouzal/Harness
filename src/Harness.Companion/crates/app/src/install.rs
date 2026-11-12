@@ -147,17 +147,83 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
 
 /// Every check that can refuse this setup, before anything on the computer changes.
 pub fn prepare_setup(options: &SetupOptions) -> Result<SetupPlan, Failure> {
-    let executable = current_exe()?;
-    if is_installed_layout(&executable) {
-        return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "An installed companion cannot run setup. Download a fresh setup file from the Add device page."));
+    LoadedSetup::load(options)?.plan(options)
+}
+
+/// This binary, where it installs, and the registration it carries or a person chose: read once, so a generic
+/// installer asks for its file once however many decisions follow.
+struct LoadedSetup {
+    executable: PathBuf,
+    paths: Paths,
+    machine: MachinePaths,
+    registration: Registration,
+    registration_file: Option<PathBuf>,
+}
+
+impl LoadedSetup {
+    fn load(options: &SetupOptions) -> Result<Self, Failure> {
+        let executable = current_exe()?;
+        if is_installed_layout(&executable) {
+            return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "An installed companion cannot run setup. Download a fresh setup file from the Add device page."));
+        }
+        let paths = Paths::for_user()?;
+        let machine = MachinePaths::system();
+        let (registration, registration_file) = load_registration(&executable, options)?;
+        Ok(Self { executable, paths, machine, registration, registration_file })
     }
-    let paths = Paths::for_user()?;
-    let machine = MachinePaths::system();
-    let (registration, registration_file) = load_registration(&executable, options)?;
-    let existing = crate::state::read_config(&paths)?;
-    let now = harness_companion_trust::now_unix();
-    let SetupDecision { repair, replaces_identity } = decide_setup(options, &existing, &registration, &machine, now)?;
-    Ok(SetupPlan { options: options.clone(), executable, paths, machine, registration, registration_file, replaces_identity, repair, now })
+
+    fn plan(&self, options: &SetupOptions) -> Result<SetupPlan, Failure> {
+        let existing = crate::state::read_config(&self.paths)?;
+        let now = harness_companion_trust::now_unix();
+        let SetupDecision { repair, replaces_identity } = decide_setup(options, &existing, &self.registration, &self.machine, now)?;
+        Ok(SetupPlan {
+            options: options.clone(),
+            executable: self.executable.clone(),
+            paths: self.paths.clone(),
+            machine: self.machine.clone(),
+            registration: self.registration.clone(),
+            registration_file: self.registration_file.clone(),
+            replaces_identity,
+            repair,
+            now,
+        })
+    }
+}
+
+/// What the wizard says before offering to replace this computer's registration, for the two refusals a replacement
+/// answers: a registration with another Harness, and one that Harness removed. Opening a setup file passes no option,
+/// so the wizard's explicit choice is how a person without a command line makes the deliberate replacement spec 7.3
+/// asks for. Every other refusal stands.
+pub fn replacement_offer(refusal: &Failure) -> Option<&'static str> {
+    match refusal.code.as_str() {
+        codes::WRONG_INSTANCE => Some("This computer is registered with another Harness. Nothing changes unless you choose to replace that registration: its device identity on this computer is then deleted, and this computer is registered with the Harness below as a new device."),
+        codes::REGISTRATION_REMOVED => Some("This computer's registration was removed from Harness, and a removed identity stays removed. Nothing changes unless you choose to replace it: this computer is then registered again as a new device."),
+        _ => None,
+    }
+}
+
+/// A setup that can only proceed as a replacement of this computer's registration.
+pub struct Replacement {
+    /// What the wizard says before the choice ([`replacement_offer`]).
+    pub offer: &'static str,
+    /// The plain setup's refusal: what anything other than the wizard's explicit choice reports.
+    pub refusal: Failure,
+}
+
+/// The setup a person who opened this file can choose: the plain one, or, where only a replacement could proceed,
+/// that replacement, prepared with every check `--replace` passes. A refusal of the replacement itself, such as an
+/// expired file, is returned as it is.
+pub fn prepare_wizard_setup() -> Result<(SetupPlan, Option<Replacement>), Failure> {
+    let plain = SetupOptions::default();
+    let loaded = LoadedSetup::load(&plain)?;
+    match loaded.plan(&plain) {
+        Ok(plan) => Ok((plan, None)),
+        Err(refusal) => match replacement_offer(&refusal) {
+            // The file a generic installer asked for is the one replacing (`retry_options` carries it on).
+            Some(offer) => Ok((loaded.plan(&SetupOptions { replace: true, registration: loaded.registration_file.clone(), ..plain })?, Some(Replacement { offer, refusal }))),
+            None => Err(refusal),
+        },
+    }
 }
 
 /// Every rule about the setup file against what is installed. Reads only the ledger.

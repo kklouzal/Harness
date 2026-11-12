@@ -6,6 +6,7 @@ fn intro(repair: bool) -> SetupIntro {
         harness_url: "https://harness.example.test".into(),
         computer_name: "workstation-7".into(),
         repair,
+        replace: None,
         permission_note: "Windows may ask for your permission for that one step.".into(),
         tray_note: "Look for the Harness icon in your system tray.".into(),
         steps: vec!["First".into(), "Second".into(), "Third".into()],
@@ -121,6 +122,35 @@ fn exit_leaves_and_next_begins() {
     let mut rig = Rig::new(Wizard::new(intro(true)));
     assert!(rig.text().contains("Repair Harness Companion"));
     assert_eq!(rig.click("Repair"), Action::Begin);
+}
+
+fn replacing() -> SetupIntro {
+    SetupIntro { replace: Some("This computer is registered with another Harness. Nothing changes unless you choose to replace that registration.".into()), ..intro(false) }
+}
+
+/// Opening a setup file passes no option, so a replacement is a choice on the page: never preselected, never the
+/// Enter key's until it is made, and Exit still leaves with nothing changed (spec 7.3: an explicit install action).
+#[test]
+fn a_replacement_waits_for_the_explicit_choice() {
+    let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+    let mut rig = Rig::new(Wizard::new(replacing()));
+    let text = rig.text();
+    assert!(text.contains("Replace this computer's registration?"), "{text}");
+    assert!(text.contains("registered with another Harness"), "{text}");
+    assert!(text.contains("https://harness.example.test"), "{text}");
+    assert!(text.contains("a setup file you just downloaded yourself"), "{text}");
+    assert!(!text.contains("Next"), "{text}");
+    assert_eq!(rig.click("Replace"), Action::None, "not chosen yet");
+    assert_eq!(rig.pass(enter()).0, Action::None, "Enter does not choose it either");
+    assert_eq!(rig.wizard.page, Page::Welcome);
+    rig.click("Replace this computer's registration with the Harness below");
+    assert!(rig.wizard.replace_chosen);
+    assert_eq!(rig.click("Replace"), Action::Begin);
+    assert_eq!(rig.pass(enter()).0, Action::Begin);
+
+    let mut rig = Rig::new(Wizard::new(replacing()));
+    assert_eq!(rig.click("Exit"), Action::Close);
+    assert_eq!(rig.wizard.outcome(), SetupOutcome::Cancelled);
 }
 
 #[test]

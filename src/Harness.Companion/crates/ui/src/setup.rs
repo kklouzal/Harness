@@ -22,6 +22,9 @@ pub struct SetupIntro {
     pub computer_name: String,
     /// Fixing an existing install rather than adding this computer.
     pub repair: bool,
+    /// This setup can only replace this computer's registration, and why: Next then waits for the person to tick the
+    /// choice. None for a plain install or repair.
+    pub replace: Option<String>,
     /// What the person may be asked for the one elevated step.
     pub permission_note: String,
     /// Where the running companion is reached after setup.
@@ -83,11 +86,18 @@ pub(crate) struct Wizard {
     waiting: std::collections::VecDeque<SetupEvent>,
     step: usize,
     step_since: Option<Instant>,
+    /// The person ticked the replacement choice ([`SetupIntro::replace`]).
+    replace_chosen: bool,
 }
 
 impl Wizard {
     pub(crate) fn new(intro: SetupIntro) -> Self {
-        Self { intro, page: Page::Welcome, events: None, waiting: Default::default(), step: 0, step_since: None }
+        Self { intro, page: Page::Welcome, events: None, waiting: Default::default(), step: 0, step_since: None, replace_chosen: false }
+    }
+
+    /// The welcome page's main button may start: always, except a replacement nobody has chosen yet.
+    fn may_begin(&self) -> bool {
+        self.intro.replace.is_none() || self.replace_chosen
     }
 
     pub(crate) fn begin(&mut self, events: Receiver<SetupEvent>) {
@@ -187,7 +197,8 @@ impl Wizard {
         // The page's main button, for someone who just answered the permission prompt from the keyboard.
         if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             action = match self.page {
-                Page::Welcome => Action::Begin,
+                Page::Welcome if self.may_begin() => Action::Begin,
+                Page::Welcome => Action::None,
                 Page::Installing => Action::None,
                 Page::Finished(_) | Page::Failed(_) => Action::Close,
             };
@@ -198,7 +209,8 @@ impl Wizard {
             let row = egui::vec2(ui.available_width(), BUTTON_ROW);
             ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| match &self.page {
                 Page::Welcome => {
-                    if ui.button(if self.intro.repair { "Repair" } else { "Next" }).clicked() {
+                    let label = if self.intro.replace.is_some() { "Replace" } else if self.intro.repair { "Repair" } else { "Next" };
+                    if ui.add_enabled(self.may_begin(), egui::Button::new(label)).clicked() {
                         action = Action::Begin;
                     }
                     if ui.button("Exit").clicked() {
@@ -227,7 +239,7 @@ impl Wizard {
                 header(ui, icon, self.heading());
                 ui.add_space(12.0);
                 match &self.page {
-                    Page::Welcome => draw_welcome(ui, &self.intro),
+                    Page::Welcome => draw_welcome(ui, &self.intro, &mut self.replace_chosen),
                     Page::Installing => draw_progress(ui, &self.intro.steps, self.step),
                     Page::Finished(summary) => draw_finished(ui, &self.intro, summary),
                     Page::Failed(message) => draw_failed(ui, message),
@@ -239,6 +251,7 @@ impl Wizard {
 
     fn heading(&self) -> &'static str {
         match (&self.page, self.intro.repair) {
+            (Page::Welcome, _) if self.intro.replace.is_some() => "Replace this computer's registration?",
             (Page::Welcome, false) => "Welcome to Harness Companion",
             (Page::Welcome, true) => "Repair Harness Companion",
             (Page::Installing, _) => "Setting things up",
@@ -267,8 +280,15 @@ fn fact(ui: &mut egui::Ui, name: &str, value: &str) {
     });
 }
 
-fn draw_welcome(ui: &mut egui::Ui, intro: &SetupIntro) {
-    if intro.repair {
+fn draw_welcome(ui: &mut egui::Ui, intro: &SetupIntro, replace_chosen: &mut bool) {
+    if let Some(offer) = &intro.replace {
+        ui.colored_label(ui.visuals().warn_fg_color, offer);
+        ui.add_space(8.0);
+        // Nothing preselected: a setup file someone else sent, or an old one opened again, changes nothing by itself.
+        ui.checkbox(replace_chosen, "Replace this computer's registration with the Harness below");
+        ui.add_space(4.0);
+        ui.label("Only do this with a setup file you just downloaded yourself from the Add device page.");
+    } else if intro.repair {
         ui.label("This puts Harness Companion back in working order on this computer. Your registration with Harness stays as it is.");
     } else {
         ui.label("Harness Companion connects this computer to your Harness server, so your agents can work here as well as on the server.");

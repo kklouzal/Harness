@@ -339,8 +339,9 @@ mod windows {
     /// What the wizard says about the one elevated step.
     pub const TRUST_STEP: &str = "Adding the Harness root certificate (answer the Windows prompt if it asks)";
     pub const ELEVATION_NOTE: &str = "Windows may ask for your permission for that one step, and the prompt will say the publisher is unknown, because this program is not code-signed.";
-    /// Opening the file from Explorer passes no options, so this names the way that does.
-    pub const REPLACE_HOW: &str = "Opening the file cannot do that: in Command Prompt, type the file's path (in quotes if it has spaces), then a space and --replace.";
+    /// Opening the file from Explorer passes no options, so this names the way that does. (The setup window offers the
+    /// replacement itself only where plain setup would refuse: another Harness, or a removed registration.)
+    pub const REPLACE_HOW: &str = "In Command Prompt, type the file's path (in quotes if it has spaces), then a space and --replace.";
     pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
 
     pub fn notify_user(title: &str, text: &str) {
