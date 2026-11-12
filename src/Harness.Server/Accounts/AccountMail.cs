@@ -161,7 +161,9 @@ internal sealed class AccountMailService(
         var stage = exception switch
         {
             AuthenticationException => "The mail server refused the username and password",
-            SslHandshakeException => "A secure connection could not be established (the server's certificate must be trusted, and the port must offer TLS on 465 or STARTTLS otherwise)",
+            // Revocation is checked too (MailKit's default): a private CA's certificate must name a CRL or OCSP responder
+            // this server can reach, or the handshake fails although the CA itself is trusted.
+            SslHandshakeException => "A secure connection could not be established (the port must offer TLS on 465 or STARTTLS otherwise, and the server's certificate must be trusted here and name a revocation list or OCSP responder this server can reach)",
             SmtpCommandException => "The mail server refused the message",
             SmtpProtocolException or MailKit.ProtocolException => "The mail server did not answer as an SMTP server",
             System.Net.Sockets.SocketException or IOException => "The mail server could not be reached",
@@ -173,6 +175,9 @@ internal sealed class AccountMailService(
         // Line breaks become spaces (MailKit's certificate failures list their reasons on separate lines), runs of them one.
         var flattened = string.Join(' ', new string(exception.Message.Select(character => char.IsControl(character) ? ' ' : character).ToArray())
             .Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        // A reason MailKit lists twice (a chain element's revocation statuses share one text) is said once.
+        var items = flattened.Split('•', StringSplitOptions.TrimEntries);
+        flattened = string.Join(" • ", items.Where((item, index) => index == 0 || item.Length > 0 && Array.IndexOf(items, item, 1) == index));
         var detail = flattened.Length > 400 ? flattened[..400] : flattened;
         return detail.Length == 0 ? $"{stage}." : $"{stage}: {detail.TrimEnd('.')}.";
     }

@@ -14,7 +14,7 @@ internal static class AccountEndpoints
 
     internal sealed record LoginRequest(string? Username, string? Password);
     internal sealed record ActivateRequest(string? Capability, string? Password);
-    internal sealed record ActivationCheckRequest(string? Capability);
+    internal sealed record CapabilityCheckRequest(string? Capability);
     internal sealed record ResetRequest(string? Username);
     internal sealed record ResetCompleteRequest(string? Capability, string? Password);
     internal sealed record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
@@ -37,6 +37,7 @@ internal static class AccountEndpoints
         app.MapPost("/api/auth/activate/check", CheckActivationAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/password-reset/request", RequestResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/password-reset/complete", CompleteResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
+        app.MapPost("/api/auth/password-reset/check", CheckResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/activity", ActivityAsync);
         app.MapPost("/api/auth/reauthenticate", ReauthenticateAsync);
 
@@ -193,7 +194,7 @@ internal static class AccountEndpoints
     // For the page a link opens: whether the form is worth filling in. It shares the redemption's limit, so it adds no
     // guesses, and answers only what a redemption attempt answers (AccountStore.IsRedeemableAsync).
     private static async Task<IResult> CheckActivationAsync(
-        ActivationCheckRequest request, HttpContext context, AccountStore store, AccountRateLimits limits, CancellationToken cancellationToken)
+        CapabilityCheckRequest request, HttpContext context, AccountStore store, AccountRateLimits limits, CancellationToken cancellationToken)
     {
         if (!limits.TryAcquire(context, "activate", null)) return RateLimited();
         if (request.Capability is null) return Results.BadRequest(new { error = "A link is required." });
@@ -232,18 +233,9 @@ internal static class AccountEndpoints
     {
         if (!limits.TryAcquire(context, "reset-complete", null)) return RateLimited();
         var invalid = Results.Json(new { error = "This link is invalid or has expired.", code = "capability_invalid" }, statusCode: StatusCodes.Status400BadRequest);
-        if (request.Capability is null || request.Password is null) return invalid;
-        var separator = request.Capability.IndexOf('.', StringComparison.Ordinal);
-        if (separator <= 0 || !Guid.TryParse(request.Capability[..separator], out var userId)) return invalid;
-        string token;
-        try { token = Base64UrlDecode(request.Capability[(separator + 1)..]); }
-        catch (FormatException) { return invalid; }
-        var account = await users.FindByIdAsync(userId.ToString("D"));
-        // Only what self-service recovery serves: the operator's recovery is an activation link, never this token.
-        if (account is not { State: AccountStates.Active, RecoveryEmailConfirmed: true, RecoveryEmail: not null }
-            || !await mail.IsConfiguredAsync(context.RequestAborted)) return invalid;
-        // The framework validates purpose, expiry and the security stamp.
-        if (!await users.VerifyUserTokenAsync(account, users.Options.Tokens.PasswordResetTokenProvider, UserManager<HarnessAccount>.ResetPasswordTokenPurpose, token)) return invalid;
+        if (request.Password is null || await VerifiedResetAsync(request.Capability, users, mail, context.RequestAborted) is not { } verified) return invalid;
+        var (account, token) = verified;
+        var userId = account.Id;
         // Before the link is spent: a password the policy refuses must not cost the person their link.
         foreach (var validator in users.PasswordValidators)
             if (await validator.ValidateAsync(users, account, request.Password) is { Succeeded: false } refused) return IdentityErrors(refused.Errors);
@@ -251,6 +243,36 @@ internal static class AccountEndpoints
             return invalid;
         registry.InvalidateUser(userId);
         return Results.NoContent();
+    }
+
+    // Whether a reset link can still be redeemed, without changing anything: the reset page asks on arrival, so a used,
+    // replaced or expired link says so before a password is typed twice. It answers no more than a redemption attempt
+    // does, and shares its rate limit.
+    private static async Task<IResult> CheckResetAsync(
+        CapabilityCheckRequest request, HttpContext context, AccountRateLimits limits, UserManager<HarnessAccount> users, AccountMailService mail)
+    {
+        if (!limits.TryAcquire(context, "reset-complete", null)) return RateLimited();
+        if (request.Capability is null) return Results.BadRequest(new { error = "A link is required." });
+        return Results.Ok(new { valid = await VerifiedResetAsync(request.Capability, users, mail, context.RequestAborted) is not null });
+    }
+
+    /// <summary>The account and token of a reset link that can still be redeemed, or null.</summary>
+    private static async Task<(HarnessAccount Account, string Token)?> VerifiedResetAsync(
+        string? capability, UserManager<HarnessAccount> users, AccountMailService mail, CancellationToken cancellationToken)
+    {
+        if (capability is null) return null;
+        var separator = capability.IndexOf('.', StringComparison.Ordinal);
+        if (separator <= 0 || !Guid.TryParse(capability[..separator], out var userId)) return null;
+        string token;
+        try { token = Base64UrlDecode(capability[(separator + 1)..]); }
+        catch (FormatException) { return null; }
+        var account = await users.FindByIdAsync(userId.ToString("D"));
+        // Only what self-service recovery serves: the operator's recovery is an activation link, never this token.
+        if (account is not { State: AccountStates.Active, RecoveryEmailConfirmed: true, RecoveryEmail: not null }
+            || !await mail.IsConfiguredAsync(cancellationToken)) return null;
+        // The framework validates purpose, expiry and the security stamp.
+        return await users.VerifyUserTokenAsync(account, users.Options.Tokens.PasswordResetTokenProvider, UserManager<HarnessAccount>.ResetPasswordTokenPurpose, token)
+            ? (account, token) : null;
     }
 
     private static string Base64UrlEncode(string value) =>

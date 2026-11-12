@@ -164,6 +164,12 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     assert!(!output.status.success());
     assert!(stderr(&output).contains("wrong_instance"), "{}", stderr(&output));
     assert_eq!(env.config()["instance_id"], INSTANCE);
+    // Opened (no option) where the setup window cannot open: the replacement is a choice only that window offers, so
+    // without it the refusal stands and nothing is replaced.
+    let output = env.command(&foreign).env("DISPLAY", ":4242").output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("the setup window could not open") && stderr(&output).contains("wrong_instance"), "{}", stderr(&output));
+    assert_eq!(env.config()["instance_id"], INSTANCE);
     // With the explicit replacement, the identity is new.
     let output = env.run_setup(&foreign, &["--replace"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -174,7 +180,7 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
 #[tokio::test]
 async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
     use harness_companion::failure::codes;
-    use harness_companion::install::{SetupDecision, SetupOptions, decide_setup};
+    use harness_companion::install::{SetupDecision, SetupOptions, decide_setup, replacement_offer};
     use harness_companion::paths::Paths;
     use harness_companion::state::{ConfigStore, RegistrationState, read_config};
     let harness = FakeHarness::start().await;
@@ -202,6 +208,8 @@ async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
     let refusal = decide(&paths).unwrap_err();
     assert_eq!(refusal.code, codes::WRONG_INSTANCE);
     assert!(refusal.message.contains(harness_companion::platform::REPLACE_HOW), "{}", refusal.message);
+    // A person who opened the file is offered the replacement as an explicit choice (the wizard), for this refusal.
+    assert!(replacement_offer(&refusal).is_some_and(|offer| offer.contains("another Harness")));
 
     // What every message about --replace promises. Without it a removed registration stays removed, and the
     // refusal says how to pass it; with it, a registered or removed computer gets a new identity from an
@@ -216,7 +224,13 @@ async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
     let refusal = decide(&paths).unwrap_err();
     assert_eq!(refusal.code, codes::REGISTRATION_REMOVED);
     assert!(refusal.message.contains("--replace") && refusal.message.contains(harness_companion::platform::REPLACE_HOW), "{}", refusal.message);
+    assert!(replacement_offer(&refusal).is_some_and(|offer| offer.contains("removed")));
     assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: true }, "a removed registration");
+    // The replacement keeps every check of its own: an expired file replaces nothing, and that refusal offers nothing.
+    let expired = harness.registration(now() - 100);
+    let refusal = decide_setup(&replace, &read_config(&paths).unwrap(), &expired, &machine, now()).unwrap_err();
+    assert_eq!(refusal.code, codes::SETUP_EXPIRED);
+    assert!(replacement_offer(&refusal).is_none());
     store.update(|config| config.state = RegistrationState::Active).unwrap();
     assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: true }, "a registered computer");
     store.update(|config| config.state = RegistrationState::Unconfigured).unwrap();

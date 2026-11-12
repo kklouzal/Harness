@@ -81,7 +81,7 @@ function createServer() {
 }
 
 const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate', '/api/auth/activate/check',
-  '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
+  '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/password-reset/check', '/api/auth/recovery-email/verify'])
 const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], lastSignInAt: null, ...overrides })
 
 async function handle(server, route, labels) {
@@ -120,8 +120,8 @@ async function handle(server, route, labels) {
     server.signIn(account)
     return reply(server.state())
   }
-  // The activation page asks on arrival. 'bad-capability' still passes here: a link that becomes invalid before the submit.
-  if (pathname === '/api/auth/activate/check')
+  // The activation and reset pages ask on arrival. 'bad-capability' still passes here: a link that becomes invalid before the submit.
+  if (pathname === '/api/auth/activate/check' || pathname === '/api/auth/password-reset/check')
     return reply({ valid: ['good-capability', 'disabled-capability', 'bad-capability'].includes(request.postDataJSON().capability) })
   if (pathname === '/api/auth/activate' || pathname === '/api/auth/password-reset/complete' || pathname === '/api/auth/recovery-email/verify') {
     const body = request.postDataJSON()
@@ -425,7 +425,17 @@ try {
     await first.reload()
     await first.getByText('This Harness has no accounts yet.', { exact: false }).waitFor()
     assert.equal(await first.getByText('Forgot your password?', { exact: false }).count(), 0)
-    server.setupRequired = false
+    // At the narrowest phone width each option stays on one line (a real empty instance at 390 px broke "--" from "bootstrap-admin").
+    const wide = first.viewportSize()
+    await first.setViewportSize({ width: 320, height: 700 })
+    try {
+      assert.deepEqual(await first.locator('.auth-command').evaluateAll((codes) => codes.map((code) => `${code.textContent}:${code.getClientRects().length}`)),
+        ['--bootstrap-admin:1', '--username <name>:1'])
+      assert.equal(await first.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    } finally {
+      await first.setViewportSize(wide)
+      server.setupRequired = false
+    }
     await first.reload()
     // Without mail there is no self-service way back, and the page says who can help instead of offering nothing.
     await first.getByText('Forgot your password? Ask the person who operates this Harness for a recovery link.').waitFor()
@@ -1007,10 +1017,10 @@ try {
       await link.getByRole('heading', { name: heading }).waitFor()
       assert.equal(new URL(link.url()).hash, '')
       assert.equal(await link.evaluate(() => location.hash + location.search), '')
-      // A reset link is not sent on load. An activation link is asked about once, in a POST body, never in an address.
+      // The link is asked about once on load, in a POST body, never in an address.
       await link.getByLabel('New password', { exact: true }).waitFor()
       const onLoad = server.log.slice(start).filter((entry) => JSON.stringify(entry).includes('bad-capability'))
-      assert.deepEqual(onLoad.map((entry) => [entry.method, entry.pathname, entry.search]), route === 'activate' ? [['POST', '/api/auth/activate/check', '']] : [])
+      assert.deepEqual(onLoad.map((entry) => [entry.method, entry.pathname, entry.search]), [['POST', route === 'activate' ? '/api/auth/activate/check' : '/api/auth/password-reset/check', '']])
       // A password shorter than the rule is refused on the page, with the server's wording, before anything is sent.
       await link.getByLabel('New password', { exact: true }).fill('too short')
       await link.getByLabel('Repeat it').fill('too short')
@@ -1050,16 +1060,22 @@ try {
     await link.close()
   })
 
-  await check('a used or expired activation link says so on arrival, without a form to fill in', async () => {
+  for (const [route, checkPath, text] of [
+    ['activate', '/api/auth/activate/check', 'This activation link was already used, was replaced by a newer one, or has expired.'],
+    // Found on a real mail server (round 6): an older reset mail's link showed the form and refused only after both passwords.
+    ['reset', '/api/auth/password-reset/check', 'This reset link was already used, was replaced by a newer one, or has expired (a link lasts 30 minutes).'],
+  ]) await check(`a used or expired ${route} link says so on arrival, without a form to fill in`, async () => {
     const link = await tab(context, 'used-link')
     const start = server.log.length
-    await link.goto(`${origin}/#/activate/used-capability`)
-    await link.getByRole('alert').filter({ hasText: 'This activation link was already used, was replaced by a newer one, or has expired.' }).waitFor()
+    await link.goto(`${origin}/#/${route}/used-capability`)
+    await link.getByRole('alert').filter({ hasText: text }).waitFor()
     assert.equal(await link.getByLabel('New password', { exact: true }).count(), 0)
     assert.equal(new URL(link.url()).hash, '')
     await focusOn(link, 'Continue to Harness')
-    assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname.startsWith('/api/auth/activate')).map((entry) => [entry.method, entry.pathname, entry.search]),
-      [['POST', '/api/auth/activate/check', '']])
+    // Asked about once, and nothing redeemed.
+    const family = checkPath.slice(0, checkPath.lastIndexOf('/'))
+    assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname.startsWith(family)).map((entry) => [entry.method, entry.pathname, entry.search]),
+      [['POST', checkPath, '']])
     await link.getByRole('button', { name: 'Continue to Harness' }).click()
     await link.getByRole('heading', { name: 'Sign in' }).waitFor()
     await link.close()
@@ -1084,6 +1100,8 @@ try {
     assert.equal(new URL(link.url()).hash, '')
     await assertNoLeak(link, accounts.bob.secret, 'good-capability')
     assert.equal(server.log.filter((entry) => entry.pathname === '/api/auth/recovery-email/verify' && entry.tab === 'verify').length, 0)
+    // Nothing to type: the one action has focus, ready for Enter (a real mail link left it on the page body).
+    await focusOn(link, 'Confirm address')
     await link.getByRole('button', { name: 'Confirm address' }).click()
     await link.getByText('Your recovery address is confirmed.').waitFor()
     await link.getByRole('button', { name: 'Continue to Harness' }).click()

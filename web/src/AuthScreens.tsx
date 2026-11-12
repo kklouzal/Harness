@@ -62,7 +62,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
   }
   return <AuthScreenFrame title="Sign in">
     {notice && <p className="storage-warning" role="status">{notice}</p>}
-    {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code>--bootstrap-admin --username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
+    {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code className="auth-command">--bootstrap-admin</code> <code className="auth-command">--username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
     <form onSubmit={(event) => void submit(event)}>
       <label>Username<input autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
       <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
@@ -111,13 +111,19 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
 }
 
 const capabilityScreens = {
-  activate: { title: 'Activate your account', action: 'Activate account', path: '/api/auth/activate', done: 'Your password is set. Sign in with it.' },
-  reset: { title: 'Choose a new password', action: 'Set password', path: '/api/auth/password-reset/complete', done: 'Your password changed and every earlier session ended. Sign in with the new one.' },
-  'verify-email': { title: 'Confirm your recovery address', action: 'Confirm address', path: '/api/auth/recovery-email/verify', done: 'Your recovery address is confirmed.' },
+  activate: {
+    title: 'Activate your account', action: 'Activate account', path: '/api/auth/activate', done: 'Your password is set. Sign in with it.', check: '/api/auth/activate/check',
+    spent: 'This activation link was already used, was replaced by a newer one, or has expired. If you have set your password, sign in with it; otherwise ask an Administrator for a new link.',
+  },
+  reset: {
+    title: 'Choose a new password', action: 'Set password', path: '/api/auth/password-reset/complete', done: 'Your password changed and every earlier session ended. Sign in with the new one.', check: '/api/auth/password-reset/check',
+    spent: 'This reset link was already used, was replaced by a newer one, or has expired (a link lasts 30 minutes). If you have set a new password, sign in with it; otherwise ask for another link with Forgot password? on the sign-in page.',
+  },
+  'verify-email': { title: 'Confirm your recovery address', action: 'Confirm address', path: '/api/auth/recovery-email/verify', done: 'Your recovery address is confirmed.', check: null, spent: null },
 } as const
 
 /** Redeems a link's capability, held only in memory since the fragment was removed. An explicit submit redeems it; an
- * activation link is first asked about once on arrival (POST /api/auth/activate/check, which changes nothing), so a used,
+ * activation or reset link is first asked about once on arrival (its `check` route, which changes nothing), so a used,
  * replaced or expired link says so instead of showing a form that can only be refused. */
 export function CapabilityScreen({ link, controller }: { link: CapabilityLink; controller: AccountSessionController }) {
   const screen = capabilityScreens[link.kind]
@@ -133,15 +139,15 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   const [error, setError] = useState<string | null>(link.capability === null ? 'This link is invalid or has expired.' : null)
   const continueButton = useRef<HTMLButtonElement>(null)
   // 'unknown' (the check failed or is not offered for this kind of link) shows the form: the submit then decides, as before.
-  const [validity, setValidity] = useState<'checking' | 'valid' | 'invalid' | 'unknown'>(link.kind === 'activate' && link.capability !== null ? 'checking' : 'unknown')
+  const [validity, setValidity] = useState<'checking' | 'valid' | 'invalid' | 'unknown'>(screen.check !== null && link.capability !== null ? 'checking' : 'unknown')
   useEffect(() => {
-    if (link.kind !== 'activate' || link.capability === null) return
+    if (screen.check === null || link.capability === null) return
     const controller = new AbortController()
-    api<unknown>('/api/auth/activate/check', { ...jsonRequest({ capability: link.capability }), signal: controller.signal })
+    api<unknown>(screen.check, { ...jsonRequest({ capability: link.capability }), signal: controller.signal })
       .then(answer => setValidity(isRecord(answer) && typeof answer.valid === 'boolean' ? (answer.valid ? 'valid' : 'invalid') : 'unknown'))
       .catch(() => { if (!controller.signal.aborted) setValidity('unknown') })
     return () => controller.abort()
-  }, [link.kind, link.capability])
+  }, [screen.check, link.capability])
   // The form is gone: Continue to Harness is what remains for the keyboard.
   useEffect(() => { if (validity === 'invalid') continueButton.current?.focus() }, [validity])
   async function submit(event: FormEvent) {
@@ -182,10 +188,7 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   </AuthScreenFrame>
   if (link.capability === null) return <AuthScreenFrame title={screen.title}><p className="error" role="alert">{error}</p>{leave}</AuthScreenFrame>
   if (validity === 'checking') return <AuthScreenFrame title={screen.title}><p className="muted" role="status">Checking this link…</p>{leave}</AuthScreenFrame>
-  if (validity === 'invalid') return <AuthScreenFrame title={screen.title}>
-    <p className="error" role="alert">This activation link was already used, was replaced by a newer one, or has expired. If you have set your password,
-      sign in with it; otherwise ask an Administrator for a new link.</p>{leave}
-  </AuthScreenFrame>
+  if (validity === 'invalid') return <AuthScreenFrame title={screen.title}><p className="error" role="alert">{screen.spent}</p>{leave}</AuthScreenFrame>
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>
       {needsPassword && <>
@@ -194,7 +197,8 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
         <p className="muted">{PASSWORD_HINT}</p>
       </>}
       {error && <p className="error" role="alert">{error}</p>}
-      <div className="form-actions"><button disabled={busy || needsPassword && (password.length === 0 || confirmation.length === 0)} type="submit">{busy ? 'Working…' : screen.action}</button></div>
+      {/* A link with nothing to type: its one action takes focus, as a password field does on the others. */}
+      <div className="form-actions"><button autoFocus={!needsPassword} disabled={busy || needsPassword && (password.length === 0 || confirmation.length === 0)} type="submit">{busy ? 'Working…' : screen.action}</button></div>
     </form>
     {leave}
   </AuthScreenFrame>

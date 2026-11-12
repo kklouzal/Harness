@@ -58,12 +58,17 @@ fn run_setup_with_wizard() -> Result<(), Failure> {
     if !platform::has_display() {
         return run_setup(&[]);
     }
-    let plan = install::prepare_setup(&SetupOptions::default())?;
-    let retry = plan.retry_options();
+    let (plan, replacement) = install::prepare_wizard_setup()?;
+    // Without a window nobody can make the replacement's explicit choice: the plain setup's refusal stands.
+    let fallback = match replacement.as_ref() {
+        Some(replacement) => Err(replacement.refusal.clone()),
+        None => Ok(plan.retry_options()),
+    };
     let intro = SetupIntro {
         harness_url: plan.harness_url().to_owned(),
         computer_name: platform::hostname(),
         repair: plan.repair(),
+        replace: replacement.map(|replacement| replacement.offer.to_owned()),
         permission_note: platform::ELEVATION_NOTE.to_owned(),
         tray_note: platform::TRAY_NOTE.to_owned(),
         steps: install::SetupStep::ALL.iter().map(|step| step.label().to_owned()).collect(),
@@ -93,7 +98,7 @@ fn run_setup_with_wizard() -> Result<(), Failure> {
         }
         Err(unavailable) => {
             eprintln!("harness-companion: the setup window could not open: {unavailable}");
-            install_plainly(&retry)
+            install_plainly(&fallback?)
         }
     }
 }

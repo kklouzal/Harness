@@ -154,9 +154,9 @@ public sealed partial class AccountSessionPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> StartAsync(Action<IServiceCollection>? configureServices = null)
+    private static async Task<Fixture> StartAsync(Action<IServiceCollection>? configureServices = null, string? instanceConnectionString = null)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = instanceConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         await TestDatabase.EnsureMigratedAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = connectionString,
@@ -326,6 +326,36 @@ public sealed partial class AccountSessionPostgreSqlTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
             Lines.Enqueue($"{formatter(state, exception)} {exception}");
         public void Dispose() { }
+    }
+
+    /// <summary>
+    /// An instance nobody has bootstrapped. Every class schema has accounts in it, so this runs in its class's own instance
+    /// schema, emptied for the test.
+    /// </summary>
+    public sealed class AccountSessionSetupCases
+    {
+        [PostgreSqlFact]
+        public async Task AnInstanceWithNoAccountSaysSetupIsRequiredUntilAnyAccountExists()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            await using var fixture = await StartAsync(instanceConnectionString: connectionString);
+            await InstanceScope.ResetForCurrentTestAsync(connectionString, TestContext.Current.CancellationToken);
+            using var visitor = fixture.Factory.NewBrowser();
+            var empty = await visitor.StateAsync();
+            Assert.True(empty.GetProperty("setupRequired").GetBoolean());
+            Assert.False(empty.GetProperty("authenticated").GetBoolean());
+
+            // What `--bootstrap-admin` leaves before its link is opened: the operator holds the link, so the sign-in page no
+            // longer says that nobody can sign in.
+            await fixture.AccountAsync(AccountRoles.Administrator, AccountStates.Pending);
+            Assert.False((await visitor.StateAsync()).GetProperty("setupRequired").GetBoolean());
+
+            var (_, active) = await fixture.AccountAsync(AccountRoles.Administrator);
+            using var signedIn = await fixture.LoggedInAsync(active);
+            var state = await signedIn.StateAsync();
+            Assert.True(state.GetProperty("authenticated").GetBoolean());
+            Assert.False(state.GetProperty("setupRequired").GetBoolean());
+        }
     }
 
     /// <summary>One of AccountSessionPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -941,6 +971,7 @@ public sealed partial class AccountSessionPostgreSqlTests
         }
 
         // AC06: one-time, ends sessions, and a disabled account stays disabled. A password the policy refuses does not spend the link.
+        // The page's check on arrival agrees with what a redemption would do at each point, and spends nothing.
         [PostgreSqlFact]
         public async Task APasswordResetCompletesOnceEndsSessionsAndNeverRevivesADisabledAccount()
         {
@@ -955,6 +986,16 @@ public sealed partial class AccountSessionPostgreSqlTests
             await browser.StateAsync();
             var capability = await CapabilityAsync();
             const string next = "a different horse battery staple";
+            async Task<bool> RedeemableAsync(string link)
+            {
+                using var answer = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/check", new { capability = link });
+                Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                return (await answer.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("valid").GetBoolean();
+            }
+            Assert.False(await RedeemableAsync($"{id:D}.Zm9yZ2Vk"));
+            Assert.False(await RedeemableAsync("not-a-link"));
+            Assert.True(await RedeemableAsync(capability));
+            Assert.True(await RedeemableAsync(capability));
 
             using (var forged = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability = $"{id:D}.Zm9yZ2Vk", password = "short" }))
                 Assert.Equal("capability_invalid", (await forged.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
@@ -970,6 +1011,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             foreach (var result in raced) result.Dispose();
             using (var replay = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }))
                 Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
+            Assert.False(await RedeemableAsync(capability));
 
             using (var ended = await session.SendAsync(HttpMethod.Get, "/api/me"))
                 Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
@@ -987,6 +1029,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 disable.Parameters.AddWithValue("id", id);
                 await disable.ExecuteNonQueryAsync();
             }
+            Assert.False(await RedeemableAsync(forDisabled));
             using (var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability = forDisabled, password = "yet another horse battery staple" }))
                 Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
             Assert.Equal(AccountStates.Disabled, await ScalarAsync(fixture.ConnectionString, "SELECT state FROM users WHERE id=@id", id));

@@ -118,7 +118,7 @@ A database cannot detect wholesale rollback using only state rolled back with it
    ```
 4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.
 5. Start Harness. Startup reconciliation lists actual Pods, deletes any no row claims, and proves each restored generation ended before admitting anything.
-6. Sign in again and add each computer again from the Devices page (Add device, then run the new setup file with `--replace`: in a terminal or Command Prompt, type the file's path, a space and `--replace`; opening the file by double-click passes no option). Each gets a new device UUID.
+6. Sign in again and add each computer again from the Devices page (Add device, then run the new setup file with `--replace`: in a terminal or Command Prompt, type the file's path, a space and `--replace`; opening the file by double-click passes no option, and its setup window offers the replacement only when the computer is registered with another Harness or its registration was removed). Each gets a new device UUID.
 
 What the fence does (`harness_instance.restore_epoch` advances and `recovery_cutoff` records when):
 
