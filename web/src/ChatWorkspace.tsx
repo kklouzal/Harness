@@ -153,7 +153,7 @@ import type {
   SkillChip,
   ToolExecution,
 } from './appTypes.ts'
-import { editedTurnSkills, withSkill } from './skillChips.ts'
+import { editedTurnSkills, skillRefusalText, withSkill } from './skillChips.ts'
 import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
@@ -370,6 +370,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Kept in the composer session (composerSession.ts), so a reload restores them with the draft text.
   const stagedSkillsByConversation = composerSession.skills ?? EMPTY_STAGED_SKILLS
   const skillsBeforeEditRef = useRef<{ conversationId: string; skills: SkillChip[] } | null>(null)
+  // While a sent message is edited: which of its skills the edit left out (retired, or past the limit), or null.
+  const [editSkillNote, setEditSkillNote] = useState<{ conversationId: string; text: string } | null>(null)
   const stagedAttachmentsRef = useRef<Attachment[]>([])
   const stagedOwnerRef = useRef<string | null>(null)
   const stagedChoiceRef = useRef<{ scope: string | null; edited: boolean; ids: string[] }>({ scope: null, edited: false, ids: [] })
@@ -719,6 +721,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })
   /** The skills of an edit that ended go; those staged before it come back. */
   const restoreSkillsAfterEdit = (conversationId: string) => {
+    setEditSkillNote(null)
     const before = skillsBeforeEditRef.current
     skillsBeforeEditRef.current = null
     setStagedSkills(conversationId, before?.conversationId === conversationId ? before.skills : [])
@@ -3031,7 +3034,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // The edited message offers its own skills again; those staged before come back when the edit ends.
     if (skillsBeforeEditRef.current?.conversationId !== conversationId)
       skillsBeforeEditRef.current = { conversationId, skills: stagedSkills }
-    setStagedSkills(conversationId, editedTurnSkills(message.skills))
+    const offered = editedTurnSkills(message.skills)
+    setStagedSkills(conversationId, offered.staged)
+    setEditSkillNote(offered.note === null ? null : { conversationId, text: offered.note })
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
   }
@@ -3049,9 +3054,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (sendingTurnEdit || !content.trim()) return
     setSendingTurnEdit(true)
     setChannelError('mutation', null)
+    const sentSkills = stagedSkillsByConversation[conversationId] ?? []
     try {
       // The same requestId on every attempt: a retried edit is admitted at most once.
-      const skillIds = (stagedSkillsByConversation[conversationId] ?? []).map((skill) => skill.id)
+      const skillIds = sentSkills.map((skill) => skill.id)
       const value = await retryWhileSettling(() => api<unknown>(turnEditPath(conversationId),
         jsonRequest(turnEditRequest(edit, content, skillIds))), turnEditRetriesRef.current.signal)
       setComposerDrafts((current) => composerDraft(current, conversationId) === content
@@ -3068,7 +3074,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       setChannelError('mutation', reason instanceof AcknowledgedResponseError
         ? 'The edited message was accepted, but the response could not be read. Reload Harness to see it; do not send it again.'
-        : reason instanceof Error ? reason.message : 'The edited message could not be sent.', { conversationId })
+        : skillRefusalText(reason, sentSkills) ?? (reason instanceof Error ? reason.message : 'The edited message could not be sent.'), { conversationId })
     } finally {
       setSendingTurnEdit(false)
     }
@@ -3217,7 +3223,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             undefined,
             sendAsNextTurn
               ? undefined
-              : reason instanceof Error ? reason.message : 'Could not steer the active run.',
+              : skillRefusalText(reason, turn.skills) ?? (reason instanceof Error ? reason.message : 'Could not steer the active run.'),
             sendAsNextTurn ? undefined : runId,
           ),
         ),
@@ -4100,6 +4106,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           attachSkill={stableAttachSkill}
           removeStagedSkill={stableRemoveStagedSkill}
           stagedSkills={stagedSkills}
+          skillNote={editSkillNote?.conversationId === selectedConversationId ? editSkillNote.text : null}
           resumeRuns={resumeRuns}
           retryFailedQueuedTurn={stableRetryFailedQueuedTurn}
           selectedConversationId={selectedConversationId}
