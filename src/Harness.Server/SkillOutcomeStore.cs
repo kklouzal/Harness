@@ -96,7 +96,7 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
             run_id uuid REFERENCES runs(id) ON DELETE SET NULL,
             conversation_id uuid REFERENCES conversations(id) ON DELETE SET NULL,
             window_key text NOT NULL CHECK(char_length(window_key) BETWEEN 1 AND 200),
-            trigger text NOT NULL CHECK(trigger IN ('task','just_in_time','error','attached','lookup')),
+            trigger text NOT NULL CHECK(trigger IN ('task','just_in_time','attached','lookup')),
             tool_index integer NOT NULL CHECK(tool_index >= 0),
             delivered_at timestamptz NOT NULL,
             triage text CHECK(triage IN ('clean','learnable','ignored')),
