@@ -8,6 +8,9 @@ internal enum ConversationTurnAdmissionStatus
     SubagentReadOnly,
     ContentConflict,
     AttachmentConflict,
+    // An attached skill is not one of the owner's attachable skills (retired, deleted, more than three), or a replay
+    // names other skills than the turn it repeats.
+    SkillConflict,
     ProviderDisabled,
     ProviderUnsupported,
     Busy,
@@ -150,7 +153,8 @@ internal sealed class ConversationTurnAdmissionService(
         CancellationToken cancellationToken,
         Guid? expectedQuestionId = null,
         Guid? resumeRunId = null,
-        CommandModelSelection? modelSelection = null)
+        CommandModelSelection? modelSelection = null,
+        IReadOnlyList<Guid>? skillIds = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -161,7 +165,7 @@ internal sealed class ConversationTurnAdmissionService(
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
                 content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId,
-                modelSelection);
+                modelSelection, skillIds: skillIds);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -207,8 +211,11 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? channelSourceEventId = null,
         // The turn replaces one of the ordinary context's own turns (ConversationTurnEditService): with or without
         // editRewind, it continues that context and is never asked to choose one.
-        bool editedTurn = false)
+        bool editedTurn = false,
+        // Skills the person attached to this message (SkillStore.MaximumAttachedSkills at most), delivered with it.
+        IReadOnlyList<Guid>? skillIds = null)
     {
+        var skills = skillIds?.ToArray() ?? [];
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
         // An edited turn's transcript rewind (ConversationTurnEditService) is applied exactly where
@@ -301,6 +308,8 @@ internal sealed class ConversationTurnAdmissionService(
                         replayMessageId, cancellationToken);
                     if (!replayAttachments.SequenceEqual(attachments))
                         return new(ConversationTurnAdmissionStatus.AttachmentConflict);
+                    if (!(await SkillStore.AttachedAsync(connection, transaction, replayMessageId, cancellationToken)).SequenceEqual(skills))
+                        return new(ConversationTurnAdmissionStatus.SkillConflict);
                     return new(ConversationTurnAdmissionStatus.Replayed, conversationId,
                         replayMessageId, replayRunId);
                 }
@@ -463,6 +472,9 @@ internal sealed class ConversationTurnAdmissionService(
                 return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
 
+        if (!await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
+            return new(ConversationTurnAdmissionStatus.SkillConflict);
+
         var runId = Guid.NewGuid();
         var messageId = Guid.NewGuid();
         _ = await PendingUserQuestionStore.ClearAsync(
@@ -510,6 +522,8 @@ internal sealed class ConversationTurnAdmissionService(
             if (await attach.ExecuteNonQueryAsync(cancellationToken) != attachments.Length)
                 return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
+        if (await SkillStore.AttachAsync(connection, transaction, messageId, skills, cancellationToken) != skills.Length)
+            return new(ConversationTurnAdmissionStatus.SkillConflict);
         if (pendingRewind is not null)
             await _pendingRewinds.MarkAppliedAsync(connection, transaction, pendingRewind.RewindId, runId, cancellationToken);
         return new(ConversationTurnAdmissionStatus.Admitted, conversationId, messageId, runId);

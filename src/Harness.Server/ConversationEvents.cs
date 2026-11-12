@@ -575,6 +575,8 @@ internal static class ConversationEvents
               AND attachment.message_id IN (SELECT id FROM ({{messageWindowSql}}) selected_messages)
             ORDER BY attachment.message_id, attachment.ordinal;
 
+            {{MessageSkillChips.MessagesSql($"a.message_id IN (SELECT id FROM ({messageWindowSql}) selected_messages WHERE role='user')")}}
+
             SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at,
                    NOT {{TranscriptVisibility.ToolSql("recent_reasoning")}}
             FROM (
@@ -807,9 +809,12 @@ internal static class ConversationEvents
 
         await reader.NextResultAsync(cancellationToken);
         var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
+        await reader.NextResultAsync(cancellationToken);
+        var skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
         messages = messages.Select(message => message with
         {
-            Attachments = attachments.GetValueOrDefault(message.Id) ?? []
+            Attachments = attachments.GetValueOrDefault(message.Id) ?? [],
+            Skills = skills.GetValueOrDefault(message.Id)
         }).ToList();
 
         await reader.NextResultAsync(cancellationToken);

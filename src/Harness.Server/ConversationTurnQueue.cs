@@ -2,7 +2,8 @@ using Npgsql;
 
 /// <summary>A message waiting in a conversation's queue, as the live state and the queue routes show it.</summary>
 internal sealed record QueuedTurnView(
-    Guid Id, string RequestId, Guid RunId, string Content, IReadOnlyList<AttachmentMetadata> Attachments, DateTime CreatedAt);
+    Guid Id, string RequestId, Guid RunId, string Content, IReadOnlyList<AttachmentMetadata> Attachments, DateTime CreatedAt,
+    IReadOnlyList<MessageSkillChip> Skills);
 
 internal enum TurnQueueStatus
 {
@@ -17,6 +18,7 @@ internal enum TurnQueueStatus
     Full,
     ContentConflict,
     AttachmentConflict,
+    SkillConflict,
     // The request ID already names steering of the active run.
     SteeringConflict,
     // The entry is no longer waiting: it was sent, steered or deleted.
@@ -68,9 +70,10 @@ internal sealed class ConversationTurnQueueService(
     private static readonly string StagedAttachmentSql = AttachmentProvenance.WebStaged.Replace("source_", "a.source_", StringComparison.Ordinal);
 
     internal async Task<TurnQueueOutcome> EnqueueAsync(Guid ownerUserId, Guid conversationId, string content, string requestId,
-        IReadOnlyList<Guid> attachmentIds, CancellationToken cancellationToken)
+        IReadOnlyList<Guid> attachmentIds, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null)
     {
         var attachments = attachmentIds.ToArray();
+        var skills = skillIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn || attachments.Any(id => id == Guid.Empty)
             || attachments.Distinct().Count() != attachments.Length)
             return new(TurnQueueStatus.AttachmentConflict);
@@ -118,7 +121,7 @@ internal sealed class ConversationTurnQueueService(
                     if (delegated) return new(TurnQueueStatus.AdmissionRefused, Admission: new(ConversationTurnAdmissionStatus.SubagentReadOnly));
                     if (ordinary) await AdoptWaitingAsync(connection, transaction, conversationId, runId, cancellationToken);
                     var outcome = await EnqueueBehindAsync(connection, transaction, ownerUserId, conversationId, runId, ordinary,
-                        content, requestId, attachments, cancellationToken);
+                        content, requestId, attachments, skills, cancellationToken);
                     if (outcome.Status == TurnQueueStatus.Queued)
                     {
                         await transaction.CommitAsync(cancellationToken);
@@ -132,7 +135,8 @@ internal sealed class ConversationTurnQueueService(
                         cancellationToken) is { } promoted)
                     return new(TurnQueueStatus.Turn, Admission: promoted);
             }
-            admission = await turnAdmission.AdmitAsync(ownerUserId, conversationId, content, requestId, attachments, cancellationToken);
+            admission = await turnAdmission.AdmitAsync(ownerUserId, conversationId, content, requestId, attachments, cancellationToken,
+                skillIds: skills);
             // A run began between the two transactions: queue behind it.
             if (admission.Status != ConversationTurnAdmissionStatus.Busy) break;
         }
@@ -211,17 +215,18 @@ internal sealed class ConversationTurnQueueService(
 
     private static async Task<TurnQueueOutcome> EnqueueBehindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, Guid runId, bool ordinary, string content, string requestId, Guid[] attachments,
-        CancellationToken cancellationToken)
+        Guid[] skills, CancellationToken cancellationToken)
     {
         // This request, already accepted for this run.
         Guid? existing = null;
         string? disposition = null;
         var same = false;
         await using (var replay = new NpgsqlCommand("""
-            SELECT id, disposition, content=@content AND attachment_ids=@attachments
+            SELECT id, disposition, content=@content AND attachment_ids=@attachments AND skill_ids=@skills
             FROM run_steering_requests WHERE run_id=@run AND request_id=@request;
             """, connection, transaction))
         {
+            replay.Parameters.AddWithValue("skills", skills);
             replay.Parameters.AddWithValue("run", runId);
             replay.Parameters.AddWithValue("request", requestId);
             replay.Parameters.AddWithValue("content", content);
@@ -285,13 +290,16 @@ internal sealed class ConversationTurnQueueService(
         }
         if (!await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId, attachments, null, cancellationToken))
             return new(TurnQueueStatus.AttachmentConflict);
+        if (!await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
+            return new(TurnQueueStatus.SkillConflict);
         var id = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content,
-                disposition, delivery_status, attachment_ids)
-            VALUES (@id, @owner, @conversation, @run, @request, @content, 'queued', 'pending', @attachments);
+                disposition, delivery_status, attachment_ids, skill_ids)
+            VALUES (@id, @owner, @conversation, @run, @request, @content, 'queued', 'pending', @attachments, @skills);
             """, connection, transaction))
         {
+            insert.Parameters.AddWithValue("skills", skills);
             insert.Parameters.AddWithValue("id", id);
             insert.Parameters.AddWithValue("owner", ownerUserId);
             insert.Parameters.AddWithValue("conversation", conversationId);
@@ -309,9 +317,10 @@ internal sealed class ConversationTurnQueueService(
     /// its position and request ID stay. Empty text is allowed only for an entry that holds files.
     /// </summary>
     internal Task<TurnQueueOutcome> EditAsync(Guid ownerUserId, Guid conversationId, Guid entryId, string? content,
-        IReadOnlyList<Guid>? attachmentIds, CancellationToken cancellationToken)
+        IReadOnlyList<Guid>? attachmentIds, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null)
     {
         var attachments = attachmentIds?.ToArray();
+        var skills = skillIds?.ToArray();
         if (attachments is not null && (attachments.Length > AttachmentLimits.MaxFilesPerTurn || attachments.Any(id => id == Guid.Empty)
             || attachments.Distinct().Count() != attachments.Length))
             return Task.FromResult(new TurnQueueOutcome(TurnQueueStatus.AttachmentConflict));
@@ -320,10 +329,12 @@ internal sealed class ConversationTurnQueueService(
             if (attachments is not null && !await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId,
                     attachments, entryId, cancellationToken))
                 return new(TurnQueueStatus.AttachmentConflict);
+            if (skills is not null && !await SkillStore.AttachableAsync(connection, transaction, ownerUserId, skills, cancellationToken))
+                return new(TurnQueueStatus.SkillConflict);
             await using var update = new NpgsqlCommand("""
                 UPDATE run_steering_requests
                 SET content=CASE WHEN @blank THEN @files_only ELSE @content END,
-                    attachment_ids=COALESCE(@attachments, attachment_ids)
+                    attachment_ids=COALESCE(@attachments, attachment_ids), skill_ids=COALESCE(@skills, skill_ids)
                 WHERE id=@id AND run_id=@run AND disposition='queued' AND delivery_status='pending'
                   AND (NOT @blank OR cardinality(COALESCE(@attachments, attachment_ids))>0);
                 """, connection, transaction);
@@ -334,6 +345,8 @@ internal sealed class ConversationTurnQueueService(
             update.Parameters.AddWithValue("files_only", AttachmentsOnlyContent);
             update.Parameters.Add("attachments", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid).Value =
                 (object?)attachments ?? DBNull.Value;
+            update.Parameters.Add("skills", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid).Value =
+                (object?)skills ?? DBNull.Value;
             if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
                 // Under the run lock the entry is still waiting, so only the text rule refused it.
                 return new(TurnQueueStatus.InvalidContent);
@@ -558,6 +571,7 @@ internal sealed class ConversationTurnQueueService(
                 AND a.conversation_id=s.conversation_id AND a.message_id IS NULL AND {StagedAttachmentSql}
             {where}
             ORDER BY s.id, listed.position;
+            {MessageSkillChips.QueuedSql(from, where)}
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -569,8 +583,10 @@ internal sealed class ConversationTurnQueueService(
         if (rows.Count == 0) return [];
         await reader.NextResultAsync(cancellationToken);
         var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
+        await reader.NextResultAsync(cancellationToken);
+        var skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
         return rows.Select(row => new QueuedTurnView(row.Id, row.RequestId, row.RunId, row.Content,
-            attachments.GetValueOrDefault(row.Id) ?? [], row.CreatedAt)).ToArray();
+            attachments.GetValueOrDefault(row.Id) ?? [], row.CreatedAt, skills.GetValueOrDefault(row.Id) ?? [])).ToArray();
     }
 
     /// <summary>
@@ -598,9 +614,11 @@ internal sealed class ConversationTurnQueueService(
 
 internal static class ConversationTurnQueueEndpoints
 {
-    internal sealed record EnqueueRequest(string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds);
+    internal sealed record EnqueueRequest(string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds,
+        IReadOnlyList<Guid>? SkillIds = null);
 
-    internal sealed record EditRequest(string? Content, IReadOnlyList<Guid>? AttachmentIds);
+    // SkillIds, like AttachmentIds, replaces the entry's skills when given and keeps them when absent.
+    internal sealed record EditRequest(string? Content, IReadOnlyList<Guid>? AttachmentIds, IReadOnlyList<Guid>? SkillIds = null);
 
     internal static void MapConversationTurnQueue(this WebApplication app)
     {
@@ -620,7 +638,7 @@ internal static class ConversationTurnQueueEndpoints
         if (FeatureEndpoints.TurnRequestError(content, request.RequestId) is { } invalid)
             return Results.BadRequest(new { error = invalid });
         var outcome = await queue.EnqueueAsync(identity.User.Id, conversationId, content!, request.RequestId, attachmentIds,
-            cancellationToken);
+            cancellationToken, request.SkillIds);
         return outcome.Status switch
         {
             TurnQueueStatus.Queued => Results.Json(new { disposition = "queued", entry = outcome.Entry },
@@ -658,7 +676,7 @@ internal static class ConversationTurnQueueEndpoints
         if (!string.IsNullOrWhiteSpace(request.Content) && FeatureEndpoints.TurnRequestError(request.Content, null) is { } invalid)
             return Results.BadRequest(new { error = invalid });
         var outcome = await queue.EditAsync(identity.User.Id, conversationId, entryId, request.Content, request.AttachmentIds,
-            cancellationToken);
+            cancellationToken, request.SkillIds);
         return outcome.Status == TurnQueueStatus.Queued ? Results.Ok(outcome.Entry) : Failure(outcome.Status);
     }
 
@@ -685,6 +703,7 @@ internal static class ConversationTurnQueueEndpoints
         }),
         TurnQueueStatus.ContentConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.ContentConflict))!,
         TurnQueueStatus.AttachmentConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.AttachmentConflict))!,
+        TurnQueueStatus.SkillConflict => FeatureEndpoints.AdmissionFailure(new(ConversationTurnAdmissionStatus.SkillConflict))!,
         TurnQueueStatus.InvalidContent => Results.BadRequest(new { error = "A queued message needs text or at least one file." }),
         _ => throw new InvalidOperationException($"Unexpected queue outcome '{status}'.")
     };

@@ -298,6 +298,255 @@ internal sealed class SkillStore
             FOR EACH ROW EXECUTE FUNCTION invalidate_corrected_skills();
         """;
 
+    // Schema 26 (docs/goals-and-skills.md "Your own skills"): a skill the owner writes has origin 'user', no creation
+    // agent (the owner wrote it; agent_id stays the provenance of learned skills only) and never a shadow status, and
+    // each of its revisions is 'user_authored'. message_skill_attachments binds up to twelve skills to a user message
+    // (three per send; steering appended to a turn's message adds its own); a queued or steering request carries its
+    // skills in skill_ids until its text reaches a message, where the trigger below attaches them, so every path that
+    // delivers a request (boundary, native steering, promotion to the next turn) binds them the same way.
+    internal const string UserSkillsSchemaSql = """
+        ALTER TABLE skills ADD COLUMN IF NOT EXISTS origin text NOT NULL DEFAULT 'learned';
+        DO $user_skills$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skills'::regclass AND conname='skills_origin_check') THEN
+                ALTER TABLE skills ADD CONSTRAINT skills_origin_check CHECK(origin IN ('learned','user')
+                    AND (origin='learned' OR (agent_id IS NULL AND status<>'shadow')));
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_revisions'::regclass
+                AND conname='skill_revisions_validation_check' AND pg_get_constraintdef(oid) LIKE '%user_authored%') THEN
+                ALTER TABLE skill_revisions DROP CONSTRAINT IF EXISTS skill_revisions_validation_check;
+                ALTER TABLE skill_revisions ADD CONSTRAINT skill_revisions_validation_check
+                    CHECK(validation IN ('evidence_reviewed','execution_tested','transfer_tested','user_authored'));
+            END IF;
+        END $user_skills$;
+        CREATE TABLE IF NOT EXISTS message_skill_attachments (
+            message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            skill_id uuid NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            ordinal integer NOT NULL CHECK(ordinal BETWEEN 0 AND 11),
+            PRIMARY KEY(message_id,skill_id),
+            UNIQUE(message_id,ordinal)
+        );
+        CREATE INDEX IF NOT EXISTS message_skill_attachments_skill_idx ON message_skill_attachments(skill_id);
+        ALTER TABLE run_steering_requests ADD COLUMN IF NOT EXISTS skill_ids uuid[] NOT NULL DEFAULT '{}';
+        -- Attaches the owner's attachable skills (active or shadow; a retired or deleted one is left out) to a user
+        -- message after those it already has, in the order given, up to twelve. Returns how many it attached.
+        CREATE OR REPLACE FUNCTION harness_attach_message_skills(p_message uuid, p_skills uuid[]) RETURNS integer
+        LANGUAGE plpgsql AS $function$
+        DECLARE target_owner uuid; next_ordinal integer; skill uuid; attached integer := 0;
+        BEGIN
+            SELECT owner_user_id INTO target_owner FROM messages WHERE id=p_message AND role='user';
+            IF NOT FOUND THEN RETURN 0; END IF;
+            SELECT COALESCE(max(ordinal)+1,0) INTO next_ordinal FROM message_skill_attachments WHERE message_id=p_message;
+            FOREACH skill IN ARRAY p_skills LOOP
+                EXIT WHEN next_ordinal > 11;
+                INSERT INTO message_skill_attachments(message_id,skill_id,owner_user_id,ordinal)
+                SELECT p_message,s.id,target_owner,next_ordinal FROM skills s
+                WHERE s.id=skill AND s.owner_user_id=target_owner AND s.status IN ('active','shadow')
+                ON CONFLICT DO NOTHING;
+                IF FOUND THEN next_ordinal := next_ordinal+1; attached := attached+1; END IF;
+            END LOOP;
+            RETURN attached;
+        END $function$;
+        CREATE OR REPLACE FUNCTION harness_steering_skills_delivered() RETURNS trigger LANGUAGE plpgsql AS $function$
+        BEGIN
+            -- The request's text is now part of its run's input message (boundary or native steering) or of the turn
+            -- it was promoted to (next_turn): its skills join that message.
+            PERFORM harness_attach_message_skills(m.id,NEW.skill_ids) FROM messages m
+            WHERE m.run_id=COALESCE(NEW.promoted_run_id,NEW.run_id) AND m.owner_user_id=NEW.owner_user_id
+              AND m.role='user' AND m.run_sequence=0;
+            RETURN NULL;
+        END $function$;
+        DROP TRIGGER IF EXISTS run_steering_requests_skills_delivered ON run_steering_requests;
+        CREATE TRIGGER run_steering_requests_skills_delivered AFTER UPDATE OF delivery_status,disposition ON run_steering_requests
+            FOR EACH ROW WHEN (NEW.delivery_status='delivered' AND cardinality(NEW.skill_ids)>0
+                AND NEW.disposition IN ('boundary','steer','next_turn')
+                AND (OLD.delivery_status<>'delivered' OR OLD.disposition IS DISTINCT FROM NEW.disposition))
+            EXECUTE FUNCTION harness_steering_skills_delivered();
+        """;
+
+    internal const int MaximumAttachedSkills = 3;
+
+    // True when every id names one of the owner's skills that can be attached now (active or shadow).
+    internal static async Task<bool> AttachableAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
+        Guid[] skills, CancellationToken cancellationToken)
+    {
+        if (skills.Length == 0) return true;
+        if (skills.Length > MaximumAttachedSkills || skills.Any(id => id == Guid.Empty) || skills.Distinct().Count() != skills.Length)
+            return false;
+        await using var command = new NpgsqlCommand("""
+            SELECT count(*) FROM skills WHERE owner_user_id=@owner AND id=ANY(@skills) AND status IN ('active','shadow')
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("skills", skills);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))! == skills.Length;
+    }
+
+    internal static async Task<int> AttachAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid message,
+        Guid[] skills, CancellationToken cancellationToken)
+    {
+        if (skills.Length == 0) return 0;
+        await using var command = new NpgsqlCommand("SELECT harness_attach_message_skills(@message,@skills)", connection, transaction);
+        command.Parameters.AddWithValue("message", message);
+        command.Parameters.AddWithValue("skills", skills);
+        return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    // The skills attached to a message, in order (replays compare them).
+    internal static async Task<Guid[]> AttachedAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid message,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT skill_id FROM message_skill_attachments WHERE message_id=@message ORDER BY ordinal", connection, transaction);
+        command.Parameters.AddWithValue("message", message);
+        var result = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) result.Add(reader.GetGuid(0));
+        return [.. result];
+    }
+
+    private const string RevisionInsertSql = """
+        INSERT INTO skill_revisions(skill_id,revision,evidence_key,document,body,content_hash,validation,search_vector)
+        VALUES(@id,@revision,@evidence,@document,@body,@hash,@validation,
+          setweight(to_tsvector('simple',@title),'A') || setweight(to_tsvector('simple',@search),'B'));
+        """;
+
+    private static void AddRevision(NpgsqlCommand command, Guid id, int revision, string evidenceKey, SkillDocument document,
+        string body, string hash, string validation)
+    {
+        command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("revision", revision); command.Parameters.AddWithValue("evidence", evidenceKey);
+        command.Parameters.AddWithValue("document", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(document, SkillContract.Json));
+        command.Parameters.AddWithValue("body", body); command.Parameters.AddWithValue("hash", hash); command.Parameters.AddWithValue("validation", validation);
+        command.Parameters.AddWithValue("title", document.Title);
+        command.Parameters.AddWithValue("search", string.Join(' ', new[] { document.Summary, document.UseWhen }.Concat(document.Requires).Concat(document.CapabilityRequirements).Concat(document.Procedure)));
+    }
+
+    internal const string UserAuthored = "user_authored";
+
+    // A skill the owner wrote: active at once, revision 1. SkillContract.Render validates the document (ArgumentException).
+    internal async Task<StoredSkill> CreateUserSkillAsync(Guid owner, SkillDocument document, CancellationToken cancellationToken = default)
+    {
+        var body = SkillContract.Render(document);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        var stored = await CreateUserSkillAsync(ownerDb.Connection, ownerDb.Transaction, owner, document, body, cancellationToken);
+        await ownerDb.Transaction.CommitAsync(cancellationToken);
+        return stored;
+    }
+
+    private static async Task<StoredSkill> CreateUserSkillAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        SkillDocument document, string body, CancellationToken cancellationToken)
+    {
+        var id = Guid.NewGuid();
+        var key = $"user:{id:D}";
+        var hash = SkillContract.HashContent(body);
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO skills(id,owner_user_id,agent_id,active_revision,status,source_key,evidence_key,origin)
+            VALUES(@id,@owner,NULL,1,'active',@key,@key,'user');
+            """ + RevisionInsertSql, connection, transaction))
+        {
+            insert.Parameters.AddWithValue("owner", owner); insert.Parameters.AddWithValue("key", key);
+            AddRevision(insert, id, 1, key, document, body, hash, UserAuthored);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        return new StoredSkill(id, 1, hash, document, body, UserAuthored);
+    }
+
+    internal enum UserSkillChange { Changed, Unchanged, NotFound, Conflict }
+
+    // Saves a new revision of one of the owner's own skills; expectedRevision is the revision the editor started from.
+    // A retired skill is restored first (RestoreUserSkillAsync).
+    internal async Task<(UserSkillChange Outcome, int Revision)> ReviseUserSkillAsync(Guid owner, Guid id, int expectedRevision,
+        SkillDocument document, CancellationToken cancellationToken = default)
+    {
+        var body = SkillContract.Render(document);
+        var hash = SkillContract.HashContent(body);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+        string evidenceKey; int current; string currentHash; string status;
+        await using (var read = new NpgsqlCommand("""
+            SELECT s.evidence_key,r.revision,r.content_hash,s.status FROM skills s
+            JOIN LATERAL (SELECT revision,content_hash FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL
+                ORDER BY revision DESC LIMIT 1) r ON true
+            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='user' FOR UPDATE OF s;
+            """, connection, transaction))
+        {
+            read.Parameters.AddWithValue("id", id); read.Parameters.AddWithValue("owner", owner);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return (UserSkillChange.NotFound, 0);
+            (evidenceKey, current, currentHash, status) = (reader.GetString(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3));
+        }
+        if (current != expectedRevision || status != "active") return (UserSkillChange.Conflict, current);
+        if (currentHash == hash) return (UserSkillChange.Unchanged, current);
+        var revision = checked(current + 1);
+        await using (var insert = new NpgsqlCommand(RevisionInsertSql + """
+            UPDATE skill_revisions SET superseded_at=clock_timestamp() WHERE skill_id=@id AND revision=@previous;
+            UPDATE skills SET active_revision=@revision WHERE id=@id;
+            """, connection, transaction))
+        {
+            AddRevision(insert, id, revision, evidenceKey, document, body, hash, UserAuthored);
+            insert.Parameters.AddWithValue("previous", current);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return (UserSkillChange.Changed, revision);
+    }
+
+    // A retired skill of the owner's own becomes active again at its latest revision.
+    internal async Task<bool> RestoreUserSkillAsync(Guid owner, Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE skills s SET status='active',retirement_reason=NULL,activated_at=clock_timestamp(),
+                active_revision=(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL)
+            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='user' AND s.status='retired'
+              AND s.retirement_reason='operator'
+              AND EXISTS(SELECT 1 FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    // Keep: a learned skill's current text becomes one of the owner's own skills (a copy; the learned skill stays as
+    // it is). An active skill of the owner's own with the same text already is that copy.
+    internal async Task<(Guid Id, bool Created)?> KeepAsync(Guid owner, Guid learnedId, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+        string documentJson; string hash;
+        await using (var read = new NpgsqlCommand("""
+            SELECT r.document::text,r.content_hash FROM skills s
+            JOIN LATERAL (SELECT document,content_hash FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL
+                ORDER BY revision DESC LIMIT 1) r ON true
+            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='learned'
+              AND s.retirement_reason IS DISTINCT FROM 'source_corrected' AND s.retirement_reason IS DISTINCT FROM 'privacy';
+            """, connection, transaction))
+        {
+            read.Parameters.AddWithValue("id", learnedId); read.Parameters.AddWithValue("owner", owner);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            (documentJson, hash) = (reader.GetString(0), reader.GetString(1));
+        }
+        // One Keep at a time per text, so two at once make one copy.
+        await using (var fence = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key,0))", connection, transaction))
+        {
+            fence.Parameters.AddWithValue("key", $"skill-keep:{owner:D}:{hash}");
+            await fence.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var existing = new NpgsqlCommand("""
+            SELECT s.id FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
+            WHERE s.owner_user_id=@owner AND s.origin='user' AND s.status='active' AND r.content_hash=@hash
+            ORDER BY s.id LIMIT 1;
+            """, connection, transaction))
+        {
+            existing.Parameters.AddWithValue("owner", owner); existing.Parameters.AddWithValue("hash", hash);
+            if (await existing.ExecuteScalarAsync(cancellationToken) is Guid kept) return (kept, false);
+        }
+        var document = JsonSerializer.Deserialize<SkillDocument>(documentJson, SkillContract.Json)
+            ?? throw new InvalidOperationException("Stored skill document is unavailable.");
+        var stored = await CreateUserSkillAsync(connection, transaction, owner, document, SkillContract.Render(document), cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return (stored.Id, true);
+    }
+
     internal async Task<SkillMode> GetModeAsync(Guid owner, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
@@ -309,8 +558,8 @@ internal sealed class SkillStore
 
     // The text withdraw_skill_contexts writes for a deleted skill, for the Library's deletion, which cancels the
     // retaining runs itself before the trigger runs (SkillEndpoints). Tests hold the two to the same words.
-    internal static string DeletedSkillStopReason(string? title) =>
-        $"Stopped because {(title is null ? "a learned skill" : $"the learned skill \"{title}\"")} this run was using was deleted from the Skill Library. Send a message to continue without it.";
+    internal static string DeletedSkillStopReason(string? title, bool own = false) =>
+        $"Stopped because {(title is null ? own ? "a skill of your own" : "a learned skill" : $"{(own ? "your skill" : "the learned skill")} \"{title}\"")} this run was using was deleted from the Skill Library. Send a message to continue without it.";
 
     internal async Task SetModeAsync(Guid owner, SkillMode mode, CancellationToken cancellationToken = default)
     {
@@ -366,8 +615,8 @@ internal sealed class SkillStore
               WHERE s.owner_user_id=@owner
                 AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
                 AND s.retirement_reason IS DISTINCT FROM 'source_corrected' AND s.retirement_reason IS DISTINCT FROM 'privacy'
-                AND (@learning OR (s.status='active'
-                  AND GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days'
+                AND (@learning AND s.origin='learned' OR NOT @learning AND (s.status='active'
+                  AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
                   AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')))
                 AND r.search_vector @@ q.tokens
             ), candidates AS MATERIALIZED (
@@ -393,6 +642,23 @@ internal sealed class SkillStore
         Scope(command, owner, agent);
         command.Parameters.AddWithValue("query", query);
         command.Parameters.AddWithValue("learning", learning);
+        return await ReadManyAsync(command, cancellationToken);
+    }
+
+    // The current revisions of the skills attached to a run's user message, in their order. A skill retired or
+    // withdrawn since it was attached is left out.
+    internal async Task<IReadOnlyList<StoredSkill>> AttachedForRunAsync(Guid owner, Guid run, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
+            FROM messages m JOIN message_skill_attachments a ON a.message_id=m.id
+            JOIN skills s ON s.id=a.skill_id AND s.owner_user_id=m.owner_user_id AND s.status IN ('active','shadow')
+            JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
+            WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='user'
+            ORDER BY m.run_sequence,a.ordinal;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("run", run);
         return await ReadManyAsync(command, cancellationToken);
     }
 
@@ -483,7 +749,7 @@ internal sealed class SkillStore
             await using var current = new NpgsqlCommand("""
                 SELECT s.active_revision,r.content_hash FROM skills s JOIN skill_revisions r
                   ON r.skill_id=s.id AND r.revision=s.active_revision
-                WHERE s.id=@id AND s.owner_user_id=@owner AND s.status=@status FOR UPDATE OF s;
+                WHERE s.id=@id AND s.owner_user_id=@owner AND s.status=@status AND s.origin='learned' FOR UPDATE OF s;
                 """, connection, transaction);
             Scope(current, owner, agent); current.Parameters.AddWithValue("id", id); current.Parameters.AddWithValue("status", shadow ? "shadow" : "active");
             await using var reader = await current.ExecuteReaderAsync(cancellationToken);
@@ -530,15 +796,9 @@ internal sealed class SkillStore
             insert.Parameters.AddWithValue("status", shadow ? "shadow" : "active"); insert.Parameters.AddWithValue("key", sourceKey); insert.Parameters.AddWithValue("evidence", evidenceKey);
             if (await insert.ExecuteNonQueryAsync(cancellationToken) == 0) return null;
         }
-        await using (var insert = new NpgsqlCommand("""
-            INSERT INTO skill_revisions(skill_id,revision,evidence_key,document,body,content_hash,validation,search_vector)
-            VALUES(@id,@revision,@evidence,@document,@body,@hash,'evidence_reviewed',
-              setweight(to_tsvector('simple',@title),'A') || setweight(to_tsvector('simple',@search),'B'));
-            """, connection, transaction))
+        await using (var insert = new NpgsqlCommand(RevisionInsertSql, connection, transaction))
         {
-            insert.Parameters.AddWithValue("id", id); insert.Parameters.AddWithValue("revision", revision); insert.Parameters.AddWithValue("evidence", evidenceKey); insert.Parameters.AddWithValue("document", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(document, SkillContract.Json));
-            insert.Parameters.AddWithValue("body", body); insert.Parameters.AddWithValue("hash", hash); insert.Parameters.AddWithValue("title", document.Title);
-            insert.Parameters.AddWithValue("search", string.Join(' ', new[] { document.Summary, document.UseWhen }.Concat(document.Requires).Concat(document.CapabilityRequirements).Concat(document.Procedure)));
+            AddRevision(insert, id, revision, evidenceKey, document, body, hash, "evidence_reviewed");
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         await using (var insert = new NpgsqlCommand("""
@@ -571,28 +831,32 @@ internal sealed class SkillStore
         return await RecordUseAsync(connection, null, owner, agent, skillId, receipt, cancellationToken, runId);
     }
 
+    // attached: the skill reached the model because the person attached it to their message. That use counts in every
+    // mode and for a shadow skill too, and renews a skill whose inactivity date has passed but that is not yet purged.
     internal async Task<bool> RecordUseAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
-        Guid owner, Guid agent, Guid skillId, string receipt, CancellationToken cancellationToken = default, Guid? runId = null)
+        Guid owner, Guid agent, Guid skillId, string receipt, CancellationToken cancellationToken = default, Guid? runId = null,
+        bool attached = false)
     {
         if (string.IsNullOrWhiteSpace(receipt) || System.Text.Encoding.UTF8.GetByteCount(receipt) > 300) throw new ArgumentException("Invalid skill use receipt.");
         await using var command = new NpgsqlCommand("""
             WITH eligible AS (SELECT id FROM skills WHERE id=@id AND owner_user_id=@owner
                 AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
-                AND status='active'
+                AND (status='active' OR @attached AND status='shadow')
                 AND (@run::uuid IS NULL OR EXISTS(SELECT 1 FROM runs r JOIN conversations c ON c.id=r.conversation_id
                     WHERE r.id=@run AND r.owner_user_id=@owner AND c.agent_id=@agent
                       AND (r.status='running' OR r.completed_at>=clock_timestamp()-interval '120 days')))
-                AND (GREATEST(last_used_at,activated_at)>=clock_timestamp()-interval '120 days'
+                AND (@attached OR origin='user' OR GREATEST(last_used_at,activated_at)>=clock_timestamp()-interval '120 days'
                     OR EXISTS(SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                         WHERE d.skill_id=skills.id AND r.id=@run AND r.status='running' AND r.execution_scope_id=d.scope_id
                           ))
-                AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active') FOR UPDATE),
+                AND (@attached OR EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')) FOR UPDATE),
             receipt AS (INSERT INTO skill_use_receipts(skill_id,receipt,run_id) SELECT id,@receipt,@run FROM eligible
                 ON CONFLICT DO NOTHING RETURNING skill_id)
             UPDATE skills SET last_used_at=GREATEST(last_used_at,clock_timestamp()) WHERE id IN (SELECT skill_id FROM receipt);
             """, connection, transaction);
         Scope(command, owner, agent); command.Parameters.AddWithValue("id", skillId); command.Parameters.AddWithValue("receipt", receipt);
         command.Parameters.AddWithValue("run", NpgsqlDbType.Uuid, (object?)runId ?? DBNull.Value);
+        command.Parameters.AddWithValue("attached", attached);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
@@ -627,7 +891,8 @@ internal sealed class SkillStore
         return await exists.ExecuteScalarAsync(cancellationToken) is null ? SkillActivationOutcome.NotFound : SkillActivationOutcome.Conflict;
     }
 
-    // Retention visits every account in any state (spec 8.3), a bounded batch per owner.
+    // Retention visits every account in any state (spec 8.3), a bounded batch per owner. The owner's own skills
+    // (origin 'user') are never removed for inactivity; their superseded revisions' text is, as a learned skill's.
     internal async Task<int> RetireInactiveAsync(CancellationToken cancellationToken = default)
     {
         var sweepTime = _timeProvider.GetUtcNow().UtcDateTime;
@@ -654,7 +919,7 @@ internal sealed class SkillStore
         var lockedSkills = new List<Guid>();
         await using (var locks = new NpgsqlCommand("""
             SELECT s.id FROM skills s WHERE s.owner_user_id=@owner AND (
-                (GREATEST(s.last_used_at,s.activated_at)<@cutoff AND NOT EXISTS(
+                (s.origin='learned' AND GREATEST(s.last_used_at,s.activated_at)<@cutoff AND NOT EXISTS(
                     SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                     WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id))
                 OR EXISTS(SELECT 1 FROM skill_revisions old WHERE old.skill_id=s.id AND old.superseded_at<@cutoff AND old.body IS NOT NULL
@@ -673,7 +938,7 @@ internal sealed class SkillStore
         // Recheck delivery protection using a fresh snapshot after acquiring stable-skill locks.
         await using (var expired = new NpgsqlCommand("""
             WITH expired AS (SELECT s.id FROM skills s
-              WHERE s.id=ANY(@locked) AND GREATEST(s.last_used_at,s.activated_at)<@cutoff
+              WHERE s.id=ANY(@locked) AND s.origin='learned' AND GREATEST(s.last_used_at,s.activated_at)<@cutoff
                 AND NOT EXISTS(SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                     WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id)
               ORDER BY GREATEST(s.last_used_at,s.activated_at),s.id LIMIT 100 FOR UPDATE OF s SKIP LOCKED)

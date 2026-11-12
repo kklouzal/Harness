@@ -10,7 +10,9 @@ using System.Text.Json.Serialization;
 internal sealed record MessageResponse(
     Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
     string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments, long? CompletionTokens = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false,
+    // The skills the person attached to this user message (MessageSkillChips); absent when none.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<MessageSkillChip>? Skills = null)
 {
     /// <summary>Columns 0-7 as selected by the message readers; column 8 is the rewound flag.</summary>
     internal static MessageResponse Read(DbDataReader reader) => new(

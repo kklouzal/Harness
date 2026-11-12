@@ -78,7 +78,7 @@ internal static class SkillLookupDelivery
                     SELECT r.body FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
                     WHERE s.id=@id AND s.owner_user_id=@owner AND s.status='active'
                       AND s.active_revision=@revision AND r.content_hash=@hash
-                      AND GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days' FOR UPDATE OF s;
+                      AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days') FOR UPDATE OF s;
                     """, connection, transaction);
                 revision.Parameters.AddWithValue("id", skill.Id);
                 revision.Parameters.AddWithValue("owner", claim.OwnerUserId);

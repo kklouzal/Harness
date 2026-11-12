@@ -139,14 +139,23 @@ internal sealed partial class SkillContextSession
         return result;
     }
 
+    // An offer made only of attached skills depends on the placement alone (SubmitAsync).
     internal async Task<bool> IsCurrentAsync(CancellationToken token)
     {
-        if (selectionBoundary is not { } snapshot) return true;
+        var (placement, selection) = await FreshnessAsync(token);
+        return placement && (selection || outgoingDispatch.All(reference => attachedIds.Contains(reference.SkillId)));
+    }
+
+    // Placement: the run, its evidence epoch and the boundary are unchanged. Selection: so are the mode, the active
+    // catalog, the task and the goal revision automatic selection used.
+    private async Task<(bool Placement, bool Selection)> FreshnessAsync(CancellationToken token)
+    {
+        if (selectionBoundary is not { } snapshot) return (true, true);
         // A freshness read cannot replace the proposal's comparison baseline,
         // including when reading/disposal fails partway through the operation.
         var current = await ReadBoundaryAsync(token);
-        return current.Running && current.Epoch == snapshot.Epoch && current.Anchor == snapshot.Anchor
-            && current.Mode == SkillMode.Active && current.CatalogVersion == snapshot.CatalogVersion && current.TaskHash == snapshot.TaskHash && current.GoalRevision == snapshot.GoalRevision;
+        return (current.Running && current.Epoch == snapshot.Epoch && current.Anchor == snapshot.Anchor,
+            current.Mode == SkillMode.Active && current.CatalogVersion == snapshot.CatalogVersion && current.TaskHash == snapshot.TaskHash && current.GoalRevision == snapshot.GoalRevision);
     }
 
     internal List<HarnessMessage> RestoreInput(IReadOnlyList<HarnessMessage> messages, bool nativeInputOnly = false)
