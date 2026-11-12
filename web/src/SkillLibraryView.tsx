@@ -6,7 +6,7 @@ import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
   canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeMiningRetry, describeSkillRetention,
   documentFromForm, emptySkillForm, emptySkillPageMessage, formFromDocument, libraryListPath, librarySkillPath, MINING_STALE_MEANING, miningIsMoving, noSkillFilter,
-  SKILL_BODY_MAX_BYTES, SKILL_GONE_NOTICE, skillIsGone, SKILL_LIBRARY_PATH, skillNeighbour, skillParts, SKILL_QUERY_MAX_LENGTH, skillStatusLabels, skillStatusMeaning,
+  SKILL_BODY_MAX_BYTES, SKILL_GONE_NOTICE, skillIsGone, SKILL_LIBRARY_PATH, skillNeighbour, skillParts, SKILL_QUERY_MAX_LENGTH, skillStatusLabels, skillStatusMeaning, decodeSkillOutcomes, describeSkillOutcome, describeSkillReport, type SkillOutcomes,
   skillTextSegments, validateSkillForm, type MiningStatus, type SkillCounts, type SkillDetail, type SkillFilter, type SkillForm, type SkillLibraryRequest,
   type SkillOrigin, type SkillStatus, type SkillSummary,
 } from './skillLibrary.ts'
@@ -148,6 +148,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
   const [skills, setSkills] = useState<SkillSummary[]>([])
   const [counts, setCounts] = useState<SkillCounts | null>(null)
   const [mining, setMining] = useState<MiningStatus | null>(null)
+  const [outcomes, setOutcomes] = useState<SkillOutcomes | null>(null)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [after, setAfter] = useState<string | null>(null)
   // Cursors of the pages before the one shown, oldest first; the first page's cursor is null.
@@ -212,10 +213,13 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
       send<unknown>(libraryListPath(cursor, pageFilter, pageTab), { signal }),
       send<unknown>(`${SKILL_LIBRARY_PATH}/mining`, { signal }),
     ])
+    // Outcome numbers are an addition: the list stands without them.
+    const outcomeData = await send<unknown>(`${SKILL_LIBRARY_PATH}/outcomes`, { signal }).then(decodeSkillOutcomes).catch(() => null)
     const list = decodeSkillPage(response, cursor)
     const selectedMode = decodeSkillMode(settings)
     const miningStatus = decodeMiningStatus(status)
     if (signal.aborted) return
+    setOutcomes(outcomeData)
     setMode(selectedMode); setMining(miningStatus); setSkills(list.skills); setCounts(list.counts ?? null); setOriginCounts(list.originCounts ?? null)
     setNextCursor(list.nextCursor); setAfter(cursor); setFilter(pageFilter); setDetail(null); setRefreshNeeded(false); setNewResults(false)
     if (pageTrail) setTrail(pageTrail)
@@ -364,6 +368,10 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
           }, 'rail')
         }} />
         {messages('rail')}
+        {outcomes && <section aria-labelledby="skill-outcomes-title" className="skill-library-mining">
+          <h3 id="skill-outcomes-title">How skills are doing</h3>
+          {describeSkillReport(outcomes.report).map(line => <p key={line} className="muted">{line}</p>)}
+        </section>}
         <section aria-labelledby="skill-mining-title" className="skill-library-mining">
           <h3 id="skill-mining-title" tabIndex={-1}>Learning from conversations</h3>
           <p className="muted">New work is learned from automatically. Older conversations are read only when you ask, which uses the skill-learning provider.</p>
@@ -487,6 +495,8 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               {skill.retirementReason && <p className="skill-library-note">{retirementLabels[skill.retirementReason] ?? `Retired: ${skill.retirementReason.replaceAll('_', ' ')}.`}</p>}
               {retention && <p className={`skill-library-note${retention.soon ? ' skill-library-expiring' : ''}`}>{retention.text}.</p>}
               {skill.origin === 'user' && <p className="skill-library-note">Never removed automatically.</p>}
+              {describeSkillOutcome(outcomes?.skills.get(skill.id)) && <p className="skill-library-note">{describeSkillOutcome(outcomes?.skills.get(skill.id))}.</p>}
+              {outcomes?.skills.get(skill.id)?.verdict === 'not_helpful' && <p className="skill-library-note">You marked it not helpful.</p>}
               <div className={workspaceClasses.toolbar}>
                 {open
                   ? <button aria-controls={`skill-detail-${skill.id}`} aria-expanded="true" aria-label={`Hide ${skill.title}`} id={readButtonId(skill.id)} type="button" disabled={busy} onClick={() => setDetail(null)}>Hide</button>
@@ -507,6 +517,15 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                         ? `“${skill.title}” is already in Mine.`
                         : `Kept: a copy of “${skill.title}” is now in Mine, where it is never removed automatically.`, place: 'content' })
                     }), 'content', [readButtonId(skill.id), SEARCH_ID])}>Keep</button>}
+                {skill.origin === 'learned' && skill.status === 'active' && outcomes?.skills.get(skill.id)?.verdict !== 'not_helpful' &&
+                  <button aria-label={`Not helpful: ${skill.title}`} disabled={busy} type="button" title="Stop giving this skill to agents; it goes back to Learning."
+                    onClick={() => void perform(signal => onSkill(signal, async () => {
+                      await send<unknown>(librarySkillPath(skill.id, 'verdict'), { ...jsonRequest({ verdict: 'not_helpful' }, 'PUT'), signal })
+                      onContextChange?.()
+                      if (signal.aborted) return
+                      await load(signal)
+                      setNotice({ text: `“${skill.title}” is no longer given to agents; it is back to Learning.`, place: 'content' })
+                    }), 'content', [readButtonId(skill.id), SEARCH_ID])}>Not helpful</button>}
                 {skill.status === 'retired' && (skill.origin === 'user' ? skill.retirementReason === 'operator' : skill.retirementReason === 'unused') &&
                   <button aria-label={`Restore ${skill.title}`} disabled={busy} type="button" onClick={() => void perform(signal => onSkill(signal, async () => {
                     await send<void>(librarySkillPath(skill.id, 'restore'), { method: 'POST', signal })

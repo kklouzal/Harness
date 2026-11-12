@@ -37,7 +37,7 @@ try {
   const page = await browser.newPage(); page.setDefaultTimeout(15000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = [], errors = []
-  let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false, goneDetail = false
+  let mode = 'disabled', status = 'shadow', verdict = null, deleted = false, failDetail = false, failActivation = false, slowDetail = false, goneDetail = false
   const skillMine = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
   let own = [], ownDocument = null, kept = 0
   let modeSave = Promise.resolve(), releaseModeSave
@@ -85,6 +85,16 @@ try {
       if (deleted) return route.fulfill({ status: 503, json: { error: 'Controlled refresh failure after deletion' } })
       // As the server: nothing waits to be read while the mode is Disabled.
       return route.fulfill({ json: { ...mining, waiting: mode === 'disabled' ? 0 : mining.waiting } })
+    }
+    if (path === `${base}/outcomes`) return route.fulfill({ json: {
+      skills: [{ id: skillA, verdict, uses: 3, clean: 2, learnable: 0, ignored: 1, corrected: 1, missed: 1, recurrences: 1, pendingRecurrences: 0,
+        pitfallHits: 0, benefit: { with: { runs: 2, toolCalls: 5, errors: 0 }, without: { runs: 3, toolCalls: 9, errors: 1.3 } } }],
+      report: { days: 30, missesByCause: { vocabulary: 1 }, usesByTrigger: { task: 2, just_in_time: 1 }, usesByTriage: { clean: 2, ignored: 1 },
+        lifecycle: { promoted: 1 }, recurrences: { deterministic: 1 }, usageReviews: {}, providerCallsAdded: 0 } } })
+    if (path === `${base}/${skillA}/verdict` && method === 'PUT') {
+      assert.deepEqual(request.postDataJSON(), { verdict: 'not_helpful' })
+      verdict = 'not_helpful'; status = 'shadow'
+      return route.fulfill({ json: { id: skillA, verdict, status } })
     }
     // Enrolling queues past conversations; nothing is in progress until the worker freezes their first window.
     if (path === `${base}/mine`) { mining.waiting = 2; return route.fulfill({ json: 2 }) }
@@ -238,6 +248,10 @@ try {
   await page.getByText('Archive procedure', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Previous page', exact: true }).isDisabled(), true)
   assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Active')
+  // Its measured outcomes, the library report, and Not helpful (back to Learning).
+  await page.getByText('used 3 times: followed 2, corrected after 1 · missed 1 time · recurred 1 time · with it 5 calls and 0 errors per use, without it 9 and 1.3.', { exact: true }).waitFor()
+  await page.getByText('Model calls added by this tracking: 0.', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Not helpful: Archive procedure', exact: true }).waitFor()
   // Keyboard only. A control is disabled while its read runs, which drops the focus; the focus returns to it when
   // the read ends, so the next key press acts again, and moves to its neighbour when it ended up unavailable.
   await page.getByRole('button', { name: 'Next page', exact: true }).focus()

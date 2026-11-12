@@ -1,0 +1,138 @@
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// The Skill Library's outcome numbers and report (docs/goals-and-skills.md "Outcomes and the post-run pass";
+/// docs/api.md): per skill, its uses by triage, missed opportunities, recurrences and measured benefit; for the owner,
+/// misses by cause, uses by trigger and triage, lifecycle events and the provider calls this adds (none). Plus the owner's
+/// keep / not helpful verdict.
+/// </summary>
+internal static class SkillOutcomeEndpoints
+{
+    internal const int ReportDays = 30;
+
+    internal sealed record VerdictRequest(string? Verdict);
+
+    internal static void MapSkillOutcomes(this WebApplication app)
+    {
+        app.MapGet("/api/skills/outcomes", (IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
+            OutcomesAsync(configuration, identity.User.Id, ct));
+        app.MapPut("/api/skills/{skillId:guid}/verdict", (Guid skillId, VerdictRequest request, IConfiguration configuration,
+            CurrentIdentity identity, CancellationToken ct) => VerdictAsync(configuration, identity.User.Id, skillId, request, ct));
+    }
+
+    private static string ConnectionString(IConfiguration configuration) =>
+        ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+
+    internal static async Task<IResult> OutcomesAsync(IConfiguration configuration, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(ConnectionString(configuration), owner, cancellationToken);
+        var connection = ownerDb.Connection;
+        var skills = new List<object>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT s.id,s.owner_verdict,
+                count(u.id) AS uses,
+                count(u.id) FILTER(WHERE u.triage='clean'),count(u.id) FILTER(WHERE u.triage='learnable'),
+                count(u.id) FILTER(WHERE u.triage='ignored'),count(u.id) FILTER(WHERE u.corrected),
+                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='missed'),
+                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation<>'pending'),
+                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation='pending'),
+                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
+                (SELECT avg(o.tool_calls) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
+                (SELECT avg(o.errors) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
+                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
+                (SELECT avg(o.tool_calls) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
+                (SELECT avg(o.errors) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
+                (SELECT count(*) FROM skill_uses p WHERE p.skill_id=s.id AND p.pitfall_hit)
+            FROM skills s LEFT JOIN skill_uses u ON u.skill_id=s.id AND u.evaluated_at IS NOT NULL
+            WHERE s.owner_user_id=@owner GROUP BY s.id,s.owner_verdict ORDER BY s.id;
+            """, connection))
+        {
+            command.Parameters.AddWithValue("owner", owner);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                double? Average(int column) => reader.IsDBNull(column) ? null : Math.Round((double)reader.GetDecimal(column), 1);
+                skills.Add(new
+                {
+                    id = reader.GetGuid(0),
+                    verdict = reader.IsDBNull(1) ? null : reader.GetString(1),
+                    uses = reader.GetInt64(2),
+                    clean = reader.GetInt64(3),
+                    learnable = reader.GetInt64(4),
+                    ignored = reader.GetInt64(5),
+                    corrected = reader.GetInt64(6),
+                    missed = reader.GetInt64(7),
+                    recurrences = reader.GetInt64(8),
+                    pendingRecurrences = reader.GetInt64(9),
+                    pitfallHits = reader.GetInt64(16),
+                    // The same procedure performed with the skill delivered versus without it (before it existed or when it
+                    // was not delivered): tool calls and failed calls per occurrence.
+                    benefit = new
+                    {
+                        with = new { runs = reader.GetInt64(10), toolCalls = Average(11), errors = Average(12) },
+                        without = new { runs = reader.GetInt64(13), toolCalls = Average(14), errors = Average(15) },
+                    },
+                });
+            }
+        }
+        var report = await ReportAsync(connection, owner, cancellationToken);
+        return Results.Ok(new { skills, report });
+    }
+
+    private static async Task<object> ReportAsync(NpgsqlConnection connection, Guid owner, CancellationToken cancellationToken)
+    {
+        async Task<Dictionary<string, long>> CountsAsync(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("since", DateTimeOffset.UtcNow.AddDays(-ReportDays));
+            var result = new Dictionary<string, long>(StringComparer.Ordinal);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) result[reader.GetString(0)] = reader.GetInt64(1);
+            return result;
+        }
+        var misses = await CountsAsync("SELECT cause,count(*) FROM skill_observations WHERE owner_user_id=@owner AND kind='missed' AND observed_at>=@since GROUP BY cause");
+        var triggers = await CountsAsync("SELECT trigger,count(*) FROM skill_uses WHERE owner_user_id=@owner AND delivered_at>=@since GROUP BY trigger");
+        var triage = await CountsAsync("SELECT COALESCE(triage,'pending'),count(*) FROM skill_uses WHERE owner_user_id=@owner AND delivered_at>=@since GROUP BY 1");
+        var events = await CountsAsync("SELECT action,count(*) FROM skill_curator_events WHERE owner_user_id=@owner AND at>=@since GROUP BY action");
+        var recurrences = await CountsAsync("SELECT confirmation,count(*) FROM skill_observations WHERE owner_user_id=@owner AND kind='recurrence' AND observed_at>=@since GROUP BY confirmation");
+        var reviews = await CountsAsync("SELECT status,count(*) FROM skill_usage_reviews WHERE owner_user_id=@owner GROUP BY status");
+        return new
+        {
+            days = ReportDays,
+            missesByCause = misses,
+            usesByTrigger = triggers,
+            usesByTriage = triage,
+            lifecycle = events,
+            recurrences,
+            usageReviews = reviews,
+            // The match pass and delivery triggers are deterministic; model work happens only in the evaluation's own
+            // confirmation and usage reviews, accounted by skill learning (GET /api/skills/mining).
+            providerCallsAdded = 0,
+        };
+    }
+
+    internal static async Task<IResult> VerdictAsync(IConfiguration configuration, Guid owner, Guid skillId, VerdictRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.Verdict is not (null or "keep" or "not_helpful"))
+            return Results.BadRequest(new { error = "Verdict must be keep, not_helpful or null.", code = "invalid_verdict" });
+        await using var ownerDb = await OwnerDb.BeginAsync(ConnectionString(configuration), owner, cancellationToken);
+        var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+        // Not helpful sends an Active learned skill back to Learning (no longer delivered); a later recurrence does not
+        // promote it again while the verdict stands. Keep protects it from helpfulness demotion.
+        await using var command = new NpgsqlCommand("""
+            UPDATE skills SET owner_verdict=@verdict,owner_verdict_at=CASE WHEN @verdict::text IS NULL THEN NULL ELSE clock_timestamp() END,
+                status=CASE WHEN @verdict='not_helpful' AND status='active' AND origin='learned' THEN 'shadow' ELSE status END
+            WHERE id=@id AND owner_user_id=@owner AND status<>'retired' RETURNING status;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", skillId); command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("verdict", NpgsqlDbType.Text, (object?)request.Verdict ?? DBNull.Value);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not string status) return ApiErrors.NotFound("skill");
+        await SkillOutcomeStore.EventAsync(connection, transaction, owner, skillId, "verdict",
+            request.Verdict switch { "keep" => "Marked keep.", "not_helpful" => "Marked not helpful.", _ => "Verdict cleared." }, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Results.Ok(new { id = skillId, verdict = request.Verdict, status });
+    }
+}

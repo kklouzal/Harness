@@ -206,14 +206,18 @@ internal sealed partial class SkillContextSession
             var refresh = changed || clock.GetUtcNow() - lastSelectionAt >= TimeSpan.FromMinutes(1);
             if (refresh && active)
             {
-                selected = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
+                taskSelected = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
+                // The signatures the boundary triggers match, read with the same freshness as the task's selection.
+                catalog = await store.SelectionCatalogAsync(claim.OwnerUserId, agentId, selectionDeadline.Token);
                 lastQuery = query; lastCatalogVersion = boundary.CatalogVersion; lastMode = boundary.Mode;
                 lastTaskHash = boundary.TaskHash; lastSelectionAt = clock.GetUtcNow();
             }
             else if (!active)
             {
-                selected = []; lastQuery = null; lastMode = boundary.Mode;
+                taskSelected = []; triggered.Clear(); lastQuery = null; lastMode = boundary.Mode;
             }
+            if (active && atBoundary) Trigger(messages);
+            selected = SelectedWithTriggers();
             // Attached first: they take the window's room and slots before automatic choices.
             var wanted = attached.Concat(selected.Where(skill => !attachedIds.Contains(skill.Id))).ToArray();
             foreach (var identity in admissionBlocked.Keys.Where(identity => !wanted.Any(skill => Identity(skill) == identity)).ToArray())
@@ -608,6 +612,8 @@ internal sealed partial class SkillContextSession
         foreach (var item in accepted.Where(item => uses.Any(reference => reference.SkillId == item.Id && reference.Revision == item.Revision)))
             await store.RecordUseAsync(connection, transaction, claim.OwnerUserId, agentId, item.Id,
                 $"guidance:{claim.Id}:{item.Id}:{item.Revision}", token, runId: claim.Id, attached: attachedIds.Contains(item.Id));
+        await RecordUsesAsync(connection, transaction,
+            accepted.Where(item => uses.Any(reference => reference.SkillId == item.Id && reference.Revision == item.Revision)), token);
         await ReleaseAsync(connection, transaction, token);
         if (!windowAccepted)
         {

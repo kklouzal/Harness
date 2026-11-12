@@ -59,7 +59,7 @@ export function libraryListPath(after: string | null = null, filter: SkillFilter
   const search = parameters.toString()
   return SKILL_LIBRARY_PATH + (search ? `?${search}` : '')
 }
-export function librarySkillPath(id: string, action: 'activate' | 'retire' | 'restore' | 'keep' | null = null): string {
+export function librarySkillPath(id: string, action: 'activate' | 'retire' | 'restore' | 'keep' | 'verdict' | null = null): string {
   if (!isUuid(id)) throw new Error('Invalid skill identity.')
   return `${SKILL_LIBRARY_PATH}/${encodeURIComponent(id)}${action ? `/${action}` : ''}`
 }
@@ -308,4 +308,97 @@ export function validateSkillForm(form: SkillForm): { errors: Partial<Record<Ski
   }
   const bytes = utf8Bytes(renderSkillBody(document))
   return { errors, bytes, tooLarge: bytes > SKILL_BODY_MAX_BYTES }
+}
+
+/** One skill's measured outcomes (GET /api/skills/outcomes). */
+export interface SkillOutcome {
+  id: string
+  verdict: 'keep' | 'not_helpful' | null
+  uses: number; clean: number; learnable: number; ignored: number; corrected: number
+  missed: number; recurrences: number; pendingRecurrences: number; pitfallHits: number
+  benefit: { with: SkillProcedureStats; without: SkillProcedureStats }
+}
+export interface SkillProcedureStats { runs: number; toolCalls: number | null; errors: number | null }
+export interface SkillOutcomeReport {
+  days: number
+  missesByCause: Record<string, number>
+  usesByTrigger: Record<string, number>
+  usesByTriage: Record<string, number>
+  lifecycle: Record<string, number>
+  recurrences: Record<string, number>
+  usageReviews: Record<string, number>
+  providerCallsAdded: number
+}
+export interface SkillOutcomes { skills: Map<string, SkillOutcome>; report: SkillOutcomeReport }
+
+function counts(value: unknown): value is Record<string, number> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === 'number' && Number.isInteger(item) && item >= 0)
+}
+function stats(value: unknown): value is SkillProcedureStats {
+  if (typeof value !== 'object' || value === null) return false
+  const item = value as Record<string, unknown>
+  const average = (field: unknown) => field === null || typeof field === 'number' && field >= 0
+  return typeof item.runs === 'number' && average(item.toolCalls) && average(item.errors)
+}
+
+export function decodeSkillOutcomes(value: unknown): SkillOutcomes {
+  const fail = () => { throw new Error('Invalid Skill Library outcomes.') }
+  if (typeof value !== 'object' || value === null) fail()
+  const root = value as { skills?: unknown; report?: unknown }
+  if (!Array.isArray(root.skills) || typeof root.report !== 'object' || root.report === null) fail()
+  const skills = new Map<string, SkillOutcome>()
+  for (const raw of root.skills as unknown[]) {
+    const item = raw as Record<string, unknown>
+    const numbers = ['uses', 'clean', 'learnable', 'ignored', 'corrected', 'missed', 'recurrences', 'pendingRecurrences', 'pitfallHits']
+    const benefit = item?.benefit as Record<string, unknown> | undefined
+    if (typeof item?.id !== 'string' || !(item.verdict === null || item.verdict === 'keep' || item.verdict === 'not_helpful')
+      || numbers.some(name => typeof item[name] !== 'number') || !benefit || !stats(benefit.with) || !stats(benefit.without)) fail()
+    skills.set(item.id as string, item as unknown as SkillOutcome)
+  }
+  const report = root.report as Record<string, unknown>
+  for (const name of ['missesByCause', 'usesByTrigger', 'usesByTriage', 'lifecycle', 'recurrences', 'usageReviews'])
+    if (!counts(report[name])) fail()
+  if (typeof report.days !== 'number' || typeof report.providerCallsAdded !== 'number') fail()
+  return { skills, report: report as unknown as SkillOutcomeReport }
+}
+
+const causeLabels: Record<string, string> = {
+  vocabulary: 'task worded differently', timing: 'delivered too late', mode: 'skill use not Active',
+  cap: 'other skills ranked first', not_selected: 'selectable but not sent',
+}
+const triggerLabels: Record<string, string> = {
+  task: 'task match', just_in_time: 'just in time', error: 'after an error', attached: 'attached', lookup: 'looked up',
+}
+function listCounts(values: Record<string, number>, labels: Record<string, string>): string {
+  const entries = Object.entries(values).filter(([, count]) => count > 0)
+  return entries.length === 0 ? 'none' : entries.map(([key, count]) => `${count} ${labels[key] ?? key.replaceAll('_', ' ')}`).join(', ')
+}
+
+/** The one-line outcome of a skill in its row, or null when nothing was measured yet. */
+export function describeSkillOutcome(outcome: SkillOutcome | undefined): string | null {
+  if (!outcome) return null
+  const parts: string[] = []
+  if (outcome.uses > 0) {
+    const followed = outcome.uses - outcome.ignored
+    parts.push(`used ${outcome.uses} time${outcome.uses === 1 ? '' : 's'}: followed ${followed}, corrected after ${outcome.corrected}`)
+  }
+  if (outcome.missed > 0) parts.push(`missed ${outcome.missed} time${outcome.missed === 1 ? '' : 's'}`)
+  if (outcome.recurrences > 0) parts.push(`recurred ${outcome.recurrences} time${outcome.recurrences === 1 ? '' : 's'}`)
+  else if (outcome.pendingRecurrences > 0) parts.push(`${outcome.pendingRecurrences} possible recurrence${outcome.pendingRecurrences === 1 ? '' : 's'} to confirm`)
+  const { with: used, without } = outcome.benefit
+  if (used.runs > 0 && without.runs > 0 && used.toolCalls !== null && without.toolCalls !== null)
+    parts.push(`with it ${used.toolCalls} calls and ${used.errors ?? 0} errors per use, without it ${without.toolCalls} and ${without.errors ?? 0}`)
+  return parts.length === 0 ? null : parts.join(' · ')
+}
+
+/** The library's outcome report in plain sentences. */
+export function describeSkillReport(report: SkillOutcomeReport): string[] {
+  return [
+    `Last ${report.days} days. Deliveries: ${listCounts(report.usesByTrigger, triggerLabels)}.`,
+    `Outcomes: ${listCounts(report.usesByTriage, { clean: 'clean', learnable: 'to review', ignored: 'not followed', pending: 'not yet evaluated' })}.`,
+    `Missed opportunities: ${listCounts(report.missesByCause, causeLabels)}.`,
+    `Recurrences: ${listCounts(report.recurrences, { deterministic: 'confirmed by match', model: 'confirmed by review', pending: 'to confirm' })}; changes: ${listCounts(report.lifecycle, { promoted: 'activated', demoted: 'back to Learning', duplicate: 'possible duplicates', aliases: 'alias additions', verdict: 'verdicts' })}.`,
+    `Model calls added by this tracking: ${report.providerCallsAdded}.`,
+  ]
 }
