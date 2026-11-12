@@ -1870,6 +1870,70 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             }
         }
 
+        // Production 2026-11-01..11-04: consolidation windows failed after five attempts while the GB10 curator was
+        // unreachable, and each held the agent's next window until the following midnight. A Dreaming quantum already
+        // waited for the provider; a consolidation quantum now does too: the run returns to pending without an attempt,
+        // and the shared tracker holds it until the provider answers again.
+        [PostgreSqlFact]
+        public async Task AnUnreachableCuratorDefersAConsolidationRunWithoutSpendingAnAttempt()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"maintenance-outage-{Guid.NewGuid():N}", "Maintenance Outage"));
+            var agent = Guid.NewGuid();
+            var probe = new ProviderOutageTests.ScriptedProbe();
+            var outages = new ProviderOutageTests.RecordingOutageStore();
+            await using var tracker = new ProviderOutageTracker(probe, outages,
+                NullLogger<ProviderOutageTracker>.Instance, new ManualTimeProvider(DateTimeOffset.UtcNow));
+            try
+            {
+                await InsertAgent(connectionString, owner.Id, agent);
+                var wiki = new MemoryWikiStore(connectionString);
+                await wiki.UpsertAsync(owner.Id, agent, "preferences/editor", "Editor", "The user prefers Vim.");
+                await wiki.UpsertAsync(owner.Id, agent, "preferences/vim", "Vim", "The preferred editor is Vim.");
+                var clock = new TensorFoldServerStatsTests.ManualClock();
+                var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
+                    new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No stats read is expected.")),
+                    NullLogger<TensorFoldServerStatsReader>.Instance, clock),
+                    NullLogger<BackgroundProviderLoadGate>.Instance, clock, tracker);
+                var completions = 0;
+                var coordinator = Coordinator(owner.Id, request =>
+                {
+                    if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
+                        return Task.FromResult(Admission(request));
+                    completions++;
+                    throw new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused");
+                }, loadGate: gate);
+
+                for (var unit = 0; unit < 8 && completions == 0; unit++)
+                    Assert.False((await coordinator.ProcessOneAsync()).GeneratedCandidates);
+
+                Assert.True(completions >= 1);
+                var reported = Assert.Single(outages.Saved);
+                Assert.True(tracker.IsDown(reported.ProviderId));
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var run = new NpgsqlCommand("""
+                    SELECT status, attempts, last_error, available_at > clock_timestamp() + interval '20 seconds'
+                    FROM memory_maintenance_runs
+                    WHERE owner_user_id=@owner AND agent_id=@agent AND kind='consolidate';
+                    """, connection);
+                run.Parameters.AddWithValue("owner", owner.Id);
+                run.Parameters.AddWithValue("agent", agent);
+                await using var reader = await run.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("pending", reader.GetString(0));
+                Assert.Equal(0, reader.GetInt32(1));
+                Assert.True(reader.IsDBNull(2));
+                Assert.True(reader.GetBoolean(3));
+                Assert.False(await reader.ReadAsync());
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task DreamChunkAtomicallyQueuesProvenanceAndReceiptsWithoutPrematureRecall()
         {

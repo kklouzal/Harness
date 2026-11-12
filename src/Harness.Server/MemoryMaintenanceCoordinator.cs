@@ -113,10 +113,11 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
         catch (Exception exception)
         {
-            // A Dreaming quantum calls only the curator provider: when it is down (shared tracker) the run is released
-            // like a load deferral, without spending a retry. A consolidation also embeds, so its failure cannot name
-            // the provider that failed and keeps its retry policy.
-            if (loadGate is not null && run.Kind == MemoryMaintenanceStore.MaintenanceKind.Dream
+            // Every provider failure that escapes a quantum is the curator provider's: consolidation's optional
+            // embedding calls catch their own failures and fall back to lexical routing for the window. When the
+            // curator is down (shared tracker) the run is released like a load deferral, without spending a retry,
+            // so an outage delays Dreaming and consolidation instead of failing them until the next local midnight.
+            if (loadGate is not null
                 && BackgroundProviderLoadGate.BackgroundOutage(exception) is not null
                 && await loadGate.DeferForOutageAsync(await providerRegistry.GetDefaultMemoryCuratorAsync(run.OwnerUserId,
                     cancellationToken), run.OwnerUserId, exception, cancellationToken))
