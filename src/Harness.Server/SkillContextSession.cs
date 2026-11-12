@@ -206,15 +206,16 @@ internal sealed partial class SkillContextSession
             var refresh = changed || clock.GetUtcNow() - lastSelectionAt >= TimeSpan.FromMinutes(1);
             if (refresh && active)
             {
-                taskSelected = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
+                var selection = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
                 // The signatures the boundary triggers match, read with the same freshness as the task's selection.
                 catalog = await store.SelectionCatalogAsync(claim.OwnerUserId, agentId, selectionDeadline.Token);
+                Nominate(selection);
                 lastQuery = query; lastCatalogVersion = boundary.CatalogVersion; lastMode = boundary.Mode;
                 lastTaskHash = boundary.TaskHash; lastSelectionAt = clock.GetUtcNow();
             }
             else if (!active)
             {
-                taskSelected = []; triggered.Clear(); lastQuery = null; lastMode = boundary.Mode;
+                taskSelected = []; nominated.Clear(); triggered.Clear(); lastQuery = null; lastMode = boundary.Mode;
             }
             if (active && atBoundary) Trigger(messages);
             selected = SelectedWithTriggers();

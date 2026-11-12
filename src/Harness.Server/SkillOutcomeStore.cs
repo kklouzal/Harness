@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>How a skill reached a run (docs/goals-and-skills.md "Delivery timing").</summary>
-internal enum SkillTrigger { Task, JustInTime, Error, Attached, Lookup }
+internal enum SkillTrigger { Task, JustInTime, Attached, Lookup }
 
 /// <summary>Deterministic triage of one use (design revision 4): clean → a success record; learnable → one batched
 /// model review; ignored → counted for ranking and demotion.</summary>
@@ -187,7 +187,6 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
     {
         SkillTrigger.Task => "task",
         SkillTrigger.JustInTime => "just_in_time",
-        SkillTrigger.Error => "error",
         SkillTrigger.Attached => "attached",
         SkillTrigger.Lookup => "lookup",
         _ => throw new ArgumentOutOfRangeException(nameof(trigger)),
