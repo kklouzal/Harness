@@ -329,10 +329,12 @@ async fn admission_rejects_what_it_should_before_anything_runs() {
     let id = uuid::Uuid::new_v4().to_string();
     session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: "other".into(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() + 30), timeout_ms: 15000, params: touch.clone() }));
     assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::INVALID_PARAMS);
-    // Expired.
+    // Expired: past its deadline by more than the five-minute clock tolerance.
     let id = uuid::Uuid::new_v4().to_string();
-    session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: session.session_id.clone(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() - 5), timeout_ms: 15000, params: touch.clone() }));
-    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::REQUEST_EXPIRED);
+    session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: session.session_id.clone(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() - 301), timeout_ms: 15000, params: touch.clone() }));
+    let expired = session.result_of(&id).await.error.unwrap();
+    assert_eq!(expired.code, codes::REQUEST_EXPIRED);
+    assert!(expired.message.contains("seconds ago"), "{}", expired.message);
     // A deadline wildly past its timeout means the clocks disagree.
     let id = uuid::Uuid::new_v4().to_string();
     session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: session.session_id.clone(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() + 86_400), timeout_ms: 15000, params: touch.clone() }));

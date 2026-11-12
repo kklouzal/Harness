@@ -1091,7 +1091,7 @@ Harness MUST check the encoded size of a call against the control-message limit 
 
 Require valid session, call ID, supported method, unexpired admission deadline, and bounds before starting an operation.
 
-The admission deadline equals the call's RPC timeout: `expires_at` is at most `timeout_ms` after sending. Use wall-clock time for admission expiry and monotonic time for runtime/lease deadlines. Queueing consumes the operation's timeout; do not reset the timer on each queue check. Reject badly inconsistent clock/deadline state with a useful diagnostic.
+The admission deadline equals the call's RPC timeout: `expires_at` is at most `timeout_ms` after sending. Use wall-clock time for admission expiry and monotonic time for runtime/lease deadlines. The two clocks may disagree by up to 300 seconds either way (the bound credentials use): an admitted call gets its full `timeout_ms` from receipt, so a fast device clock neither refuses calls nor shortens them. Queueing consumes the operation's timeout; do not reset the timer on each queue check. Reject badly inconsistent clock/deadline state (more than that tolerance) with a useful diagnostic that says how far off this computer's clock is.
 
 The outer RPC timeout covers admission, queueing, and that method's execution/response. A method that returns a background-job handle defines a separate job runtime. Cancellation is best effort once an effect has begun: report actual completion/partial progress, and do not turn an already completed result into a claim that the effect was undone.
 

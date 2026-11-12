@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
-/// How far `expires_at` may sit past `now + timeout_ms` before the clocks are declared inconsistent.
+/// How far the Harness and device clocks may disagree, either way, before a call is refused.
 const CLOCK_TOLERANCE_SECONDS: i64 = 300;
 
 /// What may be admitted right now, shared with the UI and the update drain.
@@ -123,6 +123,12 @@ pub struct Admitted {
 
 /// Validates session, identifiers, method and time (spec 13.2). Wall clock admits; the monotonic
 /// deadline bounds everything after, and queueing has already consumed part of it.
+///
+/// The server sets `expires_at` to its send time plus `timeout_ms`, so on a live session the two
+/// clocks differ by `now - (expires_at - timeout_ms)` less a moment of transit. Either clock may be
+/// up to `CLOCK_TOLERANCE_SECONDS` off (the bound credentials use too): a call is refused as expired
+/// or inconsistent only past that, and an admitted call gets its full `timeout_ms` from receipt, so a
+/// fast device clock neither refuses calls nor silently shortens their budget.
 pub fn admit(call: &CallFrame, session_id: &str, now_unix: i64, received: Instant) -> Result<Admitted, CallError> {
     if call.protocol < wire::MINIMUM_REVISION || call.protocol > REVISION {
         return Err(CallError::new(codes::PROTOCOL_UNSUPPORTED, format!("Protocol revision {} is not supported.", call.protocol)));
@@ -140,15 +146,15 @@ pub fn admit(call: &CallFrame, session_id: &str, now_unix: i64, received: Instan
         return Err(invalid(format!("timeout_ms must be 1 to {RPC_TIMEOUT_MAX_MS}.")));
     }
     let expires = parse_time(&call.expires_at).map_err(|_| invalid("expires_at is not an RFC 3339 time."))?;
-    if expires <= now_unix {
-        return Err(CallError::new(codes::REQUEST_EXPIRED, "This call's admission deadline passed. If the device clock is wrong, correct it."));
+    if expires + CLOCK_TOLERANCE_SECONDS <= now_unix {
+        return Err(CallError::new(codes::REQUEST_EXPIRED, format!(
+            "This call's admission deadline passed {} seconds ago by this computer's clock. If this computer's clock is wrong, correct it.",
+            now_unix - expires)));
     }
-    let timeout = Duration::from_millis(call.timeout_ms as u64);
     if expires - now_unix > call.timeout_ms / 1000 + 1 + CLOCK_TOLERANCE_SECONDS {
         return Err(CallError::new(codes::REQUEST_EXPIRED, "This call's deadline is inconsistent with its timeout. The Harness and device clocks disagree; check this computer's clock."));
     }
-    let until_expiry = Duration::from_secs((expires - now_unix) as u64).min(timeout);
-    Ok(Admitted { deadline: received + until_expiry })
+    Ok(Admitted { deadline: received + Duration::from_millis(call.timeout_ms as u64) })
 }
 
 /// What a duplicate of an earlier call gets: its record, never a re-execution (spec 13.3).
@@ -688,6 +694,38 @@ mod tests {
         assert!(link.flow.reserve_and_record(&transfer, 0, 10, Instant::now()).await);
         drop(RangeGuard { link: &link, transfer, armed: true });
         assert!(link.end_connection.notified().now_or_never().is_some(), "unacknowledged payload ends the connection");
+    }
+
+    fn timed_call(timeout_ms: i64, expires_unix: i64) -> CallFrame {
+        serde_json::from_value(serde_json::json!({
+            "protocol": REVISION, "session_id": "s", "call_id": "0b6a1c1e-9b1f-4c1e-8a59-1f3c7d2a4b5c", "method": methods::PROCESS_START,
+            "timeout_ms": timeout_ms, "expires_at": crate::registration::format_time(expires_unix), "params": {},
+        }))
+        .unwrap()
+    }
+
+    // 2026-11-07: a device clock about 15 s fast refused 15 of 17 calls ("admission deadline passed"), and a clock
+    // a few seconds fast silently cut each call's budget by that much.
+    #[test]
+    fn a_device_clock_within_tolerance_either_way_admits_with_the_full_timeout() {
+        let sent = 1_800_000_000;
+        let received = Instant::now();
+        for skew in [-CLOCK_TOLERANCE_SECONDS + 1, -60, 0, 14, 60, CLOCK_TOLERANCE_SECONDS - 16] {
+            let admitted = admit(&timed_call(15_000, sent + 15), "s", sent + skew, received)
+                .unwrap_or_else(|e| panic!("skew {skew}: {}", e.message));
+            assert_eq!(admitted.deadline, received + Duration::from_secs(15), "skew {skew}");
+        }
+    }
+
+    #[test]
+    fn a_call_past_its_deadline_by_more_than_the_tolerance_or_inconsistent_is_refused() {
+        let sent = 1_800_000_000;
+        let late = admit(&timed_call(15_000, sent + 15), "s", sent + 15 + CLOCK_TOLERANCE_SECONDS, Instant::now()).err().expect("expired");
+        assert_eq!(late.code, codes::REQUEST_EXPIRED);
+        assert!(late.message.contains(&format!("{} seconds ago", CLOCK_TOLERANCE_SECONDS)), "{}", late.message);
+        let behind = admit(&timed_call(15_000, sent + 15), "s", sent - CLOCK_TOLERANCE_SECONDS - 2, Instant::now()).err().expect("inconsistent");
+        assert_eq!(behind.code, codes::REQUEST_EXPIRED);
+        assert!(behind.message.contains("inconsistent"), "{}", behind.message);
     }
 
     #[cfg(unix)]
