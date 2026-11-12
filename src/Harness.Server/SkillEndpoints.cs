@@ -34,7 +34,8 @@ internal static class SkillEndpoints
                 SkillStore.UserSkillChange.Conflict => Results.Conflict(new
                 {
                     error = "This skill changed since you opened it (it was edited, retired or restored elsewhere). Reload it, then make your change again.",
-                    code = "skill_revision_conflict", revision
+                    code = "skill_revision_conflict",
+                    revision
                 }),
                 _ => Results.Ok(new { id = skillId, revision, changed = outcome == SkillStore.UserSkillChange.Changed })
             };
@@ -208,8 +209,14 @@ internal static class SkillEndpoints
         var hasMore = skills.Count > 50;
         if (hasMore) skills.RemoveAt(50);
         // counts: by status within the origin asked for (all when none); originCounts: each tab's total.
-        return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null, counts = new { active, shadow, retired },
-            originCounts = new { user, learned } });
+        return Results.Ok(new
+        {
+            skills,
+            hasMore,
+            nextCursor = hasMore ? (Guid?)skills[^1].Id : null,
+            counts = new { active, shadow, retired },
+            originCounts = new { user, learned }
+        });
     }
 
     private static async Task<IResult> DetailAsync(Guid? agentId, Guid skillId, IConfiguration configuration,

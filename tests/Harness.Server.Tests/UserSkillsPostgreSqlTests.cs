@@ -33,8 +33,20 @@ public sealed class UserSkillsPostgreSqlTests
         var client = fixture.Client;
 
         // The same rules as a learned skill, named by the part they concern.
-        using (var invalid = await client.PostAsJsonAsync("/api/skills", new { document = new { title = "", summary = "s", useWhen = "u",
-                   requires = Array.Empty<string>(), procedure = new[] { "p" }, avoid = Array.Empty<string>(), verify = new[] { "v" }, capabilityRequirements = Array.Empty<string>() } }))
+        using (var invalid = await client.PostAsJsonAsync("/api/skills", new
+        {
+            document = new
+            {
+                title = "",
+                summary = "s",
+                useWhen = "u",
+                requires = Array.Empty<string>(),
+                procedure = new[] { "p" },
+                avoid = Array.Empty<string>(),
+                verify = new[] { "v" },
+                capabilityRequirements = Array.Empty<string>()
+            }
+        }))
         {
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
             Assert.Equal("$.title", (await invalid.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("field").GetString());
@@ -219,9 +231,14 @@ public sealed class UserSkillsPostgreSqlTests
 
     private static object Revised(string title) => new
     {
-        title, summary = "Keeps the build disk from filling up.", useWhen = "The build disk passes 80 percent.",
-        requires = Array.Empty<string>(), procedure = new[] { "Run `logrotate -f /etc/logrotate.conf`.", "Compress with `gzip`." },
-        avoid = Array.Empty<string>(), verify = new[] { "Disk use is below 70 percent." }, capabilityRequirements = Array.Empty<string>()
+        title,
+        summary = "Keeps the build disk from filling up.",
+        useWhen = "The build disk passes 80 percent.",
+        requires = Array.Empty<string>(),
+        procedure = new[] { "Run `logrotate -f /etc/logrotate.conf`.", "Compress with `gzip`." },
+        avoid = Array.Empty<string>(),
+        verify = new[] { "Disk use is below 70 percent." },
+        capabilityRequirements = Array.Empty<string>()
     };
 
     private static async Task<Guid> CreateAsync(HttpClient client, string? title = null)
