@@ -152,6 +152,10 @@ internal sealed class MemoryCuratorWorker(
             {
                 // The committed pages' passages are queued by trigger; the index worker picks them up now.
                 if (decision.Operations.Count > 0) memoryStore.SignalIndex();
+                // A curated explicit request supersedes an identical failed one in the attention summary, and a suppression
+                // removes a failed remember from it (AttentionPages); open views reread it.
+                if (requests.Any(request => request.Origin == MemoryEditOrigin.Explicit) || decision.SuppressedMemoryIds.Count > 0)
+                    notifications?.NotifyAttentionChanged(requests[0].OwnerUserId);
                 if (elapsed is not null && logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation("Memory curation committed {Requests} request outcomes with {Writes} page operations in {ElapsedMs} ms; {Applied} applied and {AlreadyRepresented} already represented",
                     requests.Count, decision.Operations.Count, elapsed.ElapsedMilliseconds,

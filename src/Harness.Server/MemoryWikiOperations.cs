@@ -169,7 +169,7 @@ internal sealed partial class MemoryEditQueue
     internal const string OwnerRequeueEligibleSql = RequeueEligibleHead + RequeueEligibleTail;
     private const string RequeueEligibleHead = """
         SELECT failed.id, failed.origin, failed.created_at, failed.effective_at,
-               failed.agent_id, failed.action, failed.content, failed.updated_at,
+               failed.agent_id, failed.action, failed.content, failed.content_hash, failed.updated_at,
                row_number() OVER (PARTITION BY failed.agent_id, failed.origin, failed.action, failed.content_hash
                    ORDER BY failed.created_at, failed.id) AS duplicate_rank
         FROM memory_write_candidates failed

@@ -372,6 +372,16 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
         Assert.Equal(revise.Id, Assert.Single(page.MemoryRequests.Requests).Id);
         Assert.Equal(1, page.MemoryRequests.TotalCount);
+
+        // A new identical request supersedes the failed one while it waits, and still once it is curated: the failure no
+        // longer needs the owner (it used to come back as soon as the new request finished).
+        var again = await f.Queue.EnqueueAsync(f.Owner, f.OtherAgent, MemoryEditAction.Revise, "The deploy window moved to Friday.", f.Token);
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        Assert.Equal(0, page.MemoryRequests.TotalCount);
+        await f.Sql("UPDATE memory_write_candidates SET status='curated' WHERE id=@again", ("again", again.Id));
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        Assert.Equal(0, page.MemoryRequests.TotalCount);
+        Assert.Empty(page.MemoryRequests.Requests);
     }
 
     [PostgreSqlFact]
