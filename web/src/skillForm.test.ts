@@ -114,3 +114,15 @@ test('unsent skill pills are kept in the composer session like the draft, and le
     skills: { c1: [chip(1), { id: 'x' }, chip(2), chip(3), chip(4)] } })).skills, { c1: [chip(1), chip(2), chip(3)] })
   assert.equal(removeConversationsFromComposerSession(restored, ['c1']).skills, undefined)
 })
+
+test('the picker says which attached skill the 24 KiB delivery window would hold back', async () => {
+  const { heldBackSkills, heldBackWarning } = await import('./skillChips.ts')
+  const sized = (n: number, bytes: number) => ({ ...chip(n), bytes })
+  assert.equal(heldBackWarning([sized(1, 8400), sized(2, 8400)]), null)
+  assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400)]), [sized(3, 8400)])
+  assert.equal(heldBackWarning([sized(1, 8400), sized(2, 8400), sized(3, 8400)]),
+    'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Skill 3” would be held back. Remove one to send them all.')
+  // As the server: a skill that does not fit is skipped and a later smaller one still fits.
+  assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400), sized(4, 500)]), [sized(3, 8400)])
+  assert.equal(heldBackWarning([chip(1), chip(2), chip(3)]), null)
+})

@@ -65,6 +65,9 @@ public sealed class UserSkillsPostgreSqlTests
         Assert.Empty((await client.GetFromJsonAsync<JsonElement>("/api/skills?origin=learned")).GetProperty("skills").EnumerateArray());
         var detail = await client.GetFromJsonAsync<JsonElement>($"/api/skills/{id}");
         Assert.Equal(("user", "user_authored"), (detail.GetProperty("origin").GetString(), detail.GetProperty("validation").GetString()));
+        // The list says what one delivery occupies of the run's window: exactly the delivered text's bytes.
+        Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(SkillContextSession.Render(new StoredSkill(id, 1, "", SkillContractTests.Example,
+            detail.GetProperty("body").GetString()!, "user_authored"))), row.GetProperty("deliveredBytes").GetInt32());
 
         // Editing saves a new revision from the one the editor started at; a stale one is refused, the same text saves nothing.
         var revised = new { document = Revised("Rotate and compress the build logs"), expectedRevision = 1 };

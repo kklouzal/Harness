@@ -12,6 +12,8 @@ export type SkillSummary = {
   id: string; title: string; status: SkillStatus; revision: number
   retirementReason: string | null; originAgentId: string | null; originAgentName: string | null
   summary?: string; lastUsedAt?: string | null; revisedAt?: string; expiresAt?: string | null; origin?: SkillOrigin
+  /** Bytes one delivery occupies of the run's 24 KiB delivery window; absent from an older server. */
+  deliveredBytes?: number
 }
 export type SkillCounts = Record<SkillStatus, number>
 export type SkillPage = { skills: SkillSummary[]; hasMore: boolean; nextCursor: string | null; counts?: SkillCounts; originCounts?: Record<SkillOrigin, number> }
@@ -79,7 +81,8 @@ export function decodeSkillPage(value: unknown, after: string | null): SkillPage
         !(item.summary === undefined || typeof item.summary === 'string') ||
         !(item.lastUsedAt === undefined || item.lastUsedAt === null || time(item.lastUsedAt)) ||
         !(item.revisedAt === undefined || time(item.revisedAt)) || !(item.expiresAt === undefined || item.expiresAt === null || time(item.expiresAt)) ||
-        !(item.origin === undefined || origin(item.origin)))
+        !(item.origin === undefined || origin(item.origin)) ||
+        !(item.deliveredBytes === undefined || Number.isSafeInteger(item.deliveredBytes) && (item.deliveredBytes as number) > 0))
       throw new Error('Invalid Skill Library entry.')
     const canonicalId = item.id.toLowerCase()
     if (seen.has(canonicalId)) throw new Error('Skill Library pagination did not advance.')

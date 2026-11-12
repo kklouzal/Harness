@@ -6,7 +6,36 @@ export const MAX_ATTACHED_SKILLS = 3
 
 /** A skill chip of a message or queue entry (MessageSkillChip on the server). */
 export const isSkillChip = (value: unknown): value is SkillChip => isRecord(value) &&
-  isUuid(value.id) && typeof value.title === 'string' && (value.origin === 'user' || value.origin === 'learned')
+  isUuid(value.id) && typeof value.title === 'string' && (value.origin === 'user' || value.origin === 'learned') &&
+  (value.bytes === undefined || Number.isSafeInteger(value.bytes) && (value.bytes as number) > 0)
+
+/** The room a run has for skills it receives at once (SkillContextSession.MaximumAutomaticBytes). */
+export const SKILL_DELIVERY_WINDOW_BYTES = 24 * 1024
+
+/**
+ * The staged skills a run would hold back because they do not fit the delivery window, taken in order as the server
+ * takes them (a skill that does not fit is held back whole and the next is tried). Skills of unknown size are assumed
+ * to fit. The window can also hold skills delivered earlier in the conversation, so this is the least that is held back.
+ */
+export function heldBackSkills(staged: readonly SkillChip[]): SkillChip[] {
+  let room = SKILL_DELIVERY_WINDOW_BYTES
+  const held: SkillChip[] = []
+  for (const skill of staged) {
+    if (skill.bytes === undefined) continue
+    if (skill.bytes > room) held.push(skill)
+    else room -= skill.bytes
+  }
+  return held
+}
+
+/** The warning for `held`, or null when every staged skill fits. */
+export function heldBackWarning(staged: readonly SkillChip[]): string | null {
+  const held = heldBackSkills(staged)
+  if (held.length === 0) return null
+  const total = staged.reduce((sum, skill) => sum + (skill.bytes ?? 0), 0)
+  const names = held.map((skill) => `“${skill.title}”`).join(' and ')
+  return `Together these skills are ${Math.ceil(total / 1024)} KiB, more than the ${SKILL_DELIVERY_WINDOW_BYTES / 1024} KiB an agent receives at once: ${names} would be held back. Remove one to send them all.`
+}
 export const isSkillChips = (value: unknown, maximum: number): value is SkillChip[] =>
   Array.isArray(value) && value.length <= maximum && value.every(isSkillChip)
 

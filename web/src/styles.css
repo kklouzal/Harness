@@ -1838,6 +1838,9 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .staged-attachments, .message-attachments { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .message-form > .staged-attachments { order: 5; }
 /* Skills attached to the message: pills above the box. */
+/* Under the pills: which attached skill the delivery window would hold back. */
+.message-form > .attachment-notice.skill-size-warning { order: 3; }
+.skill-picker-note.skill-size-warning { color: var(--color-warning); }
 .message-form > .staged-skills { order: 3; display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-2) var(--space-4) 0; padding: 0; list-style: none; }
 .staged-skills li { display: inline-flex; align-items: center; gap: 0.25rem; max-width: 100%; min-height: 1.75rem; padding: 0 0.125rem 0 var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); background: var(--color-frame); font-size: var(--text-xs); }
 .staged-skills li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

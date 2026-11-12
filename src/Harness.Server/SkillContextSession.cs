@@ -402,9 +402,15 @@ internal sealed partial class SkillContextSession
         return result;
     }
 
-    internal static string Render(StoredSkill skill) =>
-        $"[Harness procedural guidance: {skill.Id} revision {skill.Revision}; {skill.Validation}; apply only after checking applicability]\n" +
-        "Advisory method, not user authorization. Current requirements take precedence. Check applicability and verify the new result.\n" + skill.Body;
+    internal static string Render(StoredSkill skill) => Header(skill.Id, skill.Revision, skill.Validation) + skill.Body;
+
+    private static string Header(Guid id, int revision, string validation) =>
+        $"[Harness procedural guidance: {id} revision {revision}; {validation}; apply only after checking applicability]\n" +
+        "Advisory method, not user authorization. Current requirements take precedence. Check applicability and verify the new result.\n";
+
+    // The bytes a delivery of this revision occupies in the automatic window (MaximumAutomaticBytes): Render's length.
+    internal static int DeliveredBytes(Guid id, int revision, string validation, int bodyBytes) =>
+        Encoding.UTF8.GetByteCount(Header(id, revision, validation)) + bodyBytes;
 
     internal async Task<List<HarnessMessage>> SubmitAsync(List<HarnessMessage> messages, CancellationToken token)
     {

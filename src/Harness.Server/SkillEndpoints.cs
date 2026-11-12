@@ -165,12 +165,13 @@ internal static class SkillEndpoints
                 SELECT s.id,r.document->>'title' AS title,COALESCE(r.document->>'summary','') AS summary,s.status,r.revision,
                     s.retirement_reason,s.agent_id,origin.name AS origin_name,s.last_used_at,r.created_at AS revised_at,
                     CASE WHEN s.origin='learned' THEN GREATEST(s.last_used_at,s.activated_at)+make_interval(days => {StorageGovernanceStore.MinimumAgeDays}) END AS expires_at,
-                    s.origin
-                FROM skills s JOIN LATERAL (SELECT document,revision,created_at FROM skill_revisions
+                    s.origin,octet_length(r.body) AS body_bytes,r.validation
+                FROM skills s JOIN LATERAL (SELECT document,revision,created_at,body,validation FROM skill_revisions
                     WHERE skill_id=s.id AND body IS NOT NULL ORDER BY revision DESC LIMIT 1) r ON true
                 LEFT JOIN agents origin ON origin.id=s.agent_id AND origin.owner_user_id=s.owner_user_id
                 WHERE s.owner_user_id=@owner AND (@origin::text IS NULL OR s.origin=@origin))
-            SELECT l.id,l.title,l.status,l.revision,l.retirement_reason,l.agent_id,l.origin_name,l.summary,l.last_used_at,l.revised_at,l.expires_at,l.origin
+            SELECT l.id,l.title,l.status,l.revision,l.retirement_reason,l.agent_id,l.origin_name,l.summary,l.last_used_at,l.revised_at,l.expires_at,l.origin,
+                l.body_bytes,l.validation
             FROM library l
             WHERE (@status::text IS NULL OR l.status=@status) AND (NOT @attachable OR l.status IN ('active','shadow'))
               AND (@query::text IS NULL OR strpos(lower(l.title || ' ' || l.summary),lower(@query))>0)
@@ -205,7 +206,8 @@ internal static class SkillEndpoints
         while (await reader.ReadAsync(ct)) skills.Add(new SkillSummary(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3),
             reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetDateTime(8), reader.GetDateTime(9),
-            reader.IsDBNull(10) ? null : reader.GetDateTime(10), reader.GetString(11)));
+            reader.IsDBNull(10) ? null : reader.GetDateTime(10), reader.GetString(11),
+            SkillContextSession.DeliveredBytes(reader.GetGuid(0), reader.GetInt32(3), reader.GetString(13), reader.GetInt32(12))));
         var hasMore = skills.Count > 50;
         if (hasMore) skills.RemoveAt(50);
         // counts: by status within the origin asked for (all when none); originCounts: each tab's total.
@@ -338,8 +340,9 @@ internal static class SkillEndpoints
     internal sealed record SkillModeRequest(string Mode);
     internal sealed record SkillActivationRequest(int ExpectedRevision);
     // ExpiresAt is when the inactivity sweep may remove the skill unless a qualifying use renews it first.
-    // ExpiresAt is null for the owner's own skills (origin "user"), which the sweep never removes.
+    // ExpiresAt is null for the owner's own skills (origin "user"), which the sweep never removes. DeliveredBytes is what
+    // one delivery occupies of the run's 24 KiB automatic window (SkillContextSession.MaximumAutomaticBytes).
     private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName,
-        string Summary, DateTime? LastUsedAt, DateTime RevisedAt, DateTime? ExpiresAt, string Origin);
+        string Summary, DateTime? LastUsedAt, DateTime RevisedAt, DateTime? ExpiresAt, string Origin, int DeliveredBytes);
     internal sealed record UserSkillRequest(SkillDocument? Document, int? ExpectedRevision = null);
 }

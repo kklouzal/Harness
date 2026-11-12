@@ -94,7 +94,8 @@ try {
     { id: skillId(2), title: 'Rotate build logs', summary: 'Keeps the build disk from filling.', status: 'active', origin: 'user' },
     { id: skillId(3), title: 'Check a zebra archive', summary: 'Lists members before extraction.', status: 'shadow', origin: 'learned' },
     { id: skillId(4), title: 'Review a migration', summary: 'Reads the down SQL first.', status: 'active', origin: 'learned' },
-  ].map(skill => ({ ...skill, revision: 1, retirementReason: null, originAgentId: null, originAgentName: null }))
+  ].map(skill => ({ ...skill, revision: 1, retirementReason: null, originAgentId: null, originAgentName: null,
+    deliveredBytes: skill.title === 'Deploy the web app' ? 300 : 8400 }))
   const skillQueries = [], turnBodies = []
   const eventually = async predicate => { for (let i = 0; i < 150; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail('Fixture condition did not settle') }
   await page.route('**/*', async route => {
@@ -386,13 +387,18 @@ try {
   await options.nth(3).click()
   await skillSearch.waitFor({ state: 'detached' })
   assert.equal(await pills.count(), 3)
+  // Three large skills exceed what a run receives at once: the box says which one would be held back.
+  const sizeWarning = 'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Review a migration” would be held back. Remove one to send them all.'
+  await page.locator('.message-form > .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
   await skillButton.click()
   await page.getByText('A message can carry at most 3 skills. Remove one above the message box to attach another.', { exact: true }).waitFor()
   assert.equal(await options.nth(0).getAttribute('aria-disabled'), 'true')
   assert.match(await options.nth(0).locator('.skill-picker-unavailable').innerText(), /at most 3 skills/)
+  await page.locator('.skill-picker .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
   await skillSearch.press('Escape')
   await page.getByRole('button', { name: 'Remove skill Review a migration', exact: true }).click()
   assert.equal(await pills.count(), 2)
+  assert.equal(await page.locator('.skill-size-warning').count(), 0)
   assert.equal(await skillButton.innerText(), '2')
   await page.locator('#message').fill('Accepted local acknowledgement')
   await page.getByRole('button', { name: 'Send', exact: true }).click()

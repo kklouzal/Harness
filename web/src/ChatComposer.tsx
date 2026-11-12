@@ -15,6 +15,7 @@ import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
 import { LazyView } from './ViewLoading.tsx'
 import { SkillPicker } from './SkillPicker.tsx'
+import { heldBackWarning } from './skillChips.ts'
 import { formatDateTime } from './dateTime.ts'
 
 // The picker loads when it is first opened.
@@ -203,6 +204,9 @@ export const ChatComposer = memo(function ChatComposer({
             </li>
           ))}
         </ul>
+      )}
+      {stagedSkills.length > 0 && heldBackWarning(stagedSkills) && (
+        <p className="attachment-notice skill-size-warning" role="status">{heldBackWarning(stagedSkills)}</p>
       )}
       <textarea
         {...slashMenu.inputProps}

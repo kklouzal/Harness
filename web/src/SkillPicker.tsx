@@ -3,7 +3,7 @@ import { api } from './appApi.ts'
 import type { SkillChip } from './appTypes.ts'
 import { decodeSkillPage, type SkillSummary } from './skillLibrary.ts'
 import {
-  MAX_ATTACHED_SKILLS, movePickerIndex, skillOriginLabel, skillPickerPath, skillPickerUnavailable, type SkillPickerOrigin,
+  heldBackWarning, MAX_ATTACHED_SKILLS, movePickerIndex, skillOriginLabel, skillPickerPath, skillPickerUnavailable, type SkillPickerOrigin,
 } from './skillChips.ts'
 
 const SEARCH_DELAY_MS = 200
@@ -69,7 +69,8 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   const close = () => { onClose(); window.setTimeout(() => returnFocus.current?.focus()) }
   const choose = (skill: SkillSummary) => {
     if (skillPickerUnavailable(staged, skill.id) !== null) return
-    onChoose({ id: skill.id, title: skill.title, origin: skill.origin ?? 'learned' })
+    onChoose({ id: skill.id, title: skill.title, origin: skill.origin ?? 'learned',
+      ...(skill.deliveredBytes !== undefined ? { bytes: skill.deliveredBytes } : {}) })
     // The third skill fills the message: the picker has nothing more to offer.
     if (staged.length + 1 >= MAX_ATTACHED_SKILLS) close()
   }
@@ -93,6 +94,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   }
 
   const full = staged.length >= MAX_ATTACHED_SKILLS
+  const tooLarge = heldBackWarning(staged)
   return <div aria-label="Attach a skill" aria-modal="false" className="skill-picker" onKeyDown={onKeyDown} ref={panel} role="dialog">
     <div className="skill-picker-head">
       <label className="visually-hidden" htmlFor={`${listId}-search`}>Search skills to attach</label>
@@ -104,6 +106,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
           type="button">{item.label}</button>)}
       </div>
     </div>
+    {tooLarge && <p className="skill-picker-note skill-size-warning" role="status">{tooLarge}</p>}
     {full && <p className="skill-picker-note" role="status">A message can carry at most {MAX_ATTACHED_SKILLS} skills. Remove one above the message box to attach another.</p>}
     <ul aria-label="Skills" className="skill-picker-list" id={listId} role="listbox">
       {skills.map((skill, index) => {
