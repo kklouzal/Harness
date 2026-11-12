@@ -574,6 +574,18 @@ public sealed class SkillLearningTests
         Assert.Contains("refinement_not_related", unrelated.Diagnostic("distill"));
     }
 
+    [Fact]
+    public void OnlyProceduralTextMakesARefinement()
+    {
+        var current = SkillContractTests.Example;
+        Assert.True(SkillLearningWorker.AddsNothing(current with { Title = "Another title", Summary = "Another summary." }, current));
+        Assert.True(SkillLearningWorker.AddsNothing(current with { Procedure = ["list members -- before extracting!"] }, current));
+        Assert.False(SkillLearningWorker.AddsNothing(current with { Verify = [.. current.Verify, "Check links."] }, current));
+        Assert.False(SkillLearningWorker.AddsNothing(current with { UseWhen = "Before extracting any archive." }, current));
+        // The same text moved to another section is a change.
+        Assert.False(SkillLearningWorker.AddsNothing(current with { Avoid = [], Verify = [.. current.Verify, .. current.Avoid] }, current));
+    }
+
     // gemma4 filled the refinement item with a blank identity for a new skill; the correction named no field ("$",
     // blank_string), so every further attempt repeated it. It now names the field and the way out (refinement: []).
     [Fact]

@@ -255,8 +255,14 @@ internal sealed class SkillLearningWorker(
                             (output, corrections) => ParseCandidate(output, references, corrections, related), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var parsed = submission.Value;
-                        if (parsed.Candidate is null)
+                        // A refinement that only renames, resummarises or re-cases its revision teaches nothing (33 of 129
+                        // production refinements): it ends like an unsupported routine, without a review call or revision.
+                        if (parsed.Candidate is null || parsed.ExistingSkillId is { } target
+                            && related.First(item => item.Id == target).Document is var current && AddsNothing(parsed.Candidate, current))
                         {
+                            if (parsed.Candidate is not null && logger.IsEnabled(LogLevel.Information))
+                                logger.LogInformation("Skill learning job {JobId} dropped a refinement of skill {SkillId} revision {Revision} that changes no procedural text.",
+                                    job.Id, parsed.ExistingSkillId, parsed.ExpectedRevision);
                             var next = SkillLearningStore.NextRoutine(job.State);
                             await store.SaveAsync(job, next.Stage, next.State, token);
                         }
@@ -631,6 +637,26 @@ internal sealed class SkillLearningWorker(
     // Related skills, when supplied, are the only refinement targets: a refinement must name one of them at its current
     // revision. Each refinement rejection names its field and the valid pairs, which are the ids and revisions the
     // model was given, so a correction can copy one or choose refinement: [] for a new skill.
+    // Equal when every part an agent acts on (use-when condition, prerequisites, steps, pitfalls, verification, capability
+    // requirements) is the same after letter case and punctuation are set aside; title and summary are labels.
+    internal static bool AddsNothing(SkillDocument candidate, SkillDocument current)
+    {
+        static IEnumerable<string> Procedural(SkillDocument document) => [document.UseWhen, "\0requires", .. document.Requires,
+            "\0procedure", .. document.Procedure, "\0avoid", .. document.Avoid, "\0verify", .. document.Verify,
+            "\0capabilities", .. document.CapabilityRequirements];
+        static string Normal(string text)
+        {
+            var builder = new StringBuilder(text.Length);
+            foreach (var rune in text.EnumerateRunes())
+            {
+                if (Rune.IsLetterOrDigit(rune)) builder.Append(Rune.ToLowerInvariant(rune));
+                else if (builder.Length > 0 && builder[^1] != ' ') builder.Append(' ');
+            }
+            return builder.ToString().TrimEnd();
+        }
+        return Procedural(candidate).Select(Normal).SequenceEqual(Procedural(current).Select(Normal));
+    }
+
     internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text,
         SkillLearningReferences references, SkillLearningCorrections? corrections = null, IReadOnlyList<StoredSkill>? related = null)
     {
