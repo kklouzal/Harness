@@ -9,8 +9,8 @@ namespace Harness.Server.Tests;
 /// message_skill_attachments table, run_steering_requests.skill_ids, harness_attach_message_skills and the trigger that
 /// binds a delivered request's skills to its message. Existing skills become 'learned'. RestoreSchemaTwentySixSql is
 /// the release's down-SQL: it removes those, and with them the owner-written skills and every attachment (schema 26
-/// has no place for them; restore pre-v27.dump to keep them); learned skills are untouched. Run the schema-26 image's
-/// migration job afterwards, as for every rollback.
+/// has no place for them; restore pre-v27.dump to keep them) with their tombstones; learned skills and theirs are
+/// untouched. Run the schema-26 image's migration job afterwards, as for every rollback.
 /// </summary>
 public sealed class SchemaVersionTwentySevenPostgreSqlTests
 {
@@ -27,6 +27,10 @@ public sealed class SchemaVersionTwentySevenPostgreSqlTests
                 DELETE FROM skills WHERE origin='user';
             END IF;
         END $down$;
+        -- The deletions' tombstones (and those of own skills deleted before): learning reads tombstones only by its own
+        -- evidence keys, content hashes, so a 'user:' one never matched anything and schema 26 has no skill it names.
+        DELETE FROM skill_source_tombstones WHERE evidence_key LIKE 'user:%';
+        DELETE FROM skill_revision_tombstones WHERE evidence_key LIKE 'user:%';
         -- The deletion's deferred checks run now, before the tables they concern are altered.
         SET CONSTRAINTS ALL IMMEDIATE;
         ALTER TABLE skills DROP CONSTRAINT IF EXISTS skills_origin_check;
@@ -86,10 +90,24 @@ public sealed class SchemaVersionTwentySevenPostgreSqlTests
         Assert.Equal($"{own},{learned}", await ScalarAsync<string>(cs,
             "SELECT string_agg(skill_id::text, ',' ORDER BY ordinal) FROM message_skill_attachments WHERE message_id=@id", ("id", message)));
 
-        // Down: the owner's own skills, attachments and the new objects are gone; the learned skill and the run stay;
-        // this build refuses the database.
+        // An own skill deleted before the down step, and a learned skill's tombstone, which the down step keeps.
+        var deleted = (await new SkillStore(cs).CreateUserSkillAsync(owner, SkillContractTests.Example, token)).Id;
+        await ExecuteAsync(cs, """
+            DELETE FROM skills WHERE id=@deleted;
+            INSERT INTO skill_source_tombstones(owner_user_id,agent_id,evidence_key) VALUES(@owner,@agent,repeat('b',64));
+            """, ("deleted", deleted), ("owner", owner), ("agent", agent));
+        const string TombstonesSql = """
+            SELECT concat((SELECT count(*) FROM skill_source_tombstones WHERE evidence_key LIKE 'user:%'), ',',
+                (SELECT count(*) FROM skill_revision_tombstones WHERE evidence_key LIKE 'user:%'), ',',
+                (SELECT count(*) FROM skill_source_tombstones WHERE evidence_key NOT LIKE 'user:%'))
+            """;
+        Assert.Equal("1,1,1", await ScalarAsync<string>(cs, TombstonesSql));
+
+        // Down: the owner's own skills with their tombstones, attachments and the new objects are gone; the learned
+        // skill, its tombstone and the run stay; this build refuses the database.
         await ExecuteAsync(cs, RestoreSchemaTwentySixSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, CatalogSql));
+        Assert.Equal("0,0,1", await ScalarAsync<string>(cs, TombstonesSql));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM skills WHERE owner_user_id=@id", ("id", owner)));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE run_id=@id", ("id", run)));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
