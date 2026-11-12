@@ -66,11 +66,16 @@ internal static partial class SkillProcedure
     internal const int MaximumErrorTerms = 16;
     internal const int MaximumIdentifiers = 256;
 
-    // Thresholds measured on the production replay (review/feature-audit-20261111/skills-delivery-r14.md).
-    // A run performs a procedure when its best window scores at least Performed; Borderline up to that is the band a
-    // shadow recurrence asks the model to confirm.
-    internal const double Performed = 0.5;
-    internal const double Borderline = 0.35;
+    // Thresholds measured on the production replay (review/feature-audit-20261111/skills-delivery-r14.md): a match of
+    // at least Candidate found 17 of 22 labelled cross-conversation recurrences (all four skills) at 31% precision; at
+    // least Confirmed with a signature of MinimumConfirmedTerms steps and keywords, 3 of 3 were true. Below Confirmed a
+    // match is a candidate the model must confirm before it promotes, counts as a miss or adds aliases.
+    internal const double Candidate = 0.35;
+    internal const double Confirmed = 0.7;
+    internal const int MinimumConfirmedTerms = 5;
+
+    internal static bool ConfirmedMatch(SkillSignature signature, SkillProcedureMatch match) =>
+        match.Score >= Confirmed && signature.Steps.Length + signature.Keywords.Length >= MinimumConfirmedTerms;
 
     // Calls that run no procedure of their own: skill retrieval, memory and context bookkeeping, status polls.
     private static readonly HashSet<string> Bookkeeping = new(StringComparer.Ordinal)

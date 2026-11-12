@@ -640,19 +640,23 @@ internal sealed class SkillStore
                 'file','files','report','output','input','result','results','step','steps','check','ensure','properly')
               ORDER BY term LIMIT 32
             ), query AS (SELECT string_agg(token::text,' | ')::tsquery AS tokens FROM terms), ranked AS (
-              SELECT s.id,r.revision,r.search_vector,r.document,ts_rank_cd(r.search_vector,q.tokens) AS rank,
+              SELECT s.id,r.revision,r.search_vector || COALESCE(al.vector,''::tsvector) AS search_vector,r.document,
+                ts_rank_cd(r.search_vector || COALESCE(al.vector,''::tsvector),q.tokens) AS rank,
                 row_number() OVER (PARTITION BY CASE WHEN @learning THEN s.id END,r.content_hash,r.body
                     ORDER BY s.id) AS body_order
               FROM skills s JOIN skill_revisions r ON r.skill_id=s.id
                 AND r.body IS NOT NULL AND r.revision=COALESCE(s.active_revision,(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL))
               CROSS JOIN query q
+              -- Learned aliases (SkillOutcomeStore.AddAliasesAsync) are searched as the skill's own words, below its title.
+              LEFT JOIN LATERAL (SELECT setweight(to_tsvector('simple',string_agg(a.term,' ')),'C') AS vector
+                  FROM skill_aliases a WHERE a.skill_id=s.id) al ON TRUE
               WHERE s.owner_user_id=@owner
                 AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
                 AND s.retirement_reason IS DISTINCT FROM 'source_corrected' AND s.retirement_reason IS DISTINCT FROM 'privacy'
                 AND (@learning AND s.origin='learned' OR NOT @learning AND (s.status='active'
                   AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
                   AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')))
-                AND r.search_vector @@ q.tokens
+                AND (r.search_vector || COALESCE(al.vector,''::tsvector)) @@ q.tokens
             ), candidates AS MATERIALIZED (
               -- Legacy per-agent libraries can contain identical current bodies.
               -- Keep their identities/proofs intact, but let each body occupy one
@@ -677,6 +681,42 @@ internal sealed class SkillStore
         command.Parameters.AddWithValue("query", query);
         command.Parameters.AddWithValue("learning", learning);
         return await ReadManyAsync(command, cancellationToken);
+    }
+
+    /// <summary>
+    /// The skills automatic selection weighs (docs/goals-and-skills.md "Selection and placement"): every active, unexpired
+    /// skill of the owner's while the mode is Active, at its current revision, with its learned aliases and stored
+    /// procedure signature (null until the maintenance pass derives it). Empty in any other mode. One identity per
+    /// identical body, as retrieval keeps.
+    /// </summary>
+    internal async Task<IReadOnlyList<SkillCandidate>> SelectionCatalogAsync(Guid owner, Guid agent, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT ON (r.content_hash,r.body) r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason,
+                (SELECT array_agg(a.term ORDER BY a.added_at,a.term) FROM skill_aliases a WHERE a.skill_id=s.id),
+                (SELECT g.signature::text FROM skill_signatures g WHERE g.skill_id=r.skill_id AND g.revision=r.revision AND g.version=@version)
+            FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
+            WHERE s.owner_user_id=@owner AND s.status='active'
+              AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
+              AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
+              AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')
+            ORDER BY r.content_hash,r.body,s.id LIMIT 500;
+            """, ownerDb.Connection);
+        Scope(command, owner, agent);
+        command.Parameters.AddWithValue("version", SkillProcedure.Version);
+        var result = new List<SkillCandidate>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var skill = new StoredSkill(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2),
+                JsonSerializer.Deserialize<SkillDocument>(reader.GetString(3), SkillContract.Json) ?? throw new InvalidOperationException("Invalid stored skill."),
+                reader.GetString(4), reader.GetString(5))
+            { Status = reader.GetString(6), RetirementReason = reader.IsDBNull(7) ? null : reader.GetString(7) };
+            result.Add(new(skill, reader.IsDBNull(8) ? [] : reader.GetFieldValue<string[]>(8),
+                reader.IsDBNull(9) ? null : SkillOutcomeStore.Deserialize(reader.GetString(9))));
+        }
+        return result;
     }
 
     // The current revisions of the skills attached to a run's user message, in their order. A skill retired or

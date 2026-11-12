@@ -38,16 +38,6 @@ internal sealed record SkillUsageReviewItem(Guid UseId, Guid SkillId, int Revisi
     DateTimeOffset DeliveredAt, int ToolIndex, string Reason);
 
 /// <summary>
-/// The usage review's model step, owned by skill learning (agent contract, design revision 4): given one skill and its
-/// queued learnable uses, it may propose delta edits through the learning path. Returns false when it could not run
-/// now (provider busy or unavailable): the batch is released and waits for the next maintenance pass.
-/// </summary>
-internal interface ISkillUsageReviewer
-{
-    Task<bool> ReviewAsync(Guid owner, Guid skillId, IReadOnlyList<SkillUsageReviewItem> uses, CancellationToken cancellationToken);
-}
-
-/// <summary>
 /// Schema 29 and the store of skill outcomes: procedure signatures, learned aliases, uses with their triage, the
 /// usage-review queue, observations (recurrences, missed opportunities, procedures performed), owner verdicts and the
 /// curator's state and events. Writes from multi-user channel conversations are ignored unless their binding allows
@@ -63,8 +53,8 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
 
     internal const int MaximumAliases = 24;
     internal const int MaximumAliasCharacters = 40;
-    // A recurrence is independent of the windows a skill was learned from: never one of its source runs, and in the
-    // same conversation at least this long after every source call.
+    // A recurrence is independent of the windows a skill was learned from (design section 3): another conversation than
+    // any of its sources, at least this long after its first revision.
     internal static readonly TimeSpan RecurrenceGap = TimeSpan.FromHours(6);
 
     internal const string SchemaSql = """
@@ -140,7 +130,7 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
             observed_at timestamptz NOT NULL,
             score real CHECK(score BETWEEN 0 AND 1),
             cause text CHECK(cause IN ('vocabulary','timing','mode','cap','not_selected')),
-            confirmation text CHECK(confirmation IN ('deterministic','model')),
+            confirmation text NOT NULL CHECK(confirmation IN ('pending','deterministic','model')),
             delivered boolean, tool_calls integer CHECK(tool_calls >= 0), errors integer CHECK(errors >= 0),
             CHECK((kind='missed') = (cause IS NOT NULL)),
             UNIQUE(skill_id,kind,window_key)
@@ -160,7 +150,7 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             skill_id uuid REFERENCES skills(id) ON DELETE SET NULL,
-            action text NOT NULL CHECK(action IN ('promoted','demoted','retired','merged','aliases','verdict','reviewed')),
+            action text NOT NULL CHECK(action IN ('promoted','demoted','duplicate','aliases','verdict')),
             reason text NOT NULL CHECK(char_length(reason) BETWEEN 1 AND 300),
             at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
@@ -202,7 +192,8 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
     private static void Window(NpgsqlCommand command, SkillWindow window)
     {
         if (string.IsNullOrWhiteSpace(window.Key) || window.Key.Length > 200) throw new ArgumentException("Invalid skill window key.", nameof(window));
-        command.Parameters.AddWithValue("window", window.Key);
+        // One observation per (run, skill) whichever source records it: a window inside a run is keyed by the run.
+        command.Parameters.AddWithValue("window", window.RunId is { } run ? $"run:{run:D}" : window.Key);
         command.Parameters.AddWithValue("conversation", window.ConversationId);
         command.Parameters.AddWithValue("run", NpgsqlDbType.Uuid, (object?)window.RunId ?? DBNull.Value);
         command.Parameters.AddWithValue("at", window.At);
@@ -289,15 +280,42 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         ObserveAsync(owner, skillId, revision, "missed", source, window, score, CauseName(cause), "deterministic", null, null, null, cancellationToken);
 
     /// <summary>
-    /// A shadow skill's procedure was performed again in an independent window: not one of its source runs and, in the
-    /// same conversation, at least <see cref="RecurrenceGap"/> after its source calls. Model-confirmed borderline
+    /// A Learning (shadow) skill's procedure was performed again in an independent window: another conversation than its
+    /// sources, at least <see cref="RecurrenceGap"/> after its first revision. Model-confirmed borderline
     /// matches pass confirmation "model". Returns whether it was recorded (false when not independent, not a shadow
     /// learned skill, repeated or excluded).
     /// </summary>
     internal Task<bool> RecordRecurrenceAsync(Guid owner, Guid shadowSkillId, SkillWindow window, string source,
-        double? score = null, bool modelConfirmed = false, CancellationToken cancellationToken = default) =>
-        ObserveAsync(owner, shadowSkillId, null, "recurrence", source, window, score, null, modelConfirmed ? "model" : "deterministic",
-            null, null, null, cancellationToken);
+        double? score = null, bool modelConfirmed = false, CancellationToken cancellationToken = default, bool pending = false) =>
+        ObserveAsync(owner, shadowSkillId, null, "recurrence", source, window, score, null,
+            pending ? "pending" : modelConfirmed ? "model" : "deterministic", null, null, null, cancellationToken);
+
+    /// <summary>
+    /// Recurrence candidates the matcher could not confirm on its own (a match between SkillProcedure.Candidate and
+    /// Confirmed, or a thin signature), one per Learning skill that has no confirmed recurrence yet, best first: the
+    /// evaluation's library-first check confirms one by calling <see cref="RecordRecurrenceAsync"/> with modelConfirmed
+    /// for the same window.
+    /// </summary>
+    internal async Task<IReadOnlyList<(Guid SkillId, SkillWindow Window, double Score)>> PendingRecurrencesAsync(Guid owner, int limit = 20,
+        CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT ON (o.skill_id) o.skill_id,o.window_key,o.conversation_id,o.run_id,o.observed_at,COALESCE(o.score,0)
+            FROM skill_observations o JOIN skills s ON s.id=o.skill_id AND s.status='shadow'
+            WHERE o.owner_user_id=@owner AND o.kind='recurrence' AND o.confirmation='pending' AND o.conversation_id IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM skill_observations c WHERE c.skill_id=o.skill_id AND c.kind='recurrence'
+                  AND c.confirmation<>'pending')
+            ORDER BY o.skill_id,o.score DESC,o.observed_at LIMIT @limit;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 100));
+        var result = new List<(Guid, SkillWindow, double)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            result.Add((reader.GetGuid(0), new(reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetGuid(3),
+                reader.GetFieldValue<DateTimeOffset>(4)), reader.GetFloat(5)));
+        return result;
+    }
 
     internal Task<bool> RecordProcedureAsync(Guid owner, Guid skillId, int revision, SkillWindow window, double score, bool delivered,
         int toolCalls, int errors, CancellationToken cancellationToken = default) =>
@@ -315,15 +333,16 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
                 @kind,@source,@window,@run,@conversation,@at,@score,@cause,@confirmation,@delivered,@tool_calls,@errors
             FROM skills s WHERE s.id=@skill AND s.owner_user_id=@owner AND {EligibleSql}
               AND (@kind<>'recurrence' OR s.status='shadow' AND s.origin='learned'
+                AND @at >= (SELECT min(created_at) FROM skill_revisions WHERE skill_id=s.id) + @gap
                 AND NOT EXISTS(
                   SELECT 1 FROM skill_revision_sources src JOIN tool_executions t ON t.id=src.source_id AND src.kind='tool'
-                  WHERE src.skill_id=s.id AND (t.run_id=@run
-                    OR t.conversation_id=@conversation AND @at < t.completed_at + @gap))
+                  WHERE src.skill_id=s.id AND t.conversation_id=@conversation)
                 AND NOT EXISTS(
                   SELECT 1 FROM skill_revision_sources src JOIN messages m ON m.id=src.source_id AND src.kind='message'
-                  WHERE src.skill_id=s.id AND (m.run_id=@run
-                    OR m.conversation_id=@conversation AND @at < m.created_at + @gap)))
-            ON CONFLICT(skill_id,kind,window_key) DO NOTHING;
+                  WHERE src.skill_id=s.id AND m.conversation_id=@conversation))
+            ON CONFLICT(skill_id,kind,window_key) DO UPDATE SET confirmation=EXCLUDED.confirmation,
+                score=GREATEST(skill_observations.score,EXCLUDED.score)
+                WHERE skill_observations.confirmation='pending' AND EXCLUDED.confirmation<>'pending';
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner", owner);
