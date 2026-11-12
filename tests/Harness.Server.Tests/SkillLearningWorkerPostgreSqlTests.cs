@@ -48,15 +48,6 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task MissingFunctionCallPersistsUsageAndHoldsWithoutRetry() => RunLearningAsync(false, 1, missingCall: true);
 
     [PostgreSqlFact]
-    public Task RefinementReviewReceivesExactTargetEvenWhenRenamed() => RunLearningAsync(true, 3, refine: true);
-
-    // Production churn: 33 of 129 learned refinements changed only the title, summary, letter case or punctuation of the
-    // revision they replaced. Such a refinement teaches nothing: the routine ends as an unsupported one would, with no
-    // review call and no new revision.
-    [PostgreSqlFact]
-    public Task CosmeticRefinementEndsWithoutReviewOrNewRevision() => RunLearningAsync(true, 2, refine: true, cosmetic: true);
-
-    [PostgreSqlFact]
     public Task DiscoveryValidationUsesPairedToolErrorAndRecovers() => RunLearningAsync(false, 2, repairStage: "submit_skill_discovery");
 
     [PostgreSqlFact]
@@ -178,12 +169,125 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await context.AssertCompletedAsync(2, ct);
         });
 
+    // The usage review is the only source of refinements: a batch of learnable uses of one skill revision, one call that
+    // returns item operations, then the ordinary review and publication of the applied revision; rewording ends it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task UsageReviewRefinesAskillWithItsOperationsOrEndsOnRewording(bool rewording) => RunScriptedAsync(
+        ["Always list archive members before extracting."],
+        (call, messages) =>
+        {
+            var user = messages.Single(message => message.Kind == HarnessMessageKind.User).Content!;
+            switch (call)
+            {
+                case 1: return Discovery();
+                case 2:
+                    using (var input = JsonDocument.Parse(user))
+                    {
+                        Assert.Equal("failed_step", input.RootElement.GetProperty("uses")[0].GetProperty("kind").GetString());
+                        Assert.Equal("e2", input.RootElement.GetProperty("uses")[0].GetProperty("evidenceRefs")[0].GetString());
+                    }
+                    return JsonSerializer.Serialize(new
+                    {
+                        operations = new[] { rewording
+                            ? new { op = "replace", section = "procedure", index = 0, text = "Before extracting, list the members.", reason = "none" }
+                            : new { op = "add", section = "verify", index = 1, text = "Run tar -tvf ./archive.tar with the ./ prefix and check every path is relative.", reason = "none" } },
+                        evidenceRefs = new[] { "e2", "e3" },
+                        readRequests = Array.Empty<object>()
+                    });
+                default:
+                    using (var input = JsonDocument.Parse(user))
+                        Assert.Equal("verify", Assert.Single(input.RootElement.GetProperty("changes").EnumerateArray()).GetProperty("section").GetString());
+                    return JsonSerializer.Serialize(new { checks = SkillContractTests.ReviewChecks(), evidenceRefs = new[] { "e3" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
+            }
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            var message = await context.ScalarAsync<Guid>("SELECT id FROM messages WHERE conversation_id=@conversation", ct);
+            StoredSkill skill;
+            await using (var transaction = await context.Connection.BeginTransactionAsync(ct))
+            {
+                skill = Assert.IsType<StoredSkill>(await context.Catalog.PublishAsync(context.Connection, transaction, context.Owner, context.Agent, SkillContractTests.Example,
+                    [new("message", message, SkillContract.HashContent("Always list archive members before extracting."))], true, ct));
+                await transaction.CommitAsync(ct);
+            }
+            var sources = JsonSerializer.Deserialize<SkillLearningSource[]>(await context.ScalarAsync<string>(
+                "SELECT j.state->>'Sources' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct))!;
+            var scope = await context.ScalarAsync<Guid>("SELECT id FROM execution_scopes WHERE conversation_id=@conversation", ct);
+            await using (var clear = new NpgsqlCommand("DELETE FROM skill_learning_jobs WHERE scope_id=@scope", context.Connection))
+            { clear.Parameters.AddWithValue("scope", scope); await clear.ExecuteNonQueryAsync(ct); }
+            var failed = sources[1].Id.ToString("D");
+            Assert.Throws<ArgumentException>(() => context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources,
+                new(skill.Id, 1, [new("praise", [failed])]), ct).GetAwaiter().GetResult());
+            Assert.NotNull(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
+            Assert.Null(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(2, context.Plugin.Calls);
+            if (rewording)
+            {
+                Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+                Assert.Equal(1, Assert.Single(await context.Catalog.SearchForLearningAsync(context.Owner, context.Agent, "zebra archive", ct)).Revision);
+                return;
+            }
+            Assert.Equal("review", (await context.JobAsync(ct)).Stage);
+            for (var stage = 0; stage < 2; stage++) Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(3, context.Plugin.Calls);
+            var refined = Assert.Single(await context.Catalog.SearchForLearningAsync(context.Owner, context.Agent, "zebra archive", ct));
+            Assert.Equal((skill.Id, 2), (refined.Id, refined.Revision));
+            Assert.Equal([.. SkillContractTests.Example.Verify, "Run tar -tvf ./archive.tar with the ./ prefix and check every path is relative."], refined.Document.Verify);
+            Assert.Equal(SkillContractTests.Example.Procedure, refined.Document.Procedure);
+        });
+
+    // Round 14 evidence gate: production mined every chat and role-play window (309 of 863 windows had no tool error then
+    // fix, no user instruction and no checked tool work); such a window now ends without a provider call.
+    [PostgreSqlFact]
+    public Task ChatOnlyWindowEndsWithoutAProviderCall() => RunScriptedAsync(
+        ["*leans closer* Tell me a story about the sea.", "What a lovely evening it is."],
+        (call, messages) =>
+        {
+            // Only the flagged evaluation calls; its instruction says why the window is mined.
+            Assert.Contains("flagged it as likely holding a procedure worth a skill (procedure_taught)", messages.Single(message => message.Kind == HarnessMessageKind.User).Content);
+            return Discovery();
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(0, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            // The reason stays in the job, so Dreaming can still flag the window (SkillLearningStore.FlagWindowsAsync).
+            Assert.Equal("gated:no_tool_execution", await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct));
+            var messages = await context.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM messages WHERE conversation_id=@conversation", ct);
+            Assert.Equal(1, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
+            Assert.Equal(0, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
+            Assert.Equal(("discovery", "dreaming:procedure_taught"), ((await context.JobAsync(ct)).Stage,
+                await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct)));
+            // A flagged window passes the gate: one evaluation call.
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+        }, errorThenFix: false);
+
+    // The audit sample mines a window the gate would skip, marked "audit", so the gate's miss rate stays measured.
+    [PostgreSqlFact]
+    public Task AuditSampleMinesAWindowTheGateWouldSkip() => RunScriptedAsync(
+        ["*leans closer* Tell me a story about the sea."],
+        (call, _) => Discovery(),
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            Assert.Equal("audit", await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct));
+        }, errorThenFix: false, auditSampleRate: 1);
+
     [PostgreSqlFact]
     public Task OverlongDiscoveryFieldsReceiveCountedFeedbackAndRecover() => RunScriptedAsync(
         ["The archive member validation and extraction passed an independent readback."],
         (call, messages) =>
         {
-            if (call == 1) return Discovery(routines: [new { operation = new string('x', 1225), avoidedDiscovery = "Probe", evidenceRefs = new[] { "{source0}" }, unknowns = "" }]);
+            if (call == 1) return Discovery(routines: [new { operation = new string('x', 1225), avoidedDiscovery = "Probe", evidenceRefs = new[] { "{source0}" }, unknowns = "", kind = "technique" }]);
             using var feedback = JsonDocument.Parse(messages[^1].Content!);
             var violation = Assert.Single(feedback.RootElement.GetProperty("violations").EnumerateArray());
             Assert.Equal("$.routines[0].operation", violation.GetProperty("path").GetString());
@@ -223,18 +327,18 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         (call, messages) =>
         {
             using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
-            Assert.Equal("e1", Assert.Single(input.RootElement.GetProperty("evidence").EnumerateArray()).GetProperty("Ref").GetString());
+            Assert.Equal(["e1", "e2", "e3"], input.RootElement.GetProperty("evidence").EnumerateArray().Select(item => item.GetProperty("Ref").GetString()));
             switch (call)
             {
                 case 1:
                     return Discovery(
-                        routines: [new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { "e1" }, unknowns = "" }],
+                        routines: [new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { "e1", "e2" }, unknowns = "", kind = "technique" }],
                         unresolved: [new { operation = "Inspect archive", evidenceRefs = new[] { "e1" }, missingEvidence = "Await independent readback" }]);
                 case 2:
-                    Assert.Equal(["e1"], input.RootElement.GetProperty("routine").GetProperty("EvidenceRefs").EnumerateArray().Select(item => item.GetString()));
-                    return JsonSerializer.Serialize(new { candidates = new[] { SkillContractTests.Example }, evidenceRefs = new[] { "e1" }, refinement = Array.Empty<object>(), readRequests = Array.Empty<object>() }, SkillContract.Json);
+                    Assert.Equal(["e1", "e2"], input.RootElement.GetProperty("routine").GetProperty("EvidenceRefs").EnumerateArray().Select(item => item.GetString()));
+                    return JsonSerializer.Serialize(new { candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) }, evidenceRefs = new[] { "e1", "e2" }, readRequests = Array.Empty<object>() }, SkillContract.Json);
                 default:
-                    return JsonSerializer.Serialize(new { approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { "e1" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
+                    return JsonSerializer.Serialize(new { checks = SkillContractTests.ReviewChecks(), evidenceRefs = new[] { "e1" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
             }
         },
         async (context, ct) =>
@@ -242,25 +346,26 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal("distill", (await context.JobAsync(ct)).Stage);
             Assert.True(await context.ScalarAsync<bool>("""
-                SELECT j.state->'Routines'->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
+                SELECT j.state->'Routines'->0->'EvidenceRefs'=jsonb_build_array(m.id::text,t.id::text)
                   AND j.state->'Unresolved'->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
                   AND c.unresolved->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
                   AND c.open_sources @> jsonb_build_array(jsonb_build_object('Kind','message','Id',m.id))
                 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN skill_learning_scopes c ON c.scope_id=s.id JOIN messages m ON m.conversation_id=s.conversation_id
+                JOIN tool_executions t ON t.conversation_id=s.conversation_id AND t.status='failed'
                 WHERE s.conversation_id=@conversation
                 """, ct));
             for (var stage = 0; stage < 3; stage++) Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal(3, context.Plugin.Calls);
             Assert.Equal("done", (await context.JobAsync(ct)).Stage);
-            // Exactly one proof: the cited message, with the hash of its original stored content.
+            // Exactly one proof per cited source: the message, with the hash of its original stored content, and the tool.
             Assert.Equal(1L, await context.ScalarAsync<long>("""
                 SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id
                 JOIN messages m ON m.id=p.source_id AND m.conversation_id=@conversation
                 WHERE k.owner_user_id=@owner AND p.kind='message' AND p.available
                   AND p.content_hash=encode(sha256(convert_to(m.content,'UTF8')),'hex')
                 """, ct));
-            Assert.Equal(1L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id WHERE k.owner_user_id=@owner", ct));
+            Assert.Equal(2L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id WHERE k.owner_user_id=@owner", ct));
         });
 
     // Production failure: a source UUID mis-copied by one character (d05d7025-… cited as 005d7025-…).
@@ -270,16 +375,16 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         ["Archive readback observation one.", "Archive readback observation two."],
         (call, messages) =>
         {
-            object Routine(params string[] refs) => new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = refs, unknowns = "" };
+            object Routine(params string[] refs) => new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = refs, unknowns = "", kind = "technique" };
             if (call == 1) return Discovery(routines: [Routine("e1", "{miscopy1}")]);
             var feedback = messages[^1].Content!;
             using var parsed = JsonDocument.Parse(feedback);
             Assert.Equal("unknown_reference", parsed.RootElement.GetProperty("reasonCode").GetString());
             Assert.Equal("$.routines[0].evidenceRefs[1]", parsed.RootElement.GetProperty("path").GetString());
-            Assert.Equal("e1 to e2", parsed.RootElement.GetProperty("validEvidenceRefs").GetString());
-            Assert.Contains("e1 to e2", parsed.RootElement.GetProperty("reason").GetString());
+            Assert.Equal("e1 to e4", parsed.RootElement.GetProperty("validEvidenceRefs").GetString());
+            Assert.Contains("e1 to e4", parsed.RootElement.GetProperty("reason").GetString());
             Assert.DoesNotMatch("[0-9a-f]{8}-[0-9a-f]{4}-", feedback);
-            return Discovery(routines: [Routine("e1", "e2")]);
+            return Discovery(routines: [Routine("e1", "e2", "e3", "e4")]);
         },
         async (context, ct) =>
         {
@@ -288,7 +393,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal("distill", (await context.JobAsync(ct)).Stage);
             Assert.True(await context.ScalarAsync<bool>("""
                 SELECT (SELECT array_agg(value ORDER BY value) FROM jsonb_array_elements_text(j.state->'Routines'->0->'EvidenceRefs'))
-                  =(SELECT array_agg(m.id::text ORDER BY m.id::text) FROM messages m WHERE m.conversation_id=@conversation)
+                  =(SELECT array_agg(id ORDER BY id) FROM (SELECT m.id::text AS id FROM messages m WHERE m.conversation_id=@conversation
+                    UNION ALL SELECT t.id::text FROM tool_executions t WHERE t.conversation_id=@conversation) cited)
                 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation
                 """, ct));
         });
@@ -299,7 +405,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         (call, messages) =>
         {
             using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
-            var evidence = Assert.Single(input.RootElement.GetProperty("evidence").EnumerateArray());
+            var evidence = input.RootElement.GetProperty("evidence")[0];
             Assert.Equal("e1", evidence.GetProperty("Ref").GetString());
             if (call == 1) return Discovery(reads: [new { sourceRef = "e1", offset = 8192 }]);
             Assert.Contains("[Original source fragment at Unicode offset 8192]", evidence.GetProperty("Content").GetString());
@@ -319,6 +425,24 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await context.AssertCompletedAsync(2, ct);
         });
 
+    // A failed tool call and its successful repeat after the window's messages: the evidence gate admits the window.
+    private static async Task SeedErrorThenFixAsync(NpgsqlConnection connection, Guid owner, Guid agent, Guid conversation, CancellationToken ct)
+    {
+        await using var execution = new NpgsqlCommand("""
+            INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
+                provider_result_content,started_at,completed_at)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'archive-check',gen_random_uuid(),'exec','{}','tar -tvf archive.tar','failed',2,
+                'tar: archive.tar: Cannot open',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second'),
+              (gen_random_uuid(),@owner,@agent,@conversation,@run,2,2,'archive-recheck',gen_random_uuid(),'exec','{}','tar -tvf ./archive.tar','succeeded',0,
+                'all members beneath the destination',clock_timestamp()+interval '2 seconds',clock_timestamp()+interval '2 seconds');
+            """, connection);
+        execution.Parameters.AddWithValue("run", Guid.NewGuid()); execution.Parameters.AddWithValue("owner", owner);
+        execution.Parameters.AddWithValue("agent", agent); execution.Parameters.AddWithValue("conversation", conversation);
+        await execution.ExecuteNonQueryAsync(ct);
+    }
+
     private static string Discovery(object[]? routines = null, object[]? unresolved = null, object[]? reads = null) => JsonSerializer.Serialize(new
     {
         routines = routines ?? [],
@@ -327,8 +451,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         readRequests = reads ?? []
     });
 
-    private sealed class ScriptedContext(NpgsqlConnection connection, SkillLearningStore store, SkillLearningWorker worker, ScriptedPlugin plugin, Guid owner, Guid agent, Guid conversation)
+    private sealed class ScriptedContext(NpgsqlConnection connection, SkillLearningStore store, SkillStore catalog, SkillLearningWorker worker, ScriptedPlugin plugin, Guid owner, Guid agent, Guid conversation)
     {
+        internal NpgsqlConnection Connection => connection;
+        internal SkillStore Catalog => catalog;
         internal SkillLearningStore Store => store;
         internal SkillLearningWorker Worker => worker;
         internal ScriptedPlugin Plugin => plugin;
@@ -381,7 +507,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     // in scripted output is replaced with the Nth seeded message ID before validation, and
     // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
-        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null)
+        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null, bool errorThenFix = true, int auditSampleRate = 0)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
@@ -409,6 +535,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 insert.Parameters.AddWithValue("content", messages[index]);
                 await insert.ExecuteNonQueryAsync(ct);
             }
+            if (errorThenFix) await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
@@ -428,10 +555,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance,
-                ownerWork: ownerWork);
+                ownerWork: ownerWork, auditSampleRate: auditSampleRate);
             // Freeze the packet without generation, exactly as foreground pressure would defer it.
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
-            var context = new ScriptedContext(connection, store, worker, plugin, owner.Id, agent, conversation);
+            var context = new ScriptedContext(connection, store, catalog, worker, plugin, owner.Id, agent, conversation);
             await context.MakeAvailableAsync(ct);
             Assert.Equal(0, plugin.Calls);
             await scenario(context, ct);
@@ -464,7 +591,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         }
     }
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, int incompleteCalls = 0, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false, bool cosmetic = false)
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, int incompleteCalls = 0, bool nullOutput = false, bool missingCall = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false)
     {
         var incomplete = incompleteCalls >= SkillLearningContract.MaxAttempts;
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -472,36 +599,38 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        var run = Guid.NewGuid(); var tool = Guid.NewGuid();
         try
         {
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(ct);
+            // The window holds a request and the tool execution that shows the method's outcome (execution evidence is
+            // required for a skill; SkillLearningWorker.AdmitRoutines).
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill loop','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill loop');
-                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Always list archive members before extracting; the validation passed an independent readback.');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                    provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
+                    provider_result_content,started_at,completed_at)
+                VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'archive-check',gen_random_uuid(),'exec','{}','tar -tvf archive.tar','succeeded',0,
+                    'all members beneath the destination',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                seed.Parameters.AddWithValue("run", run); seed.Parameters.AddWithValue("tool", tool);
                 await seed.ExecuteNonQueryAsync(ct);
             }
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
-            StoredSkill? predecessor = null;
-            if (refine)
-            {
-                await using var transaction = await connection.BeginTransactionAsync(ct);
-                predecessor = await catalog.PublishAsync(connection, transaction, owner.Id, agent, SkillContractTests.Example,
-                    [new("message", message, SkillContract.HashContent("The archive member validation and extraction passed an independent readback."))], true, ct);
-                Assert.NotNull(predecessor);
-                await transaction.CommitAsync(ct);
-            }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config)
                 .GetDefaultChatAsync(owner.Id, ct)) with
             { RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, candidate, message, incompleteCalls, nullOutput, missingCall, predecessor, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments) { CosmeticRefinement = cosmetic };
+            var plugin = new LearningPlugin(provider.Type, candidate, message, tool, incompleteCalls, nullOutput, missingCall, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments);
             var activity = new SkillProviderActivity();
             IDisposable? foregroundDuringPreflight = null;
             var runtime = deferDuringSettings ? new PreflightRuntimeSettings(
@@ -559,7 +688,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 var now = await store.GetStatusAsync(owner.Id, agent, ct);
                 return (now.Pending, now.Stale);
             }
-            for (var stage = 0; stage < (cosmetic ? 2 : candidate ? 4 : 1); stage++)
+            for (var stage = 0; stage < (candidate ? 4 : 1); stage++)
             {
                 if (switchMode && stage == 3) await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
                 Assert.True(await worker.ProcessOneAsync(ct));
@@ -572,7 +701,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 Assert.Equal(("discovery", "active", 0), (restarted.Stage, restarted.Mode, restarted.Attempts));
                 Assert.Null(restarted.State.Candidate);
                 Assert.Empty(restarted.State.Routines);
-                Assert.Single(restarted.State.Sources);
+                Assert.Equal(4, restarted.State.Sources.Length); // The request and its three tool executions.
                 Assert.Equal((1L, 0L), await PendingAndStaleAsync());
                 for (var stage = 0; stage < 4; stage++) Assert.True(await worker.ProcessOneAsync(ct));
                 Assert.Null(await store.NextAsync(ct));
@@ -599,26 +728,26 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(0, status.Pending);
             Assert.Equal(expectedCalls, status.Calls);
             Assert.Equal(expectedCalls * 100, status.PromptTokens);
-            // Published under the stamp of the mode it was learned in: inert in Shadow, supplied in Active.
-            if (switchMode) Assert.Equal("active", Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct)).Status);
-            else Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            // Published under the stamp of the mode it was learned in: inert in Shadow; in Active a new skill incubates (shadow,
+            // not delivered) until it recurs in an independent window or the owner activates it.
+            Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            if (switchMode)
+            {
+                var incubating = Assert.Single(await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct));
+                Assert.Equal("shadow", incubating.Status);
+                Assert.Equal(SkillActivationOutcome.Activated, await catalog.ActivateAsync(owner.Id, agent, incubating.Id, incubating.Revision, ct));
+                Assert.Equal("active", Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct)).Status);
+            }
             var related = await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct);
             Assert.Equal(candidate ? 1 : 0, related.Count);
-            if (refine)
-            {
-                var revised = Assert.Single(related);
-                Assert.Equal(predecessor!.Id, revised.Id);
-                Assert.Equal(cosmetic ? 1 : 2, revised.Revision);
-                Assert.Equal(cosmetic ? predecessor.Body : plugin.ReviewedBody, revised.Body);
-            }
             await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count,jsonb_array_length(state->'Sources') FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
             verify.Parameters.AddWithValue("conversation", conversation);
             await using (var reader = await verify.ExecuteReaderAsync(ct))
             {
                 Assert.True(await reader.ReadAsync(ct));
                 Assert.Equal("null", reader.GetString(0));
-                Assert.Equal(candidate && !cosmetic ? 1 : 0, reader.GetInt32(1));
-                if (capacityExceeded) Assert.Equal(1, reader.GetInt32(2));
+                Assert.Equal(candidate ? 1 : 0, reader.GetInt32(1));
+                if (capacityExceeded) Assert.Equal(4, reader.GetInt32(2)); // The frozen request and its three tool executions.
             }
             if (deliver)
             {
@@ -701,6 +830,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 seed.Parameters.AddWithValue("conversation", conversation);
                 await seed.ExecuteNonQueryAsync(ct);
             }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
@@ -809,12 +939,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
                 await seed.ExecuteNonQueryAsync(ct);
             }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
             { Type = ProviderTypes.TensorFold, BaseUrl = new Uri("http://tensorfold.invalid/v1/"), RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, false, message, 0, false, false, null, false, null, false, false, false);
+            var plugin = new LearningPlugin(provider.Type, false, message, Guid.Empty, 0, false, false, false, null, false, false, false);
             var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":1,"requests_waiting":0}}""";
             var clock = new TensorFoldServerStatsTests.ManualClock();
             var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
@@ -1001,7 +1132,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         var config = PostgresTestSupport.Configuration(new NpgsqlConnectionStringBuilder(cs) { ApplicationName = application }.ConnectionString,
             identity, "Skill publish test");
         var ct = TestContext.Current.CancellationToken;
-        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid(); var tool = Guid.NewGuid();
         try
         {
             await using var connection = new NpgsqlConnection(cs);
@@ -1009,19 +1140,27 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill publish','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill publish');
-                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Always list archive members before extracting; the validation passed an independent readback.');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                    provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,exit_code,
+                    provider_result_content,started_at,completed_at)
+                VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'archive-check',gen_random_uuid(),'exec','{}','tar -tvf archive.tar','succeeded',0,
+                    'all members beneath the destination',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                seed.Parameters.AddWithValue("run", Guid.NewGuid()); seed.Parameters.AddWithValue("tool", tool);
                 await seed.ExecuteNonQueryAsync(ct);
             }
+            await SeedErrorThenFixAsync(connection, owner.Id, agent, conversation, ct);
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
             { RequestTimeout = TimeSpan.FromSeconds(5) };
-            var plugin = new LearningPlugin(provider.Type, true, message, 0, false, false, null, false, null, false, false, false);
+            var plugin = new LearningPlugin(provider.Type, true, message, tool, 0, false, false, false, null, false, false, false);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
@@ -1045,17 +1184,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
         public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(string providerType, bool candidate, Guid source, int incompleteCalls, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
+    private sealed class LearningPlugin(string providerType, bool candidate, Guid source, Guid tool, int incompleteCalls, bool nullOutput, bool missingCall, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new(providerType, "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
         public Action? OnCount { get; set; }
         public string? ReviewedBody { get; private set; }
-        public bool CosmeticRefinement { get; init; }
-        // A refinement either rewords its predecessor only (cosmetic) or adds a supported verification step.
-        private SkillDocument Refined => CosmeticRefinement
-            ? SkillContractTests.Example with { Title = "Inspect package containment", Procedure = ["list members, before extracting"] }
-            : SkillContractTests.Example with { Title = "Inspect package containment", Verify = [.. SkillContractTests.Example.Verify, "Check that no member links outside the destination."] };
         private HarnessFunctionDefinition? countedFunction;
         private IReadOnlyList<HarnessMessage>? countedMessages;
         private int correctionCalls;
@@ -1121,27 +1255,17 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             switch (options.Function.Name)
             {
                 case "submit_skill_discovery":
-                    text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded, readRequests = Array.Empty<SkillLearningRead>() });
+                    text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D"), tool.ToString("D") }, unknowns = "", kind = "technique" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded, readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 case "submit_skill_candidate":
-                    text = JsonSerializer.Serialize(new { candidates = new[] { predecessor is null ? SkillContractTests.Example : Refined }, evidenceRefs = new[] { source.ToString("D") }, refinement = predecessor is null ? Array.Empty<object>() : [new { existingSkillId = predecessor.Id, expectedRevision = predecessor.Revision }], readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
+                    text = JsonSerializer.Serialize(new { candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) }, evidenceRefs = new[] { source.ToString("D"), tool.ToString("D") }, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
                     break;
                 case "submit_skill_review":
                     var payload = JsonSerializer.Deserialize<JsonElement>(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
-                    if (predecessor is null)
-                    {
-                        Assert.Equal(JsonValueKind.Null, payload.GetProperty("existingSkillId").ValueKind);
-                        Assert.Equal(JsonValueKind.Null, payload.GetProperty("expectedRevision").ValueKind);
-                    }
-                    else
-                    {
-                        Assert.Equal(predecessor.Id, payload.GetProperty("existingSkillId").GetGuid());
-                        Assert.Equal(predecessor.Revision, payload.GetProperty("expectedRevision").GetInt32());
-                        var comparison = Assert.Single(payload.GetProperty("related").EnumerateArray(), item => item.GetProperty("id").GetGuid() == predecessor.Id);
-                        Assert.Equal(predecessor.Body, comparison.GetProperty("body").GetString());
-                    }
+                    Assert.Equal(JsonValueKind.Null, payload.GetProperty("existingSkillId").ValueKind);
+                    Assert.Equal(JsonValueKind.Null, payload.GetProperty("expectedRevision").ValueKind);
                     ReviewedBody = SkillContract.Render(payload.GetProperty("candidate").Deserialize<SkillDocument>(SkillContract.Json)!);
-                    text = JsonSerializer.Serialize(new { approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = Array.Empty<string>(), readRequests = Array.Empty<SkillLearningRead>() });
+                    text = JsonSerializer.Serialize(new { checks = SkillContractTests.ReviewChecks(sourceFidelity: true, outcomeSupported: true, privacySafe: true, boundedApplicability: true), evidenceRefs = new[] { source.ToString("D") }, issues = Array.Empty<string>(), readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 default: throw new InvalidOperationException("Unexpected model stage.");
             }

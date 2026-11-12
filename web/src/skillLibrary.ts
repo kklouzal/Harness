@@ -127,12 +127,15 @@ export function canActivateSkill(mode: SkillMode | null, detail: SkillDetail | n
   return mode === 'active' && detail?.status === 'shadow'
 }
 
-export const skillStatusLabels: Record<SkillStatus, string> = { active: 'Active', shadow: 'Shadow', retired: 'Retired' }
+/** A per-skill "shadow" status is shown as Learning: stored, not given to agents (the owner-wide mode keeps the name Shadow). */
+export const skillStatusLabels: Record<SkillStatus, string> = { active: 'Active', shadow: 'Learning', retired: 'Retired' }
 
 /** What a status means for the agents right now: an active skill is supplied only in Active mode. */
 export function skillStatusMeaning(skillStatus: SkillStatus, mode: SkillMode | null): string {
   if (skillStatus === 'retired') return 'Agents no longer receive this skill.'
-  if (skillStatus === 'shadow') return 'Learned but not given to agents until you activate it.'
+  if (skillStatus === 'shadow') return mode === 'active'
+    ? 'Learning: not given to agents until it recurs in another conversation or you activate it.'
+    : 'Learned but not given to agents until you activate it.'
   return mode === 'active' || mode === null ? 'Agents can receive this skill when it fits their task.'
     : 'Active, but no agent receives skills while skill use is not set to Active.'
 }

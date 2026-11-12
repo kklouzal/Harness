@@ -524,15 +524,16 @@ internal sealed class SkillStore
         return (UserSkillChange.Changed, revision);
     }
 
-    // A retired skill of the owner's own becomes active again at its latest revision.
+    // A retired skill of the owner's own, or a learned skill the stale tier retired as unused, becomes active again at its
+    // latest revision; restoring renews the unused period.
     internal async Task<bool> RestoreUserSkillAsync(Guid owner, Guid id, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE skills s SET status='active',retirement_reason=NULL,activated_at=clock_timestamp(),
                 active_revision=(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL)
-            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='user' AND s.status='retired'
-              AND s.retirement_reason='operator'
+            WHERE s.id=@id AND s.owner_user_id=@owner AND s.status='retired'
+              AND (s.origin='user' AND s.retirement_reason='operator' OR s.origin='learned' AND s.retirement_reason='unused')
               AND EXISTS(SELECT 1 FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL);
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
@@ -736,7 +737,7 @@ internal sealed class SkillStore
 
     internal async Task<StoredSkill?> PublishAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid agent, SkillDocument document, IReadOnlyList<SkillSourceProof> sources, bool shadow,
-        CancellationToken cancellationToken = default, Guid? existingSkillId = null, int? expectedRevision = null)
+        CancellationToken cancellationToken = default, Guid? existingSkillId = null, int? expectedRevision = null, bool incubate = false)
     {
         var body = SkillContract.Render(document);
         if (sources.Count is < 1 or > 64 || sources.Select(s => (s.Kind, s.Id)).Distinct().Count() != sources.Count)
@@ -827,7 +828,8 @@ internal sealed class SkillStore
                 VALUES(@id,@owner,@agent,1,@status,@key,@evidence) ON CONFLICT(owner_user_id,agent_id,source_key) DO NOTHING;
                 """, connection, transaction);
             Scope(insert, owner, agent); insert.Parameters.AddWithValue("id", id);
-            insert.Parameters.AddWithValue("status", shadow ? "shadow" : "active"); insert.Parameters.AddWithValue("key", sourceKey); insert.Parameters.AddWithValue("evidence", evidenceKey);
+            // An incubating new skill learned in Active mode is stored as shadow until it recurs or the owner activates it.
+            insert.Parameters.AddWithValue("status", shadow || incubate ? "shadow" : "active"); insert.Parameters.AddWithValue("key", sourceKey); insert.Parameters.AddWithValue("evidence", evidenceKey);
             if (await insert.ExecuteNonQueryAsync(cancellationToken) == 0) return null;
         }
         await using (var insert = new NpgsqlCommand(RevisionInsertSql, connection, transaction))
@@ -935,14 +937,17 @@ internal sealed class SkillStore
         foreach (var owner in _retentionRotation.Order(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken)))
         {
             _retentionRotation.Served(owner);
-            removed += await RetireInactiveAsync(owner, cutoff, cancellationToken);
+            removed += await RetireInactiveAsync(owner, cutoff, sweepTime - TimeSpan.FromDays(UnusedRetirementDays), cancellationToken);
         }
         return removed;
     }
 
     private readonly OwnerRotation _retentionRotation = new();
 
-    private async Task<int> RetireInactiveAsync(Guid owner, DateTime cutoff, CancellationToken cancellationToken)
+    // Hermes Agent archives never-used agent-created skills after 30 days; zero use is weak evidence before that.
+    internal const int UnusedRetirementDays = 30;
+
+    private async Task<int> RetireInactiveAsync(Guid owner, DateTime cutoff, DateTime unusedCutoff, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
@@ -950,6 +955,23 @@ internal sealed class SkillStore
         await using (var reason = new NpgsqlCommand("SELECT set_config('harness.skill_cleanup','retention',true)", connection, transaction))
             await reason.ExecuteNonQueryAsync(cancellationToken);
         var removed = 0;
+        // Stale tier: an active learned skill never used, or an incubating (shadow) one that never recurred, in its first
+        // UnusedRetirementDays while the owner's mode was Active is retired (recoverable with Restore or Keep); the
+        // inactivity sweep below still removes it at its usual date.
+        await using (var unused = new NpgsqlCommand("""
+            UPDATE skills s SET active_revision=NULL,status='retired',retirement_reason='unused'
+            FROM user_skill_settings settings
+            WHERE s.owner_user_id=@owner AND settings.owner_user_id=@owner AND settings.mode='active'
+              AND s.origin='learned' AND (s.status='active' AND s.last_used_at IS NULL OR s.status='shadow')
+              AND GREATEST(s.activated_at,settings.updated_at)<@unused
+              AND NOT EXISTS(SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
+                  WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id);
+            """, connection, transaction))
+        {
+            unused.Parameters.AddWithValue("owner", owner);
+            unused.Parameters.AddWithValue("unused", unusedCutoff);
+            await unused.ExecuteNonQueryAsync(cancellationToken);
+        }
         var lockedSkills = new List<Guid>();
         await using (var locks = new NpgsqlCommand("""
             SELECT s.id FROM skills s WHERE s.owner_user_id=@owner AND (

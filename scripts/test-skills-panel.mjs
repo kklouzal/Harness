@@ -136,7 +136,7 @@ try {
   assert.equal(requests.some(request => request.path.endsWith(skillA)), false)
   // Each row says what the skill is, its state in words, and when it would be removed.
   await page.getByText('Checks an archive before unpacking it.', { exact: true }).waitFor()
-  assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Shadow')
+  assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Learning')
   assert.match(await page.locator('.skill-library-list > li').innerText(), /Learned by Agent A · revision 1 · updated .+\n+Removed automatically after .+ unless you activate it first\./)
   assert.equal(await page.locator('.skill-library-expiring').count(), 0)
   await page.getByText('2 learned skills · 1 waiting for activation', { exact: true }).waitFor()

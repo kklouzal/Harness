@@ -13,13 +13,20 @@ internal sealed class SkillLearningWorker(
     ILogger<SkillLearningWorker> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
-    OwnerWorkFence? ownerWork = null) : BackgroundService
+    OwnerWorkFence? ownerWork = null,
+    int auditSampleRate = SkillSignals.AuditSampleRate,
+    ISkillLearningObservations? observations = null) : BackgroundService
 {
     // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
     // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
     // unions or nullable type lists through as raw strings. Optional values are therefore 0..1 arrays.
+    internal const int MaxRefinementOperations = 6;
+    internal const int MaxNonObviousItems = 4;
+    internal const int MaxAssessmentCharacters = 500;
+    internal static readonly string[] RefinementSections = ["useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"];
+    internal static readonly string[] RemovalReasons = ["contradicted_by_evidence", "unsafe"];
     internal static readonly HarnessFunctionDefinition DistillationFunction = SkillLearningContract.Function("submit_skill_candidate",
-        "Submit one complete reusable procedure grounded in the supplied evidence as the only candidates item, or candidates:[] when unsupported or already covered. For a supported refinement, put existingSkillId and expectedRevision copied from related skills in the only refinement item; for a new skill use refinement:[]. Harness validates, renders and versions the candidate before publication.", $$"""
+        "Submit the related skill that already describes this procedure in coveredBy, or one new reusable skill as the only candidates item, or candidates:[] and coveredBy:[] when nothing worth a skill is supported. Harness validates and renders a new skill before review.", $$"""
         {
           "type": "object",
           "additionalProperties": false,
@@ -28,15 +35,34 @@ internal sealed class SkillLearningWorker(
               "type": "array",
               "minItems": 0,
               "maxItems": 1,
-              "description": "[] when unsupported, already covered, redundant, unsafe or dependent on missing evidence; otherwise exactly one complete document within 8 KiB when rendered. All text must be nonblank, without outer whitespace or NUL characters.",
+              "description": "[] when a related skill covers it (name it in coveredBy), or when unsupported, not worth a skill, unsafe or dependent on missing evidence; otherwise exactly one complete new document within 8 KiB when rendered. All text must be nonblank, without outer whitespace or NUL characters.",
               "items": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": {{SkillLearningContract.RoutineKindsJson}},
+                    "description": "{{SkillLearningContract.RoutineKindDescription}}"
+                  },
+                  "nonObvious": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{MaxAssessmentCharacters}} },
+                    "minItems": 0,
+                    "maxItems": {{MaxNonObviousItems}},
+                    "description": "What this teaches that a capable agent reading the tool descriptions would not already do: each a discovered pitfall, correction, workaround or technique shown in the evidence. [] when there is none."
+                  },
+                  "reusableBeyond": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": {{MaxAssessmentCharacters}},
+                    "description": "Another project or situation, unrelated to this conversation, where the same procedure applies unchanged."
+                  },
                   "title": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": {{SkillContract.MaximumTitleCharacters}}
+                    "maxLength": {{SkillContract.MaximumTitleCharacters}},
+                    "description": "Names the class of task, never this instance: no IDs, URLs, dates, ticket numbers, file or element names of this project."
                   },
                   "summary": {
                     "type": "string",
@@ -50,56 +76,40 @@ internal sealed class SkillLearningWorker(
                   },
                   "requires": {
                     "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumItemCharacters}}
-                    },
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{SkillContract.MaximumItemCharacters}} },
                     "minItems": 0,
                     "maxItems": {{SkillContract.MaximumSectionItems}}
                   },
                   "procedure": {
                     "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumItemCharacters}}
-                    },
-                    "minItems": 1,
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{SkillContract.MaximumItemCharacters}} },
+                    "minItems": 2,
                     "maxItems": {{SkillContract.MaximumSectionItems}}
                   },
                   "avoid": {
                     "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumItemCharacters}}
-                    },
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{SkillContract.MaximumItemCharacters}} },
                     "minItems": 0,
-                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                    "maxItems": {{SkillContract.MaximumSectionItems}},
+                    "description": "Each an imperative rule with one clause of why; never a bare claim that a tool does not work."
                   },
                   "verify": {
                     "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumItemCharacters}}
-                    },
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{SkillContract.MaximumItemCharacters}} },
                     "minItems": 1,
                     "maxItems": {{SkillContract.MaximumSectionItems}}
                   },
                   "capabilityRequirements": {
                     "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumItemCharacters}}
-                    },
+                    "items": { "type": "string", "minLength": 1, "maxLength": {{SkillContract.MaximumItemCharacters}} },
                     "minItems": 0,
                     "maxItems": {{SkillContract.MaximumSectionItems}}
                   }
                 },
                 "required": [
+                  "kind",
+                  "nonObvious",
+                  "reusableBeyond",
                   "title",
                   "summary",
                   "useWhen",
@@ -119,35 +129,19 @@ internal sealed class SkillLearningWorker(
                 "type": "string"
               }
             },
-            "refinement": {
+            "coveredBy": {
               "type": "array",
               "minItems": 0,
               "maxItems": 1,
-              "description": "[] for a new skill. For a supported refinement, one item copying id and revision from related skills.",
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "existingSkillId": {
-                    "type": "string"
-                  },
-                  "expectedRevision": {
-                    "type": "integer",
-                    "minimum": 1
-                  }
-                },
-                "required": [
-                  "existingSkillId",
-                  "expectedRevision"
-                ]
-              }
+              "description": "[] when no related skill describes this procedure. When one does (active or incubating), its id copied from related as the only item, with candidates:[].",
+              "items": { "type": "string" }
             },
             "readRequests": {{SkillLearningContract.ReadRequestsSchema}}
           },
           "required": [
             "candidates",
             "evidenceRefs",
-            "refinement",
+            "coveredBy",
             "readRequests"
           ]
         }
@@ -223,51 +217,71 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
+                        // Discovery evaluates flagged windows only (docs/goals-and-skills.md, "Detection"): Dreaming, a user's
+                        // request, a window holding an error then a fix, carried needs, or the audit sample. A skipped window
+                        // keeps its reason in its state, so Dreaming can flag it later (SkillLearningStore.FlagWindowsAsync).
+                        if (job.State.Flag is null && job.State.Unresolved.Length == 0
+                            && SkillSignals.Trigger(await store.WindowSignalsAsync(job, authority)) is { } skipped)
+                        {
+                            if (!SkillSignals.AuditSampled(job.Id, auditSampleRate))
+                            {
+                                if (logger.IsEnabled(LogLevel.Information))
+                                    logger.LogInformation("Skill learning job {JobId} skipped discovery: {Reason}.", job.Id, skipped);
+                                await store.SaveAsync(job, "done", job.State with { Routines = [], Flag = "gated:" + skipped }, token);
+                                break;
+                            }
+                            job = job with { State = job.State with { Flag = "audit" } };
+                        }
                         var submission = await CompleteAsync(job, provider, references, DiscoveryInput(job.State, references), SkillLearningContract.DiscoveryFunction,
                             (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var discovery = submission.Value!;
-                        var state = job.State with { Routines = discovery.Routines, Unresolved = discovery.Unresolved };
-                        await store.SaveAsync(job, discovery.Routines.Length == 0 ? "done" : "distill", state, token);
+                        var admitted = AdmitRoutines(discovery.Routines, evidence);
+                        foreach (var (_, reason) in admitted.Dropped)
+                            if (logger.IsEnabled(LogLevel.Information))
+                                logger.LogInformation("Skill learning job {JobId} dropped a discovered routine: {Reason}.", job.Id, reason);
+                        var state = job.State with { Routines = admitted.Admitted, Unresolved = discovery.Unresolved };
+                        await store.SaveAsync(job, admitted.Admitted.Length == 0 ? "done" : "distill", state, token);
                         break;
                     }
                 case "distill":
                     {
-                        var routine = job.State.Routines[job.State.RoutineIndex];
-                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, authority);
-                        var source = ModelInputJson.Serialize(new
+                        if (job.State.Usage is { } usage)
                         {
-                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidates:[] if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills come from the shared library across agents; they are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply one refinement item with existingSkillId and expectedRevision copied from related skills; for a new method use refinement:[]. Include all essential operations and verification within an 8 KiB rendered body.",
-                            routine = references.Project(routine),
-                            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(job.State),
-                            evidence = references.Evidence,
-                            related = related.Select(item => new
-                            {
-                                id = item.Id,
-                                revision = item.Revision,
-                                body = item.Body,
-                                validation = item.Validation,
-                                status = item.Status,
-                                retirementReason = item.RetirementReason
-                            })
-                        });
+                            await ReviewUsageAsync(job, provider, references, usage, authority, token);
+                            break;
+                        }
+                        var routine = job.State.Routines[job.State.RoutineIndex];
+                        // The library comes first: skills used in this window, then lexical matches (active, incubating, retired).
+                        var used = await store.InPlayAsync(job, authority);
+                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, authority);
+                        var delivered = new List<StoredSkill>();
+                        foreach (var skill in used)
+                            if (await catalog.GetRevisionAsync(job.Owner, job.Agent, skill.Id, skill.Revision, authority) is { } stored) delivered.Add(stored);
+                        related = delivered.Concat(related.Where(item => used.All(skill => skill.Id != item.Id))).ToArray();
+                        // In Active mode a shadow learned skill is incubating (learned once, not yet delivered).
+                        var incubating = job.Mode == "active" ? related.Where(item => item.Status == "shadow").Select(item => item.Id).ToHashSet() : [];
+                        var usedIds = used.Select(item => item.Id).ToHashSet();
+                        var source = DistillInput(job.State, routine, references, related, usedIds, incubating);
                         var submission = await CompleteAsync(job, provider, references, source, DistillationFunction,
                             (output, corrections) => ParseCandidate(output, references, corrections, related), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var parsed = submission.Value;
-                        // A refinement that only renames, resummarises or re-cases its revision teaches nothing (33 of 129
-                        // production refinements): it ends like an unsupported routine, without a review call or revision.
-                        if (parsed.Candidate is null || parsed.ExistingSkillId is { } target
-                            && related.First(item => item.Id == target).Document is var current && AddsNothing(parsed.Candidate, current))
+                        if (parsed.CoveredBy is { } covered)
+                        {
+                            await CoveredAsync(job, routine, related.First(item => item.Id == covered), usedIds.Contains(covered), incubating.Contains(covered), authority, token);
+                            var after = SkillLearningStore.NextRoutine(job.State);
+                            await store.SaveAsync(job, after.Stage, after.State, token);
+                            break;
+                        }
+                        if (Admit(parsed, evidence) is { } dropped)
                         {
                             if (parsed.Candidate is not null && logger.IsEnabled(LogLevel.Information))
-                                logger.LogInformation("Skill learning job {JobId} dropped a refinement of skill {SkillId} revision {Revision} that changes no procedural text.",
-                                    job.Id, parsed.ExistingSkillId, parsed.ExpectedRevision);
+                                logger.LogInformation("Skill learning job {JobId} dropped its candidate ({Reason}).", job.Id, dropped);
                             var next = SkillLearningStore.NextRoutine(job.State);
                             await store.SaveAsync(job, next.Stage, next.State, token);
                         }
-                        else await store.SaveAsync(job, "review", job.State with
-                        { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs, ExistingSkillId = parsed.ExistingSkillId, ExpectedRevision = parsed.ExpectedRevision }, token);
+                        else await store.SaveAsync(job, "review", job.State with { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs }, token);
                         break;
                     }
                 case "review":
@@ -280,30 +294,15 @@ internal sealed class SkillLearningWorker(
                                 ?? throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement comparison revision is no longer available.");
                             related = related.Prepend(previous).Take(3).ToArray();
                         }
-                        // Fresh messages contain only the immutable candidate and original sources, not author reasoning or previous review text.
-                        var source = ModelInputJson.Serialize(new
-                        {
-                            instruction = "Independently review this exact candidate against original evidence. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. When existingSkillId and expectedRevision identify a refinement, assess its evidence-supported improvement over that revision; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
-                            candidate = job.State.Candidate,
-                            existingSkillId = job.State.ExistingSkillId,
-                            expectedRevision = job.State.ExpectedRevision,
-                            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(job.State),
-                            evidence = references.Evidence,
-                            related = related.Select(item => new
-                            {
-                                id = item.Id,
-                                revision = item.Revision,
-                                body = item.Body,
-                                validation = item.Validation,
-                                status = item.Status,
-                                retirementReason = item.RetirementReason
-                            })
-                        });
+                        var source = ReviewInput(job.State, references, related);
                         var submission = await CompleteAsync(job, provider, references, source, SkillLearningContract.ReviewFunction,
                             (output, corrections) => SkillLearningContract.Review(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
+                            // The audit sample measures what the evidence gate misses: every approval here is a miss.
+                            if (job.State.Flag == "audit" && logger.IsEnabled(LogLevel.Warning))
+                                logger.LogWarning("Skill learning job {JobId}: the evidence gate would have skipped a window whose skill was approved (audit sample).", job.Id);
                             var reviewedRefs = submission.Value.Refs;
                             await store.SaveAsync(job, "publish", job.State with
                             { CandidateEvidence = job.State.CandidateEvidence.Concat(reviewedRefs).Distinct().ToArray() }, token);
@@ -354,18 +353,137 @@ internal sealed class SkillLearningWorker(
         }
     }
 
+    // A routine an existing skill already describes is not learned again (round 14, "the evaluator checks the library
+    // first"). An incubating skill seen again is recurrence evidence and, from an independent window, is activated; an
+    // active skill that this window did not use is a missed opportunity, and the routine's wording becomes an alias.
+    private async Task CoveredAsync(SkillLearningJob job, SkillRoutine routine, StoredSkill skill, bool used, bool incubating,
+        CancellationToken authority, CancellationToken token)
+    {
+        var window = new SkillWindowReference(job.Id, job.Conversation, job.Scope, job.State.Sources);
+        string outcome;
+        if (incubating)
+        {
+            if (observations is not null) await observations.RecordRecurrenceAsync(job.Owner, skill.Id, window, "mining", authority);
+            var promoted = await store.IndependentRecurrenceAsync(job, skill.Id, skill.Revision, authority)
+                && await catalog.ActivateAsync(job.Owner, job.Agent, skill.Id, skill.Revision, token) == SkillActivationOutcome.Activated;
+            outcome = promoted ? "recurred; activated" : "recurred in a dependent window; still incubating";
+        }
+        else if (!used && skill.Status == "active")
+        {
+            if (observations is not null)
+            {
+                await observations.RecordMissedOpportunityAsync(job.Owner, skill.Id, skill.Revision, window, "not_delivered", authority);
+                await observations.AddAliasesAsync(job.Owner, skill.Id, [routine.Operation], authority);
+            }
+            outcome = "missed opportunity (not delivered)";
+        }
+        else outcome = used ? "used in this window" : "covered by a " + skill.Status + " skill";
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("Skill learning job {JobId}: a routine is covered by skill {SkillId} revision {Revision}: {Outcome}.",
+                job.Id, skill.Id, skill.Revision, outcome);
+    }
+
+    // A usage review: one call over a batch of a skill's learnable uses, proposing delta operations on its current revision
+    // (the only source of refinements). An empty or rewording-only result ends the job; otherwise review and publication
+    // follow as for any candidate.
+    private async Task ReviewUsageAsync(SkillLearningJob job, ProviderConfig provider, SkillLearningReferences references,
+        SkillUsageBatch usage, CancellationToken authority, CancellationToken token)
+    {
+        var skill = await catalog.GetRevisionAsync(job.Owner, job.Agent, usage.SkillId, usage.Revision, authority);
+        if (skill is null || skill.Status == "retired")
+        {
+            await store.SaveAsync(job, "done", job.State with { Usage = null }, token);
+            return;
+        }
+        var submission = await CompleteAsync(job, provider, references, SkillUsageReview.Input(job.State, usage, skill, references),
+            SkillUsageReview.Function, (output, corrections) => SkillUsageReview.Parse(output, references, skill, corrections), authority);
+        if (await SaveExpansionAsync(job, submission.Expansion, token)) return;
+        var parsed = submission.Value;
+        if (parsed.Candidate is null)
+        {
+            if (logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Skill learning job {JobId}: the usage review of skill {SkillId} revision {Revision} changes nothing ({Rewording} rewording operations discarded).",
+                    job.Id, skill.Id, skill.Revision, parsed.RewordingOps);
+            await store.SaveAsync(job, "done", job.State with { Usage = null }, token);
+            return;
+        }
+        await store.SaveAsync(job, "review", job.State with
+        { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs, ExistingSkillId = skill.Id, ExpectedRevision = skill.Revision }, token);
+    }
+
     private async Task<bool> CanLearnAsync(Guid owner, CancellationToken token) =>
         await providers.GetDefaultSkillLearningAsync(owner, token) is { } provider && CanLearnWith(provider, adapters);
 
+    // Not worth a skill (docs/goals-and-skills.md, "What is worth a skill"); shared by discovery and distillation.
+    private const string NotSkills = "Not worth a skill: casual conversation, greetings, role-play, persona, tone, format or storytelling; opinions, analysis, summaries and answers from general knowledge or one web search; a single tool request that worked as asked (playing a song, one search, one screenshot, one page inspection); edits, inspections or measurements that only fit this project's code, files, element IDs or values; the agent's own context, memory or reply habits; failures caused only by a missing binary, credential or setup; transient errors that a plain retry resolved; dead ends that never worked; claims that a tool does not work.";
+
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
-        // Measured on gemma4-26b-a4b (review/feature-audit-20261111/skills-r13.md): role-play and chat windows no longer
-        // yield routines, a procedural window keeps its routines.
-        instruction = "Discover up to four independently useful routines: reusable methods a future agent would otherwise have to rediscover, because the work needed investigation, correction, troubleshooting or a non-obvious technique and the evidence shows its outcome. These are not routines: casual conversation, greetings, role-play, persona, tone or storytelling replies, opinions, answers from general knowledge, and a single tool request that simply worked as asked (such as playing a requested song or running one search). When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
+        // Measured on gemma4-26b-a4b with production windows (review/feature-audit-20261111/skills-quality-r14.md).
+        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag),
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
         evidence = references.Evidence
     });
+
+    private static string FlagNote(string? flag) => flag switch
+    {
+        "requested" => " The user asked for a skill from this conversation: find the procedure they asked for; when they described it themselves, that description is the procedure.",
+        { } flagged when flagged.StartsWith("dreaming:", StringComparison.Ordinal) => " A review of this conversation flagged it as likely holding a procedure worth a skill (" + flagged["dreaming:".Length..] + ").",
+        _ => ""
+    };
+
+    internal static string DistillInput(SkillLearningState state, SkillRoutine routine, SkillLearningReferences references,
+        IReadOnlyList<StoredSkill> related, IReadOnlySet<Guid>? used = null, IReadOnlySet<Guid>? incubating = null) => ModelInputJson.Serialize(new
+        {
+            instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkills + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body.",
+            routine = references.Project(routine),
+            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
+            evidence = references.Evidence,
+            related = Related(related, used, incubating)
+        });
+
+    // Fresh messages contain only the immutable candidate and original sources, not author reasoning or previous review text.
+    // A refinement's review also gets the item changes Harness applied, so it judges what changed rather than the whole body.
+    internal static string ReviewInput(SkillLearningState state, SkillLearningReferences references, IReadOnlyList<StoredSkill> related) =>
+        ModelInputJson.Serialize(new
+        {
+            instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkills + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
+            candidate = state.Candidate,
+            existingSkillId = state.ExistingSkillId,
+            expectedRevision = state.ExpectedRevision,
+            changes = Changes(state, related),
+            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
+            evidence = references.Evidence,
+            related = Related(related)
+        });
+
+    private static object[]? Changes(SkillLearningState state, IReadOnlyList<StoredSkill> related)
+    {
+        if (state.Candidate is not { } candidate || related.FirstOrDefault(item => item.Id == state.ExistingSkillId && item.Revision == state.ExpectedRevision) is not { } current)
+            return null;
+        return RefinementSections.Select(name => (name, before: Section(current.Document, name), after: Section(candidate, name)))
+            .Where(section => !section.before.SequenceEqual(section.after))
+            .Select(section => (object)new
+            {
+                section = section.name,
+                removed = section.before.Except(section.after).ToArray(),
+                added = section.after.Except(section.before).ToArray()
+            }).ToArray();
+    }
+
+    private static object[] Related(IReadOnlyList<StoredSkill> related, IReadOnlySet<Guid>? used = null,
+        IReadOnlySet<Guid>? incubating = null) => related.Select(item => (object)new
+        {
+            id = item.Id,
+            revision = item.Revision,
+            body = item.Body,
+            validation = item.Validation,
+            status = item.Status,
+            retirementReason = item.RetirementReason,
+            usedInThisWindow = used?.Contains(item.Id) == true,
+            incubating = incubating?.Contains(item.Id) == true
+        }).ToArray();
 
     // Durable categories carry fixed codes only. Adapter metadata/count failures occur before
     // generation and are environmental: they use the bounded attempt retry instead of the
@@ -406,19 +524,20 @@ internal sealed class SkillLearningWorker(
         _ => "none"
     };
 
-    private static SkillLearningState? ReadExpansion(SkillLearningJob job, string output, SkillLearningReferences references,
+    internal static SkillLearningState? ReadExpansion(string stage, SkillLearningState state, string output, SkillLearningReferences references,
         SkillLearningCorrections corrections)
     {
         var root = SkillLearningContract.Parse(output);
-        string[] fields = job.Stage switch
+        string[] fields = stage switch
         {
             "discovery" => ["routines", "unresolved", "capacityExceeded", "readRequests"],
-            "distill" => ["candidates", "evidenceRefs", "refinement", "readRequests"],
-            "review" => ["approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests"],
+            "distill" => state.Usage is not null ? SkillUsageReview.Fields
+                : root.TryGetProperty("coveredBy", out _) ? ["candidates", "evidenceRefs", "coveredBy", "readRequests"] : ["candidates", "evidenceRefs", "readRequests"],
+            "review" => ["checks", "evidenceRefs", "issues", "readRequests"],
             _ => throw new InvalidOperationException("This stage cannot expand source evidence.")
         };
         SkillLearningContract.Shape(root, fields);
-        return SkillLearningContract.Expand(output, job.State, references, corrections);
+        return SkillLearningContract.Expand(output, state, references, corrections);
     }
 
     private async Task<bool> SaveExpansionAsync(SkillLearningJob job, SkillLearningState? expanded, CancellationToken token)
@@ -455,7 +574,7 @@ internal sealed class SkillLearningWorker(
                 {
                     receivedCall = result.FunctionCall;
                     var content = SkillLearningCorrections.DefaultReadRequests(result.Content, corrections);
-                    try { expansion = ReadExpansion(job, content, references, corrections); }
+                    try { expansion = ReadExpansion(job.Stage, job.State, content, references, corrections); }
                     catch (SkillLearningResponseException rejected) when (rejected.Reason == SkillLearningContract.ReadBudgetReason)
                     {
                         // The same correction also names the submission's own validation defects.
@@ -547,7 +666,7 @@ internal sealed class SkillLearningWorker(
         }
     }
 
-    private static bool IsCorrectable(SkillLearningResponseException exception) => exception.Failure is
+    internal static bool IsCorrectable(SkillLearningResponseException exception) => exception.Failure is
         SkillLearningFailure.InvalidJson or SkillLearningFailure.InvalidSchema or SkillLearningFailure.InvalidEvidence
         or SkillLearningFailure.CandidateMismatch;
 
@@ -634,74 +753,164 @@ internal sealed class SkillLearningWorker(
         return result;
     }
 
-    // Equal when every part an agent acts on (use-when condition, prerequisites, steps, pitfalls, verification, capability
-    // requirements) is the same, section by section, after letter case and punctuation are set aside; title and summary
-    // are labels.
-    internal static bool AddsNothing(SkillDocument candidate, SkillDocument current)
+    // Deterministic admission of discovered routines before any distillation call (docs/goals-and-skills.md, "What is
+    // worth a skill"). A routine its own discoverer classifies as one of the non-skill kinds, or that cites no tool or job
+    // execution, cannot become a skill: the learner can verify an outcome only from execution evidence.
+    internal static (SkillRoutine[] Admitted, (SkillRoutine Routine, string Reason)[] Dropped) AdmitRoutines(
+        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence)
     {
-        static string[][] Procedural(SkillDocument document) => [[document.UseWhen], document.Requires, document.Procedure,
-            document.Avoid, document.Verify, document.CapabilityRequirements];
-        static string Normal(string text)
+        var admitted = new List<SkillRoutine>();
+        var dropped = new List<(SkillRoutine, string)>();
+        foreach (var routine in routines)
         {
-            var builder = new StringBuilder(text.Length);
-            foreach (var rune in text.EnumerateRunes())
-            {
-                if (Rune.IsLetterOrDigit(rune)) builder.Append(Rune.ToLowerInvariant(rune));
-                else if (builder.Length > 0 && builder[^1] != ' ') builder.Append(' ');
-            }
-            return builder.ToString().TrimEnd();
+            if (routine.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) dropped.Add((routine, "kind_" + kind));
+            else if (!CitesExecution(routine.EvidenceRefs, evidence)) dropped.Add((routine, "no_execution_evidence"));
+            else admitted.Add(routine);
         }
-        return Procedural(candidate).Zip(Procedural(current))
-            .All(section => section.First.Select(Normal).SequenceEqual(section.Second.Select(Normal)));
+        return (admitted.ToArray(), dropped.ToArray());
     }
 
-    // Related skills, when supplied, are the only refinement targets: a refinement must name one of them at its current
-    // revision. Each refinement rejection names its field and the valid pairs, which are the ids and revisions the
-    // model was given, so a correction can copy one or choose refinement: [] for a new skill.
-    internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text,
-        SkillLearningReferences references, SkillLearningCorrections? corrections = null, IReadOnlyList<StoredSkill>? related = null)
+    internal static bool CitesExecution(IEnumerable<string> refs, IReadOnlyList<SkillLearningEvidence> evidence) =>
+        refs.Any(reference => evidence.Any(item => item.Ref == reference && item.Kind is "tool" or "job" && item.Origin != "delegation_control"));
+
+    // Deterministic admission of a new distilled skill before its review call: null admits, otherwise a fixed reason code.
+    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence)
+    {
+        if (parsed.Candidate is not { } candidate) return "no_candidate";
+        if (parsed.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) return "kind_" + kind;
+        if (parsed.NonObvious == 0) return "nothing_non_obvious";
+        if (candidate.Procedure.Length < 2) return "single_step";
+        if (!CitesExecution(parsed.Refs, evidence)) return "no_execution_evidence";
+        return null;
+    }
+
+    // Letters and digits only, lower-cased, words separated by one space: the comparison form of rewording checks.
+    private static string Normal(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.IsLetterOrDigit(rune)) builder.Append(Rune.ToLowerInvariant(rune));
+            else if (builder.Length > 0 && builder[^1] != ' ') builder.Append(' ');
+        }
+        return builder.ToString().TrimEnd();
+    }
+
+    // Rewording, not a change: the item's words are largely the same (Jaccard similarity of its word sets at least
+    // RewordingSimilarity) and it brings no new literal, that is no new token carrying a digit or a code character such as
+    // `-`, `_`, `.`, `/`, `=`, `(` or a backtick (a command, flag, path, number or identifier). Measured on production
+    // refinement pairs (review/feature-audit-20261111/skills-quality-r14.md).
+    internal const double RewordingSimilarity = 0.6;
+
+    internal static bool IsRewording(string before, string after)
+    {
+        var old = Words(Normal(before));
+        var updated = Words(Normal(after));
+        if (old.SetEquals(updated)) return true;
+        var union = old.Union(updated).Count();
+        var similarity = union == 0 ? 1 : (double)old.Intersect(updated).Count() / union;
+        if (similarity < RewordingSimilarity) return false;
+        var oldLiterals = Literals(before);
+        return !Literals(after).Any(literal => !oldLiterals.Contains(literal));
+    }
+
+    private static HashSet<string> Words(string normal) => normal.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+
+    private static HashSet<string> Literals(string text) => text.Split((char[])[' ', '\t', '\n', ',', ';', '"', '\''], StringSplitOptions.RemoveEmptyEntries)
+        .Select(token => token.TrimEnd('.', ':', ')', ']'))
+        .Where(token => token.Any(c => char.IsDigit(c) || c is '-' or '_' or '.' or '/' or '=' or '(' or '`' or '$' or '<' or '>' or '|' or '\\' or '[' or '{'))
+        .ToHashSet(StringComparer.Ordinal);
+
+    // Title, item and assistant-markup checks a correction can fix. A gemma4 tool-call delimiter (<|"|>) leaked into a
+    // published summary in production; titles named this conversation's instance (element names, ports, ids).
+    private static readonly System.Text.RegularExpressions.Regex InstanceTitle = new(
+        @"https?://|\b\d{4}-\d{2}-\d{2}\b|#\d+|\b(?:PR|issue|ticket)\s*\d+|\b[0-9a-f]{8,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex NegativeToolClaim = new(
+        @"\b(?:does not|doesn't|do not|don't|did not|didn't)\s+work\b|\bis broken\b|\bnever works\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static void CheckText(SkillDocument candidate, string prefix, List<SkillLearningViolation> violations)
+    {
+        if (InstanceTitle.IsMatch(candidate.Title)) violations.Add(new(prefix + ".title", "title_names_instance"));
+        for (var index = 0; index < candidate.Avoid.Length; index++)
+            if (NegativeToolClaim.IsMatch(candidate.Avoid[index])) violations.Add(new($"{prefix}.avoid[{index}]", "negative_tool_claim"));
+        foreach (var (name, values) in new (string, string[])[] { ("title", [candidate.Title]), ("summary", [candidate.Summary]), ("useWhen", [candidate.UseWhen]),
+            ("requires", candidate.Requires), ("procedure", candidate.Procedure), ("avoid", candidate.Avoid), ("verify", candidate.Verify),
+            ("capabilityRequirements", candidate.CapabilityRequirements) })
+            for (var index = 0; index < values.Length; index++)
+                if (values[index].Contains("<|", StringComparison.Ordinal) || values[index].Contains("|>", StringComparison.Ordinal))
+                    violations.Add(new(name is "title" or "summary" or "useWhen" ? $"{prefix}.{name}" : $"{prefix}.{name}[{index}]", "template_markup"));
+    }
+
+
+    // Related skills, when supplied, are the comparison context and the only skills coveredBy may name. A new skill comes
+    // with its author's worthiness statement and must meet the text rules (CheckText); refinements come only from usage
+    // reviews (SkillUsageReview).
+    internal static DistilledCandidate ParseCandidate(string text, SkillLearningReferences references, SkillLearningCorrections? corrections = null,
+        IReadOnlyList<StoredSkill>? related = null)
     {
         var root = SkillLearningContract.Parse(text);
-        SkillLearningContract.Shape(root, "candidates", "evidenceRefs", "refinement", "readRequests");
-        foreach (var name in new[] { "candidates", "refinement" })
+        // coveredBy's absence means [] (as readRequests').
+        var hasCovered = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("coveredBy", out _);
+        SkillLearningContract.Shape(root, hasCovered ? ["candidates", "evidenceRefs", "coveredBy", "readRequests"] : ["candidates", "evidenceRefs", "readRequests"]);
+        foreach (var name in hasCovered ? ["candidates", "coveredBy"] : new[] { "candidates" })
             if (root.GetProperty(name) is not { ValueKind: JsonValueKind.Array } optional || optional.GetArrayLength() > 1)
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill distillation requires an array of at most one item.", reason: "array_count_or_type") { SchemaPath = "$." + name };
-        Guid? existing = null;
-        int? revision = null;
-        if (root.GetProperty("refinement").GetArrayLength() == 1)
-        {
-            var refinement = root.GetProperty("refinement")[0];
-            SkillLearningContract.At("$.refinement[0]", () => { SkillLearningContract.Shape(refinement, "existingSkillId", "expectedRevision"); return true; });
-            var targets = related is null ? null : related.Count == 0
-                ? " No related skills were supplied, so no refinement is possible: submit refinement: []."
-                : " Related skills: " + string.Join("; ", related.Select(item => $"existingSkillId {item.Id:D}, expectedRevision {item.Revision}")) + ".";
-            SkillLearningResponseException Mismatch(string field, string reason) => new(SkillLearningFailure.CandidateMismatch,
-                "refinement[0] must copy existingSkillId and expectedRevision exactly from one related skill; for a new skill submit refinement: [] instead of an item with an empty or invented identity." + targets,
-                reason: reason)
-            { SchemaPath = "$.refinement[0]" + field };
-            var identity = refinement.GetProperty("existingSkillId");
-            var expected = refinement.GetProperty("expectedRevision");
-            if (identity.ValueKind != JsonValueKind.String
-                || !Guid.TryParseExact(SkillLearningContract.At("$.refinement[0].existingSkillId", () =>
-                    SkillLearningContract.Text(identity, SkillLearningContract.MaxResponseBytes, empty: true)).Trim(), "D", out var id))
-                throw Mismatch(".existingSkillId", "refinement_identity");
-            if (expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt32(out var number) || number <= 0)
-                throw Mismatch(".expectedRevision", "refinement_revision");
-            if (related is not null && !related.Any(item => item.Id == id && item.Revision == number))
-                throw Mismatch("", "refinement_not_related");
-            existing = id; revision = number;
-        }
         var violations = new List<SkillLearningViolation>();
         string[] Cited(bool required) => SkillLearningContract.Collect(violations, references, () =>
             SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, required, "$.evidenceRefs", violations, corrections));
+        if (hasCovered && root.GetProperty("coveredBy").GetArrayLength() == 1)
+        {
+            var named = root.GetProperty("coveredBy")[0];
+            var valid = related is null ? "" : related.Count == 0 ? " No related skills were supplied: submit coveredBy: []."
+                : " Related skills: " + string.Join(", ", related.Select(skill => skill.Id.ToString("D"))) + ".";
+            if (named.ValueKind != JsonValueKind.String || !Guid.TryParseExact(named.GetString()!.Trim(), "D", out var covered)
+                || related is not null && related.All(skill => skill.Id != covered))
+                throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch,
+                    "coveredBy[0] must copy the id of one related skill." + valid, reason: "covered_not_related")
+                { SchemaPath = "$.coveredBy[0]" };
+            if (root.GetProperty("candidates").GetArrayLength() != 0)
+                throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
+                    "A routine covered by a related skill is not learned again: submit candidates: [] with coveredBy.", reason: "covered_with_candidate")
+                { SchemaPath = "$.candidates" };
+            return new(null, Cited(true), null, null, CoveredBy: covered);
+        }
         if (root.GetProperty("candidates").GetArrayLength() == 0)
         {
             Cited(false);
-            return (null, [], null, null);
+            return new(null, [], null, null);
         }
         const string prefix = "$.candidates[0]";
-        var document = root.GetProperty("candidates")[0];
-        SkillLearningContract.At(prefix, () => { SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
+        var item = root.GetProperty("candidates")[0];
+        SkillLearningContract.At(prefix, () => { SkillLearningContract.Shape(item, "kind", "nonObvious", "reusableBeyond", "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
+        var kind = SkillLearningContract.At(prefix + ".kind", () => SkillLearningContract.Text(item.GetProperty("kind"), MaxAssessmentCharacters));
+        if (!SkillLearningContract.RoutineKinds.Contains(kind, StringComparer.Ordinal))
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
+                "kind must be exactly one of: " + string.Join(", ", SkillLearningContract.RoutineKinds) + ".", reason: "invalid_kind")
+            { SchemaPath = prefix + ".kind" };
+        var nonObvious = item.GetProperty("nonObvious");
+        if (nonObvious.ValueKind != JsonValueKind.Array || nonObvious.GetArrayLength() > MaxNonObviousItems)
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, $"nonObvious must be an array of at most {MaxNonObviousItems} strings.", reason: "array_count_or_type") { SchemaPath = prefix + ".nonObvious" };
+        var position = 0;
+        foreach (var point in nonObvious.EnumerateArray())
+        {
+            var path = $"{prefix}.nonObvious[{position++}]";
+            SkillLearningContract.At(path, () => SkillLearningContract.Text(point, MaxAssessmentCharacters, false, violations, path));
+        }
+        SkillLearningContract.At(prefix + ".reusableBeyond", () => SkillLearningContract.Text(item.GetProperty("reusableBeyond"), MaxAssessmentCharacters, false, violations, prefix + ".reusableBeyond"));
+        var document = new System.Text.Json.Nodes.JsonObject();
+        foreach (var property in item.EnumerateObject())
+            if (property.Name is not ("kind" or "nonObvious" or "reusableBeyond"))
+                document[property.Name] = System.Text.Json.Nodes.JsonNode.Parse(property.Value.GetRawText());
+        var candidate = Document(document.Deserialize<JsonElement>(), prefix);
+        CheckText(candidate, prefix, violations);
+        var refs = Cited(true);
+        return new(candidate, refs, null, null, kind, nonObvious.GetArrayLength());
+    }
+
+    private static SkillDocument Document(JsonElement document, string prefix)
+    {
         SkillDocument candidate;
         try { candidate = document.Deserialize<SkillDocument>(SkillContract.Json)!; }
         catch (JsonException exception)
@@ -728,8 +937,113 @@ internal sealed class SkillLearningWorker(
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure: " + exception.Message, reason: "invalid_procedure")
             { SchemaPath = prefix + (exception.ParamName is { } path ? path[1..] : "") };
         }
-        return (candidate, Cited(true), existing, revision);
+        return candidate;
     }
+
+    // Typed item operations against one revision (round 14): indexes name that revision's items; a replace or add that only
+    // rewords an existing item of its section is discarded and counted; a removal needs a reason the evidence supports.
+    internal static (SkillDocument Applied, int Rewording) ApplyOperations(JsonElement operations, string prefix, SkillDocument document)
+    {
+        if (operations.ValueKind != JsonValueKind.Array || operations.GetArrayLength() > MaxRefinementOperations)
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, $"operations must hold 0 to {MaxRefinementOperations} items.", reason: "array_count_or_type") { SchemaPath = prefix + ".operations" };
+        var sections = RefinementSections.ToDictionary(name => name, name => (IReadOnlyList<string>)Section(document, name), StringComparer.Ordinal);
+        var replaced = RefinementSections.ToDictionary(name => name, _ => new Dictionary<int, string?>(), StringComparer.Ordinal);
+        var inserted = RefinementSections.ToDictionary(name => name, _ => new List<(int Index, string Text)>(), StringComparer.Ordinal);
+        var rewording = 0;
+        var position = 0;
+        foreach (var operation in operations.EnumerateArray())
+        {
+            var path = $"{prefix}.operations[{position++}]";
+            SkillLearningContract.At(path, () => { SkillLearningContract.Shape(operation, "op", "section", "index", "text", "reason"); return true; });
+            SkillLearningResponseException Invalid(string field, string reason, string message) =>
+                new(SkillLearningFailure.InvalidSchema, message, reason: reason) { SchemaPath = path + field };
+            var op = SkillLearningContract.At(path + ".op", () => SkillLearningContract.Text(operation.GetProperty("op"), 16));
+            var section = SkillLearningContract.At(path + ".section", () => SkillLearningContract.Text(operation.GetProperty("section"), 32));
+            var reason = SkillLearningContract.At(path + ".reason", () => SkillLearningContract.Text(operation.GetProperty("reason"), 32));
+            var value = SkillLearningContract.At(path + ".text", () => SkillLearningContract.Text(operation.GetProperty("text"), SkillContract.MaximumItemCharacters, empty: true));
+            if (op is not ("add" or "replace" or "remove")) throw Invalid(".op", "invalid_operation", "op must be add, replace or remove.");
+            if (!sections.TryGetValue(section, out var items)) throw Invalid(".section", "invalid_section", "section must be one of: " + string.Join(", ", RefinementSections) + ".");
+            if (operation.GetProperty("index") is not { ValueKind: JsonValueKind.Number } indexValue || !indexValue.TryGetInt32(out var index) || index < 0
+                || index > (op == "add" ? items.Count : items.Count - 1) || section == "useWhen" && op != "replace")
+                throw Invalid(".index", "invalid_index", section == "useWhen" ? "useWhen allows only replace at index 0."
+                    : $"index must be 0 to {(op == "add" ? items.Count : items.Count - 1)} for {op} in {section} of the expected revision ({items.Count} items).");
+            if (op == "remove")
+            {
+                if (!RemovalReasons.Contains(reason, StringComparer.Ordinal))
+                    throw Invalid(".reason", "removal_reason", "remove requires reason contradicted_by_evidence or unsafe; an item the evidence does not contradict stays.");
+            }
+            else if (string.IsNullOrWhiteSpace(value) || value != value.Trim()) throw Invalid(".text", "blank_string", "add and replace need the new item's text, without outer whitespace.");
+            if (op != "add" && replaced[section].ContainsKey(index)) throw Invalid(".index", "duplicate_index", "Each existing item can be replaced or removed once.");
+            if (op == "remove") { replaced[section][index] = null; continue; }
+            // A replacement or addition that restates an existing item of its section teaches nothing.
+            if (op == "replace" ? IsRewording(items[index], value) : items.Any(existingItem => IsRewording(existingItem, value))) { rewording++; continue; }
+            if (op == "replace") replaced[section][index] = value;
+            else inserted[section].Add((index, value));
+        }
+        string[] Apply(string name)
+        {
+            var result = new List<string>();
+            var items = sections[name];
+            for (var index = 0; index <= items.Count; index++)
+            {
+                result.AddRange(inserted[name].Where(item => item.Index == index).Select(item => item.Text));
+                if (index == items.Count) break;
+                if (!replaced[name].TryGetValue(index, out var replacement)) result.Add(items[index]);
+                else if (replacement is not null) result.Add(replacement);
+            }
+            return result.ToArray();
+        }
+        var applied = document with
+        {
+            UseWhen = Apply("useWhen").Single(),
+            Requires = Apply("requires"),
+            Procedure = Apply("procedure"),
+            Avoid = Apply("avoid"),
+            Verify = Apply("verify"),
+            CapabilityRequirements = Apply("capabilityRequirements")
+        };
+        var violations = new List<SkillLearningViolation>();
+        CheckText(applied with { Title = "x" }, prefix, violations);
+        if (violations.Count > 0)
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "A refined item breaks a text rule: " + string.Join("; ", violations.Select(item => SkillLearningContract.TextRules[item.Reason]).Distinct()) + ".", reason: violations[0].Reason) { SchemaPath = prefix + ".operations" };
+        try { SkillContract.Render(applied); }
+        catch (ArgumentException exception)
+        {
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "The refined skill is invalid: " + exception.Message, reason: "invalid_procedure") { SchemaPath = prefix + ".operations" };
+        }
+        return (applied, rewording);
+    }
+
+    private static string[] Section(SkillDocument document, string name) => name switch
+    {
+        "useWhen" => [document.UseWhen],
+        "requires" => document.Requires,
+        "procedure" => document.Procedure,
+        "avoid" => document.Avoid,
+        "verify" => document.Verify,
+        _ => document.CapabilityRequirements
+    };
+}
+
+// A parsed distillation or usage review: the new or refined document (null for no result), its cited sources, the
+// refinement target, the author's worthiness statement (kind and count of non-obvious points; a refinement has neither),
+// the number of rewording operations discarded, and the related skill that already covers the routine (no candidate then).
+internal sealed record DistilledCandidate(SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision,
+    string? Kind = null, int NonObvious = 0, int RewordingOps = 0, Guid? CoveredBy = null);
+
+// A learned skill used (delivered or looked up) in a run of the window, at its current revision.
+internal sealed record SkillInPlay(Guid Id, int Revision);
+
+// The window a mining observation refers to: the learning job and its frozen sources.
+internal sealed record SkillWindowReference(Guid Job, Guid Conversation, Guid Scope, IReadOnlyList<SkillLearningSource> Sources);
+
+// Observations the evaluator reports to the skill-usage records (the delivery/lifecycle side owns their storage, triage
+// and promotion rules; wired at integration, absent until then).
+internal interface ISkillLearningObservations
+{
+    Task RecordMissedOpportunityAsync(Guid owner, Guid skill, int revision, SkillWindowReference window, string cause, CancellationToken token);
+    Task RecordRecurrenceAsync(Guid owner, Guid shadowSkill, SkillWindowReference window, string source, CancellationToken token);
+    Task AddAliasesAsync(Guid owner, Guid skill, IReadOnlyList<string> aliases, CancellationToken token);
 }
 
 internal sealed class SkillLearningStaleException : Exception { }

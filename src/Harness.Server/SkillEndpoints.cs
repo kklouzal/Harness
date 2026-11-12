@@ -42,7 +42,7 @@ internal static class SkillEndpoints
         });
         app.MapPost("/api/skills/{skillId:guid}/restore", async (Guid skillId, SkillStore store, CurrentIdentity identity, CancellationToken ct) =>
             await store.RestoreUserSkillAsync(identity.User.Id, skillId, ct) ? Results.NoContent()
-                : Results.Conflict(new { error = "Only a skill of your own that you retired can be restored.", code = "skill_not_restorable" }));
+                : Results.Conflict(new { error = "Only a skill of your own that you retired, or a learned skill retired for never being used, can be restored.", code = "skill_not_restorable" }));
         app.MapPost("/api/skills/{skillId:guid}/keep", async (Guid skillId, SkillStore store, CurrentIdentity identity, CancellationToken ct) =>
             await store.KeepAsync(identity.User.Id, skillId, ct) is { } kept
                 ? Results.Json(new { id = kept.Id, created = kept.Created }, statusCode: kept.Created ? StatusCodes.Status201Created : StatusCodes.Status200OK)

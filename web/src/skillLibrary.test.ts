@@ -152,7 +152,8 @@ test('skill text shows code spans as code and leaves everything else literal', (
 test('a status says what agents receive under the current mode', () => {
   assert.match(skillStatusMeaning('active', 'active'), /can receive/)
   for (const mode of ['disabled', 'shadow'] as const) assert.match(skillStatusMeaning('active', mode), /no agent receives skills/)
-  assert.match(skillStatusMeaning('shadow', 'active'), /until you activate it/)
+  assert.match(skillStatusMeaning('shadow', 'active'), /until it recurs in another conversation or you activate it/)
+  assert.match(skillStatusMeaning('shadow', 'shadow'), /until you activate it/)
   assert.match(skillStatusMeaning('retired', 'active'), /no longer/)
 })
 
