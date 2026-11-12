@@ -1762,7 +1762,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 using (observedPrompt)
                 {
                     Assert.NotNull(observedPrompt);
-                    Assert.Equal(MemoryMaintenanceCoordinator.MaxConsolidationCompletionTokens,
+                    Assert.Equal(MemoryMaintenanceCoordinator.ConsolidationCompletionTokens,
                         observedPrompt.RootElement.GetProperty("max_tokens").GetInt32());
                     Assert.False(observedPrompt.RootElement.GetProperty("chat_template_kwargs")
                         .GetProperty("enable_thinking").GetBoolean());
@@ -1787,6 +1787,81 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.True(await reader.ReadAsync());
                     Assert.Equal(0, reader.GetInt32(0));
                     Assert.True(reader.IsDBNull(1));
+                }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        // Production 2026-11-11: run ca823b61 failed (and was retried from scratch) because its invalid plan arrived on
+        // the run's last provider call, where no correction fits; that is the same "no valid plan" outcome as a failed
+        // correction, which keeps the target unchanged and lets the run go on.
+        [PostgreSqlFact]
+        public async Task AnInvalidConsolidationPlanOnTheRunsLastCallKeepsTheTargetInsteadOfFailingTheRun()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"maintenance-consolidate-{Guid.NewGuid():N}", "Maintenance Consolidate"));
+            var agent = Guid.NewGuid();
+            try
+            {
+                await InsertAgent(connectionString, owner.Id, agent);
+                var wiki = new MemoryWikiStore(connectionString);
+                var keep = await wiki.UpsertAsync(owner.Id, agent, "preferences/editor", "Editor", "The user prefers Vim.");
+                var remove = await wiki.UpsertAsync(owner.Id, agent, "preferences/vim", "Vim", "The preferred editor is Vim.");
+                var completions = 0;
+                var coordinator = Coordinator(owner.Id, async request =>
+                {
+                    if (request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
+                    {
+                        completions++;
+                        var keeper = await SuppliedPageHandleAsync(request, keep.Path);
+                        // Updates the keeper of its own deletion group: a valid plan never does.
+                        return Completion(new
+                        {
+                            updates = new[] { new { pageId = keeper, title = "Editor", markdown = "The user prefers Vim; reorganized." } },
+                            groups = new[] { new { keepPageId = keeper, deletePageIds = new[] { await SuppliedPageHandleAsync(request, remove.Path) } } }
+                        });
+                    }
+                    return Admission(request);
+                });
+
+                Assert.False((await coordinator.ProcessOneAsync()).GeneratedCandidates); // schedule/index unit
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var lastCall = new NpgsqlCommand("""
+                        UPDATE memory_maintenance_runs SET provider_calls=provider_call_limit-1
+                        WHERE owner_user_id=@owner AND agent_id=@agent AND kind='consolidate' AND status='pending';
+                        """, connection);
+                    lastCall.Parameters.AddWithValue("owner", owner.Id);
+                    lastCall.Parameters.AddWithValue("agent", agent);
+                    Assert.Equal(1, await lastCall.ExecuteNonQueryAsync());
+                }
+                for (var unit = 0; unit < 8 && completions == 0; unit++)
+                    Assert.False((await coordinator.ProcessOneAsync()).GeneratedCandidates);
+
+                Assert.Equal(1, completions);
+                Assert.Equal(keep, await wiki.GetByIdAsync(owner.Id, agent, keep.Id));
+                Assert.Equal(remove, await wiki.GetByIdAsync(owner.Id, agent, remove.Id));
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var run = new NpgsqlCommand("""
+                        SELECT attempts, last_error, ambiguous_count, provider_calls=provider_call_limit FROM memory_maintenance_runs
+                        WHERE owner_user_id=@owner AND agent_id=@agent AND kind='consolidate'
+                        ORDER BY created_at DESC, id DESC LIMIT 1;
+                        """, connection);
+                    run.Parameters.AddWithValue("owner", owner.Id);
+                    run.Parameters.AddWithValue("agent", agent);
+                    await using var reader = await run.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    Assert.Equal(0, reader.GetInt32(0));
+                    Assert.True(reader.IsDBNull(1));
+                    Assert.Equal(1, reader.GetInt32(2));
+                    Assert.True(reader.GetBoolean(3));
                 }
             }
             finally
