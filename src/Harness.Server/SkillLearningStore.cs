@@ -762,51 +762,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return await command.ExecuteNonQueryAsync(token);
     }
 
-    // Dreaming's stage 2 looks for skills (skillSignals) only while the owner learns skills and the conversation is learned
-    // from (not a multi-user channel without memory lookups).
-    internal async Task<bool> DreamSignalsEnabledAsync(Guid owner, Guid conversation, CancellationToken token)
-    {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
-        await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode<>'disabled')
-              AND NOT harness_memory_lookups_blocked(@owner,@conversation);
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("conversation", conversation);
-        return await command.ExecuteScalarAsync(token) is true;
-    }
-
-    // The deterministic skill hints (SkillSignals.Hints) of each run that has any, read as the window signals are: user
-    // messages and tool calls in order, bounded text.
-    internal async Task<IReadOnlyDictionary<Guid, string[]>> DreamHintsAsync(Guid owner, IReadOnlyCollection<Guid> runs, CancellationToken token)
-    {
-        var signals = new Dictionary<Guid, List<SkillWindowSignal>>();
-        if (runs.Count == 0) return new Dictionary<Guid, string[]>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
-        await using (var command = new NpgsqlCommand("""
-            SELECT run_id,kind,name,status,text FROM (
-                SELECT m.run_id,'message' AS kind,'user' AS name,NULL AS status,left(m.content,4000) AS text,m.created_at AS at,0 AS sequence
-                FROM messages m WHERE m.run_id=ANY(@runs) AND m.owner_user_id=@owner AND m.role='user'
-                UNION ALL
-                SELECT t.run_id,'tool',t.provider_tool_name,t.status,left(coalesce(t.command,'')||' '||coalesce(t.provider_arguments_json,''),2000),
-                    t.completed_at,t.run_sequence
-                FROM tool_executions t WHERE t.run_id=ANY(@runs) AND t.owner_user_id=@owner AND t.completed_at IS NOT NULL) s
-            ORDER BY run_id,at,sequence LIMIT 5000;
-            """, ownerDb.Connection))
-        {
-            command.Parameters.AddWithValue("runs", runs.Take(200).ToArray()); command.Parameters.AddWithValue("owner", owner);
-            await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token))
-            {
-                var run = reader.GetGuid(0);
-                if (!signals.TryGetValue(run, out var list)) signals[run] = list = [];
-                list.Add(new(reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.IsDBNull(4) ? "" : reader.GetString(4)));
-            }
-        }
-        return signals.Select(item => (item.Key, Hints: SkillSignals.Hints(item.Value))).Where(item => item.Hints.Length > 0)
-            .ToDictionary(item => item.Key, item => item.Hints);
-    }
-
     // Carried into a requested window: the most recent sources of the scope's last finished window, where the procedure
     // the user means was usually done (the request itself usually starts a new run, so a new window).
     internal const int RequestCarriedSources = 24;

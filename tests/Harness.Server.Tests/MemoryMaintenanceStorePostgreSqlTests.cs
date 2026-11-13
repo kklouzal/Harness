@@ -29,7 +29,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
         bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null,
         ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm,
-        BackgroundProviderLoadGate? loadGate = null, SkillLearningStore? skillLearning = null)
+        BackgroundProviderLoadGate? loadGate = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Maintenance", providerType,
@@ -50,7 +50,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
-            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate, skillLearning: skillLearning);
+            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
     }
 
     // Consolidation sources cite batch-local page handles; resolve one by its path.
@@ -1394,84 +1394,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(3, reader.GetInt16(0));
                 Assert.True(reader.GetBoolean(1));
                 Assert.Equal<short[]>([1, 2, 3], reader.GetFieldValue<short[]>(2));
-            }
-            finally
-            {
-                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-            }
-        }
-
-        // Round 14: while the owner learns skills, stage 2 (only) uses the skill variant, and a skill signal queues again the
-        // skipped learning window holding the cited message, flagged dreaming:<kind>.
-        [PostgreSqlFact]
-        public async Task StageTwoSkillSignalsFlagTheSkippedLearningWindowOfTheirMessages()
-        {
-            var connectionString = InstanceScope.ConnectionString!;
-            var configuration = PostgresTestSupport.Configuration(connectionString, $"maintenance-skills-{Guid.NewGuid():N}", "Maintenance Skills");
-            var owner = await TestDatabase.InitializeAsync(configuration);
-            try
-            {
-                using var factory = new DatabaseApplicationFactory(connectionString, owner);
-                using var client = factory.CreateClient();
-                var conversation = await PostgresTestSupport.CreateConversation(client);
-                using var response = await client.PostAsJsonAsync(
-                    $"/api/conversations/{conversation.Id}/messages",
-                    new { content = "The deploy failed until I exported DATABASE_URL; do that first next time." });
-                var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
-                await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
-                var catalog = new SkillStore(connectionString);
-                await catalog.SetModeAsync(owner.Id, SkillMode.Active);
-                var window = Guid.NewGuid();
-                await using (var connection = new NpgsqlConnection(connectionString))
-                {
-                    await connection.OpenAsync();
-                    await using var gated = new NpgsqlCommand("""
-                        INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state)
-                        SELECT @job,s.id,s.evidence_epoch,'active','done',jsonb_build_object('Sources',jsonb_build_array(jsonb_build_object(
-                            'Kind','message','Id',@message::text,'At',now(),'Hash','x','Length',1,'RelatedContext',false)),
-                            'Routines','[]'::jsonb,'RoutineIndex',0,'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
-                            'Flag','gated:no_tool_execution')
-                        FROM messages m JOIN execution_scopes s ON s.id=m.execution_scope_id WHERE m.id=@message;
-                        """, connection);
-                    gated.Parameters.AddWithValue("job", window); gated.Parameters.AddWithValue("message", message.Id);
-                    Assert.Equal(1, await gated.ExecuteNonQueryAsync());
-                }
-                var prompts = new List<string>();
-                var coordinator = Coordinator(owner.Id, async request =>
-                {
-                    if (request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                    {
-                        using var requestBody = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync());
-                        var prompt = requestBody.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!;
-                        prompts.Add(prompt);
-                        return prompt == MemoryMaintenanceCoordinator.DreamStageTwoSkillSystemPrompt
-                            ? Completion(new
-                            {
-                                edits = Array.Empty<object>(),
-                                skillSignals = new[] { new { kind = "error_fix", evidenceMessageIds = new[] { "m1" }, note = "A deploy fixed by exporting a variable." } }
-                            })
-                            : Completion(new { edits = Array.Empty<object>() });
-                    }
-                    return Admission(request);
-                }, skillLearning: new SkillLearningStore(configuration, catalog));
-                for (var stage = 1; stage <= 3; stage++)
-                {
-                    if (stage > 1) await MakeNextDreamStageDueAsync(connectionString, owner.Id, conversation.AgentId, expectedStage: stage);
-                    Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                    // The next quantum finishes the frozen run before the next stage is made due.
-                    if (stage < 3) Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                }
-                Assert.Equal([
-                    MemoryMaintenanceCoordinator.DreamSystemPrompt,
-                    MemoryMaintenanceCoordinator.DreamStageTwoSkillSystemPrompt,
-                    MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt
-                ], prompts);
-                await using var verify = new NpgsqlConnection(connectionString);
-                await verify.OpenAsync();
-                await using var job = new NpgsqlCommand("SELECT stage || ':' || (state->>'Flag') FROM skill_learning_jobs WHERE id=@job", verify);
-                job.Parameters.AddWithValue("job", window);
-                Assert.Equal("discovery:dreaming:error_fix", await job.ExecuteScalarAsync());
             }
             finally
             {

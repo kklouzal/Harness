@@ -10,8 +10,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     ProviderAdapterCatalog providerAdapters,
     ILogger<MemoryMaintenanceCoordinator> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,
-    BackgroundProviderLoadGate? loadGate = null,
-    SkillLearningStore? skillLearning = null)
+    BackgroundProviderLoadGate? loadGate = null)
 {
     private long nextScheduleScanTicks;
     private long scheduleGeneration;
@@ -31,14 +30,6 @@ internal sealed class MemoryMaintenanceCoordinator(
     // also counts the instructions exactly as the pre-generation guard does.
     internal const int MaxSourceUtf8Bytes = 1024 * 1024;
     internal const int MaxDreamCompletionTokens = 16_384;
-    // Stage 2's skillSignals (round 14, "Detection"): where a window may hold a skill worth learning. Skill learning
-    // evaluates the windows holding the cited messages (SkillLearningStore.FlagWindowsAsync, flag "dreaming:<kind>").
-    internal const int MaxDreamSkillSignals = 3;
-    internal const int MaxDreamSkillSignalEvidence = 8;
-    internal const int MaxDreamSkillSignalNoteRunes = 200;
-    internal const int MaxDreamSkillHints = 16;
-    internal const int MaxDreamHintMessages = 512;
-    internal static readonly string[] DreamSkillSignalKinds = ["explicit_request", "procedure_taught", "error_fix", "correction", "recurring_workflow"];
     internal const string DreamCorrectionInstruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate.";
     // The chunk decision's reserve ({covered}), and the least a plan reserves.
     internal const int ConsolidationCompletionTokens = 4_096;
@@ -65,12 +56,6 @@ internal sealed class MemoryMaintenanceCoordinator(
         DreamContract + " This is review stage 1. Focus on stable facts, preferences, identity, and relationships. Do not emit project mechanics or short-lived plans unless they establish durable personal or organizational knowledge.";
     internal static readonly string DreamStageTwoSystemPrompt =
         DreamContract + " This is review stage 2. Focus on durable decisions, commitments, project knowledge, and reusable lessons that remain useful beyond this exchange.";
-    // Stage 2 while the owner learns skills: the same review, plus skillSignals (stages 1 and 3 and owners without skill
-    // learning keep the prompts above byte for byte).
-    internal static readonly string DreamStageTwoSkillSystemPrompt =
-        DreamContract.Replace("Return only JSON with exactly one property, edits.", "Return only JSON with the property edits, and skillSignals when this chunk shows one.", StringComparison.Ordinal)
-        + " This is review stage 2. Focus on durable decisions, commitments, project knowledge, and reusable lessons that remain useful beyond this exchange."
-        + " skillSignals is an array of at most three objects with exactly kind, evidenceMessageIds (at most eight message ids) and note (one line of at most 200 characters), marking where a reusable procedure could become a skill: explicit_request (the user asked for a skill, or to remember how to do something), procedure_taught (the user described how to do a task), error_fix (an error was diagnosed and fixed), correction (the user corrected the method), recurring_workflow (the same multi-step work recurs). skillHints, when supplied, are Core's hints from tool records for message ranges, not evidence. Omit skillSignals when none; it never changes edits.";
     internal static readonly string DreamStageThreeSystemPrompt =
         DreamContract + " This is review stage 3. Focus on corrections, contradictions, obsolete knowledge, and genuinely durable omissions that earlier reviews may have missed. Prefer revise or forget when direct user evidence makes prior knowledge obsolete.";
 
@@ -208,14 +193,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         if (page.StageItemCursor >= page.Messages.Count)
             throw new InvalidOperationException("A Dreaming page cursor exceeded its membership.");
-        var skillSignals = page.Stage == 2 && skillLearning is not null
-            && await skillLearning.DreamSignalsEnabledAsync(run.OwnerUserId, page.ConversationId, cancellationToken);
-        var systemPrompt = skillSignals ? DreamStageTwoSkillSystemPrompt : DreamPrompt(page.Stage);
+        var systemPrompt = DreamPrompt(page.Stage);
         var remaining = page.Messages.Skip(page.StageItemCursor).ToArray();
-        var hints = skillSignals
-            // Hints are optional input: the runs of the next MaxDreamHintMessages messages are read, later ones get none.
-            ? await skillLearning!.DreamHintsAsync(run.OwnerUserId, remaining.Take(MaxDreamHintMessages).Select(message => message.RunId).OfType<Guid>().Distinct().ToArray(), cancellationToken)
-            : null;
         if (page.StageCharacterOffset > 0)
         {
             if (page.StageCharacterOffset >= remaining[0].Content.Length)
@@ -230,7 +209,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             provider, page.Stage, promptLimits, cancellationToken);
         var count = await LargestDreamFittingPrefixAsync(
             provider, page.StageChunkLimit is int chunkLimit ? remaining.Take(chunkLimit).ToArray() : remaining,
-            systemPrompt, promptLimit, cancellationToken, hints);
+            systemPrompt, promptLimit, cancellationToken);
         count = PreserveCompleteTurnBoundary(remaining, count);
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> admitted;
         int nextItemCursor;
@@ -244,7 +223,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         else
         {
             var prefix = await LargestDreamFittingContentPrefixAsync(
-                provider, remaining[0], systemPrompt, promptLimit, cancellationToken, hints);
+                provider, remaining[0], systemPrompt, promptLimit, cancellationToken);
             admitted = [remaining[0] with { Content = prefix }];
             var consumed = page.StageCharacterOffset + prefix.Length;
             if (consumed >= page.Messages[page.StageItemCursor].Content.Length)
@@ -259,7 +238,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             }
         }
 
-        var source = SerializeDreamSource(admitted, page.Stage, hints);
+        var source = SerializeDreamSource(admitted, page.Stage);
         if (!await store.IsDreamPageCurrentAsync(run, page, cancellationToken))
             throw new DreamProjectionChangedException();
         VerifiedCompletion completion;
@@ -310,59 +289,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                     completion.Run, cancellationToken), run.Id);
             throw;
         }
-        if (skillSignals) await FlagSkillWindowsAsync(run, completion.Content, admitted, cancellationToken);
         return new(completion.Run, edits.Count > 0);
-    }
-
-    // After the chunk's progress is recorded: each valid skill signal asks skill learning to evaluate the windows holding
-    // its messages. A malformed signal is dropped (never the chunk's edits), and a failure to flag is logged, not retried:
-    // the decision is already committed.
-    private async Task FlagSkillWindowsAsync(MemoryMaintenanceStore.MaintenanceRun run, string content,
-        IReadOnlyList<MemoryMaintenanceStore.DreamMessage> admitted, CancellationToken cancellationToken)
-    {
-        var signals = ParseDreamSkillSignals(content, admitted);
-        foreach (var (kind, messages) in signals)
-        {
-            try
-            {
-                var flagged = await skillLearning!.FlagWindowsAsync(run.OwnerUserId, messages, "dreaming:" + kind, cancellationToken);
-                if (logger.IsEnabled(LogLevel.Information))
-                    logger.LogInformation("Dream review for run {RunId} signalled a possible skill ({Kind}); {Windows} learning windows queued.",
-                        run.Id, kind, flagged);
-            }
-            catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
-            {
-                if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning("Dream review for run {RunId} could not flag a skill signal ({Kind}): {FailureDiagnostic}",
-                        run.Id, kind, MaintenanceFailureDiagnostics.Describe(exception));
-            }
-        }
-    }
-
-    // The valid skillSignals of a stage-2 decision, with message handles mapped to messages; anything malformed is left out.
-    internal static IReadOnlyList<(string Kind, Guid[] Messages)> ParseDreamSkillSignals(string json,
-        IReadOnlyList<MemoryMaintenanceStore.DreamMessage> suppliedMessages)
-    {
-        var result = new List<(string, Guid[])>();
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("skillSignals", out var signals) || signals.ValueKind != JsonValueKind.Array) return result;
-            foreach (var signal in signals.EnumerateArray().Take(MaxDreamSkillSignals))
-            {
-                if (signal.ValueKind != JsonValueKind.Object || !signal.TryGetProperty("kind", out var kind) || kind.ValueKind != JsonValueKind.String
-                    || !DreamSkillSignalKinds.Contains(kind.GetString(), StringComparer.Ordinal)
-                    || !signal.TryGetProperty("evidenceMessageIds", out var ids) || ids.ValueKind != JsonValueKind.Array) continue;
-                var messages = ids.EnumerateArray().Take(MaxDreamSkillSignalEvidence)
-                    .Select(id => id.ValueKind == JsonValueKind.String && id.GetString() is { } handle && handle.StartsWith('m')
-                        && int.TryParse(handle.AsSpan(1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var index)
-                        && index >= 1 && index <= suppliedMessages.Count ? suppliedMessages[index - 1].Id : (Guid?)null)
-                    .OfType<Guid>().Distinct().ToArray();
-                if (messages.Length > 0) result.Add((kind.GetString()!, messages));
-            }
-        }
-        catch (JsonException) { }
-        return result;
     }
 
     private async Task<(VerifiedCompletion Completion, IReadOnlyList<MemoryMaintenanceStore.DreamEdit> Edits)>
@@ -377,12 +304,11 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         var completion = await CompleteVerifiedAsync(
             run, provider, systemPrompt, source, MaxDreamCompletionTokens,
-            DreamOptions(systemPrompt), cancellationToken);
-        var skillSignals = systemPrompt == DreamStageTwoSkillSystemPrompt;
+            DreamCountOptions, cancellationToken);
         IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits;
         try
         {
-            edits = ParseDreamDecision(completion.Content, admitted, skillSignals);
+            edits = ParseDreamDecision(completion.Content, admitted);
         }
         catch (ProviderProtocolException exception)
         {
@@ -400,7 +326,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             {
                 completion = await CompleteVerifiedAsync(
                     completion.Run, provider, systemPrompt, source, MaxDreamCompletionTokens,
-                    DreamOptions(systemPrompt), cancellationToken,
+                    DreamCountOptions, cancellationToken,
                     [HarnessMessage.Assistant(completion.Content), HarnessMessage.User(JsonSerializer.Serialize(new
                     {
                         origin = "harness_dream_validation",
@@ -416,7 +342,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             }
             // A second invalid decision narrows the chunk (the caller); never
             // recursively repair, weaken validation or publish a valid subset.
-            edits = ParseDreamDecision(completion.Content, admitted, skillSignals);
+            edits = ParseDreamDecision(completion.Content, admitted);
         }
         return (completion, edits);
     }
@@ -821,11 +747,10 @@ internal sealed class MemoryMaintenanceCoordinator(
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> candidates,
         string systemPrompt,
         int promptLimit,
-        CancellationToken cancellationToken,
-        IReadOnlyDictionary<Guid, string[]>? hints = null)
+        CancellationToken cancellationToken)
     {
         Task<bool> Fits(int length) =>
-            FitsDreamPromptAsync(provider, candidates, length, systemPrompt, promptLimit, cancellationToken, hints);
+            FitsDreamPromptAsync(provider, candidates, length, systemPrompt, promptLimit, cancellationToken);
         if (candidates.Count == 0) return 0;
         if (await Fits(candidates.Count)) return candidates.Count;
         var low = 1;
@@ -851,14 +776,13 @@ internal sealed class MemoryMaintenanceCoordinator(
         int length,
         string systemPrompt,
         int promptLimit,
-        CancellationToken cancellationToken,
-        IReadOnlyDictionary<Guid, string[]>? hints = null)
+        CancellationToken cancellationToken)
     {
-        var source = SerializeDreamSource(candidates.Take(length).ToArray(), DreamStage(systemPrompt), hints);
+        var source = SerializeDreamSource(candidates.Take(length).ToArray(), DreamStage(systemPrompt));
         if (!FitsContentBound(systemPrompt, source)) return false;
         var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
-                .CountPlainPromptTokensAsync(provider, Prompt(systemPrompt, source), DreamOptions(systemPrompt), cancellationToken));
+                .CountPlainPromptTokensAsync(provider, Prompt(systemPrompt, source), DreamCountOptions, cancellationToken));
         return promptTokens <= promptLimit;
     }
 
@@ -951,8 +875,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         MemoryMaintenanceStore.DreamMessage message,
         string systemPrompt,
         int promptLimit,
-        CancellationToken cancellationToken,
-        IReadOnlyDictionary<Guid, string[]>? hints = null)
+        CancellationToken cancellationToken)
     {
         var runeEnds = new List<int>();
         var utf16 = 0;
@@ -970,12 +893,12 @@ internal sealed class MemoryMaintenanceCoordinator(
         {
             var content = message.Content[..runeEnds[runeCount - 1]];
             var source = SerializeDreamSource(
-                [message with { Content = content }], DreamStage(systemPrompt), hints);
+                [message with { Content = content }], DreamStage(systemPrompt));
             if (!FitsContentBound(systemPrompt, source)) return false;
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(systemPrompt, source),
-                    DreamOptions(systemPrompt), cancellationToken));
+                    DreamCountOptions, cancellationToken));
             return promptTokens <= promptLimit;
         }
         var low = 1;
@@ -1286,9 +1209,6 @@ internal sealed class MemoryMaintenanceCoordinator(
     // Admission counts with these options. Generation and its final guard add only the
     // reasoning cap (a positive budget), which never changes the rendered prompt.
     private static readonly HarnessTextCompletionOptions DreamCountOptions = new(EnableThinking: true, JsonSchema: MemoryCompletionSchemas.Dream);
-    private static readonly HarnessTextCompletionOptions DreamSkillCountOptions = new(EnableThinking: true, JsonSchema: MemoryCompletionSchemas.DreamWithSkillSignals);
-    private static HarnessTextCompletionOptions DreamOptions(string systemPrompt) =>
-        systemPrompt == DreamStageTwoSkillSystemPrompt ? DreamSkillCountOptions : DreamCountOptions;
     // Consolidation keeps schema decoding without thinking: a thinking replay ran past
     // its budget into the content (153 s, invalid) and the others returned no-op plans.
     private static readonly HarnessTextCompletionOptions ConsolidationCountOptions =
@@ -1360,18 +1280,13 @@ internal sealed class MemoryMaintenanceCoordinator(
     // never quote model-authored content, so they are safe to log.
     internal static IReadOnlyList<MemoryMaintenanceStore.DreamEdit> ParseDreamDecision(
         string json,
-        IReadOnlyList<MemoryMaintenanceStore.DreamMessage> suppliedMessages,
-        bool skillSignals = false)
+        IReadOnlyList<MemoryMaintenanceStore.DreamMessage> suppliedMessages)
     {
         using var document = ParseJson(json, "Dreaming returned invalid JSON.");
         var root = document.RootElement;
-        // skillSignals is optional and validated apart (ParseDreamSkillSignals): it never fails the edits.
-        if (!(MemoryCuratorWorker.HasExactProperties(root, ["edits"])
-                || skillSignals && MemoryCuratorWorker.HasExactProperties(root, ["edits", "skillSignals"]))
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["edits"])
             || root.GetProperty("edits").ValueKind != JsonValueKind.Array)
-            throw new ProviderProtocolException(skillSignals
-                ? "Dreaming must return the property edits, containing an array, and optionally skillSignals."
-                : "Dreaming must return exactly one property, edits, containing an array.");
+            throw new ProviderProtocolException("Dreaming must return exactly one property, edits, containing an array.");
         var count = root.GetProperty("edits").GetArrayLength();
         if (count > MaxDreamCandidates)
             throw new ProviderProtocolException(
@@ -1618,32 +1533,14 @@ internal sealed class MemoryMaintenanceCoordinator(
         .Take(MaxConsolidationDeletes)
         .ToArray();
 
-    // Skill hints (stage 2 while the owner learns skills) mark the message ranges of runs whose tool records show a
-    // deterministic skill signal (SkillSignals.Hints), at most MaxDreamSkillHints ranges.
-    internal static string SerializeDreamSource(
+    private static string SerializeDreamSource(
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages,
-        int stage,
-        IReadOnlyDictionary<Guid, string[]>? hints = null)
-    {
-        var ranges = hints is null ? [] : SkillHintRanges(messages, hints);
-        return ranges.Length == 0
-            ? JsonSerializer.Serialize(new { reviewStage = stage, messages = messages.Select(DreamPayload) })
-            : JsonSerializer.Serialize(new { reviewStage = stage, messages = messages.Select(DreamPayload), skillHints = ranges });
-    }
-
-    private static object[] SkillHintRanges(IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages, IReadOnlyDictionary<Guid, string[]> hints)
-    {
-        var ranges = new List<object>();
-        for (var index = 0; index < messages.Count && ranges.Count < MaxDreamSkillHints; index++)
+        int stage) =>
+        JsonSerializer.Serialize(new
         {
-            if (messages[index].RunId is not { } run || !hints.TryGetValue(run, out var found) || found.Length == 0) continue;
-            var end = index;
-            while (end + 1 < messages.Count && messages[end + 1].RunId == run) end++;
-            ranges.Add(new { from = DreamHandle(index), to = DreamHandle(end), hints = found });
-            index = end;
-        }
-        return ranges.ToArray();
-    }
+            reviewStage = stage,
+            messages = messages.Select(DreamPayload)
+        });
 
     private static DreamMessagePayload DreamPayload(MemoryMaintenanceStore.DreamMessage message, int index) =>
         new(DreamHandle(index), message.Role, message.Origin,
@@ -1663,7 +1560,7 @@ internal sealed class MemoryMaintenanceCoordinator(
 
     private static int DreamStage(string systemPrompt) =>
         systemPrompt == DreamSystemPrompt ? 1
-        : systemPrompt == DreamStageTwoSystemPrompt || systemPrompt == DreamStageTwoSkillSystemPrompt ? 2
+        : systemPrompt == DreamStageTwoSystemPrompt ? 2
         : systemPrompt == DreamStageThreeSystemPrompt ? 3
         : throw new ArgumentException("Unknown Dreaming stage prompt.", nameof(systemPrompt));
 
