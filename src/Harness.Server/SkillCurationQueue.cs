@@ -44,13 +44,26 @@ internal sealed class SkillCurationQueue(string connectionString, SkillOutcomeSt
             if (await QueueUsageReviewAsync(owner, group.Key, group.ToArray(), cancellationToken)) queued++;
         foreach (var (skill, window, score) in await outcomes.PendingRecurrencesAsync(owner, cancellationToken: cancellationToken))
         {
-            if (window.RunId is not { } run || await CurrentRevisionAsync(owner, skill, cancellationToken) is not { } revision
-                || await learning.RunScopeAsync(owner, run, cancellationToken) is not { } scope) continue;
-            var confirm = new SkillConfirmation(SkillConfirmation.Recurrence, skill, revision, window.Key, run, window.ConversationId, window.At, score);
-            if (await learning.ConfirmationAskedAsync(owner, confirm, cancellationToken)) continue;
-            var sources = await learning.RunSourcesAsync(owner, scope, [run], [], cancellationToken);
-            if (sources.Count == 0) continue;
-            if (await learning.CreateConfirmationJobAsync(owner, scope, sources.Select(item => item.Source).ToArray(), confirm, cancellationToken) is not null) queued++;
+            if (await CurrentRevisionAsync(owner, skill, cancellationToken) is not { } revision) continue;
+            // A skill's candidates are asked best first, one at a time, so a candidate that cannot be decided is dropped
+            // rather than left to hold back the next: its run is gone, its question already ended without a decision (a
+            // failed or stale job), or none of its run's messages and calls can be read any more.
+            var scope = window.RunId is { } run ? await learning.RunScopeAsync(owner, run, cancellationToken) : null;
+            if (scope is null)
+            {
+                await outcomes.DiscardRecurrenceCandidateAsync(owner, skill, window.Key, cancellationToken);
+                continue;
+            }
+            var confirm = new SkillConfirmation(SkillConfirmation.Recurrence, skill, revision, window.Key, window.RunId, window.ConversationId, window.At, score);
+            var (asked, inProgress) = await learning.ConfirmationAskedAsync(owner, confirm, cancellationToken);
+            if (inProgress) continue;
+            var sources = asked ? [] : await learning.RunSourcesAsync(owner, scope.Value, [window.RunId!.Value], [], cancellationToken);
+            if (sources.Count == 0)
+            {
+                await outcomes.DiscardRecurrenceCandidateAsync(owner, skill, window.Key, cancellationToken);
+                continue;
+            }
+            if (await learning.CreateConfirmationJobAsync(owner, scope.Value, sources.Select(item => item.Source).ToArray(), confirm, cancellationToken) is not null) queued++;
         }
         foreach (var (newer, newerRevision, keeper, keeperRevision) in await outcomes.UnresolvedDuplicatesAsync(owner, cancellationToken: cancellationToken))
         {

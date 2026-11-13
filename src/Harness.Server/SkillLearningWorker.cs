@@ -217,9 +217,9 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
-                        // Discovery evaluates flagged windows only (docs/goals-and-skills.md, "Detection"): Dreaming, a user's
-                        // request, a window holding an error then a fix, carried needs, or the audit sample. A skipped window
-                        // keeps its reason in its state, so Dreaming can flag it later (SkillLearningStore.FlagWindowsAsync).
+                        // Discovery evaluates flagged windows only (docs/goals-and-skills.md, "Detection"): a user's request, a
+                        // window holding an error then a fix, carried needs, or the audit sample. A skipped window keeps its
+                        // reason in its state.
                         if (job.State.Flag is null && job.State.Unresolved.Length == 0
                             && SkillSignals.Trigger(await store.WindowSignalsAsync(job, authority)) is { } skipped)
                         {
@@ -491,7 +491,6 @@ internal sealed class SkillLearningWorker(
     {
         "requested" => " The user asked for a skill from this conversation" + (note is null ? "" : " (the agent noted: " + note + ")")
             + ": find the procedure they asked for and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
-        { } flagged when flagged.StartsWith("dreaming:", StringComparison.Ordinal) => " A review of this conversation flagged it as likely holding a procedure worth a skill (" + flagged["dreaming:".Length..] + ").",
         _ => ""
     };
 

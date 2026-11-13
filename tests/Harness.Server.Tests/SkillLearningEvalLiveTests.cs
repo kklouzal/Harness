@@ -154,13 +154,12 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
             string? Field(string name) => tool.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             return new SkillWindowSignal("tool", Field("name"), Field("status"), (Field("command") ?? "") + " " + (Field("arguments") ?? ""));
         }).ToArray();
-        // Fixture "flag" (dreaming:<kind>, requested, audit) evaluates the window whatever the error-then-fix trigger says.
+        // Fixture "flag" (requested or audit) evaluates the window whatever the error-then-fix trigger says.
         // HARNESS_TEST_SKILL_EVAL_FLAG sets one for every fixture, to measure the evaluation itself.
         var flag = Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_EVAL_FLAG") is { Length: > 0 } forced ? forced
             : root.TryGetProperty("flag", out var flagValue) ? flagValue.GetString() : null;
         var gate = flag is null ? SkillSignals.Trigger(signals) : null;
         report["gate"] = gate ?? "admitted";
-        report["hints"] = new JsonArray(SkillSignals.Hints(signals).Select(hint => (JsonNode)hint!).ToArray());
         var state = new SkillLearningState(sources.Select(item => item.Source).ToArray(), [], 0, null, [], [], Flag: flag);
         // Fixture "confirm": {"kind":"recurrence","skill":stored} or {"kind":"duplicate","skill":newer,"other":keeper}: one
         // confirmation (SkillConfirmation) with the worker's own input, function and parser instead of the learning stages.

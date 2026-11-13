@@ -948,7 +948,11 @@ internal sealed class SkillStore
         mode.Parameters.AddWithValue("owner", owner);
         var activeMode = ParseMode(await mode.ExecuteScalarAsync(cancellationToken) as string) == SkillMode.Active;
         await using var activate = new NpgsqlCommand("""
-            UPDATE skills SET status='active',activated_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner AND (@agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner))
+            -- Activating is the owner's decision: it withdraws an earlier "not helpful" verdict (SkillOutcomeEndpoints).
+            UPDATE skills SET status='active',activated_at=clock_timestamp(),
+                owner_verdict=NULLIF(owner_verdict,'not_helpful'),
+                owner_verdict_at=CASE WHEN owner_verdict='not_helpful' THEN NULL ELSE owner_verdict_at END
+            WHERE id=@id AND owner_user_id=@owner AND (@agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner))
               AND @active AND status='shadow' AND active_revision=@revision AND retirement_reason IS NULL
               AND GREATEST(last_used_at,activated_at)>=clock_timestamp()-interval '120 days';
             """, connection, transaction);

@@ -93,7 +93,7 @@ internal static partial class SkillProcedure
     // Calls that run no procedure of their own: skill retrieval, memory and context bookkeeping, status polls.
     private static readonly HashSet<string> Bookkeeping = new(StringComparer.Ordinal)
     {
-        SkillLookupTool.Name, "context_status", "context_compact", "memory_search", "memory_get", "memory_list",
+        SkillLookupTool.Name, SkillSaveTool.Name, "context_status", "context_compact", "memory_search", "memory_get", "memory_list",
         "memory_edit", "memory_write", "exec_status", "exec_history", "exec_cancel", "subagent_status", "subagent_wait",
         "cron_list", "ask_user",
     };

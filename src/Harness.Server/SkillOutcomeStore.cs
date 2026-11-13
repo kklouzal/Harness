@@ -37,10 +37,6 @@ internal sealed record SkillUsage(Guid SkillId, int Revision, SkillTrigger Trigg
     internal string? ReviewReason { get; init; }
 }
 
-/// <summary>One queued use of a skill a usage review reads (several per skill are reviewed together).</summary>
-internal sealed record SkillUsageReviewItem(Guid UseId, Guid SkillId, int Revision, Guid? RunId, Guid ConversationId,
-    DateTimeOffset DeliveredAt, int ToolIndex, string Reason);
-
 /// <summary>
 /// Schema 29 and the store of skill outcomes: procedure signatures, learned aliases, uses with their triage, the
 /// usage-review queue, observations (recurrences, missed opportunities, procedures performed), owner verdicts and the
@@ -170,17 +166,6 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
                     request_note IS NULL OR requested_at IS NOT NULL AND char_length(request_note) BETWEEN 1 AND 2000);
             END IF;
         END $skill_request$;
-        -- No learning effects from a multi-user channel conversation unless its binding allows memory lookups
-        -- (MultiUserMemoryLookups): a skill's uses, misses, recurrences and aliases come from the owner's own work.
-        CREATE OR REPLACE FUNCTION harness_skill_learning_excluded(p_owner uuid, p_conversation uuid)
-            RETURNS boolean LANGUAGE sql STABLE AS $body$
-            SELECT harness_multi_user_conversation(p_owner,p_conversation) AND NOT COALESCE(
-                (SELECT b.allow_memory_lookups FROM channel_bindings b WHERE b.conversation_id=p_conversation AND b.owner_user_id=p_owner),
-                (SELECT b.allow_memory_lookups FROM channel_binding_subconversations sc JOIN channel_bindings b
-                    ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
-                 WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
-                FALSE)
-        $body$;
         """;
 
     internal static string TriggerName(SkillTrigger trigger) => trigger switch
@@ -231,11 +216,12 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         command.Parameters.AddWithValue("at", window.At);
     }
 
-    // The skill is the owner's, and the window's conversation is the owner's and not an excluded channel.
+    // The skill is the owner's, and the window's conversation is the owner's and not a multi-user channel conversation
+    // whose binding does not allow memory lookups (harness_memory_lookups_blocked, the rule skill mining applies too).
     private const string EligibleSql = """
         EXISTS(SELECT 1 FROM skills s WHERE s.id=@skill AND s.owner_user_id=@owner)
         AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=@conversation AND c.owner_user_id=@owner)
-        AND NOT harness_skill_learning_excluded(@owner,@conversation)
+        AND NOT harness_memory_lookups_blocked(@owner,@conversation)
         AND (@run::uuid IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation))
         """;
 
@@ -576,28 +562,8 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    /// <summary>The queued learnable uses of one skill, oldest first, for one batched review.</summary>
-    internal async Task<IReadOnlyList<SkillUsageReviewItem>> QueuedReviewsAsync(Guid owner, Guid skillId, int limit = 8,
-        CancellationToken cancellationToken = default)
-    {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT u.id,u.skill_id,u.revision,u.run_id,u.conversation_id,u.delivered_at,u.tool_index,q.reason
-            FROM skill_usage_reviews q JOIN skill_uses u ON u.id=q.use_id
-            WHERE q.owner_user_id=@owner AND q.skill_id=@skill AND q.status='queued' AND u.conversation_id IS NOT NULL
-            ORDER BY q.enqueued_at,q.use_id LIMIT @limit;
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("skill", skillId);
-        command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 32));
-        var items = new List<SkillUsageReviewItem>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            items.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetInt32(2), reader.IsDBNull(3) ? null : reader.GetGuid(3),
-                reader.GetGuid(4), reader.GetFieldValue<DateTimeOffset>(5), reader.GetInt32(6), reader.GetString(7)));
-        return items;
-    }
-
-    /// <summary>Marks reviewed uses done after their skill's review ran.</summary>
+    /// <summary>Marks uses reviewed once a usage review job holding them was queued (SkillCurationQueue); they are not queued
+    /// again, whatever becomes of that job.</summary>
     internal async Task CompleteReviewsAsync(Guid owner, IReadOnlyList<Guid> useIds, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);

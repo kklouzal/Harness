@@ -398,7 +398,7 @@ export function describeSkillReport(report: SkillOutcomeReport): string[] {
     `Last ${report.days} days. Deliveries: ${listCounts(report.usesByTrigger, triggerLabels)}.`,
     `Outcomes: ${listCounts(report.usesByTriage, { clean: 'clean', learnable: 'to review', ignored: 'not followed', pending: 'not yet evaluated' })}.`,
     `Missed opportunities: ${listCounts(report.missesByCause, causeLabels)}.`,
-    `Recurrences: ${listCounts(report.recurrences, { deterministic: 'confirmed by match', model: 'confirmed by review', pending: 'to confirm' })}; changes: ${listCounts(report.lifecycle, { promoted: 'activated', demoted: 'back to Learning', duplicate: 'possible duplicates', aliases: 'alias additions', verdict: 'verdicts' })}.`,
+    `Recurrences: ${listCounts(report.recurrences, { deterministic: 'confirmed by match', model: 'confirmed by review', pending: 'to confirm' })}; changes: ${listCounts(report.lifecycle, { promoted: 'activated', demoted: 'back to Learning', duplicate: 'possible duplicates', merged: 'retired as duplicates', distinct: 'judged distinct', aliases: 'alias additions', verdict: 'verdicts' })}.`,
     `Model calls added by this tracking: ${report.providerCallsAdded}.`,
   ]
 }

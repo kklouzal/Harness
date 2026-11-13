@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 /// <summary>
 /// Schema 29 (SkillOutcomeStore.SchemaSql, docs/goals-and-skills.md "Outcomes and the post-run pass"): skills.owner_verdict
 /// with its time and check; the tables skill_signatures, skill_aliases, skill_uses, skill_usage_reviews, skill_observations,
-/// skill_curator_state and skill_curator_events; harness_skill_learning_excluded; and skill_learning_scopes.requested_at with
+/// skill_curator_state and skill_curator_events; and skill_learning_scopes.requested_at with
 /// request_note (a skill_save request's durable marker; a note needs its time and is 1 to 2,000 characters). Existing skills have no verdict and
 /// nothing is recorded for them. RestoreSchemaTwentyEightSql is the release's down-SQL: it drops all of that, losing only
 /// the measured outcomes, aliases and verdicts (a skill a verdict sent back to Learning stays shadow). Run the schema-28
@@ -16,7 +16,6 @@ public sealed class SchemaVersionTwentyNinePostgreSqlTests
 {
     internal const string RestoreSchemaTwentyEightSql = """
         UPDATE harness_schema_version SET version = 28;
-        DROP FUNCTION IF EXISTS harness_skill_learning_excluded(uuid, uuid);
         DROP TABLE IF EXISTS skill_curator_events, skill_curator_state, skill_observations, skill_usage_reviews, skill_uses,
             skill_aliases, skill_signatures;
         ALTER TABLE skill_learning_scopes DROP CONSTRAINT IF EXISTS skill_learning_scopes_request_check,
@@ -29,7 +28,6 @@ public sealed class SchemaVersionTwentyNinePostgreSqlTests
         SELECT (SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('skill_signatures','skill_aliases',
                 'skill_uses','skill_usage_reviews','skill_observations','skill_curator_state','skill_curator_events'))
              + (SELECT count(*) FROM pg_attribute WHERE attrelid='skills'::regclass AND attname IN ('owner_verdict','owner_verdict_at') AND NOT attisdropped)
-             + (SELECT count(*) FROM pg_proc WHERE proname='harness_skill_learning_excluded' AND pronamespace=current_schema()::regnamespace)
              + (SELECT count(*) FROM pg_attribute WHERE attrelid='skill_learning_scopes'::regclass AND attname IN ('requested_at','request_note') AND NOT attisdropped)
         """;
 
@@ -45,7 +43,7 @@ public sealed class SchemaVersionTwentyNinePostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema29-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
-        Assert.Equal(12L, await ScalarAsync<long>(cs, ObjectsSql));
+        Assert.Equal(11L, await ScalarAsync<long>(cs, ObjectsSql));
 
         var (agent, skill) = (Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """

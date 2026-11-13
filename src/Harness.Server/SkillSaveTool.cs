@@ -2,7 +2,7 @@ using System.Text.Json;
 
 // skill_save (round 14 design, "Detection"): the live agent's way to act on "make a skill of that" or "make a skill to do X".
 // It marks the run's conversation scope (SkillLearningStore.RequestSkillAsync); skill learning freezes that scope's window at
-// once with flag "requested" (FreezeNextAsync) and the skill publishes active, drafted from the user's description when the
+// once with flag "requested" (FreezeNextAsync) and the skill publishes active (in Active mode), drafted from the user's description when the
 // window shows no execution of it. No model call is made here.
 internal static class SkillSaveTool
 {

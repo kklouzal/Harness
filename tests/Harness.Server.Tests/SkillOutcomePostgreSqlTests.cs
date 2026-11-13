@@ -187,7 +187,13 @@ public sealed class SkillOutcomePostgreSqlTests
             SELECT string_agg(triage,',' ORDER BY delivered_at DESC, run_id=@ignored) FROM (SELECT triage,delivered_at,run_id FROM skill_uses WHERE skill_id=@skill) u
             """, ("skill", skill), ("ignored", ignored.Run)) is var triage && triage.Split(',').Order().SequenceEqual(["ignored", "learnable"]) ? "learnable,ignored" : triage);
         Assert.Equal(1L, await scene.CountAsync("SELECT count(*) FROM skill_usage_reviews WHERE skill_id=@skill AND status='queued'", ("skill", skill)));
-        Assert.Single(await outcomes.QueuedReviewsAsync(scene.Owner, skill));
+
+        // A run read again (a restart before the cursor advanced) changes nothing: its delivered skill is still a use, not a miss.
+        await ExecuteAsync(scene.Cs, "UPDATE skill_curator_state SET hindsight_cursor_at=NULL,hindsight_cursor_run=NULL WHERE owner_user_id=@owner", ("owner", scene.Owner));
+        await Pass(scene).RunOwnerAsync(scene.Owner, CancellationToken.None);
+        Assert.Equal(0L, await scene.CountAsync("SELECT count(*) FROM skill_observations WHERE kind='missed' AND run_id=ANY(@runs)",
+            ("runs", new[] { followed.Run, ignored.Run })));
+        Assert.Equal(1L, await scene.CountAsync("SELECT count(*) FROM skill_usage_reviews WHERE skill_id=@skill", ("skill", skill)));
 
         // The Library's numbers and report.
         var report = await scene.Client.GetFromJsonAsync<JsonElement>("/api/skills/outcomes");
@@ -221,6 +227,9 @@ public sealed class SkillOutcomePostgreSqlTests
             Assert.Equal("shadow", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetString());
         using (var missing = await scene.Client.PutAsJsonAsync($"/api/skills/{Guid.NewGuid()}/verdict", new { verdict = "keep" }))
             Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        // Activating it again withdraws the verdict.
+        Assert.Equal(SkillActivationOutcome.Activated, await new SkillStore(scene.Cs).ActivateAsync(scene.Owner, null, skill, 1));
+        Assert.True(await ScalarAsync<bool>(scene.Cs, "SELECT owner_verdict IS NULL AND owner_verdict_at IS NULL AND status='active' FROM skills WHERE id=@skill", ("skill", skill)));
         var outcomes = new SkillOutcomeStore(scene.Cs);
         Assert.Equal(SkillOutcomeStore.MaximumAliases, await outcomes.AddAliasesAsync(scene.Owner, skill,
             Enumerable.Range(0, 40).Select(index => $"word{index}").Append("Not A Word").Append("ab")));

@@ -254,7 +254,7 @@ test('skill outcomes decode and read as sentences', () => {
     skills: [{ id: 's1', verdict: null, uses: 4, clean: 2, learnable: 1, ignored: 1, corrected: 1, missed: 2, recurrences: 0,
       pendingRecurrences: 1, pitfallHits: 0, benefit: { with: { runs: 3, toolCalls: 6, errors: 0.3 }, without: { runs: 2, toolCalls: 11, errors: 2 } } }],
     report: { days: 30, missesByCause: { vocabulary: 2 }, usesByTrigger: { task: 3, just_in_time: 1 }, usesByTriage: { clean: 2, ignored: 1 },
-      lifecycle: { promoted: 1 }, recurrences: { pending: 1 }, usageReviews: {}, providerCallsAdded: 0 },
+      lifecycle: { promoted: 1, merged: 1 }, recurrences: { pending: 1 }, usageReviews: {}, providerCallsAdded: 0 },
   })
   assert.equal(describeSkillOutcome(outcomes.skills.get('s1')),
     'used 4 times: followed 3, corrected after 1 · missed 2 times · 1 possible recurrence to confirm · with it 6 calls and 0.3 errors per use, without it 11 and 2')
@@ -262,6 +262,7 @@ test('skill outcomes decode and read as sentences', () => {
   const report = describeSkillReport(outcomes.report)
   assert.match(report[0], /3 task match, 1 just in time/)
   assert.match(report[2], /2 task worded differently/)
+  assert.match(report[3], /1 activated, 1 retired as duplicates/)
   assert.equal(report[4], 'Model calls added by this tracking: 0.')
   assert.throws(() => decodeSkillOutcomes({ skills: [{ id: 1 }], report: {} }), /Invalid Skill Library outcomes/)
 })

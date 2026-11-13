@@ -46,6 +46,9 @@ public sealed class SkillProcedureTests
         Assert.True(page.Failed);
         Assert.Contains("requires", page.ErrorTerms);
         Assert.Equal("file_edit:.ts", SkillProcedure.Step("file_edit", """{"path":"src/game.ts","old_text":"a"}""", null, "succeeded").Core);
+        // Skill bookkeeping performs no procedure: neither a lookup nor a request to save one is a step.
+        Assert.True(SkillProcedure.IsBookkeeping(SkillLookupTool.Name));
+        Assert.True(SkillProcedure.IsBookkeeping(SkillSaveTool.Name));
     }
 
     [Fact]

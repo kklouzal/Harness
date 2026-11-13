@@ -246,27 +246,14 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     [PostgreSqlFact]
     public Task ChatOnlyWindowEndsWithoutAProviderCall() => RunScriptedAsync(
         ["*leans closer* Tell me a story about the sea.", "What a lovely evening it is."],
-        (call, messages) =>
-        {
-            // Only the flagged evaluation calls; its instruction says why the window is mined.
-            Assert.Contains("flagged it as likely holding a procedure worth a skill (procedure_taught)", messages.Single(message => message.Kind == HarnessMessageKind.User).Content);
-            return Discovery();
-        },
+        (call, messages) => throw new Xunit.Sdk.XunitException("A gated window makes no provider call."),
         async (context, ct) =>
         {
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal(0, context.Plugin.Calls);
             Assert.Equal("done", (await context.JobAsync(ct)).Stage);
-            // The reason stays in the job, so Dreaming can still flag the window (SkillLearningStore.FlagWindowsAsync).
+            // The job keeps the reason it was skipped.
             Assert.Equal("gated:no_tool_execution", await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct));
-            var messages = await context.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM messages WHERE conversation_id=@conversation", ct);
-            Assert.Equal(1, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
-            Assert.Equal(0, await context.Store.FlagWindowsAsync(context.Owner, messages, "dreaming:procedure_taught", ct));
-            Assert.Equal(("discovery", "dreaming:procedure_taught"), ((await context.JobAsync(ct)).Stage,
-                await context.ScalarAsync<string>("SELECT j.state->>'Flag' FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation", ct)));
-            // A flagged window passes the gate: one evaluation call.
-            Assert.True(await context.Worker.ProcessOneAsync(ct));
-            Assert.Equal(1, context.Plugin.Calls);
         }, errorThenFix: false);
 
     // The audit sample mines a window the gate would skip, marked "audit", so the gate's miss rate stays measured.
@@ -493,6 +480,47 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(performed ? "active" : "shadow", await context.ScalarAsync<string>($"SELECT status FROM skills WHERE id='{skill.Id}'", ct));
             Assert.Equal(performed ? 1L : 0L, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_curator_events WHERE skill_id='{skill.Id}' AND action='promoted'", ct));
             Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+        }, outcomes: true);
+
+    // A candidate that cannot be decided does not hold back the skill's next one: a candidate without a run is dropped, and
+    // so is one whose confirmation ended without a decision. Retry failed asks a failed confirmation again as a confirmation
+    // (not as discovery of the other conversation's run).
+    [PostgreSqlFact]
+    public Task UndecidableRecurrenceCandidatesAreDroppedAndAFailedConfirmationRetriesAsOne() => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) =>
+        {
+            using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+            Assert.Equal(SkillContractTests.Example.Title, input.RootElement.GetProperty("skill").GetProperty("title").GetString());
+            return JsonSerializer.Serialize(new { reason = "The run listed the archive members before extracting.", sameTask = true, performed = true, evidenceRefs = new[] { "e2" }, readRequests = Array.Empty<object>() });
+        },
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var skill = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromHours(7), incubate: true, ct);
+            var run = await context.ScalarAsync<Guid>("SELECT id FROM runs WHERE conversation_id=@conversation", ct);
+            Assert.True(await context.Outcomes.RecordRecurrenceAsync(context.Owner, skill.Id, SkillWindow.ForRun(run, context.Conversation, DateTimeOffset.UtcNow),
+                "hindsight", 0.4, cancellationToken: ct, pending: true));
+            // The best candidate has no run to read.
+            Assert.True(await context.Outcomes.RecordRecurrenceAsync(context.Owner, skill.Id, new("job:gone", context.Conversation, null, DateTimeOffset.UtcNow),
+                "hindsight", 0.9, cancellationToken: ct, pending: true));
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(1L, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_observations WHERE skill_id='{skill.Id}' AND confirmation='pending'", ct));
+
+            // The confirmation fails for good: its candidate is dropped by the next pass, and the question is not asked again.
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET stage='failed',failure_category='provider_unavailable' WHERE state->'Confirm' IS NOT NULL AND jsonb_typeof(state->'Confirm')='object'", ct);
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(0L, await context.ScalarAsync<long>($"SELECT count(*) FROM skill_observations WHERE skill_id='{skill.Id}' AND confirmation='pending'", ct));
+
+            // Retry failed: the same confirmation, one call, and its decision is recorded.
+            Assert.Equal(1, await context.Store.RetryAsync(context.Owner, null, ct));
+            Assert.Equal("distill", (await context.JobAsync(ct)).Stage);
+            Assert.Equal(SkillConfirmation.Recurrence, await context.ScalarAsync<string>("SELECT state->'Confirm'->>'Kind' FROM skill_learning_jobs WHERE stage='distill'", ct));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(1, context.Plugin.Calls);
+            Assert.Equal("active", await context.ScalarAsync<string>($"SELECT status FROM skills WHERE id='{skill.Id}'", ct));
         }, outcomes: true);
 
     // A near-duplicate pair the post-run pass reported gets one confirmation. A duplicate newer skill is retired as such

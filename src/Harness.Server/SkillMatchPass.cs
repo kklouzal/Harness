@@ -91,8 +91,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
                 var later = run.Steps.Skip(toolIndex).ToArray();
                 var errors = later.Count(step => step.Failed);
                 var pitfall = later.Any(step => SkillProcedure.ErrorMatches(skill.Signature, step));
-                var corrected = run.NextUser is { } next && SkillSignals.MethodInstruction(
-                    [new SkillWindowSignal("tool", "exec", "succeeded", ""), new SkillWindowSignal("message", "user", null, next)]);
+                var corrected = run.NextUser is { } next && SkillSignals.Instructs(next);
                 var spanFailures = followed && after.Start >= 0 && run.Steps.Skip(after.Start).Take(after.End - after.Start + 1).Any(step => step.Failed);
                 var triage = !followed ? SkillUseTriage.Ignored
                     : corrected || pitfall || spanFailures ? SkillUseTriage.Learnable : SkillUseTriage.Clean;
@@ -309,7 +308,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
             WHERE r.owner_user_id=@owner AND r.status NOT IN ('queued','running') AND r.completed_at IS NOT NULL
               AND (r.completed_at,r.id) > (COALESCE(@at,'-infinity'::timestamptz),COALESCE(@run,'00000000-0000-0000-0000-000000000000'::uuid))
               AND r.completed_at < clock_timestamp() - interval '5 minutes'
-              AND NOT harness_skill_learning_excluded(r.owner_user_id,r.conversation_id)
+              AND NOT harness_memory_lookups_blocked(r.owner_user_id,r.conversation_id)
             ORDER BY r.completed_at,r.id LIMIT @limit;
             """, connection))
         {
@@ -362,11 +361,14 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         return found;
     }
 
+    // Every use of the run, evaluated or not: a run read again (the cursor advances after its records, so a restart between
+    // them repeats it) must still see its delivered skills as uses, not as unassisted occurrences (missed opportunities).
+    // Triage itself happens once (TriageAsync updates only an unevaluated use).
     private async Task<Dictionary<Guid, (Guid Id, int ToolIndex, int Revision)>> UsesAsync(Guid owner, Guid run, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT skill_id,id,tool_index,revision FROM skill_uses WHERE owner_user_id=@owner AND run_id=@run AND evaluated_at IS NULL;
+            SELECT skill_id,id,tool_index,revision FROM skill_uses WHERE owner_user_id=@owner AND run_id=@run;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("run", run);
         var result = new Dictionary<Guid, (Guid, int, int)>();

@@ -687,8 +687,7 @@ public sealed class SkillLearningTests
         }), References)).Reason);
     }
 
-    // Window signals (shared with the post-run pass): only an error then a fix triggers an evaluation by itself; a method
-    // instruction and a checked tool sequence are hints for Dreaming.
+    // Window signals (shared with the post-run pass): only an error then a fix triggers an evaluation by itself.
     [Fact]
     public void WindowSignalsTriggerOnlyOnAnErrorThenAFix()
     {
@@ -701,12 +700,9 @@ public sealed class SkillLearningTests
         Assert.Equal("no_error_fix", SkillSignals.Trigger([Tool("playwright_page", "succeeded"), Tool("playwright_page", "malformed_arguments")]));
         Assert.Equal("no_error_fix", SkillSignals.Trigger([Tool("exec", "failed"), Tool("file_edit", "succeeded")]));
 
-        Assert.Equal(["method_instruction"], SkillSignals.Hints([User("No, use the bundled HTML instead."), Tool("exec", "succeeded", "ls")]));
-        Assert.Empty(SkillSignals.Hints([User("No, use the bundled HTML instead.")]));
-        Assert.Equal(["checked_sequence"], SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "node --check src/main.mjs")]));
-        Assert.Empty(SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded"), Tool("file_edit", "succeeded")]));
-        Assert.Empty(SkillSignals.Hints([Tool("file_edit", "succeeded"), Tool("exec", "succeeded", "npm test")]));
-        Assert.Equal(["error_fix", "checked_sequence"], SkillSignals.Hints([Tool("exec", "failed"), Tool("exec", "succeeded", "npm test"), Tool("file_edit", "succeeded"), new("job", null, "succeeded", "")]));
+        // A user message instructing a method marks a use as corrected (the post-run pass).
+        Assert.True(SkillSignals.Instructs("No, use the bundled HTML instead."));
+        Assert.False(SkillSignals.Instructs("Thanks, that looks right."));
         Assert.True(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 20]), SkillSignals.AuditSampleRate));
         Assert.False(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 21]), SkillSignals.AuditSampleRate));
         Assert.False(SkillSignals.AuditSampled(new Guid(0, 0, 0, [0, 0, 0, 0, 0, 0, 0, 20]), 0));

@@ -12,8 +12,8 @@ internal sealed record SkillUnresolved(string Operation, string[] EvidenceRefs, 
 // Kind is the discoverer's own classification (SkillLearningContract.RoutineKinds); null in states saved before it existed.
 internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns, string? Kind = null);
 // Flag records why a window was mined or skipped outside the ordinary path: "gated:<reason>" (the evidence gate skipped
-// it), "audit" (mined anyway as the gate's miss-rate sample), "dreaming:<kind>" (Dreaming flagged it) or "requested"
-// (the user asked for a skill with skill_save; published active, Note is what the agent said to save). Usage makes the job
+// it), "audit" (mined anyway as the gate's miss-rate sample) or "requested" (the user asked for a skill with skill_save;
+// published active in Active mode, Note is what the agent said to save). Usage makes the job
 // a usage review (SkillUsageReview), Confirm a confirmation (SkillConfirmation).
 internal sealed record SkillLearningState(SkillLearningSource[] Sources, SkillRoutine[] Routines,
     int RoutineIndex, SkillDocument? Candidate, string[] CandidateEvidence, SkillUnresolved[] Unresolved, Guid? ExistingSkillId = null, int? ExpectedRevision = null, SkillLearningRead[]? Reads = null, int ReadExpansions = 0,

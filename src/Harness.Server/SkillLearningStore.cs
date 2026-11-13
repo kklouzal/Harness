@@ -162,10 +162,15 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                   AND j.id=(SELECT first.id FROM skill_learning_jobs first WHERE first.scope_id=j.scope_id AND first.stage='failed'
                       ORDER BY first.created_at,first.id LIMIT 1)
                 ORDER BY j.created_at,j.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED
-            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
+            ) UPDATE skill_learning_jobs j SET
+                -- A confirmation or usage review asks its own question again (at its distill stage); a window learns again
+                -- from discovery, keeping its flag and note (a skill_save request stays requested).
+                stage=CASE WHEN jsonb_typeof(j.state->'Usage')='object' OR jsonb_typeof(j.state->'Confirm')='object' THEN 'distill' ELSE 'discovery' END,
+                attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
                 state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
                     'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
-                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0),
+                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0,
+                    'Flag',j.state->'Flag','Note',j.state->'Note','Usage',j.state->'Usage','Confirm',j.state->'Confirm'),
                 available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
             FROM selected WHERE j.id=selected.id AND j.stage='failed';
             """, connection);
@@ -380,7 +385,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             var source = await ReadSourceAsync(connection, transaction, scope, original, token, project: false);
             if (source is not null) surviving.Add(original with { Hash = source.Value.Hash, Length = source.Value.Length });
         }
-        var state = new SkillLearningState(surviving.ToArray(), [], 0, null, [], []);
+        // A window learns again from discovery with its flag and note; a confirmation or usage review over changed evidence
+        // ends, and the next maintenance pass asks again from current records (as after a mode change).
+        var (stage, state) = Restarted(previous with { Sources = surviving.ToArray() });
+        if (surviving.Count == 0) stage = "stale";
         await using (var update = new NpgsqlCommand("""
             UPDATE skill_learning_jobs SET stage=@stage,state=@state,evidence_epoch=@epoch,attempts=0,
                 failure_category=@failure,available_at=clock_timestamp(),updated_at=clock_timestamp()
@@ -388,7 +396,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             """, connection, transaction))
         {
             update.Parameters.AddWithValue("id", id); update.Parameters.AddWithValue("epoch", epoch);
-            update.Parameters.AddWithValue("stage", surviving.Count == 0 ? "stale" : "discovery");
+            update.Parameters.AddWithValue("stage", stage);
             update.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
             update.Parameters.AddWithValue("failure", NpgsqlDbType.Text, surviving.Count == 0 ? "sources_unavailable" : DBNull.Value);
             await update.ExecuteNonQueryAsync(token);
@@ -733,35 +741,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             covered < source.Length, origin);
     }
 
-    // Requeues for discovery the finished windows the evidence gate skipped that hold any of these messages, marked with
-    // flag ("dreaming:<kind>" or "requested"), at most one per conversation scope and only while that scope has no window in
-    // progress, as RetryAsync does. Returns how many were queued.
-    internal async Task<int> FlagWindowsAsync(Guid owner, IReadOnlyCollection<Guid> messages, string flag, CancellationToken token)
-    {
-        if (messages.Count == 0) return 0;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
-        await using var command = new NpgsqlCommand("""
-            WITH selected AS MATERIALIZED (
-                SELECT DISTINCT ON (j.scope_id) j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j
-                JOIN execution_scopes s ON s.id=j.scope_id
-                JOIN conversations c ON c.id=s.conversation_id
-                JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-                WHERE s.owner_user_id=@owner AND j.stage='done' AND j.state->>'Flag' LIKE 'gated:%'
-                  AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages))
-                  AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
-                ORDER BY j.scope_id,j.created_at,j.id LIMIT 100
-            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
-                state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
-                    'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
-                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0,'Flag',@flag),
-                available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
-            FROM selected WHERE j.id=selected.id AND j.stage='done';
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("messages", messages.ToArray());
-        command.Parameters.AddWithValue("flag", flag);
-        return await command.ExecuteNonQueryAsync(token);
-    }
-
     // Carried into a requested window: the most recent sources of the scope's last finished window, where the procedure
     // the user means was usually done (the request itself usually starts a new run, so a new window).
     internal const int RequestCarriedSources = 24;
@@ -907,24 +886,29 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     {
         if (sources.Count > SkillLearningContract.MaxSources || confirm.Kind == SkillConfirmation.Recurrence && sources.Count == 0)
             throw new ArgumentException("A recurrence confirmation needs 1 to 40 sources.");
-        if (await ConfirmationAskedAsync(owner, confirm, token)) return null;
+        if ((await ConfirmationAskedAsync(owner, confirm, token)).Asked) return null;
         return await CreateReviewJobAsync(owner, scope, new SkillLearningState(sources.ToArray(), [], 0, null, [], [], Confirm: confirm), token);
     }
 
-    internal async Task<bool> ConfirmationAskedAsync(Guid owner, SkillConfirmation confirm, CancellationToken token)
+    // Whether a job already holds this question, and whether that job is still in progress (a finished one, done, failed or
+    // stale, keeps its question).
+    internal async Task<(bool Asked, bool InProgress)> ConfirmationAskedAsync(Guid owner, SkillConfirmation confirm, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
-                WHERE s.owner_user_id=@owner AND j.state->'Confirm'->>'Kind'=@kind AND j.state->'Confirm'->>'SkillId'=@skill
-                  AND (j.state->'Confirm'->>'WindowKey') IS NOT DISTINCT FROM @window
-                  AND (j.state->'Confirm'->>'OtherSkillId') IS NOT DISTINCT FROM @other);
+            SELECT count(*)>0,COALESCE(bool_or(j.stage IN ('discovery','distill','review','publish')),FALSE)
+            FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+            WHERE s.owner_user_id=@owner AND j.state->'Confirm'->>'Kind'=@kind AND j.state->'Confirm'->>'SkillId'=@skill
+              AND (j.state->'Confirm'->>'WindowKey') IS NOT DISTINCT FROM @window
+              AND (j.state->'Confirm'->>'OtherSkillId') IS NOT DISTINCT FROM @other;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("kind", confirm.Kind);
         command.Parameters.AddWithValue("skill", confirm.SkillId.ToString("D"));
         command.Parameters.AddWithValue("window", NpgsqlDbType.Text, (object?)confirm.WindowKey ?? DBNull.Value);
         command.Parameters.AddWithValue("other", NpgsqlDbType.Text, (object?)confirm.OtherSkillId?.ToString("D") ?? DBNull.Value);
-        return await command.ExecuteScalarAsync(token) is true;
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        return (reader.GetBoolean(0), reader.GetBoolean(1));
     }
 
     private async Task<Guid?> CreateReviewJobAsync(Guid owner, Guid scope, SkillLearningState state, CancellationToken token)
@@ -1335,7 +1319,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // A window learns again from discovery under the new mode; a usage review or confirmation prepared under the old one ends
     // (the next maintenance pass asks again from current records).
     private static (string Stage, SkillLearningState State) Restarted(SkillLearningState state) => state.Usage is null && state.Confirm is null
-        ? ("discovery", new(state.Sources, [], 0, null, [], [], Flag: state.Flag is "requested" or "audit" || state.Flag?.StartsWith("dreaming:", StringComparison.Ordinal) == true ? state.Flag : null, Note: state.Note))
+        ? ("discovery", new(state.Sources, [], 0, null, [], [], Flag: state.Flag is "requested" or "audit" ? state.Flag : null, Note: state.Note))
         : ("done", state with { Routines = [], Candidate = null, CandidateEvidence = [], Unresolved = [], Reads = [], Usage = null, Confirm = null });
     private static async Task<bool> FenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, CancellationToken token)
     {
