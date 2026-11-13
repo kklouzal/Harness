@@ -201,16 +201,16 @@ internal sealed class MemoryMaintenanceCoordinator(
             // waits for the next night, for at most SkillStageWaitLimit after the memory review. (Mid-stage, the stage's
             // own flags take windows out of the skipped set, so the question is not asked again.)
             if (page.StageItemCursor == 0 && page.StageCharacterOffset == 0)
-            switch (await SkillStageAsync(run, page,
-                page.StageThreeCompletedAt is { } memoryDone && memoryDone > run.CutoffAt - SkillStageWaitLimit, cancellationToken))
-            {
-                case SkillLearningStore.DreamSkillStageDecision.Skip:
-                    await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
-                    return new(run, false);
-                case SkillLearningStore.DreamSkillStageDecision.Wait:
-                    await RequireTransitionAsync(store.DeferDreamSkillStageAsync(run, page, cancellationToken), run.Id);
-                    return new(run, false);
-            }
+                switch (await SkillStageAsync(run, page,
+                    page.StageThreeCompletedAt is { } memoryDone && memoryDone > run.CutoffAt - SkillStageWaitLimit, cancellationToken))
+                {
+                    case SkillLearningStore.DreamSkillStageDecision.Skip:
+                        await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
+                        return new(run, false);
+                    case SkillLearningStore.DreamSkillStageDecision.Wait:
+                        await RequireTransitionAsync(store.DeferDreamSkillStageAsync(run, page, cancellationToken), run.Id);
+                        return new(run, false);
+                }
             page = page with { Messages = await WithToolOutlinesAsync(run, page.Messages, cancellationToken) };
         }
         var systemPrompt = DreamPrompt(page.Stage);
