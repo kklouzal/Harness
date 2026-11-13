@@ -317,6 +317,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             await enroll.ExecuteNonQueryAsync(token);
         }
         var reconciled = await ReconcileChangedPacketAsync(owner, token);
+        reconciled |= await PromoteFlaggedWindowsAsync(owner, token) > 0;
         await using (var scope = await OwnerDb.ScopeAsync(connectionString, owner, token))
         await using (var pending = new NpgsqlCommand("""
             SELECT j.id,s.owner_user_id,c.agent_id,s.conversation_id,s.id,j.evidence_epoch,j.stage,j.attempts,j.state::text,j.mode
@@ -757,28 +758,33 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // Dreaming's skill stage (DreamSkillStage) reads a page only while the owner learns skills, the conversation may be
     // learned from (a multi-user channel only when its binding allows memory lookups), and a window holding one of the
     // page's messages was skipped by the evidence gate (with or without tool work): otherwise a flag could change nothing.
-    // While such a window is still waiting for its gate (queued, not yet decided), the stage waits for it.
-    internal async Task<DreamSkillStageDecision> DreamSkillStageAsync(Guid owner, Guid conversation, IReadOnlyCollection<Guid> messages, CancellationToken token)
+    // While skill learning has not finished with the page's messages (one is in no window yet, or its window awaits the
+    // gate), the stage waits, when the caller allows it (mayWait: bounded, so a message no window takes cannot hold a page).
+    internal async Task<DreamSkillStageDecision> DreamSkillStageAsync(Guid owner, Guid conversation, IReadOnlyCollection<Guid> messages,
+        bool mayWait, CancellationToken token)
     {
         if (messages.Count == 0) return DreamSkillStageDecision.Skip;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         await using var command = new NpgsqlCommand($"""
             WITH windows AS MATERIALIZED (
-                SELECT j.stage,j.state->>'Flag' AS flag FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
-                WHERE s.owner_user_id=@owner AND s.conversation_id=@conversation
-                  AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x
-                      WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages)))
+                SELECT j.stage,j.state->>'Flag' AS flag,
+                    ARRAY(SELECT (x->>'Id')::uuid FROM jsonb_array_elements(j.state->'Sources') x
+                        WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages)) AS held
+                FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                WHERE s.owner_user_id=@owner AND s.conversation_id=@conversation)
             SELECT EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode<>'disabled')
                   AND NOT harness_memory_lookups_blocked(@owner,@conversation),
-              EXISTS(SELECT 1 FROM windows WHERE stage='done' AND flag IN ('{PassedOverFlag}','{NoToolWorkFlag}')),
-              EXISTS(SELECT 1 FROM windows WHERE stage IN ('discovery','distill','review','publish') AND flag IS NULL);
+              EXISTS(SELECT 1 FROM windows WHERE cardinality(held)>0 AND stage='done' AND flag IN ('{PassedOverFlag}','{NoToolWorkFlag}')),
+              EXISTS(SELECT 1 FROM windows WHERE cardinality(held)>0 AND stage IN ('discovery','distill','review','publish') AND flag IS NULL)
+                OR EXISTS(SELECT 1 FROM unnest(@messages) page(id) WHERE NOT EXISTS(SELECT 1 FROM windows WHERE page.id=ANY(held)));
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("conversation", conversation);
         command.Parameters.AddWithValue("messages", messages.ToArray());
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
         if (!reader.GetBoolean(0)) return DreamSkillStageDecision.Skip;
-        return reader.GetBoolean(1) ? DreamSkillStageDecision.Run : reader.GetBoolean(2) ? DreamSkillStageDecision.Wait : DreamSkillStageDecision.Skip;
+        if (mayWait && reader.GetBoolean(2)) return DreamSkillStageDecision.Wait;
+        return reader.GetBoolean(1) ? DreamSkillStageDecision.Run : DreamSkillStageDecision.Skip;
     }
 
     // The tool outline of each run (DreamSkillStage.Outline): its completed tool calls in run order, bounded per run.
@@ -812,35 +818,58 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return calls.ToDictionary(item => item.Key, item => DreamSkillStage.Outline(item.Value));
     }
 
-    // Requeues for discovery the windows the evidence gate skipped that hold any of these messages (a window without tool
-    // work only for a kind a method can show in prose), flagged "dreaming:<kind>" with Dreaming's note, at most one per
-    // conversation scope and only while that scope has no window in progress (as RetryAsync). A window already evaluated,
-    // or flagged once, is skipped no more, so a flag repeated after a retry changes nothing. Returns how many were queued.
+    // Marks for discovery every window the evidence gate skipped that holds any of these messages (a window without tool
+    // work only for a kind a method can show in prose), flagged "dreaming:<kind>" with Dreaming's note. A scope evaluates
+    // one window at a time (skill_learning_one_pending_scope), so a marked window waits as "queued:dreaming:<kind>" until
+    // PromoteFlaggedWindowsAsync queues it; several flags in one conversation are all kept. A window already evaluated, or
+    // marked once, is skipped no more, so a flag repeated after a retry changes nothing. Returns how many were marked.
+    internal const string QueuedFlagPrefix = "queued:";
+
     internal async Task<int> FlagWindowsAsync(Guid owner, IReadOnlyCollection<Guid> messages, string kind, string note, CancellationToken token)
     {
         if (messages.Count == 0) return 0;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         await using var command = new NpgsqlCommand($"""
+            UPDATE skill_learning_jobs j SET
+                state=j.state || jsonb_build_object('Flag',@flag,'Note',@note),updated_at=clock_timestamp()
+            FROM execution_scopes s
+            WHERE s.id=j.scope_id AND s.owner_user_id=@owner AND j.stage='done'
+              AND (j.state->>'Flag'='{PassedOverFlag}' OR (@without_tools AND j.state->>'Flag'='{NoToolWorkFlag}'))
+              AND NOT harness_memory_lookups_blocked(s.owner_user_id,s.conversation_id)
+              AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages));
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("messages", messages.ToArray());
+        command.Parameters.AddWithValue("flag", QueuedFlagPrefix + DreamFlagPrefix + kind); command.Parameters.AddWithValue("note", note);
+        command.Parameters.AddWithValue("without_tools", DreamSkillStage.ProseKinds.Contains(kind, StringComparer.Ordinal));
+        return await command.ExecuteNonQueryAsync(token);
+    }
+
+    // Queues for discovery the oldest window Dreaming marked in each scope that has none in progress, under the owner's
+    // current mode and the scope's current evidence epoch (as RetryAsync). Runs before each job selection, so a marked
+    // window starts as soon as its conversation's previous one finishes.
+    private async Task<int> PromoteFlaggedWindowsAsync(Guid owner, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        await using var command = new NpgsqlCommand($"""
             WITH selected AS MATERIALIZED (
-                SELECT DISTINCT ON (j.scope_id) j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j
-                JOIN execution_scopes s ON s.id=j.scope_id
+                SELECT j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN conversations c ON c.id=s.conversation_id
                 JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-                WHERE s.owner_user_id=@owner AND j.stage='done'
-                  AND (j.state->>'Flag'='{PassedOverFlag}' OR (@without_tools AND j.state->>'Flag'='{NoToolWorkFlag}'))
+                WHERE s.owner_user_id=@owner AND j.stage='done' AND j.state->>'Flag' LIKE '{QueuedFlagPrefix}%'
                   AND NOT harness_memory_lookups_blocked(s.owner_user_id,s.conversation_id)
-                  AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages))
                   AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
-                ORDER BY j.scope_id,j.created_at,j.id LIMIT 100
+                  AND j.id=(SELECT first.id FROM skill_learning_jobs first WHERE first.scope_id=j.scope_id AND first.stage='done'
+                      AND first.state->>'Flag' LIKE '{QueuedFlagPrefix}%' ORDER BY first.created_at,first.id LIMIT 1)
+                ORDER BY j.created_at,j.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED
             ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,evidence_epoch=selected.evidence_epoch,
                 state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
                     'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
-                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0,'Flag',@flag,'Note',@note),
+                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0,
+                    'Flag',substr(j.state->>'Flag',{QueuedFlagPrefix.Length + 1}),'Note',j.state->'Note'),
                 available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
             FROM selected WHERE j.id=selected.id AND j.stage='done';
             """, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("messages", messages.ToArray());
-        command.Parameters.AddWithValue("flag", DreamFlagPrefix + kind); command.Parameters.AddWithValue("note", note);
-        command.Parameters.AddWithValue("without_tools", DreamSkillStage.ProseKinds.Contains(kind, StringComparer.Ordinal));
+        command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteNonQueryAsync(token);
     }
 

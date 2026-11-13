@@ -196,9 +196,13 @@ internal sealed class MemoryMaintenanceCoordinator(
             throw new InvalidOperationException("A Dreaming page cursor exceeded its membership.");
         if (page.Stage == DreamSkillStage.Stage)
         {
-            // The skill stage reads a page only while it can still flag something; otherwise the page ends unread. While
-            // skill learning has not yet decided the page's windows, the stage waits for the next night.
-            switch (await SkillStageAsync(run, page, cancellationToken))
+            // Decided once, as the stage starts: the skill stage reads a page only while it can still flag something;
+            // otherwise the page ends unread. While skill learning has not finished with the page's messages, the stage
+            // waits for the next night, for at most SkillStageWaitLimit after the memory review. (Mid-stage, the stage's
+            // own flags take windows out of the skipped set, so the question is not asked again.)
+            if (page.StageItemCursor == 0 && page.StageCharacterOffset == 0)
+            switch (await SkillStageAsync(run, page,
+                page.StageThreeCompletedAt is { } memoryDone && memoryDone > run.CutoffAt - SkillStageWaitLimit, cancellationToken))
             {
                 case SkillLearningStore.DreamSkillStageDecision.Skip:
                     await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
@@ -268,7 +272,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                     run, page, provider, systemPrompt, source, admitted, DreamSkillStage.Parse,
                     DreamSkillStage.CorrectionInstruction, cancellationToken);
                 // Flagged before the progress that certifies the chunk: a retried chunk flags again, which changes
-                // nothing for a window already queued (FlagWindowsAsync takes only passed-over windows).
+                // nothing for a window already marked (FlagWindowsAsync takes only skipped windows).
                 await FlagSkillWindowsAsync(run, signals, cancellationToken);
             }
             else
@@ -387,12 +391,15 @@ internal sealed class MemoryMaintenanceCoordinator(
     // still waiting for it.
     private async Task<bool> ContinuesToSkillStageAsync(
         MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
-        page.Stage == 3 && await SkillStageAsync(run, page, cancellationToken) != SkillLearningStore.DreamSkillStageDecision.Skip;
+        page.Stage == 3 && await SkillStageAsync(run, page, mayWait: true, cancellationToken) != SkillLearningStore.DreamSkillStageDecision.Skip;
+
+    // How long a page's skill stage may wait for skill learning to finish with its messages.
+    internal static readonly TimeSpan SkillStageWaitLimit = TimeSpan.FromDays(2);
 
     private async Task<SkillLearningStore.DreamSkillStageDecision> SkillStageAsync(
-        MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
+        MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, bool mayWait, CancellationToken cancellationToken) =>
         skillLearning is null ? SkillLearningStore.DreamSkillStageDecision.Skip : await skillLearning.DreamSkillStageAsync(
-            run.OwnerUserId, page.ConversationId, page.Messages.Select(message => message.Id).ToArray(), cancellationToken);
+            run.OwnerUserId, page.ConversationId, page.Messages.Select(message => message.Id).ToArray(), mayWait, cancellationToken);
 
     // Each run's tool outline goes beside the first of its assistant messages on the page.
     private async Task<IReadOnlyList<MemoryMaintenanceStore.DreamMessage>> WithToolOutlinesAsync(
@@ -416,7 +423,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             queued += await skillLearning!.FlagWindowsAsync(
                 run.OwnerUserId, signal.EvidenceMessageIds.ToArray(), signal.Kind, signal.Note, cancellationToken);
         if (signals.Count > 0 && logger.IsEnabled(LogLevel.Information))
-            logger.LogInformation("Dream skill review for run {RunId} flagged {SignalCount} procedures ({Kinds}); {Queued} skill-learning windows queued",
+            logger.LogInformation("Dream skill review for run {RunId} flagged {SignalCount} procedures ({Kinds}); {Queued} skill-learning windows marked",
                 run.Id, signals.Count, string.Join(", ", signals.Select(signal => signal.Kind)), queued);
     }
 

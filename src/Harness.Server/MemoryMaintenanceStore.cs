@@ -2066,7 +2066,7 @@ internal sealed partial class MemoryMaintenanceStore
              AND page.completed_at IS NULL AND page.current_stage=4)
         FROM listed conversation
         -- Completed turns that no Dream page or first review holds yet: the evidence the
-        -- scheduler's message check finds, each eligible one message age after its turn.
+        -- scheduler's message check finds, each eligible at the first midnight after its turn.
         LEFT JOIN LATERAL (
             SELECT count(*) AS messages,
                    min(GREATEST(message.created_at,
