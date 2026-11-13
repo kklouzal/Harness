@@ -100,11 +100,11 @@ internal sealed class MemoryCuratorWorker(
             // The provider is busy: batches sharing it would only be claimed and
             // deferred. Another agent's ready batch is claimed by the next cycle.
             if (loadDeferred) break;
-            // Explicit requests (a user is waiting) are claimed first and drain within one sweep. A batch of only Dream
-            // candidates ends the sweep, so the caller's one maintenance quantum alternates with Dream curation: a
-            // backlog of slow or retried Dream candidates (production 2026-11-13: ~40 at 3-4 min each) otherwise
-            // starves Dreaming itself, whose output DreamCandidateHoldLimit already bounds.
-            if (requests.All(request => request.Origin == MemoryEditOrigin.Dream)) break;
+            // A processed batch of only Dream candidates ends the sweep, so the caller's one maintenance quantum
+            // alternates with Dream curation: a backlog of slow or retried Dream candidates (production 2026-11-13:
+            // ~40 at 3-4 min each) otherwise starves Dreaming itself, whose output DreamCandidateHoldLimit already
+            // bounds. Explicit requests are claimed ahead of an owner's Dream candidates and keep the sweep going.
+            if (count > 0 && requests.All(request => request.Origin == MemoryEditOrigin.Dream)) break;
         }
         return processed;
     }
