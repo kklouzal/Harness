@@ -119,8 +119,8 @@ public sealed class DeploymentConfigurationTests
         var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
 
         Assert.Matches(@"(?s)name: Embeddings__BaseUrl\s+value: http://192\.168\.1\.250:18081/", yaml);
-        Assert.Matches(@"(?s)name: Embeddings__Model\s+value: /models/Qwen3-Embedding-4B-Q8_0\.gguf", yaml);
-        Assert.Matches(@"(?s)name: Embeddings__Dimensions\s+value: \""2560\""", yaml);
+        Assert.Matches(@"(?s)name: Embeddings__Model\s+value: embeddinggemma2", yaml);
+        Assert.Matches(@"(?s)name: Embeddings__Dimensions\s+value: \""768\""", yaml);
     }
 
     // Dreaming's local days follow the node's zone. The image's /etc/localtime is a symlink to UTC: a
