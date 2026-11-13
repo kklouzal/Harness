@@ -170,9 +170,11 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     /// <summary>The account lost its authority: cancels its running analysis and drops what is queued (spec 16.3).</summary>
     internal void ForgetOwner(Guid ownerUserId)
     {
-        Guid[] worktrees;
-        lock (_lock) worktrees = _entries.Where(item => item.Value.OwnerUserId == ownerUserId).Select(item => item.Key).ToArray();
-        foreach (var worktree in worktrees) Forget(worktree);
+        // One critical section: cancelling the owner's running analysis lets the scheduler start the owner's next
+        // queued one as soon as it settles, so every entry of the owner leaves before the lock is released.
+        lock (_lock)
+            foreach (var worktree in _entries.Where(item => item.Value.OwnerUserId == ownerUserId).Select(item => item.Key).ToArray())
+                Forget(worktree);
     }
 
     /// <summary>The worktree is gone: drop its queued work and cancel a running analysis.</summary>
