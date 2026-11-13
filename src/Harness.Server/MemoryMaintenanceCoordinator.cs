@@ -422,6 +422,10 @@ internal sealed class MemoryMaintenanceCoordinator(
         foreach (var signal in signals)
             queued += await skillLearning!.FlagWindowsAsync(
                 run.OwnerUserId, signal.EvidenceMessageIds.ToArray(), signal.Kind, signal.Note, cancellationToken);
+        // An explicit request found afterwards is one the live agent did not act on with skill_save: the measure for tuning
+        // skill_save's description.
+        if (signals.Any(signal => signal.Kind == "explicit_request") && logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("Dream skill review for run {RunId} found a skill request the conversation's agent did not save (skill_save not called)", run.Id);
         if (signals.Count > 0 && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Dream skill review for run {RunId} flagged {SignalCount} procedures ({Kinds}); {Queued} skill-learning windows marked",
                 run.Id, signals.Count, string.Join(", ", signals.Select(signal => signal.Kind)), queued);

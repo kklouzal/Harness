@@ -362,7 +362,7 @@ internal static class SkillLearningContract
     internal static readonly string[] RequestedReviewChecks = ["sourceFidelity", "privacySafe"];
 
     internal static (bool Approved, string[] Refs) Review(string text, SkillLearningReferences references,
-        SkillLearningCorrections? corrections = null, bool requested = false, bool taught = false)
+        SkillLearningCorrections? corrections = null, bool requested = false, bool stated = false)
     {
         var root = Parse(text);
         Shape(root, "checks", "evidenceRefs", "issues", "readRequests");
@@ -380,8 +380,8 @@ internal static class SkillLearningContract
             At(path, () => { Shape(check, "reason", "passed"); return true; });
             if (check.GetProperty("passed").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review returned an invalid check.", reason: "expected_boolean") { SchemaPath = path + ".passed" };
-            // A method the user taught rests on their description: no tool result has to show its outcome.
-            if ((!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) && !(taught && name == "outcomeSupported"))
+            // A method the user stated rests on their description: no tool result has to show its outcome.
+            if ((!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) && !(stated && name == "outcomeSupported"))
                 approved &= check.GetProperty("passed").GetBoolean();
             At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
         }

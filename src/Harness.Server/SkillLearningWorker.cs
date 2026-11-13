@@ -301,7 +301,7 @@ internal sealed class SkillLearningWorker(
                         }
                         var source = ReviewInput(job.State, references, related);
                         var submission = await CompleteAsync(job, provider, references, source, SkillLearningContract.ReviewFunction,
-                            (output, corrections) => SkillLearningContract.Review(output, references, corrections, UserAsked(job.State.Flag), UserTaught(job.State.Flag)), authority);
+                            (output, corrections) => SkillLearningContract.Review(output, references, corrections, UserAsked(job.State.Flag), UserStated(job.State.Flag)), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
@@ -498,10 +498,10 @@ internal sealed class SkillLearningWorker(
         "requested" => " The user asked for a skill from this conversation" + (note is null ? "" : " (the agent noted: " + note + ")")
             + ": find the procedure they asked for and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
         // Dreaming's skill stage read the conversation and flagged this window; the flag points, the evidence decides.
-        { } asked when UserAsked(asked) =>
+        SkillLearningStore.DreamFlagPrefix + "explicit_request" =>
             " A review of the conversation found that the user asked to keep or reuse a method here" + (note is null ? "" : " (" + note + ")")
-            + ": find it and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
-        { } taught when UserTaught(taught) =>
+            + ": find it; when they described it themselves, cite their message: that description is the procedure. Judge by the usual bar otherwise." + ProseMethod,
+        { } taught when UserStated(taught) =>
             " A review of the conversation found that the user taught a method here" + (note is null ? "" : " (" + note + ")")
             + ": find it; when the evidence of it is their own description, cite their message: that description is the procedure. Judge by the usual bar otherwise." + ProseMethod,
         { } dreaming when dreaming.StartsWith(SkillLearningStore.DreamFlagPrefix, StringComparison.Ordinal) =>
@@ -517,8 +517,8 @@ internal sealed class SkillLearningWorker(
         {
             instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkillsFor(state.Flag) + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body." + (UserAsked(state.Flag)
                 ? " The user asked for this skill: distill it even when it would not otherwise be worth one, from their own description when the evidence shows no execution; cite their message."
-                : UserTaught(state.Flag)
-                ? " The user taught this method themselves: their own message is evidence for its steps, so tool evidence of the outcome is not required; every other rule applies, and cite their message."
+                : UserStated(state.Flag)
+                ? " The user stated this method themselves: their own message is evidence for its steps, so tool evidence of the outcome is not required; every other rule applies, and cite their message."
                 : ProseFlag(state.Flag) ? ProseMethod : ""),
             routine = references.Project(routine),
             sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
@@ -533,8 +533,8 @@ internal sealed class SkillLearningWorker(
         {
             instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkillsFor(state.Flag) + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing." + (UserAsked(state.Flag)
                 ? " The user asked for this skill, so only sourceFidelity (to the evidence or to the user's own description of the method) and privacySafe decide it; still answer every check."
-                : UserTaught(state.Flag)
-                ? " The user taught this method themselves: sourceFidelity is judged against their own description, and outcomeSupported does not decide it (no tool evidence is required); still answer every check."
+                : UserStated(state.Flag)
+                ? " The user stated this method themselves: sourceFidelity is judged against their own description, and outcomeSupported does not decide it (no tool evidence is required); still answer every check."
                 : ProseFlag(state.Flag) ? ProseMethod + " For outcomeSupported, tool results or the user's own acceptance in their later messages show the outcome." : ""),
             candidate = state.Candidate,
             existingSkillId = state.ExistingSkillId,
@@ -870,10 +870,14 @@ internal sealed class SkillLearningWorker(
     internal static bool CitesUser(IEnumerable<string> refs, IReadOnlyList<SkillLearningEvidence> evidence) =>
         refs.Any(reference => evidence.Any(item => item.Ref == reference && item.Kind == "message" && item.Origin == "user_request"));
 
-    // The user asked for this skill: with skill_save, or in words Dreaming's skill stage flagged (explicit_request).
-    internal static bool UserAsked(string? flag) => flag is "requested" or SkillLearningStore.DreamFlagPrefix + "explicit_request";
-    // The user taught the method (Dreaming's procedure_taught flag): their description may stand in for execution evidence.
-    internal static bool UserTaught(string? flag) => flag == SkillLearningStore.DreamFlagPrefix + "procedure_taught";
+    // The user asked for this skill with skill_save: drafted whatever its worth and published active (in Active mode).
+    internal static bool UserAsked(string? flag) => flag == "requested";
+    // The user stated the method in their own words, as Dreaming's skill stage read it afterwards (procedure_taught, or an
+    // explicit_request the live agent did not act on with skill_save): their description may stand in for execution
+    // evidence and no tool result has to show its outcome, but it is judged as usual and starts Learning: a later reading
+    // of what the user meant is weaker evidence than the agent's skill_save call (owner decision 2026-11-13).
+    internal static bool UserStated(string? flag) =>
+        flag is SkillLearningStore.DreamFlagPrefix + "procedure_taught" or SkillLearningStore.DreamFlagPrefix + "explicit_request";
     // Dreaming flagged a method that may live in prose (DreamSkillStage.ProseKinds): the user's messages may stand in for
     // execution evidence, and it is judged as a method of role-play, writing, research or planning.
     internal static bool ProseFlag(string? flag) => flag?.StartsWith(SkillLearningStore.DreamFlagPrefix, StringComparison.Ordinal) == true
