@@ -315,7 +315,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         // docs/context.md "Rewind": an unfinished Dream page with a hidden member is invalidated whole,
         // discarding its uncurated candidates; applying the rewind does this at once, so the curator
         // cannot apply a candidate whose evidence was just rewound. Finished pages and pages whose
-        // members all stay visible are kept.
+        // members all stay visible are kept. A page in the skill stage (4) has finished its memory review:
+        // a hidden member ends that stage (the page is closed, not deleted or paged again).
         [PostgreSqlFact]
         public async Task ApplyingARewindRetractsUnfinishedDreamPagesWithAHiddenMember()
         {
@@ -323,20 +324,25 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             try
             {
                 var retracted = Guid.NewGuid(); var finished = Guid.NewGuid(); var visible = Guid.NewGuid();
+                var skillHidden = Guid.NewGuid(); var skillVisible = Guid.NewGuid();
                 var run = Guid.NewGuid();
                 await f.ExecuteAsync($"""
                     INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status,
                         cutoff_at, completed_at)
                     VALUES ('{run:D}', @owner, @agent, @conversation, 'dream', 'succeeded', clock_timestamp(), clock_timestamp());
                     INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
-                        stage_one_completed_at, stage_two_completed_at, stage_three_completed_at)
-                    VALUES ('{retracted:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL),
-                           ('{finished:D}', @owner, @agent, @conversation, 3, clock_timestamp(), clock_timestamp(), clock_timestamp()),
-                           ('{visible:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL);
+                        stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, completed_at)
+                    VALUES ('{retracted:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL, NULL),
+                           ('{finished:D}', @owner, @agent, @conversation, 3, clock_timestamp(), clock_timestamp(), clock_timestamp(), clock_timestamp()),
+                           ('{visible:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL, NULL),
+                           ('{skillHidden:D}', @owner, @agent, @conversation, 4, clock_timestamp(), clock_timestamp(), clock_timestamp(), NULL),
+                           ('{skillVisible:D}', @owner, @agent, @conversation, 4, clock_timestamp(), clock_timestamp(), clock_timestamp(), NULL);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                     SELECT '{retracted:D}'::uuid, 0, @runless_visible UNION ALL SELECT '{retracted:D}'::uuid, 1, @r2_user
                     UNION ALL SELECT '{finished:D}'::uuid, 0, id FROM messages WHERE run_id=@r2 AND role='assistant'
-                    UNION ALL SELECT '{visible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0;
+                    UNION ALL SELECT '{visible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0
+                    UNION ALL SELECT '{skillHidden:D}'::uuid, 0, @r2_user
+                    UNION ALL SELECT '{skillVisible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0;
                     INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
                         evidence_message_ids, dream_maintenance_run_id, dream_page_id, dream_stage)
                     SELECT gen_random_uuid(), @owner, @agent, 'remember', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
@@ -344,8 +350,14 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     FROM (VALUES ('Retracted fact.', '{retracted:D}'::uuid), ('Visible fact.', '{visible:D}'::uuid)) v(fact, page);
                     """);
                 await f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2));
-                Assert.Equal(new HashSet<Guid> { finished, visible }, ((Guid[])(await f.ScalarAsync(
+                Assert.Equal(new HashSet<Guid> { finished, visible, skillHidden, skillVisible }, ((Guid[])(await f.ScalarAsync(
                     "SELECT array_agg(id) FROM memory_dream_pages WHERE conversation_id=@conversation"))!).ToHashSet());
+                Assert.Equal(new HashSet<Guid> { visible, skillVisible }, ((Guid[])(await f.ScalarAsync(
+                    "SELECT array_agg(id) FROM memory_dream_pages WHERE conversation_id=@conversation AND completed_at IS NULL"))!).ToHashSet());
+                Assert.Equal(true, await f.ScalarAsync($"""
+                    SELECT current_stage=4 AND stage_four_completed_at IS NOT NULL AND completed_at IS NOT NULL
+                        AND stage_item_cursor=0 FROM memory_dream_pages WHERE id='{skillHidden:D}'
+                    """));
                 Assert.Equal("Visible fact.", await f.ScalarAsync(
                     "SELECT string_agg(content, ',') FROM memory_write_candidates WHERE owner_user_id=@owner AND origin='dream'"));
             }
@@ -419,11 +431,11 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Null(await memory.GetAsync(f.Owner, f.Agent, hiddenMemory, f.Token));
                 Assert.NotNull(await memory.GetAsync(f.Owner, f.Agent, visibleMemory, f.Token));
 
-                // Memory dreaming batches, read by a run one message age later so these turns are eligible.
+                // Memory dreaming batches, read by a run cut off after these turns so they are eligible.
                 var dream = await new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared).LoadDreamMessageBatchAsync(
                     new MemoryMaintenanceStore.MaintenanceRun(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation,
                         MemoryMaintenanceStore.MaintenanceKind.Dream,
-                        DateTime.UtcNow + MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(1),
+                        DateTime.UtcNow + TimeSpan.FromMinutes(1),
                         0, 0, 0, 0, Guid.NewGuid()), 50, cancellationToken: f.Token);
                 Assert.NotEmpty(dream.Messages);
                 AssertVisibleOnly(dream.Messages.Select(item => item.Content), "R1 USER", "R1 FIRST ANSWER");

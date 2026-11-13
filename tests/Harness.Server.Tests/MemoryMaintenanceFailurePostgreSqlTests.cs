@@ -64,7 +64,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "I always use dark mode." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var logger = new RecordingLogger<MemoryMaintenanceCoordinator>();
                 var coordinator = Coordinator(owner.Id, _ => throw new HttpRequestException(
                     HttpRequestError.ConnectionError, "Connection refused (provider.invalid:8888)"),
@@ -107,7 +107,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "I always use dark mode." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var logger = new RecordingLogger<MemoryMaintenanceCoordinator>();
                 var coordinator = Coordinator(owner.Id, request => Task.FromResult(
                     request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)
@@ -175,7 +175,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await update.ExecuteNonQueryAsync());
                 }
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var requestContentBytes = new List<int>();
                 string? suppliedSegment = null;
                 var coordinator = Coordinator(owner.Id, async request =>

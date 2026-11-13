@@ -29,7 +29,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
         bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null,
         ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm,
-        BackgroundProviderLoadGate? loadGate = null)
+        BackgroundProviderLoadGate? loadGate = null, SkillLearningStore? skillLearning = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Maintenance", providerType,
@@ -50,7 +50,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
-            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
+            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate, skillLearning: skillLearning);
     }
 
     // Consolidation sources cite batch-local page handles; resolve one by its path.
@@ -158,47 +158,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Assert.InRange(await command.ExecuteNonQueryAsync(), 1, 2);
     }
 
-    private static async Task MakeNextDreamStageDueAsync(
-        string connectionString,
-        Guid ownerId,
-        Guid agentId,
-        int expectedStage)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("""
-            UPDATE memory_maintenance_runs
-            SET cutoff_at=clock_timestamp() - interval '25 hours',
-                completed_at=CASE WHEN status IN ('succeeded','failed')
-                    THEN clock_timestamp() - interval '25 hours' ELSE completed_at END
-            WHERE owner_user_id=@owner AND agent_id=@agent AND kind='dream';
-            UPDATE memory_maintenance_runs
-            SET status='succeeded', completed_at=clock_timestamp(),
-                cutoff_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE owner_user_id=@owner AND agent_id=@agent
-              AND kind='consolidate' AND status='pending';
-            UPDATE memory_dream_pages
-            SET available_at=@day_start - interval '1 second',
-                stage_one_completed_at=CASE WHEN @stage >= 2
-                    THEN clock_timestamp() - interval '25 hours'
-                    ELSE stage_one_completed_at END,
-                stage_two_completed_at=CASE WHEN @stage >= 3
-                    THEN clock_timestamp() - interval '25 hours'
-                    ELSE stage_two_completed_at END,
-                updated_at=clock_timestamp()
-            WHERE owner_user_id=@owner AND agent_id=@agent
-              AND current_stage=@stage AND stage_three_completed_at IS NULL;
-            """, connection);
-        command.Parameters.AddWithValue("owner", ownerId);
-        command.Parameters.AddWithValue("agent", agentId);
-        command.Parameters.AddWithValue("stage", expectedStage);
-        command.Parameters.AddWithValue("day_start", MaintenanceTestClock.Shared.DayStart);
-        await command.ExecuteNonQueryAsync();
-        // This fixture advances persisted time without waiting for the coordinator's
-        // one-minute scheduling cadence; explicitly perform that next schedule scan.
-        await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).EnsureDueRunsAsync();
-    }
-
     private sealed class TestProviderRegistry(
         ProviderConfig provider,
         bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null) : IProviderRegistryReader
@@ -248,7 +207,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "I always use dark mode." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var clock = new TensorFoldServerStatsTests.ManualClock();
                 var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(
                     """{"schema_version":1,"load":{"requests_running":0,"requests_waiting":0,"held_for_memory":true}}"""));
@@ -302,7 +261,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "I always use dark mode." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var observedPrompts = new List<JsonDocument>();
                 var coordinator = Coordinator(owner.Id, async request =>
                 {
@@ -392,7 +351,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "Evidence before an in-flight correction." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var completionCalls = 0;
                 var coordinator = Coordinator(owner.Id, async request =>
                 {
@@ -473,7 +432,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(HttpStatusCode.Created, response.StatusCode);
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
                 var coordinator = Coordinator(owner.Id, request => Task.FromResult(
                     request.RequestUri!.AbsolutePath.EndsWith(
                         "/v1/chat/completions", StringComparison.Ordinal)
@@ -663,7 +622,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task MessageEligibilityUsesAnExactTurnAgeBoundary()
+        public async Task MessageEligibilityUsesTheDayStartAsAnExactBoundary()
         {
             var connectionString = InstanceScope.ConnectionString!;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -675,17 +634,18 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var conversation = await PostgresTestSupport.CreateConversation(client);
                 using var response = await client.PostAsJsonAsync(
                     $"/api/conversations/{conversation.Id}/messages",
-                    new { content = "A transcript message nearly a day old." });
+                    new { content = "A transcript message finished just after midnight." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
-                await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge - TimeSpan.FromHours(1));
+                // A turn finished after the day's start is evidence for the next night, not this one.
+                await SetMessageCreatedAtAsync(connectionString, message.Id,
+                    MaintenanceTestClock.Shared.DayStart + TimeSpan.FromSeconds(1));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 Assert.Equal(0L, await DreamRunCountAsync(connectionString, conversation.Id));
 
-                await SetMessageCreatedAtAsync(connectionString, message.Id,
-                    MaintenanceTestClock.Shared.DayStart - MemoryMaintenanceStore.DreamMessageAge);
+                // Finished at the day's start exactly: that night's evidence, however recent.
+                await SetMessageCreatedAtAsync(connectionString, message.Id, MaintenanceTestClock.Shared.DayStart);
                 await store.EnsureDueRunsAsync();
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
                 var boundaryRun = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
@@ -703,7 +663,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task OlderMessagesStayEligibleWhileTheConversationKeepsReceivingMessages()
+        public async Task FinishedMessagesStayEligibleWhileTheConversationKeepsReceivingMessages()
         {
             var connectionString = InstanceScope.ConnectionString!;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -719,15 +679,16 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "A day-old message in a busy conversation." });
                 var original = (await originalResponse.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, original.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 // The conversation never goes idle: recent messages and an active turn.
+                var threeHoursAgo = Guid.NewGuid();
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using (var recent = new NpgsqlCommand("""
                     INSERT INTO messages (
                         id, owner_user_id, conversation_id, role, content, created_at)
-                    VALUES (gen_random_uuid(), @owner, @conversation, 'user',
+                    VALUES (@three_hours_ago, @owner, @conversation, 'user',
                             'A message from three hours ago.', clock_timestamp() - interval '3 hours'),
                            (gen_random_uuid(), @owner, @conversation, 'user',
                             'A message from a minute ago.', clock_timestamp() - interval '1 minute');
@@ -738,6 +699,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 {
                     recent.Parameters.AddWithValue("owner", owner.Id);
                     recent.Parameters.AddWithValue("conversation", conversation.Id);
+                    recent.Parameters.AddWithValue("three_hours_ago", threeHoursAgo);
                     Assert.Equal(3, await recent.ExecuteNonQueryAsync());
                 }
 
@@ -747,9 +709,13 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     await store.ClaimAsync());
                 Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Dream, run.Kind);
                 Assert.Equal(conversation.Id, run.ConversationId);
+                // Every turn finished by the day's start is evidence, however recent; the one written after it is not.
                 var batch = await store.LoadDreamMessageBatchAsync(run, 10);
-                Assert.Equal([original.Id], batch.Messages.Select(message => message.Id));
+                Assert.Equal([original.Id, threeHoursAgo], batch.Messages.Select(message => message.Id));
                 Assert.False(batch.HasMore);
+                // The conversation was not idle for DreamIdlePeriod at the cutoff, so its partial tail waits
+                // (MemoryMaintenanceCoordinator.CreateNextDreamPageAsync); full pages do not.
+                Assert.False(await store.DreamConversationIdleAsync(run));
                 Assert.True(await store.CompleteAsync(run));
             }
             finally
@@ -774,7 +740,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     $"/api/conversations/{conversation.Id}/messages",
                     new { content = "Projection before page sizing." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
-                await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
@@ -852,7 +818,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 // Distinct ages keep transcript order.
                 for (var index = 0; index < posted.Count; index++)
                     await AgeMessageAsync(connectionString, posted[index].Id,
-                        MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(posted.Count - index));
+                        MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromMinutes(posted.Count - index));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
@@ -1010,7 +976,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "Evidence whose malformed page has no membership." });
                 response.EnsureSuccessStatusCode();
                 await AgeMessageAsync(connectionString,
-                    (await response.Content.ReadFromJsonAsync<MessageResponse>())!.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    (await response.Content.ReadFromJsonAsync<MessageResponse>())!.Id, MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
@@ -1181,7 +1147,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "An idle tail waiting behind a provider failure." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 var failedRun = Guid.NewGuid();
                 await using var connection = new NpgsqlConnection(connectionString);
@@ -1315,7 +1281,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task DreamPagesAdvanceThroughThreeDurableAgeGatedReviewStages()
+        public async Task DreamPagesAdvanceThroughThreeDurableReviewStagesBackToBackInOneRun()
         {
             var connectionString = InstanceScope.ConnectionString!;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -1331,7 +1297,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "I prefer reliable, simple systems." });
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 var prompts = new List<string>();
                 var reviewStages = new List<int>();
@@ -1352,23 +1318,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     return Admission(request);
                 });
 
+                // One bounded quantum per review: the three stages follow one another in the same run, one
+                // provider call each, without waiting a night (DreamSkillStage design, owner 2026-11-13).
+                for (var expected = 1; expected <= 3; expected++)
+                {
+                    Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+                    Assert.Equal(expected, prompts.Count);
+                }
+                // The run then finds nothing left and completes; no later run is owed for this page.
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Single(prompts);
-                // Finish the previous frozen run in its next bounded quantum before
-                // advancing persisted age and scheduling the next review stage.
-                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Single(prompts);
-                await MakeNextDreamStageDueAsync(connectionString, owner.Id,
-                    conversation.AgentId, expectedStage: 2);
-                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Equal(2, prompts.Count);
-                // Finish the previous frozen run in its next bounded quantum before
-                // advancing persisted age and scheduling the next review stage.
-                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Equal(2, prompts.Count);
-                await MakeNextDreamStageDueAsync(connectionString, owner.Id,
-                    conversation.AgentId, expectedStage: 3);
-                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+                Assert.Equal(3, prompts.Count);
+                Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
+                await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).EnsureDueRunsAsync();
+                Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
 
                 Assert.Equal([
                     MemoryMaintenanceCoordinator.DreamSystemPrompt,
@@ -1380,13 +1342,18 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
                     SELECT page.current_stage, page.stage_three_completed_at IS NOT NULL,
-                           array_agg(receipt.stage ORDER BY receipt.stage)
+                           array_agg(receipt.stage ORDER BY receipt.stage),
+                           page.completed_at IS NOT NULL AND page.stage_four_completed_at IS NULL,
+                           -- available_at is unchanged on stage completion: still the creating run's cutoff.
+                           page.available_at = run.cutoff_at AND run.status = 'succeeded',
+                           count(DISTINCT receipt.maintenance_run_id)
                     FROM memory_dream_pages page
                     JOIN memory_dream_page_messages item ON item.page_id=page.id
                     JOIN memory_dream_receipts receipt
                       ON receipt.page_id=page.id AND receipt.source_message_id=item.source_message_id
+                    JOIN memory_maintenance_runs run ON run.conversation_id=page.conversation_id AND run.kind='dream'
                     WHERE page.conversation_id=@conversation
-                    GROUP BY page.id;
+                    GROUP BY page.id, run.cutoff_at, run.status;
                     """, connection);
                 verify.Parameters.AddWithValue("conversation", conversation.Id);
                 await using var reader = await verify.ExecuteReaderAsync();
@@ -1394,6 +1361,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(3, reader.GetInt16(0));
                 Assert.True(reader.GetBoolean(1));
                 Assert.Equal<short[]>([1, 2, 3], reader.GetFieldValue<short[]>(2));
+                // Without skill learning the page ends after stage 3.
+                Assert.True(reader.GetBoolean(3));
+                Assert.True(reader.GetBoolean(4));
+                Assert.Equal(1L, reader.GetInt64(5));
             }
             finally
             {
@@ -1511,7 +1482,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     new { content = "Original stable message." });
                 var original = (await originalResponse.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, original.Id,
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
@@ -1602,7 +1573,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 // Distinct ages keep transcript order; the conversation is not idle-gated.
                 for (var index = 0; index < ids.Count; index++)
                     await AgeMessageAsync(connectionString, ids[index],
-                        MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(ids.Count - index));
+                        MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(ids.Count - index));
 
                 var completionCalls = 0;
                 var coordinator = Coordinator(owner.Id, async request =>
@@ -1668,7 +1639,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     if (!(await coordinator.ProcessOneAsync()).Claimed) break;
                     Assert.InRange(completionCalls - previousCalls, 0, 1);
                 }
-                Assert.True(completionCalls >= 3);
+                // Two pages, each reviewed three times back to back in this run: at least one call per review (a
+                // stage whose longer prompt leaves less room reads the long message in content segments).
+                Assert.True(completionCalls >= 6);
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
@@ -1695,7 +1668,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(2L, reader.GetInt64(0));
                 Assert.Equal(2L, reader.GetInt64(1));
                 Assert.Equal(completionCalls, reader.GetInt32(2));
-                Assert.Equal(2, reader.GetInt32(3));
+                // One review receipt per message and stage; the same fact is one candidate per page.
+                Assert.Equal(6, reader.GetInt32(3));
                 Assert.Equal(2L, reader.GetInt64(4));
                 Assert.Equal(2L, reader.GetInt64(5));
             }
@@ -2008,7 +1982,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var sourceMessage = (await messageResponse.Content
                     .ReadFromJsonAsync<MessageResponse>())!;
                 // PostgreSQL keeps microseconds; age to an exactly representable instant.
-                var sourceAgedAt = MaintenanceTestClock.Shared.DayStart - MemoryMaintenanceStore.DreamMessageAge - TimeSpan.FromHours(1);
+                var sourceAgedAt = MaintenanceTestClock.Shared.DayStart - MemoryMaintenanceStore.DreamIdlePeriod - TimeSpan.FromHours(1);
                 var sourceCreatedAt = new DateTime(sourceAgedAt.Ticks - sourceAgedAt.Ticks % 10, DateTimeKind.Utc);
                 await SetMessageCreatedAtAsync(connectionString, sourceMessage.Id, sourceCreatedAt);
 
@@ -2145,7 +2119,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
                 Assert.Equal(0, payload.RootElement.GetProperty("pageCount").GetInt64());
                 Assert.Equal(1, payload.RootElement.GetProperty("dreamBacklog").GetInt64());
-                Assert.Equal(24, payload.RootElement.GetProperty("messageAgeHours").GetInt32());
+                Assert.Equal(8, payload.RootElement.GetProperty("idleHours").GetInt32());
+                Assert.False(payload.RootElement.TryGetProperty("messageAgeHours", out _));
+                Assert.Equal(0, payload.RootElement.GetProperty("stageFourPages").GetInt64());
                 Assert.Equal(0, payload.RootElement.GetProperty("unprocessableDreamMessages").GetInt64());
                 Assert.Equal(ServerTimeZoneName.Describe(TimeZoneInfo.Local, DateTime.UtcNow), payload.RootElement.GetProperty("maintenanceTimeZone").GetString());
                 Assert.Equal(30, payload.RootElement
@@ -2167,12 +2143,13 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(conversation.Id.ToString("D"),
                     transcript.GetProperty("conversationId").GetString());
                 Assert.Equal(1, transcript.GetProperty("backlogMessages").GetInt64());
-                // The Dream forecast: a message written just now is too young, and is dreamed at a later midnight.
+                Assert.Equal(0, transcript.GetProperty("stageFourPages").GetInt64());
+                // The Dream forecast: a message written just now is evidence at the next local midnight (no message age).
                 Assert.Equal(1, transcript.GetProperty("newMessages").GetInt64());
-                Assert.Equal("message_age", transcript.GetProperty("nextRunState").GetString());
+                Assert.Equal("next_midnight", transcript.GetProperty("nextRunState").GetString());
                 var nextRunAt = transcript.GetProperty("nextRunAt").GetDateTime();
-                Assert.True(nextRunAt > DateTime.UtcNow.AddHours(23) && nextRunAt < DateTime.UtcNow.AddHours(50));
-                Assert.True(transcript.GetProperty("newMessagesEligibleAt").GetDateTime() > DateTime.UtcNow.AddHours(23));
+                Assert.True(nextRunAt > DateTime.UtcNow && nextRunAt <= DateTime.UtcNow.AddHours(25));
+                Assert.True(transcript.GetProperty("newMessagesEligibleAt").GetDateTime() <= DateTime.UtcNow);
                 Assert.Equal(JsonValueKind.Null, transcript.GetProperty("lastRunStatus").ValueKind);
                 var nextCycleAt = payload.RootElement.GetProperty("nextCycleAt").GetDateTime();
                 Assert.True(nextCycleAt > DateTime.UtcNow && nextCycleAt <= DateTime.UtcNow.AddHours(25));

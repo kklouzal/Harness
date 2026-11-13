@@ -84,7 +84,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             }).ToArray()
                         });
                 });
-                for (var unit = 0; unit < 20 && await DreamRunStatusAsync(source.Owner) != "succeeded"; unit++)
+                // Stage 1 only: stage 2 follows at once in the same run.
+                for (var unit = 0; unit < 20 && await InStageOneAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 // Nine is deliberately uneven: both failed ranges must be retained
@@ -128,7 +129,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             }).ToArray()
                         });
                 });
-                for (var unit = 0; unit < 25 && await DreamRunStatusAsync(source.Owner) != "succeeded"; unit++)
+                // Stage 1 only: stage 2 follows at once in the same run.
+                for (var unit = 0; unit < 25 && await InStageOneAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 Assert.Equal([16, 8, 4, 2, 1, 1, 1, 2, 4, 7], sizes);

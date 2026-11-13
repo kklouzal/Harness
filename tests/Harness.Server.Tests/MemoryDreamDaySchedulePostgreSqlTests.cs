@@ -42,7 +42,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await command.ExecuteNonQueryAsync();
         }
 
-        // A run-less user message is complete when written: Dream evidence 24 hours later.
+        // A run-less user message is complete when written: Dream evidence at the next local midnight.
         private static Task AddMessageAsync(Scope scope, string createdAt) => ExecuteAsync(scope, """
             INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
             VALUES (gen_random_uuid(), @owner, @conversation, 'user', 'A durable fact.', @at);
@@ -87,11 +87,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
             try
             {
-                // Written 6 March 15:00 CST; 24 hours old at 7 March 15:00 CST.
-                await AddMessageAsync(scope, "2026-03-06T21:00:00Z");
-                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T16:00:00Z"));
-                // Due since that afternoon, but evidence is judged at the day's start: no run at
-                // 23:59, where a rolling 24-hour schedule would have drifted to the afternoon.
+                // Written 7 March 15:00 CST: finished after that day's start, so not that day's evidence.
+                await AddMessageAsync(scope, "2026-03-07T21:00:00Z");
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T22:00:00Z"));
+                // Evidence is judged at the day's start: no run at 23:59, however long the message has been written.
                 Assert.Empty(await PassAsync(scope, clock, store, "2026-03-08T05:59:00Z"));
 
                 // 8 March 00:00:30 CST: the first pass of the day runs it, cut off at local midnight.
@@ -159,15 +158,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             }
             try
             {
-                // Written 6 March 15:00 CST: old enough at 7 March 15:00 CST, so dreamed at 8 March 00:00 CST.
-                await AddMessageAsync(scope, "2026-03-06T21:00:00Z");
-                var young = await ForecastAsync("2026-03-07T16:00:00Z");
-                Assert.Equal(1, young.Transcript.NewMessages);
-                Assert.Equal(Utc("2026-03-07T21:00:00Z"), young.Transcript.NewMessagesEligibleAt);
-                Assert.Equal(new(MemoryDreamForecast.MessageAge, Utc("2026-03-08T06:00:00Z")), young.Forecast);
-                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T16:00:00Z"));
+                // Written 7 March 15:00 CST, after that day's start: dreamed at 8 March 00:00 CST (no message age).
+                await AddMessageAsync(scope, "2026-03-07T21:00:00Z");
+                var fresh = await ForecastAsync("2026-03-07T22:00:00Z");
+                Assert.Equal(1, fresh.Transcript.NewMessages);
+                Assert.Equal(Utc("2026-03-07T21:00:00Z"), fresh.Transcript.NewMessagesEligibleAt);
+                Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-08T06:00:00Z")), fresh.Forecast);
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T22:00:00Z"));
 
-                // Old enough since the afternoon, but evidence is judged at the day's start.
+                // Evidence is judged at the day's start: still the next midnight just before it.
                 Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-08T06:00:00Z")),
                     (await ForecastAsync("2026-03-08T05:59:00Z")).Forecast);
                 Assert.Empty(await PassAsync(scope, clock, store, "2026-03-08T05:59:00Z"));
@@ -228,10 +227,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at)
                         VALUES (@queued_run, @owner, @agent, @queued, 'dream', 'pending', '2026-07-10T05:00:00Z');
                         INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
-                            stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, available_at) VALUES
-                            (@closed_page, @owner, @agent, @conversation, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
-                            (@done_page, @owner, @agent, @done, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
-                            (@open_page, @owner, @agent, @conversation, 2, '2026-07-09T05:10:00Z', NULL, NULL, '2026-07-11T05:00:00Z');
+                            stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, completed_at, available_at) VALUES
+                            (@closed_page, @owner, @agent, @conversation, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@done_page, @owner, @agent, @done, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@open_page, @owner, @agent, @conversation, 2, '2026-07-09T05:10:00Z', NULL, NULL, NULL, '2026-07-11T05:00:00Z');
                         INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id) VALUES
                             (@closed_page, 0, @reviewed), (@open_page, 0, @paged), (@done_page, 0, @done_message);
                         INSERT INTO memory_dream_receipts (source_message_id, owner_user_id, agent_id, maintenance_run_id,
@@ -257,8 +256,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(["day", "queued"], status.Transcripts.Select(transcript => transcript.Title));
                 var working = status.Transcripts[0];
                 Assert.Equal((3L, 2L, 1L), (working.BacklogMessages, working.NewMessages, working.OpenPages));
-                // The first new message was old enough on 9 July 00:00 UTC, a day after it was written.
-                Assert.Equal(Utc("2026-07-09T00:00:00Z"), working.NewMessagesEligibleAt);
+                // The first new message is evidence from its turn's end (8 July 00:00 UTC): no message age.
+                Assert.Equal(Utc("2026-07-08T00:00:00Z"), working.NewMessagesEligibleAt);
                 Assert.Equal(("succeeded", Utc("2026-07-09T05:10:00Z")), (working.LastRunStatus, working.LastRunAt));
                 // The 9 July run left it unreviewed, so the 10 July scan owes the conversation a run.
                 Assert.Equal(new(MemoryDreamForecast.Due, null), store.DreamForecast(working));

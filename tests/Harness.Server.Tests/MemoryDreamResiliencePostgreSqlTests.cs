@@ -35,7 +35,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             // Distinct ages keep transcript order.
             for (var index = 0; index < ids.Count; index++)
                 await AgeMessageAsync(connectionString, ids[index],
-                    MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(ids.Count - index));
+                    MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromMinutes(ids.Count - index));
             return (owner.Id, conversation.AgentId, conversation.Id, ids.ToArray());
         }
         catch
@@ -69,6 +69,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var state = (reader.GetInt16(0), reader.GetInt32(1), reader.IsDBNull(2) ? (int?)null : reader.GetInt32(2));
         Assert.False(await reader.ReadAsync(TestContext.Current.CancellationToken));
         return state;
+    }
+
+    // Whether the conversation's Dream run is still in its first stage: no page yet, or the page at stage 1, and the run
+    // not settled. A page's stages run back to back in one run, so a test of stage 1 alone stops when this turns false.
+    private static async Task<bool> InStageOneAsync(Guid owner)
+    {
+        if (await DreamRunStatusAsync(owner) is "succeeded" or "failed") return false;
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT COALESCE(max(current_stage), 1) = 1 FROM memory_dream_pages WHERE owner_user_id=@owner;", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return (bool)(await command.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
     }
 
     private static async Task<IReadOnlyList<(Guid Message, string Outcome)>> StageReceiptsAsync(
@@ -173,7 +186,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal((1, 0, 2), (narrowed.Stage, narrowed.Cursor, narrowed.ChunkLimit));
                 Assert.Equal(0L, await ReceiptCountAsync(source.Owner));
 
-                for (var unit = 0; unit < 30 && await DreamRunStatusAsync(source.Owner) != "succeeded"; unit++)
+                // Stage 1 only: stage 2 follows at once in the same run.
+                for (var unit = 0; unit < 30 && await InStageOneAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 // A valid subchunk cannot regrow into the same rejected range. Retiring
@@ -244,7 +258,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task CompletedStageIsDueAtTheNextLocalDayStartForTheNextDailyRun()
+        public async Task APageTakesItsThreeStagesInOneRunAndLeavesNothingDueForTheNextDailyRun()
         {
             var source = await CreateAgedDreamConversationAsync("A durable preference for UTC.");
             var connectionString = InstanceScope.ConnectionString!;
@@ -261,7 +275,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using (var cadence = new NpgsqlCommand("""
-                    SELECT page.current_stage, page.available_at = @next_day_start AND run.cutoff_at = @day_start
+                    SELECT page.current_stage, page.completed_at IS NOT NULL,
+                           page.available_at = run.cutoff_at AND run.cutoff_at = @day_start
                     FROM memory_dream_pages page
                     JOIN memory_maintenance_runs run
                       ON run.conversation_id=page.conversation_id AND run.kind='dream'
@@ -269,41 +284,36 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     """, connection))
                 {
                     cadence.Parameters.AddWithValue("owner", source.Owner);
-                    // The run's cutoff is its local day's start; the stage is due at the next one.
                     cadence.Parameters.AddWithValue("day_start", MaintenanceTestClock.Shared.DayStart);
-                    cadence.Parameters.AddWithValue("next_day_start", MaintenanceTestClock.Shared.DayStart.AddDays(1));
                     await using var reader = await cadence.ExecuteReaderAsync(TestContext.Current.CancellationToken);
                     Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-                    Assert.Equal(2, reader.GetInt16(0));
+                    // The run's cutoff is its local day's start; the three stages ran in it and the page is closed,
+                    // its available_at still that cutoff (a completed stage does not move it to the next night).
+                    Assert.Equal(3, reader.GetInt16(0));
                     Assert.True(reader.GetBoolean(1));
+                    Assert.True(reader.GetBoolean(2));
                     Assert.False(await reader.ReadAsync(TestContext.Current.CancellationToken));
                 }
+                Assert.Equal([(source.Messages[0], "processed")], await StageReceiptsAsync(source.Owner, 3, source.Messages));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, source.Conversation));
 
-                // One day later: the assessment gate reopens exactly as the stage becomes due.
+                // One day later the assessment gate reopens, but no page or message is left due: no run.
                 await using (var day = new NpgsqlCommand("""
                     UPDATE memory_maintenance_runs
                     SET cutoff_at=cutoff_at - interval '24 hours 1 minute',
                         created_at=created_at - interval '24 hours 1 minute',
                         completed_at=completed_at - interval '24 hours 1 minute'
                     WHERE owner_user_id=@owner AND kind='dream';
-                    UPDATE memory_dream_pages
-                    SET available_at=available_at - interval '24 hours 1 minute'
-                    WHERE owner_user_id=@owner;
                     """, connection))
                 {
                     day.Parameters.AddWithValue("owner", source.Owner);
-                    Assert.Equal(2, await day.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+                    Assert.Equal(1, await day.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
                 }
-                var (next, _, nextStore) = await ClaimConversationDreamAsync(connectionString, source.Conversation);
-                var due = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
-                    await nextStore.LoadDueDreamPageAsync(next, TestContext.Current.CancellationToken));
-                Assert.Equal(2, due.Stage);
-                Assert.Equal(source.Messages, due.Messages.Select(message => message.Id));
-                Assert.True(await nextStore.CompleteAsync(next, TestContext.Current.CancellationToken));
+                await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(1L, await DreamRunCountAsync(connectionString, source.Conversation));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, source.Owner); }
         }

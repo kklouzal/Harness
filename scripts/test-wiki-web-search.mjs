@@ -35,12 +35,12 @@ try {
   const transcript=(title,extra)=>({conversationId:conversationId.replace(/4$/,String(title.length%10)),title,backlogMessages:12,openPages:0,stageOnePages:0,stageTwoPages:0,stageThreePages:0,nextEligibleAt:null,lastDreamedAt:null,activeStatus:null,newMessages:0,newMessagesEligibleAt:null,lastRunStatus:null,lastRunError:null,lastRunAt:null,nextRunState:'none',nextRunAt:null,...extra})
   const richMaintenance=()=>({
     curation:{readyExplicit:1,readyDream:3,delayed:0,processing:0,failed:0,oldestReadyAt:null,nextRetryAt:null,state:'ready',completed:5,applied:4,alreadyRepresented:1,notRetained:0,headLastError:null,failedErrors:[]},
-    pageCount:2,dreamBacklog:112,pendingDreamPages:1,delayedDreamPages:1,stageOnePages:0,stageTwoPages:1,stageThreePages:0,activeDreamTranscripts:0,unprocessableDreamMessages:0,messageAgeHours:24,maintenanceTimeZone:'America/Chicago',
+    pageCount:2,dreamBacklog:112,pendingDreamPages:1,delayedDreamPages:1,stageOnePages:0,stageTwoPages:0,stageThreePages:0,stageFourPages:1,activeDreamTranscripts:0,unprocessableDreamMessages:0,idleHours:8,maintenanceTimeZone:'America/Chicago',
     nextCycleAt:hours(14),dreamHeldForCuration:false,dreamCandidateHoldLimit:100,quarantinedIndexSources:0,transcriptsTruncated:false,
     consolidationAssuranceDays:30,consolidationTargetCatchUpDays:7,consolidationHardCallLimit:24,consolidationProgress:null,
     transcripts:[
-      transcript('Fresh talk',{newMessages:12,newMessagesEligibleAt:hours(20),nextRunState:'message_age',nextRunAt:hours(38)}),
-      transcript('Long project',{backlogMessages:100,openPages:1,stageTwoPages:1,nextEligibleAt:hours(14),lastDreamedAt:hours(-9),lastRunStatus:'succeeded',lastRunAt:hours(-9),nextRunState:'next_stage',nextRunAt:hours(14)}),
+      transcript('Fresh talk',{newMessages:12,newMessagesEligibleAt:hours(-2),nextRunState:'next_midnight',nextRunAt:hours(14)}),
+      transcript('Long project',{backlogMessages:100,openPages:1,stageFourPages:1,nextEligibleAt:hours(14),lastDreamedAt:hours(-9),lastRunStatus:'succeeded',lastRunAt:hours(-9),nextRunState:'next_stage',nextRunAt:hours(14)}),
       transcript('Broken',{lastRunStatus:'failed',lastRunError:'provider_timeout',lastRunAt:hours(-9),nextRunState:'after_failure',nextRunAt:hours(14)})],
     dream:routine({conversationId}),consolidation:routine({callLimit:6,providerCalls:2,databasePageLimit:2048})})
   let edits=[]
@@ -143,11 +143,11 @@ try {
   assert.match(await dreaming.innerText(),/NEXT RUN\s+.+\(in 14 hours\), midnight America\/Chicago time/i)
   const rows=await dreaming.getByRole('table',{name:'Conversations waiting for Dreaming'}).locator('tbody tr').allInnerTexts()
   assert.equal(rows.length,3)
-  // Listed by what happens first: the failed one, then the soonest review.
-  assert.match(rows[2],/^Fresh talk\nNever reviewed\s+12 messages · none reviewed yet\t.+\(in 2 days\)\tIts new messages are less than 24 hours old; the first is old enough at .+ and is reviewed at the midnight after\.$/)
-  assert.match(rows[1],/^Long project\nLast reviewed 9 hours ago\s+100 messages\t.+\(in 14 hours\)\tReview 2 of 3 runs one night after the previous review\.$/)
+  // Listed by what happens first: the failed one, then the soonest review, then by title.
+  assert.match(rows[1],/^Fresh talk\nNever reviewed\s+12 messages · none reviewed yet\t.+\(in 14 hours\)\tNew messages are reviewed at the next midnight: full batches always, the rest once the conversation has been quiet for 8 hours\.$/)
+  assert.match(rows[2],/^Long project\nLast reviewed 9 hours ago\s+100 messages\t.+\(in 14 hours\)\tA batch continues its review at the next midnight \(a skill review can wait a night for skill learning to finish with the conversation\)\.$/)
   assert.match(rows[0],/^Broken\n[\s\S]+\tThe last review failed \(provider timed out\); it is tried again at the next midnight\.$/)
-  assert.doesNotMatch(await status.innerText(),/provider_timeout|message_age|next_stage|ordered_head/)
+  assert.doesNotMatch(await status.innerText(),/provider_timeout|next_midnight|next_stage|ordered_head|of 3/)
   assert.match(await statusRow.textContent(),/2 pages · Dreaming in 14 hours/)
   checks.push('Memory status says when Dreaming runs next and, per conversation, when it is reviewed and why not sooner')
 

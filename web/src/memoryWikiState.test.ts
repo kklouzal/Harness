@@ -59,7 +59,7 @@ const routine = { status: 'failed', cutoffAt: '2026-10-01T00:00:00Z', conversati
 const maintenance = { curation: { readyExplicit: 0, readyDream: 1, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null,
   nextRetryAt: null, state: 'idle', completed: 3, applied: 2, alreadyRepresented: 1, notRetained: 0, headLastError: null,
   failedErrors: [{ error: null, count: 2 }] }, pageCount: 4, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0,
-  stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, maintenanceTimeZone: 'America/Phoenix',
+  stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, idleHours: 8, maintenanceTimeZone: 'America/Phoenix',
   consolidationAssuranceDays: 30, consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64,
   consolidationProgress: { currentRevision: 9, lastConsolidatedRevision: 8, lastFullSweepAt: null, dirtyIndexPages: 1,
     pendingReviewPages: 2, embeddedPages: 3, activeChunkPages: 0, oldestUnreviewedAt: null, wikiChangesLastSevenDays: 4,
@@ -75,8 +75,15 @@ test('memory maintenance status decodes the server DTO and rejects malformed par
   for (const invalid of [{ pageCount: -1 }, { transcripts: null }, { dream: { ...routine, status: 'cancelled' } },
     { consolidation: { ...routine, nextDueAt: 'soon' } }, { consolidationProgress: { ...maintenance.consolidationProgress, throughputWarning: 1 } },
     { curation: { ...maintenance.curation, failedErrors: [{ error: null, count: -2 }] } }, { maintenanceTimeZone: '' },
-    { transcripts: [{ ...maintenance.transcripts[0], activeStatus: 'done' }] }])
+    { transcripts: [{ ...maintenance.transcripts[0], activeStatus: 'done' }] }, { idleHours: undefined }, { stageFourPages: -1 },
+    { transcripts: [{ ...maintenance.transcripts[0], stageFourPages: 1.5 }] }])
     assert.throws(() => decodeMemoryMaintenanceStatus({ ...maintenance, ...invalid }), /Memory maintenance status is invalid/, JSON.stringify(invalid))
+  // The skill review's page counts are optional (absent from older servers).
+  const withSkillReview = { ...maintenance, stageFourPages: 2, transcripts: [{ ...maintenance.transcripts[0], stageFourPages: 2 }] }
+  assert.equal(decodeMemoryMaintenanceStatus(withSkillReview), withSkillReview)
+  // The 24-hour message age is gone: its field no longer stands in for the idle period.
+  const { idleHours: _idle, ...ageOnly } = maintenance
+  assert.throws(() => decodeMemoryMaintenanceStatus({ ...ageOnly, messageAgeHours: 24 }), /Memory maintenance status is invalid/)
 })
 
 test('the Dream forecast and schedule fields decode when sent, whole or not at all', () => {
@@ -88,6 +95,8 @@ test('the Dream forecast and schedule fields decode when sent, whole or not at a
   for (const invalid of [{ nextCycleAt: 'tonight' }, { dreamHeldForCuration: 1 }, { dreamCandidateHoldLimit: -1 }, { transcriptsTruncated: 'no' },
     { quarantinedIndexSources: 1.5 },
     { transcripts: [{ ...current.transcripts[0], nextRunState: 'tomorrow' }] },
+    // The message-age state no longer exists.
+    { transcripts: [{ ...current.transcripts[0], nextRunState: 'message_age' }] },
     { transcripts: [{ ...current.transcripts[0], lastRunStatus: 'cancelled' }] },
     { transcripts: [{ ...current.transcripts[0], nextRunAt: 'soon' }] },
     // A forecast is all of its fields or none: a partial one is a different contract, not an older server.

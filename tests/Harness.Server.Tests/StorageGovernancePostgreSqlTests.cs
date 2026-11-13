@@ -337,14 +337,14 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO memory_dream_pages (
                         id, owner_user_id, agent_id, conversation_id, current_stage,
                         stage_one_completed_at, stage_two_completed_at,
-                        stage_three_completed_at, available_at, created_at, updated_at)
+                        stage_three_completed_at, completed_at, available_at, created_at, updated_at)
                     VALUES
                       (@dream_page, @owner, @agent, @conversation, 3,
                        @dream_at - interval '2 days', @dream_at - interval '1 day',
-                       @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at),
+                       @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at),
                       (@blocked_dream_page, @owner, @agent, @conversation, 3,
                        @dream_at - interval '2 days', @dream_at - interval '1 day',
-                       @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at);
+                       @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                     VALUES (@dream_page, 0, @eligible),
                            (@dream_page, 1, @eligible_sibling),
@@ -575,10 +575,10 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO memory_dream_pages (
                         id, owner_user_id, agent_id, conversation_id, current_stage,
                         stage_one_completed_at, stage_two_completed_at,
-                        stage_three_completed_at, available_at, created_at, updated_at)
+                        stage_three_completed_at, completed_at, available_at, created_at, updated_at)
                     SELECT page.id, @owner, @agent, page.conversation_id, 3,
                            @dream_at - interval '2 days', @dream_at - interval '1 day',
-                           @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at
+                           @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at
                     FROM (VALUES (@kept_page, @kept), (@deleted_page, @deleted)) page(id, conversation_id);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                     VALUES (@kept_page, 0, @first), (@deleted_page, 0, @second);

@@ -20,7 +20,7 @@ const routine = { status: 'succeeded' as const, cutoffAt: '2026-11-10T06:00:00Z'
   completedAt: '2026-11-10T06:40:00Z', lastSucceededAt: '2026-11-10T06:40:00Z', nextDueAt: '2026-11-11T06:00:00Z' }
 const status = (overrides: Partial<MemoryMaintenanceStatus>): MemoryMaintenanceStatus => ({
   pageCount: 87, dreamBacklog: 40, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0,
-  activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 24, consolidationAssuranceDays: 30,
+  activeDreamTranscripts: 0, unprocessableDreamMessages: 0, idleHours: 8, consolidationAssuranceDays: 30,
   consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 24, consolidationProgress: null, transcripts: [], dream: null,
   consolidation: null, ...overrides,
 })
@@ -33,10 +33,11 @@ test('relative times read in either direction and collapse under a minute', () =
 
 test('a conversation\'s Dream wait says when it is next reviewed and why not sooner', () => {
   const at = '2026-11-11T06:00:00Z'
-  const young = describeDreamWait(transcript({ nextRunState: 'message_age', nextRunAt: at, newMessages: 12, newMessagesEligibleAt: '2026-11-11T02:10:00Z' }), 24, now)!
-  assert.match(young.when, /\(in 12 hours\)$/)
-  assert.match(young.why, /^Its new messages are less than 24 hours old; the first is old enough at .+ and is reviewed at the midnight after\.$/)
-  assert.equal(young.tone, 'waiting')
+  // New messages wait only for the next midnight; the idle period applies to a conversation's unfinished tail.
+  const fresh = describeDreamWait(transcript({ nextRunState: 'next_midnight', nextRunAt: at, newMessages: 12, newMessagesEligibleAt: '2026-11-10T17:10:00Z' }), 8, now)!
+  assert.match(fresh.when, /\(in 12 hours\)$/)
+  assert.equal(fresh.why, 'New messages are reviewed at the next midnight: full batches always, the rest once the conversation has been quiet for 8 hours.')
+  assert.equal(fresh.tone, 'waiting')
 
   assert.deepEqual(describeDreamWait(transcript({ nextRunState: 'running', activeStatus: 'processing' }), 24, now),
     { when: 'Now', why: 'Being reviewed now.', tone: 'active' })
@@ -49,8 +50,11 @@ test('a conversation\'s Dream wait says when it is next reviewed and why not soo
   // The stored category is never shown as a code.
   assert.doesNotMatch(failed.why, /provider_timeout/)
 
-  assert.match(describeDreamWait(transcript({ nextRunState: 'next_stage', nextRunAt: at, openPages: 2, stageTwoPages: 2 }), 24, now)!.why, /^Review 2 of 3 /)
-  assert.match(describeDreamWait(transcript({ nextRunState: 'next_midnight', nextRunAt: at }), 6, now)!.why, /passed 6 hours after today/)
+  // A page's stages run back to back, so an open page waiting a night is usually a deferred skill review.
+  const nextStage = describeDreamWait(transcript({ nextRunState: 'next_stage', nextRunAt: at, openPages: 2, stageFourPages: 2 }), 8, now)!
+  assert.match(nextStage.why, /^A batch continues its review at the next midnight \(a skill review can wait a night/)
+  assert.doesNotMatch(nextStage.why, /of 3/)
+  assert.match(describeDreamWait(transcript({ nextRunState: 'next_midnight', nextRunAt: at }), 6, now)!.why, /quiet for 6 hours\.$/)
   assert.equal(describeDreamWait(transcript({ nextRunState: 'none' }), 24, now)!.when, 'Not scheduled')
   // An older server sends no forecast: the page falls back to what it has, not to a guess.
   const { nextRunState: _state, ...older } = transcript({})
@@ -98,7 +102,7 @@ test('queue states are worded; an unknown state is shown without underscores', (
 
 test('conversations are listed by what happens to them first: at work, failed, then the soonest review', () => {
   const listed = [
-    transcript({ title: 'A later', nextRunState: 'message_age', nextRunAt: '2026-11-12T06:00:00Z' }),
+    transcript({ title: 'A later', nextRunState: 'next_midnight', nextRunAt: '2026-11-12T06:00:00Z' }),
     transcript({ title: 'B failed', nextRunState: 'after_failure', nextRunAt: '2026-11-11T06:00:00Z' }),
     transcript({ title: 'C soon', nextRunState: 'next_stage', nextRunAt: '2026-11-11T06:00:00Z' }),
     transcript({ title: 'D running', nextRunState: 'running' }),

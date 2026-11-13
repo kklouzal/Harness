@@ -254,7 +254,7 @@ public sealed class MemoryWikiIntegrityTests
                     UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@parent;
                     """, ("parent", parent), ("tool", tool), ("c", conversation), ("r", run));
             }
-            // The turn completed more than DreamMessageAge ago, so it is Dream evidence.
+            // The turn completed before the run's cutoff and the conversation has been idle since, so it is Dream evidence.
             await f.Sql("""
                 UPDATE runs SET status='succeeded',started_at=started_at-interval '26 hours',
                     completed_at=clock_timestamp()-interval '25 hours' WHERE id=@r;

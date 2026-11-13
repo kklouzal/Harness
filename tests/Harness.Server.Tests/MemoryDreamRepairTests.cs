@@ -33,7 +33,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new { content = "I prefer dark mode and UTC." }, TestContext.Current.CancellationToken);
             response.EnsureSuccessStatusCode();
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>(TestContext.Current.CancellationToken))!;
-            await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+            await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamIdlePeriod + TimeSpan.FromHours(1));
             return (owner.Id, conversation.Id, message.Id);
         }
         catch
