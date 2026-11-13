@@ -206,6 +206,33 @@ public sealed class MemoryWikiIntegrityTests
         Assert.True(TextBounds.IsPersistable(diagnostic));
     }
 
+    // A released or load-deferred Dream run is claimed again before younger runs, so one conversation's stages run
+    // back to back and its page stays a warm provider prefix instead of rotating through every conversation.
+    [PostgreSqlFact]
+    public async Task DreamRunsAreClaimedOldestFirstAcrossReleasesAndDeferrals()
+    {
+        await using var f = await Fixture.Create();
+        var younger = Guid.NewGuid(); var older = Guid.NewGuid(); var other = Guid.NewGuid();
+        await f.Sql("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@other,@owner,@agent,'other');
+            INSERT INTO memory_maintenance_runs(id,owner_user_id,agent_id,conversation_id,kind,cutoff_at,created_at,available_at)
+            VALUES(@older,@owner,@agent,@conversation,'dream',clock_timestamp(),clock_timestamp()-interval '2 minutes',clock_timestamp()-interval '1 minute'),
+                  (@younger,@owner,@agent,@other,'dream',clock_timestamp(),clock_timestamp()-interval '1 minute',clock_timestamp()-interval '2 minutes');
+            """, ("older", older), ("younger", younger), ("other", other));
+        var store = new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared);
+        var run = await store.ClaimAsync(f.Token);
+        Assert.Equal(older, run!.Id);
+        Assert.True(await store.ReleaseAsync(run, f.Token));
+        run = await store.ClaimAsync(f.Token);
+        Assert.Equal(older, run!.Id);
+        Assert.True(await store.DeferAsync(run, TimeSpan.Zero, f.Token));
+        run = await store.ClaimAsync(f.Token);
+        Assert.Equal(older, run!.Id);
+        // A run that is not due yields to the next oldest.
+        Assert.True(await store.DeferAsync(run, TimeSpan.FromMinutes(5), f.Token));
+        Assert.Equal(younger, (await store.ClaimAsync(f.Token))!.Id);
+    }
+
     [PostgreSqlFact]
     public async Task DreamReadsAndFrozenPagesKeepCoreOriginWithoutReclassifyingItAsHuman()
     {
