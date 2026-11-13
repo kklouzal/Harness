@@ -59,11 +59,12 @@ internal sealed class StorageGovernanceStore
         AND receipt.content_hash=memory.content_hash
         AND receipt.projection_version=@projection_version
         AND dream_page.stage_three_completed_at IS NOT NULL
-        -- A stage-3 receipt proves the whole review only when no earlier stage
-        -- recorded this message as unprocessable; such a message stays indexed.
+        -- A stage-3 receipt proves the whole memory review only when no memory stage
+        -- recorded this message as unprocessable; such a message stays indexed. The skill
+        -- stage (4) reads no memory and does not count.
         AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
           WHERE unreviewed.source_message_id=message.id
-            AND unreviewed.outcome='unprocessable')
+            AND unreviewed.outcome='unprocessable' AND unreviewed.stage<=3)
         AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
           WHERE active_candidate.owner_user_id=message.owner_user_id
             AND active_candidate.agent_id=conversation.agent_id

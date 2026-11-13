@@ -95,6 +95,7 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
     !['pageCount', 'dreamBacklog', 'pendingDreamPages', 'delayedDreamPages', 'stageOnePages', 'stageTwoPages',
       'stageThreePages', 'activeDreamTranscripts', 'unprocessableDreamMessages', 'messageAgeHours', 'consolidationAssuranceDays',
       'consolidationTargetCatchUpDays', 'consolidationHardCallLimit'].every((field) => count(value[field])) ||
+    !(value.stageFourPages === undefined || count(value.stageFourPages)) ||
     !(value.maintenanceTimeZone === undefined || typeof value.maintenanceTimeZone === 'string' && value.maintenanceTimeZone.length > 0) ||
     !(progress === null || isRecord(progress) && ['currentRevision', 'lastConsolidatedRevision', 'dirtyIndexPages',
       'pendingReviewPages', 'embeddedPages', 'activeChunkPages', 'wikiChangesLastSevenDays', 'pagesReviewedLastSevenDays',
@@ -105,6 +106,7 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
       typeof transcript.conversationId === 'string' && transcript.conversationId.length > 0 &&
       typeof transcript.title === 'string' && ['backlogMessages', 'openPages', 'stageOnePages', 'stageTwoPages',
         'stageThreePages'].every((field) => count(transcript[field])) &&
+      (transcript.stageFourPages === undefined || count(transcript.stageFourPages)) &&
       nullableTimestamp(transcript.nextEligibleAt) && nullableTimestamp(transcript.lastDreamedAt) &&
       (transcript.activeStatus === null || transcript.activeStatus === 'pending' || transcript.activeStatus === 'processing') &&
       isForecast(transcript)) ||

@@ -491,6 +491,11 @@ internal sealed class SkillLearningWorker(
     {
         "requested" => " The user asked for a skill from this conversation" + (note is null ? "" : " (the agent noted: " + note + ")")
             + ": find the procedure they asked for and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
+        // Dreaming's skill stage read the conversation and flagged this window; the flag points, the evidence decides.
+        { } dreaming when dreaming.StartsWith(SkillLearningStore.DreamFlagPrefix, StringComparison.Ordinal) =>
+            " A review of the conversation flagged this window as possibly holding a reusable procedure ("
+            + dreaming[SkillLearningStore.DreamFlagPrefix.Length..].Replace('_', ' ') + (note is null ? "" : ": " + note)
+            + "). Look there first, but judge only by the evidence and the usual bar; the flag is a pointer, not proof.",
         _ => ""
     };
 

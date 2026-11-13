@@ -10,7 +10,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     ProviderAdapterCatalog providerAdapters,
     ILogger<MemoryMaintenanceCoordinator> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,
-    BackgroundProviderLoadGate? loadGate = null)
+    BackgroundProviderLoadGate? loadGate = null,
+    SkillLearningStore? skillLearning = null)
 {
     private long nextScheduleScanTicks;
     private long scheduleGeneration;
@@ -193,6 +194,16 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         if (page.StageItemCursor >= page.Messages.Count)
             throw new InvalidOperationException("A Dreaming page cursor exceeded its membership.");
+        if (page.Stage == DreamSkillStage.Stage)
+        {
+            // The skill stage reads a page only while it can still flag something; otherwise the page ends unread.
+            if (!await SkillStageWantedAsync(run, page, cancellationToken))
+            {
+                await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
+                return new(run, false);
+            }
+            page = page with { Messages = await WithToolOutlinesAsync(run, page.Messages, cancellationToken) };
+        }
         var systemPrompt = DreamPrompt(page.Stage);
         var remaining = page.Messages.Skip(page.StageItemCursor).ToArray();
         if (page.StageCharacterOffset > 0)
@@ -242,11 +253,23 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (!await store.IsDreamPageCurrentAsync(run, page, cancellationToken))
             throw new DreamProjectionChangedException();
         VerifiedCompletion completion;
-        IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits;
+        IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits = [];
         try
         {
-            (completion, edits) = await DecideDreamChunkAsync(
-                run, page, provider, systemPrompt, source, admitted, cancellationToken);
+            if (page.Stage == DreamSkillStage.Stage)
+            {
+                IReadOnlyList<DreamSkillStage.Signal> signals;
+                (completion, signals) = await DecideDreamChunkAsync(
+                    run, page, provider, systemPrompt, source, admitted, DreamSkillStage.Parse,
+                    DreamSkillStage.CorrectionInstruction, cancellationToken);
+                // Flagged before the progress that certifies the chunk: a retried chunk flags again, which changes
+                // nothing for a window already queued (FlagWindowsAsync takes only passed-over windows).
+                await FlagSkillWindowsAsync(run, signals, cancellationToken);
+            }
+            else
+                (completion, edits) = await DecideDreamChunkAsync(
+                    run, page, provider, systemPrompt, source, admitted, ParseDreamDecision,
+                    DreamCorrectionInstruction, cancellationToken);
         }
         catch (ProviderProtocolException exception)
         {
@@ -269,8 +292,10 @@ internal sealed class MemoryMaintenanceCoordinator(
                 logger.LogWarning(
                     "Dream review for run {RunId} recorded message {MessageId} as unprocessable at stage {Stage}: {FailureDiagnostic}",
                     run.Id, admitted[0].Id, page.Stage, MaintenanceFailureDiagnostics.Describe(exception));
+            var lastMessage = page.StageItemCursor + 1 == page.Messages.Count;
             await RequireTransitionAsync(store.RecordUnprocessableDreamMessageAsync(
-                run, page, admitted[0], cancellationToken), run.Id);
+                run, page, admitted[0], cancellationToken,
+                continueToSkillStage: lastMessage && await ContinuesToSkillStageAsync(run, page, cancellationToken)), run.Id);
             return new(run, false);
         }
         try
@@ -280,7 +305,9 @@ internal sealed class MemoryMaintenanceCoordinator(
                     completion.Run, page, admitted, edits,
                     nextItemCursor, nextCharacterOffset,
                     nextItemCursor >= page.Messages.Count,
-                    cancellationToken), run.Id);
+                    cancellationToken,
+                    continueToSkillStage: nextItemCursor >= page.Messages.Count
+                        && await ContinuesToSkillStageAsync(run, page, cancellationToken)), run.Id);
         }
         catch (DreamProjectionChangedException)
         {
@@ -292,23 +319,26 @@ internal sealed class MemoryMaintenanceCoordinator(
         return new(completion.Run, edits.Count > 0);
     }
 
-    private async Task<(VerifiedCompletion Completion, IReadOnlyList<MemoryMaintenanceStore.DreamEdit> Edits)>
-        DecideDreamChunkAsync(
+    private async Task<(VerifiedCompletion Completion, T Decision)>
+        DecideDreamChunkAsync<T>(
             MemoryMaintenanceStore.MaintenanceRun run,
             MemoryMaintenanceStore.DreamPage page,
             ProviderConfig provider,
             string systemPrompt,
             string source,
             IReadOnlyList<MemoryMaintenanceStore.DreamMessage> admitted,
+            Func<string, IReadOnlyList<MemoryMaintenanceStore.DreamMessage>, T> parse,
+            string correctionInstruction,
             CancellationToken cancellationToken)
     {
+        var options = DreamOptions(page.Stage);
         var completion = await CompleteVerifiedAsync(
             run, provider, systemPrompt, source, MaxDreamCompletionTokens,
-            DreamCountOptions, cancellationToken);
-        IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits;
+            options, cancellationToken);
+        T decision;
         try
         {
-            edits = ParseDreamDecision(completion.Content, admitted);
+            decision = parse(completion.Content, admitted);
         }
         catch (ProviderProtocolException exception)
         {
@@ -326,13 +356,13 @@ internal sealed class MemoryMaintenanceCoordinator(
             {
                 completion = await CompleteVerifiedAsync(
                     completion.Run, provider, systemPrompt, source, MaxDreamCompletionTokens,
-                    DreamCountOptions, cancellationToken,
+                    options, cancellationToken,
                     [HarnessMessage.Assistant(completion.Content), HarnessMessage.User(JsonSerializer.Serialize(new
                     {
                         origin = "harness_dream_validation",
                         applied = false,
                         error = TextBounds.BoundDiagnostic(exception.Message, 1500),
-                        instruction = DreamCorrectionInstruction
+                        instruction = correctionInstruction
                     }))]);
             }
             catch (CorrectionDoesNotFitException)
@@ -342,9 +372,46 @@ internal sealed class MemoryMaintenanceCoordinator(
             }
             // A second invalid decision narrows the chunk (the caller); never
             // recursively repair, weaken validation or publish a valid subset.
-            edits = ParseDreamDecision(completion.Content, admitted);
+            decision = parse(completion.Content, admitted);
         }
-        return (completion, edits);
+        return (completion, decision);
+    }
+
+    // Whether a page finishing stage 3 goes on to the skill stage (DreamSkillStage): the owner learns skills, the
+    // conversation may be learned from, and a window holding the page's messages was passed over by the evidence gate.
+    private async Task<bool> ContinuesToSkillStageAsync(
+        MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
+        page.Stage == 3 && await SkillStageWantedAsync(run, page, cancellationToken);
+
+    private async Task<bool> SkillStageWantedAsync(
+        MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
+        skillLearning is not null && await skillLearning.DreamSkillStageWantedAsync(
+            run.OwnerUserId, page.ConversationId, page.Messages.Select(message => message.Id).ToArray(), cancellationToken);
+
+    // Each run's tool outline goes beside the first of its assistant messages on the page.
+    private async Task<IReadOnlyList<MemoryMaintenanceStore.DreamMessage>> WithToolOutlinesAsync(
+        MemoryMaintenanceStore.MaintenanceRun run, IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages,
+        CancellationToken cancellationToken)
+    {
+        var outlines = await skillLearning!.DreamToolOutlinesAsync(run.OwnerUserId,
+            messages.Where(message => message.Role == "assistant").Select(message => message.RunId).OfType<Guid>().Distinct().ToArray(),
+            cancellationToken);
+        var placed = new HashSet<Guid>();
+        return messages.Select(message => message.Role == "assistant" && message.RunId is { } runId
+            && outlines.TryGetValue(runId, out var outline) && placed.Add(runId)
+                ? message with { Tools = outline } : message).ToArray();
+    }
+
+    private async Task FlagSkillWindowsAsync(
+        MemoryMaintenanceStore.MaintenanceRun run, IReadOnlyList<DreamSkillStage.Signal> signals, CancellationToken cancellationToken)
+    {
+        var queued = 0;
+        foreach (var signal in signals)
+            queued += await skillLearning!.FlagWindowsAsync(
+                run.OwnerUserId, signal.EvidenceMessageIds.ToArray(), signal.Kind, signal.Note, cancellationToken);
+        if (signals.Count > 0 && logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("Dream skill review for run {RunId} flagged {SignalCount} procedures ({Kinds}); {Queued} skill-learning windows queued",
+                run.Id, signals.Count, string.Join(", ", signals.Select(signal => signal.Kind)), queued);
     }
 
     private async Task<MemoryMaintenanceStore.DreamPage?> CreateNextDreamPageAsync(
@@ -782,7 +849,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (!FitsContentBound(systemPrompt, source)) return false;
         var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
-                .CountPlainPromptTokensAsync(provider, Prompt(systemPrompt, source), DreamCountOptions, cancellationToken));
+                .CountPlainPromptTokensAsync(provider, Prompt(systemPrompt, source), DreamOptions(DreamStage(systemPrompt)), cancellationToken));
         return promptTokens <= promptLimit;
     }
 
@@ -898,7 +965,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(systemPrompt, source),
-                    DreamCountOptions, cancellationToken));
+                    DreamOptions(DreamStage(systemPrompt)), cancellationToken));
             return promptTokens <= promptLimit;
         }
         var low = 1;
@@ -936,9 +1003,9 @@ internal sealed class MemoryMaintenanceCoordinator(
         var emptyPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(provider,
                 Prompt(systemPrompt, SerializeDreamSource([], DreamStage(systemPrompt))),
-                DreamCountOptions, cancellationToken));
+                DreamOptions(DreamStage(systemPrompt)), cancellationToken));
         var promptLimit = PromptTokenLimit(contextMaximum,
-            CompletionAllowance(MaxDreamCompletionTokens, DreamCountOptions, contextMaximum));
+            CompletionAllowance(MaxDreamCompletionTokens, DreamOptions(DreamStage(systemPrompt)), contextMaximum));
         if (promptLimit <= emptyPromptTokens)
             throw new ProviderContextUnavailableException(
                 "Dreaming instructions did not leave room for transcript content and completion output.");
@@ -1209,6 +1276,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     // Admission counts with these options. Generation and its final guard add only the
     // reasoning cap (a positive budget), which never changes the rendered prompt.
     private static readonly HarnessTextCompletionOptions DreamCountOptions = new(EnableThinking: true, JsonSchema: MemoryCompletionSchemas.Dream);
+    private static readonly HarnessTextCompletionOptions DreamSkillOptions = new(EnableThinking: true, JsonSchema: DreamSkillStage.Schema);
     // Consolidation keeps schema decoding without thinking: a thinking replay ran past
     // its budget into the content (153 s, invalid) and the others returned no-op plans.
     private static readonly HarnessTextCompletionOptions ConsolidationCountOptions =
@@ -1535,7 +1603,7 @@ internal sealed class MemoryMaintenanceCoordinator(
 
     private static string SerializeDreamSource(
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages,
-        int stage) =>
+        int stage) => stage == DreamSkillStage.Stage ? DreamSkillStage.Source(messages) :
         JsonSerializer.Serialize(new
         {
             reviewStage = stage,
@@ -1548,20 +1616,26 @@ internal sealed class MemoryMaintenanceCoordinator(
 
     // Chunk-local evidence handles. Copying a 36-character UUID was the dominant
     // invalid-decision cause (live replay: one mangled hex group); Core maps back.
-    private static string DreamHandle(int index) => $"m{index + 1}";
+    internal static string DreamHandle(int index) => $"m{index + 1}";
 
     private static string DreamPrompt(int stage) => stage switch
     {
         1 => DreamSystemPrompt,
         2 => DreamStageTwoSystemPrompt,
         3 => DreamStageThreeSystemPrompt,
+        DreamSkillStage.Stage => DreamSkillStage.SystemPrompt,
         _ => throw new ArgumentOutOfRangeException(nameof(stage))
     };
+
+    // Stages 1-3 decide memory edits; stage 4 returns skill signals (DreamSkillStage) under its own schema.
+    private static HarnessTextCompletionOptions DreamOptions(int stage) =>
+        stage == DreamSkillStage.Stage ? DreamSkillOptions : DreamCountOptions;
 
     private static int DreamStage(string systemPrompt) =>
         systemPrompt == DreamSystemPrompt ? 1
         : systemPrompt == DreamStageTwoSystemPrompt ? 2
         : systemPrompt == DreamStageThreeSystemPrompt ? 3
+        : systemPrompt == DreamSkillStage.SystemPrompt ? DreamSkillStage.Stage
         : throw new ArgumentException("Unknown Dreaming stage prompt.", nameof(systemPrompt));
 
     private static string SerializeConsolidationSource(
@@ -1621,7 +1695,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     private static HarnessMessage[] Prompt(string systemPrompt, string source) =>
         [HarnessMessage.Instruction(systemPrompt), HarnessMessage.User(source)];
 
-    private static JsonDocument ParseJson(string json, string error)
+    internal static JsonDocument ParseJson(string json, string error)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxResponseBytes)
             throw new ProviderProtocolException(error);

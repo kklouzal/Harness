@@ -277,14 +277,16 @@ internal static class TranscriptVisibility
 
             -- An unfinished Dream page with a member hidden now is invalidated at once, as a content
             -- change is: its uncurated candidates are discarded (BEFORE DELETE trigger) before the
-            -- curator can apply them, and its visible members are paged again. Pages that finished all
-            -- stages and curated results stay (they are not retracted).
+            -- curator can apply them, and its visible members are paged again. Pages that finished the
+            -- memory stages and curated results stay (they are not retracted).
             DELETE FROM memory_dream_pages page
             WHERE page.owner_user_id=@owner AND page.conversation_id=@conversation
               AND page.stage_three_completed_at IS NULL
               AND EXISTS (SELECT 1 FROM memory_dream_page_messages item
                   JOIN messages member ON member.id=item.source_message_id
                   WHERE item.page_id=page.id AND NOT {MessageSql("member")});
+            -- A page in the skill stage has finished its memory review: it is not paged again, it ends.
+            {MemoryMaintenanceStore.FinishSkillStageSql("page", $"page.owner_user_id=@owner AND page.conversation_id=@conversation AND EXISTS (SELECT 1 FROM memory_dream_page_messages item JOIN messages member ON member.id=item.source_message_id WHERE item.page_id=page.id AND NOT {MessageSql("member")})")}
 
             -- Guidance delivered inside hidden rows is no longer in context; its delivery
             -- record would otherwise block the same skill revision in this window.

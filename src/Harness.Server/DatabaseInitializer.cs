@@ -1744,7 +1744,7 @@ internal sealed class DatabaseInitializer(
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             projection_version integer NOT NULL DEFAULT 3 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            -- Dreaming's three stages each leave one receipt per message; stage two and three name their page.
+            -- Dreaming's stages each leave one receipt per message; stages after the first name their page.
             stage smallint NOT NULL DEFAULT 1 CONSTRAINT memory_dream_receipts_stage_check CHECK (stage BETWEEN 1 AND 3),
             page_id uuid,
             PRIMARY KEY (source_message_id, stage),
@@ -1996,16 +1996,10 @@ internal sealed class DatabaseInitializer(
                     AND (stage_retry_stage IS NULL
                         OR (stage_retry_stage BETWEEN 1 AND 3 AND stage_retry_until_item > 0)));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        CREATE INDEX IF NOT EXISTS memory_dream_pages_due_idx
-            ON memory_dream_pages (available_at, created_at, id)
-            WHERE stage_three_completed_at IS NULL;
+        -- The open-page indexes follow schema 30's completed_at (DreamSkillStage.SchemaSql).
         CREATE INDEX IF NOT EXISTS memory_dream_pages_scope_idx
             ON memory_dream_pages (
                 owner_user_id, agent_id, conversation_id, created_at, id);
-        CREATE INDEX IF NOT EXISTS memory_dream_pages_conversation_due_idx
-            ON memory_dream_pages (
-                owner_user_id, conversation_id, available_at, created_at, id)
-            WHERE stage_three_completed_at IS NULL;
 
         CREATE TABLE IF NOT EXISTS memory_dream_page_messages (
             page_id uuid NOT NULL REFERENCES memory_dream_pages (id) ON DELETE CASCADE,
@@ -3566,7 +3560,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 29;
+    internal const int SchemaVersion = 30;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3871,6 +3865,9 @@ internal sealed class DatabaseInitializer(
         // observations, owner verdicts, the curator's state and events), after schema 28's step.
         await using (var skillOutcomes = new NpgsqlCommand(SkillOutcomeStore.SchemaSql, connection, transaction))
             await skillOutcomes.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 30: Dreaming's fourth stage, which flags possible skills (DreamSkillStage.SchemaSql), after schema 29's step.
+        await using (var dreamSkillStage = new NpgsqlCommand(DreamSkillStage.SchemaSql, connection, transaction))
+            await dreamSkillStage.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

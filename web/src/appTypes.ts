@@ -217,6 +217,8 @@ export type MemoryMaintenanceStatus = {
   stageOnePages: number
   stageTwoPages: number
   stageThreePages: number
+  /** Open batches waiting for the skill review (Dreaming's stage 4). Absent from older servers. */
+  stageFourPages?: number
   activeDreamTranscripts: number
   unprocessableDreamMessages: number
   messageAgeHours: number
@@ -247,6 +249,7 @@ export type MemoryMaintenanceStatus = {
     stageOnePages: number
     stageTwoPages: number
     stageThreePages: number
+    stageFourPages?: number
     nextEligibleAt: string | null
     lastDreamedAt: string | null
     activeStatus: 'pending' | 'processing' | null
