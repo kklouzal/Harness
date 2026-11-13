@@ -677,6 +677,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
         var steerId = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
         var steerAbandoned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The control deadline also bounds the client's handshake, which a loaded host (the full gate) took over 300 ms to
+        // answer; two seconds keeps the unanswered steer well past its deadline without timing out the handshake.
         await using var worker = await ScriptedWorker.StartAsync(async turn =>
         {
             var id = await steerId.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -689,8 +691,6 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             steerId.TrySetResult(request!.Id);
             try { await Task.Delay(Timeout.InfiniteTimeSpan, context.RequestAborted); }
             catch (OperationCanceledException) { steerAbandoned.TrySetResult(); }
-        // The control deadline also bounds the client's handshake, which a loaded host (the full gate) took over 300 ms to
-        // answer; two seconds keeps the unanswered steer well past its deadline without timing out the handshake.
         }, control: TimeSpan.FromSeconds(2));
         var steering = new SingleSteering("Change course.");
 
