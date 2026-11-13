@@ -2640,7 +2640,7 @@ internal sealed partial class MemoryMaintenanceStore
     {
         internal string Origin { get; init; } = Role == "user" ? "user_request" : "assistant_report";
         internal bool IsHumanEvidence => Role == "user" && Origin == "user_request";
-        // Stage 4 only: the outline of the tool calls behind this assistant message (DreamSkillStage.Outline).
+        // The outline of the tool calls behind this assistant message (DreamSkillStage.Outline), in every stage's source.
         internal string? Tools { get; init; }
     }
     internal sealed record DreamEdit(

@@ -132,7 +132,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
         // The memory stages return no edits; the skill stage returns the signals given (citing supplied handles).
         private static MemoryMaintenanceCoordinator SkillCoordinator(Scene scene, List<(int Stage, int Messages)> reviews,
-            Func<int, object[]>? signals = null) =>
+            Func<int, object[]>? signals = null, List<string>? prefixes = null) =>
             Coordinator(scene.Owner, async request =>
             {
                 if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
@@ -140,14 +140,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync());
                 var messages = body.RootElement.GetProperty("messages");
                 using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
-                // Only Dreaming's reviews carry a stage; anything else (consolidation) proposes nothing.
-                if (!source.RootElement.TryGetProperty("reviewStage", out var reviewStage))
+                // Only Dreaming's reviews carry a stage task; anything else (consolidation) proposes nothing.
+                if (DreamRequests.Stage(messages) is not int stage)
                     return Completion(new { edits = Array.Empty<object>() });
-                var stage = reviewStage.GetInt32();
                 var supplied = source.RootElement.GetProperty("messages").GetArrayLength();
                 reviews.Add((stage, supplied));
+                prefixes?.Add(messages[0].GetProperty("content").GetString() + "\u0000" + messages[1].GetProperty("content").GetString());
                 if (stage != DreamSkillStage.Stage) return Completion(new { edits = Array.Empty<object>() });
-                Assert.Equal(DreamSkillStage.SystemPrompt, messages[0].GetProperty("content").GetString());
+                Assert.Equal(DreamSkillStage.Task, messages[2].GetProperty("content").GetString());
                 return Completion(new { signals = signals?.Invoke(supplied) ?? [] });
             }, skillLearning: scene.Learning);
 
@@ -169,13 +169,16 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         {
             await using var scene = await CreateSceneAsync("dream-skill-run", "done", SkillLearningStore.NoToolWorkFlag);
             var reviews = new List<(int Stage, int Messages)>();
+            var prefixes = new List<string>();
             var coordinator = SkillCoordinator(scene, reviews,
-                _ => [Signal("procedure_taught", "Outline a scene in three beats and check each against the brief.", "m1", "m2")]);
+                _ => [Signal("procedure_taught", "Outline a scene in three beats and check each against the brief.", "m1", "m2")], prefixes);
 
             await DrainAsync(scene, coordinator);
 
             // The three memory reviews and the skill review, back to back in one run; the page then closes.
             Assert.Equal([(1, 2), (2, 2), (3, 2), (4, 2)], reviews);
+            // All four send the same contract and page source, byte for byte: only the stage task differs.
+            Assert.Single(prefixes.Distinct());
             var page = await scene.PageAsync();
             Assert.Equal((4, true, true, true, 2L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
             Assert.Equal(MaintenanceTestClock.Shared.DayStart, page.AvailableAt);

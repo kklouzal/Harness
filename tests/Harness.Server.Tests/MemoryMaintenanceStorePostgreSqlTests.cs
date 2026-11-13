@@ -302,11 +302,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(MemoryCompletionSchemas.Dream.Name, prompt.RootElement.GetProperty("response_format")
                         .GetProperty("json_schema").GetProperty("name").GetString());
                     var requestMessages = prompt.RootElement.GetProperty("messages");
-                    Assert.Equal(MemoryMaintenanceCoordinator.DreamSystemPrompt,
+                    Assert.Equal(MemoryMaintenanceCoordinator.DreamContract,
                         requestMessages[0].GetProperty("content").GetString());
+                    Assert.Equal(MemoryMaintenanceCoordinator.DreamStageOneTask,
+                        requestMessages[2].GetProperty("content").GetString());
                     using var source = JsonDocument.Parse(
                         requestMessages[1].GetProperty("content").GetString()!);
-                    Assert.Equal(1, source.RootElement.GetProperty("reviewStage").GetInt32());
                     var supplied = source.RootElement.GetProperty("messages")[0];
                     Assert.Equal("m1", supplied.GetProperty("id").GetString());
                     Assert.False(supplied.TryGetProperty("conversationId", out _));
@@ -1308,11 +1309,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     {
                         using var requestBody = JsonDocument.Parse(
                             await request.Content!.ReadAsByteArrayAsync());
-                        prompts.Add(requestBody.RootElement.GetProperty("messages")[0]
+                        prompts.Add(requestBody.RootElement.GetProperty("messages")[2]
                             .GetProperty("content").GetString()!);
-                        using var source = JsonDocument.Parse(requestBody.RootElement
-                            .GetProperty("messages")[1].GetProperty("content").GetString()!);
-                        reviewStages.Add(source.RootElement.GetProperty("reviewStage").GetInt32());
+                        reviewStages.Add(DreamRequests.Stage(requestBody.RootElement.GetProperty("messages"))!.Value);
                         return Completion(new { edits = Array.Empty<object>() });
                     }
                     return Admission(request);
@@ -1333,9 +1332,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
 
                 Assert.Equal([
-                    MemoryMaintenanceCoordinator.DreamSystemPrompt,
-                    MemoryMaintenanceCoordinator.DreamStageTwoSystemPrompt,
-                    MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt
+                    MemoryMaintenanceCoordinator.DreamStageOneTask,
+                    MemoryMaintenanceCoordinator.DreamStageTwoTask,
+                    MemoryMaintenanceCoordinator.DreamStageThreeTask
                 ], prompts);
                 Assert.Equal([1, 2, 3], reviewStages);
                 await using var connection = new NpgsqlConnection(connectionString);
@@ -1425,7 +1424,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     {
                         using var requestBody = JsonDocument.Parse(
                             await request.Content!.ReadAsByteArrayAsync());
-                        prompt = requestBody.RootElement.GetProperty("messages")[0]
+                        prompt = requestBody.RootElement.GetProperty("messages")[2]
                             .GetProperty("content").GetString();
                         return Completion(new { edits = Array.Empty<object>() });
                     }
@@ -1433,7 +1432,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 });
 
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Equal(MemoryMaintenanceCoordinator.DreamStageTwoSystemPrompt, prompt);
+                Assert.Equal(MemoryMaintenanceCoordinator.DreamStageTwoTask, prompt);
 
                 await using var verifyConnection = new NpgsqlConnection(connectionString);
                 await verifyConnection.OpenAsync();

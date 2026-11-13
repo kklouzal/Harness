@@ -80,16 +80,18 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     calls++;
                     if (calls == 1)
                     {
-                        Assert.Equal(2, messages.GetArrayLength());
+                        Assert.Equal(3, messages.GetArrayLength());
                         originalSource = messages[1].GetProperty("content").GetString();
                         return Completion(JsonSerializer.Deserialize<JsonElement>(rejected));
                     }
                     Assert.Equal(2, calls);
-                    Assert.Equal(4, messages.GetArrayLength());
+                    // The correction keeps the shared prefix and the stage task, then appends the rejected reply and feedback.
+                    Assert.Equal(5, messages.GetArrayLength());
                     Assert.Equal(originalSource, messages[1].GetProperty("content").GetString());
-                    Assert.Equal("assistant", messages[2].GetProperty("role").GetString());
-                    Assert.Equal(rejected, messages[2].GetProperty("content").GetString());
-                    using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
+                    Assert.Equal(MemoryMaintenanceCoordinator.DreamStageOneTask, messages[2].GetProperty("content").GetString());
+                    Assert.Equal("assistant", messages[3].GetProperty("role").GetString());
+                    Assert.Equal(rejected, messages[3].GetProperty("content").GetString());
+                    using var feedback = JsonDocument.Parse(messages[4].GetProperty("content").GetString()!);
                     Assert.Equal("harness_dream_validation", feedback.RootElement.GetProperty("origin").GetString());
                     Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
                     Assert.Equal("edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",

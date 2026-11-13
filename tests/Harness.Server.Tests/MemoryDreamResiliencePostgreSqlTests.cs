@@ -52,7 +52,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
         return (source.RootElement.GetProperty("messages").EnumerateArray()
             .Select(message => message.GetProperty("content").GetString()!).ToArray(),
-            messages.GetArrayLength() > 2);
+            messages.GetArrayLength() > 3);
     }
 
     private static async Task<(int Stage, int Cursor, int? ChunkLimit)> DreamPageStateAsync(Guid owner)

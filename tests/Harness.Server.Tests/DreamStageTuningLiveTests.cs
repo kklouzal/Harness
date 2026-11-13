@@ -6,10 +6,11 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // Opt-in prompt-tuning harness for Dreaming's four stages (round 15, review/feature-audit-20261111/dream-tuning-r15.md):
-// replays one private Dream page as one chunk at one stage against a real TensorFold provider with production's prompt,
-// schema, thinking budget, completion allowance, source serialization (stage 4 with each run's tool outline beside its first
-// assistant message) and parser, including production's one validation correction. HARNESS_TEST_DREAM_PROMPT_FILE replaces
-// only the system prompt, for experiments. No database or production state is used.
+// replays one private Dream page as one chunk at one stage against a real TensorFold provider with production's layout
+// (DreamMessages: shared contract, page source, stage task), schema, thinking budget, completion allowance, source
+// serialization (every stage with each run's tool outline beside its first assistant message) and parser, including
+// production's one validation correction. For experiments, HARNESS_TEST_DREAM_CONTRACT_FILE replaces the shared system
+// prompt and HARNESS_TEST_DREAM_TASK_FILE the stage's task turn. The output records the exact first request for the cache measurement. No database or production state is used.
 // Fixture: {"name","messages":[{"id","conversationId","role","origin","content","createdAt","runId"}],
 //   "tools":{"<runId>":[{"name","status","text"}]}}.
 public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
@@ -22,7 +23,8 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
         var outputPath = Environment.GetEnvironmentVariable("HARNESS_TEST_DREAM_OUTPUT");
         var endpoint = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
         var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        var promptFile = Environment.GetEnvironmentVariable("HARNESS_TEST_DREAM_PROMPT_FILE");
+        var contractFile = Environment.GetEnvironmentVariable("HARNESS_TEST_DREAM_CONTRACT_FILE");
+        var taskFile = Environment.GetEnvironmentVariable("HARNESS_TEST_DREAM_TASK_FILE");
         var stage = int.TryParse(stageText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
         if (string.IsNullOrWhiteSpace(inputPath) || string.IsNullOrWhiteSpace(outputPath) || stage is < 1 or > DreamSkillStage.Stage
             || string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model))
@@ -36,7 +38,7 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
                 message.GetProperty("role").GetString()!, message.GetProperty("content").GetString()!, message.GetProperty("createdAt").GetDateTime(),
                 message.TryGetProperty("runId", out var run) && run.ValueKind == JsonValueKind.String ? run.GetGuid() : null)
             { Origin = message.GetProperty("origin").GetString()! }).ToArray();
-        if (stage == DreamSkillStage.Stage && root.TryGetProperty("tools", out var tools))
+        if (root.TryGetProperty("tools", out var tools))
         {
             // As MemoryMaintenanceCoordinator.WithToolOutlinesAsync: each run's outline beside its first assistant message.
             var outlines = tools.EnumerateObject().ToDictionary(item => Guid.Parse(item.Name), item => DreamSkillStage.Outline(
@@ -46,9 +48,13 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
             messages = messages.Select(message => message.Role == "assistant" && message.RunId is { } runId
                 && outlines.TryGetValue(runId, out var outline) && placed.Add(runId) ? message with { Tools = outline } : message).ToArray();
         }
-        var system = string.IsNullOrWhiteSpace(promptFile)
-            ? MemoryMaintenanceCoordinator.DreamPrompt(stage)
-            : (await File.ReadAllTextAsync(promptFile, token)).Trim();
+        var contract = string.IsNullOrWhiteSpace(contractFile)
+            ? MemoryMaintenanceCoordinator.DreamContract : (await File.ReadAllTextAsync(contractFile, token)).Trim();
+        var task = string.IsNullOrWhiteSpace(taskFile)
+            ? MemoryMaintenanceCoordinator.DreamTask(stage) : (await File.ReadAllTextAsync(taskFile, token)).Trim();
+        // As MemoryMaintenanceCoordinator.DreamMessages, with the experiment's overrides.
+        HarnessMessage[] Layout(string source) =>
+            [HarnessMessage.Instruction(contract), HarnessMessage.User(source), HarnessMessage.User(task)];
 
         Assert.True(ProviderConfig.TryNormalizeBaseUrl(endpoint, out var baseUrl));
         var provider = new ProviderConfig(Guid.NewGuid(), null, "Dream tuning replay", ProviderTypes.TensorFold, baseUrl!, model!,
@@ -73,10 +79,10 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
         int promptTokens;
         while (true)
         {
-            source = MemoryMaintenanceCoordinator.SerializeDreamSource(messages, stage);
+            source = MemoryMaintenanceCoordinator.SerializeDreamSource(messages);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider,
-                [HarnessMessage.Instruction(system), HarnessMessage.User(source)], countOptions, token));
-            if (promptTokens <= promptLimit && MemoryMaintenanceCoordinator.FitsContentBound(system, source)) break;
+                Layout(source), countOptions, token));
+            if (promptTokens <= promptLimit && MemoryMaintenanceCoordinator.FitsContentBound(Layout(source))) break;
             Assert.True(messages.Count > 1, "One message does not fit the Dream prompt limit.");
             messages = messages.Take(messages.Count - 1).ToArray();
         }
@@ -85,13 +91,27 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
         {
             ["name"] = name,
             ["stage"] = stage,
-            ["promptOverride"] = string.IsNullOrWhiteSpace(promptFile) ? null : Path.GetFileName(promptFile),
+            ["contractOverride"] = string.IsNullOrWhiteSpace(contractFile) ? null : Path.GetFileName(contractFile),
+            ["taskOverride"] = string.IsNullOrWhiteSpace(taskFile) ? null : Path.GetFileName(taskFile),
             ["messages"] = messages.Count,
             ["messagesTruncatedFrom"] = messages.Count < total ? total : null,
             ["promptTokens"] = promptTokens,
+            ["completionAllowance"] = allowance,
+            ["thinkingBudget"] = options.ThinkingTokenBudget,
+            ["schema"] = new JsonObject
+            {
+                ["name"] = options.JsonSchema!.Name,
+                ["schema"] = JsonNode.Parse(options.JsonSchema.Schema.GetRawText())
+            },
             ["startedAt"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
         };
-        List<HarnessMessage> prompt = [HarnessMessage.Instruction(system), HarnessMessage.User(source)];
+        List<HarnessMessage> prompt = [.. Layout(source)];
+        // The exact first request, for the cache measurement (it replays the stages of one page back to back).
+        report["request"] = new JsonArray(new[] { contract, source, task }.Select((text, index) => (JsonNode)new JsonObject
+        {
+            ["role"] = index == 0 ? "system" : "user",
+            ["content"] = text
+        }).ToArray());
         var attempts = new JsonArray();
         var watch = System.Diagnostics.Stopwatch.StartNew();
         // Production's DecideDreamChunkAsync: one generation, and on an invalid decision one correction against the same chunk.

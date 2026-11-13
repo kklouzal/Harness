@@ -221,16 +221,9 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
         var retained = MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages,
             Math.Min(selectedMessages, messages.Length));
         messages = messages.Take(retained).ToArray();
-        var system = stage switch
-        {
-            1 => MemoryMaintenanceCoordinator.DreamSystemPrompt,
-            2 => MemoryMaintenanceCoordinator.DreamStageTwoSystemPrompt,
-            3 => MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
-            _ => throw new InvalidDataException("Unknown replay Dream stage.")
-        };
+        if (stage is < 1 or > 3) throw new InvalidDataException("Unknown replay Dream stage.");
         var source = JsonSerializer.Serialize(new
         {
-            reviewStage = stage,
             messages = messages.Select((message, index) => new
             {
                 id = "m" + (index + 1).ToString(CultureInfo.InvariantCulture),
@@ -256,7 +249,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
             MemoryCompletionSchemas.Dream.Schema) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: budget != 0,
             JsonSchema: schema ? MemoryCompletionSchemas.Dream : null, ThinkingTokenBudget: budget, Function: submission);
-        HarnessMessage[] prompt = [HarnessMessage.Instruction(system), HarnessMessage.User(source)];
+        HarnessMessage[] prompt = MemoryMaintenanceCoordinator.DreamMessages(stage, source);
         if (Environment.GetEnvironmentVariable("HARNESS_TEST_MEMORY_REPLAY_FEEDBACK") is { Length: > 0 } feedbackPath)
         {
             Assert.True(Path.IsPathFullyQualified(feedbackPath));
