@@ -174,7 +174,8 @@ internal static class DreamSkillStage
         UPDATE memory_dream_pages SET completed_at=stage_three_completed_at
         WHERE completed_at IS NULL AND current_stage=3 AND stage_three_completed_at IS NOT NULL;
         DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='memory_dream_pages_stage_four_state_check') THEN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='memory_dream_pages'::regclass
+                AND conname='memory_dream_pages_stage_four_state_check') THEN
                 ALTER TABLE memory_dream_pages DROP CONSTRAINT IF EXISTS memory_dream_pages_current_stage_check;
                 ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_current_stage_check
                     CHECK (current_stage BETWEEN 1 AND 4);
