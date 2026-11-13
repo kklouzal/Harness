@@ -209,13 +209,13 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
   // `pageTab` is the tab (Mine or Learned) the page belongs to.
   const load = useCallback(async (signal: AbortSignal, cursor: string | null = shown.current.after, pageFilter: SkillFilter = shown.current.filter,
     pageTrail?: (string | null)[], pageTab: SkillOrigin = shown.current.tab) => {
-    const [settings, response, status] = await Promise.all([
+    const [settings, response, status, outcomeData] = await Promise.all([
       send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { signal }),
       send<unknown>(libraryListPath(cursor, pageFilter, pageTab), { signal }),
       send<unknown>(`${SKILL_LIBRARY_PATH}/mining`, { signal }),
+      // Outcome numbers are an addition: the list stands without them.
+      send<unknown>(`${SKILL_LIBRARY_PATH}/outcomes`, { signal }).then(decodeSkillOutcomes).catch(() => null),
     ])
-    // Outcome numbers are an addition: the list stands without them.
-    const outcomeData = await send<unknown>(`${SKILL_LIBRARY_PATH}/outcomes`, { signal }).then(decodeSkillOutcomes).catch(() => null)
     const list = decodeSkillPage(response, cursor)
     const selectedMode = decodeSkillMode(settings)
     const miningStatus = decodeMiningStatus(status)

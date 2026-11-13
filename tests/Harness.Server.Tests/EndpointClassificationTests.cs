@@ -178,6 +178,7 @@ public sealed class EndpointClassificationTests
         "GET /api/runs/{runId}/tool-executions",
         "GET /api/skills",
         "GET /api/skills/mining",
+        "GET /api/skills/outcomes",
         "GET /api/skills/settings",
         "GET /api/skills/{skillId}",
         "GET /api/storage",
@@ -274,6 +275,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/providers/default-chat/{providerId}",
         "PUT /api/skills/settings",
         "PUT /api/skills/{skillId}",
+        "PUT /api/skills/{skillId}/verdict",
     ];
 
     // The account owner's own, with a fresh password check: a recovery address is a way back into the account (spec 5.3).

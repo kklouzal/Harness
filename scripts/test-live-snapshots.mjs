@@ -356,8 +356,8 @@ try {
   await eventually(() => skillQueries.at(-1) === '?attachable=true')
   await options.nth(3).waitFor()
   assert.deepEqual(await page.locator('.skill-picker-title strong').allInnerTexts(), attachable.map(skill => skill.title))
-  // The shadow skill is marked; each says whose it is.
-  assert.deepEqual(await options.nth(2).locator('.tone-badge').allInnerTexts(), ['Shadow', 'Learned'])
+  // The Learning (shadow) skill is marked; each says whose it is.
+  assert.deepEqual(await options.nth(2).locator('.tone-badge').allInnerTexts(), ['Learning', 'Learned'])
   assert.deepEqual(await options.nth(0).locator('.tone-badge').allInnerTexts(), ['Mine'])
   await page.getByRole('button', { name: 'Mine', exact: true }).click()
   await eventually(() => skillQueries.at(-1) === '?attachable=true&origin=user')

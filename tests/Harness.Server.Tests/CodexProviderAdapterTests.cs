@@ -123,7 +123,7 @@ public sealed class CodexProviderAdapterTests
             [ExecTool.Name, PlaywrightPageTool.Name, PlaywrightPageTool.ActName, PlaywrightPageTool.InspectName, WebSearchTool.Name, WebFetchTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              ContextTools.StatusName, ContextTools.CompactName,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
-             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, MediaViewTool.Name, SkillLookupTool.Name,
+             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, MediaViewTool.Name, SkillLookupTool.Name, SkillSaveTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name,
              SubagentTools.SubagentName, SubagentTools.TeamName],

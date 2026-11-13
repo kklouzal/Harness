@@ -1640,6 +1640,8 @@ try {
     if (request.path === '/api/skills/mining') return { json: { pending: 0, completed: 0, failed: 0, stale: 0, calls: 1, promptTokens: null, completionTokens: null, unknownUsageCalls: 1,
       lastFailure: 'invalid_response:invalid_schema; stage=review; path=$; reason=missing_field' } }
     if (request.path === '/api/skills/mine') return { json: skillState.mineResponse }
+    if (request.path === '/api/skills/outcomes') return { json: { skills: [], report: { days: 30, missesByCause: {}, usesByTrigger: {}, usesByTriage: {},
+      lifecycle: {}, recurrences: {}, usageReviews: {}, providerCallsAdded: 0 } } }
     // The tab (origin) is not a filter here: these are the learned skills.
     if (request.path === '/api/skills') return { json: request.search.replace(/[?&]origin=(user|learned)/, '')
       ? { skills: [{ id: laterSkillId, title: 'Later procedure', status: skillState.laterStatus, revision: 1,

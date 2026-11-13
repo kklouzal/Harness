@@ -362,6 +362,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             ImageGenerateTool.Name,
             MediaViewTool.Name,
             SkillLookupTool.Name,
+            SkillSaveTool.Name,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.ListName,
