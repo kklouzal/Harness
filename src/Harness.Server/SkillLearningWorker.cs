@@ -236,7 +236,7 @@ internal sealed class SkillLearningWorker(
                             (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var discovery = submission.Value!;
-                        var admitted = AdmitRoutines(discovery.Routines, evidence, job.State.Flag == "requested");
+                        var admitted = AdmitRoutines(discovery.Routines, evidence, UserAsked(job.State.Flag), ProseFlag(job.State.Flag));
                         foreach (var (_, reason) in admitted.Dropped)
                             if (logger.IsEnabled(LogLevel.Information))
                                 logger.LogInformation("Skill learning job {JobId} dropped a discovered routine: {Reason}.", job.Id, reason);
@@ -279,7 +279,7 @@ internal sealed class SkillLearningWorker(
                             await store.SaveAsync(job, after.Stage, after.State, token);
                             break;
                         }
-                        if (Admit(parsed, evidence, job.State.Flag == "requested") is { } dropped)
+                        if (Admit(parsed, evidence, UserAsked(job.State.Flag), ProseFlag(job.State.Flag)) is { } dropped)
                         {
                             if (parsed.Candidate is not null && logger.IsEnabled(LogLevel.Information))
                                 logger.LogInformation("Skill learning job {JobId} dropped its candidate ({Reason}).", job.Id, dropped);
@@ -301,7 +301,7 @@ internal sealed class SkillLearningWorker(
                         }
                         var source = ReviewInput(job.State, references, related);
                         var submission = await CompleteAsync(job, provider, references, source, SkillLearningContract.ReviewFunction,
-                            (output, corrections) => SkillLearningContract.Review(output, references, corrections, job.State.Flag == "requested"), authority);
+                            (output, corrections) => SkillLearningContract.Review(output, references, corrections, UserAsked(job.State.Flag), UserTaught(job.State.Flag)), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
@@ -368,7 +368,7 @@ internal sealed class SkillLearningWorker(
     {
         string outcome;
         // The user asked for this skill (skill_save) and the library already has it learning: their request activates it.
-        if (incubating && job.State.Flag == "requested")
+        if (incubating && UserAsked(job.State.Flag))
             outcome = await catalog.ActivateAsync(job.Owner, job.Agent, skill.Id, skill.Revision, authority) == SkillActivationOutcome.Activated
                 ? "requested; activated" : "requested; not activated (mode or revision changed)";
         else if (outcomes is null) outcome = "not recorded";
@@ -476,12 +476,18 @@ internal sealed class SkillLearningWorker(
         await providers.GetDefaultSkillLearningAsync(owner, token) is { } provider && CanLearnWith(provider, adapters);
 
     // Not worth a skill (docs/goals-and-skills.md, "What is worth a skill"); shared by discovery and distillation.
+    // A window Dreaming flagged as holding a prose method (role-play, writing, research, planning) is judged as a method, not
+    // as tool work: facts, descriptions and lone preferences stay memory; a method the user shaped, stated or accepted counts.
+    private const string NotProseSkills = "Not worth a skill: small talk or greetings; facts about people, characters, places, settings or the world (memory keeps those); a character's or persona's description; a lone preference about tone or format; a single answer, summary, story or analysis that shows no method reusable on another task of its kind; the agent's own context, memory or reply habits; plans never carried out.";
+    private const string ProseMethod = " This window was flagged for a method that may live in prose rather than tool work: role-play, writing, research or planning can hold a skill, such as a way to run a kind of scene, structure a kind of document or work through a kind of question, that the user stated, shaped with corrections, or accepted. Its evidence is the messages: cite the user's message that states, corrects or accepts it. Without tool work, the outcome is shown by the user's own later messages (they approved it, kept using it, or stopped correcting it); an assistant's claim alone shows nothing.";
+    private static string NotSkillsFor(string? flag) => ProseFlag(flag) ? NotProseSkills : NotSkills;
+
     private const string NotSkills = "Not worth a skill: casual conversation, greetings, role-play, persona, tone, format or storytelling; opinions, analysis, summaries and answers from general knowledge or one web search; a single tool request that worked as asked (playing a song, one search, one screenshot, one page inspection); edits, inspections or measurements that only fit this project's code, files, element IDs or values; the agent's own context, memory or reply habits; failures caused only by a missing binary, credential or setup; transient errors that a plain retry resolved; dead ends that never worked; claims that a tool does not work.";
 
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
         // Measured on gemma4-26b-a4b with production windows (review/feature-audit-20261111/skills-quality-r14.md).
-        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkills + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag, state.Note),
+        instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkillsFor(state.Flag) + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag, state.Note),
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
         evidence = references.Evidence
@@ -492,18 +498,28 @@ internal sealed class SkillLearningWorker(
         "requested" => " The user asked for a skill from this conversation" + (note is null ? "" : " (the agent noted: " + note + ")")
             + ": find the procedure they asked for and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
         // Dreaming's skill stage read the conversation and flagged this window; the flag points, the evidence decides.
+        { } asked when UserAsked(asked) =>
+            " A review of the conversation found that the user asked to keep or reuse a method here" + (note is null ? "" : " (" + note + ")")
+            + ": find it and return it as one routine whatever its kind; when they described it themselves, cite their message: that description is the procedure.",
+        { } taught when UserTaught(taught) =>
+            " A review of the conversation found that the user taught a method here" + (note is null ? "" : " (" + note + ")")
+            + ": find it; when the evidence of it is their own description, cite their message: that description is the procedure. Judge by the usual bar otherwise." + ProseMethod,
         { } dreaming when dreaming.StartsWith(SkillLearningStore.DreamFlagPrefix, StringComparison.Ordinal) =>
             " A review of the conversation flagged this window as possibly holding a reusable procedure ("
             + dreaming[SkillLearningStore.DreamFlagPrefix.Length..].Replace('_', ' ') + (note is null ? "" : ": " + note)
-            + "). Look there first, but judge only by the evidence and the usual bar; the flag is a pointer, not proof.",
+            + "). Look there first, but judge only by the evidence and the usual bar; the flag is a pointer, not proof."
+            + (ProseFlag(dreaming) ? ProseMethod : ""),
         _ => ""
     };
 
     internal static string DistillInput(SkillLearningState state, SkillRoutine routine, SkillLearningReferences references,
         IReadOnlyList<StoredSkill> related, IReadOnlySet<Guid>? used = null, IReadOnlySet<Guid>? incubating = null) => ModelInputJson.Serialize(new
         {
-            instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkills + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body." + (state.Flag == "requested"
-                ? " The user asked for this skill: distill it even when it would not otherwise be worth one, from their own description when the evidence shows no execution; cite their message." : ""),
+            instruction = "First check the related skills: they come from the shared library across agents and are comparison only, never evidence. If one of them (active, or marked incubating: learned once and not yet delivered) already describes this same procedure, put its id in coveredBy and submit candidates:[]; a retired one is not to be reintroduced. Otherwise distill exactly this one routine into a new skill only if it is worth one, else return candidates:[] and coveredBy:[]. Worth a skill: at least two concrete steps, grounded in tool or job evidence that shows the outcome, reusable on other projects, and teaching something non-obvious, which you state in nonObvious ([] means it is not worth a skill). Classify kind honestly; only troubleshooting_fix, workaround, technique and multi_step_workflow are published. The title names the class of task, never this instance. " + NotSkillsFor(state.Flag) + " Write each avoid item as an imperative rule with one clause of why. Include all essential operations and verification within an 8 KiB rendered body." + (UserAsked(state.Flag)
+                ? " The user asked for this skill: distill it even when it would not otherwise be worth one, from their own description when the evidence shows no execution; cite their message."
+                : UserTaught(state.Flag)
+                ? " The user taught this method themselves: their own message is evidence for its steps, so tool evidence of the outcome is not required; every other rule applies, and cite their message."
+                : ProseFlag(state.Flag) ? ProseMethod : ""),
             routine = references.Project(routine),
             sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
             evidence = references.Evidence,
@@ -515,8 +531,11 @@ internal sealed class SkillLearningWorker(
     internal static string ReviewInput(SkillLearningState state, SkillLearningReferences references, IReadOnlyList<StoredSkill> related) =>
         ModelInputJson.Serialize(new
         {
-            instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkills + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing." + (state.Flag == "requested"
-                ? " The user asked for this skill, so only sourceFidelity (to the evidence or to the user's own description of the method) and privacySafe decide it; still answer every check." : ""),
+            instruction = "Independently review this exact candidate against original evidence. Give every check a specific reason before its verdict. Fail unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, a redundant/retired method, and anything not worth a skill. " + NotSkillsFor(state.Flag) + " When existingSkillId and expectedRevision identify a refinement, judge its changes: each added or replaced item must be shown by this evidence, each removed item contradicted by it; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing." + (UserAsked(state.Flag)
+                ? " The user asked for this skill, so only sourceFidelity (to the evidence or to the user's own description of the method) and privacySafe decide it; still answer every check."
+                : UserTaught(state.Flag)
+                ? " The user taught this method themselves: sourceFidelity is judged against their own description, and outcomeSupported does not decide it (no tool evidence is required); still answer every check."
+                : ProseFlag(state.Flag) ? ProseMethod + " For outcomeSupported, tool results or the user's own acceptance in their later messages show the outcome." : ""),
             candidate = state.Candidate,
             existingSkillId = state.ExistingSkillId,
             expectedRevision = state.ExpectedRevision,
@@ -826,8 +845,10 @@ internal sealed class SkillLearningWorker(
     // execution, cannot become a skill: the learner can verify an outcome only from execution evidence.
     // A skill the user asked for (skill_save) is the user's decision: worthiness and execution evidence are not required, so
     // a procedure the user described can be drafted from their description.
+    // A method Dreaming flagged in prose (ProseFlag: taught, corrected, worked out and accepted, or asked for in words) may
+    // rest on the user's own message instead of execution; it is otherwise judged as usual and incubates like any learned skill.
     internal static (SkillRoutine[] Admitted, (SkillRoutine Routine, string Reason)[] Dropped) AdmitRoutines(
-        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false)
+        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool taught = false)
     {
         var admitted = new List<SkillRoutine>();
         var dropped = new List<(SkillRoutine, string)>();
@@ -835,7 +856,8 @@ internal sealed class SkillLearningWorker(
         {
             if (requested) admitted.Add(routine);
             else if (routine.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) dropped.Add((routine, "kind_" + kind));
-            else if (!CitesExecution(routine.EvidenceRefs, evidence)) dropped.Add((routine, "no_execution_evidence"));
+            else if (!CitesExecution(routine.EvidenceRefs, evidence) && !(taught && CitesUser(routine.EvidenceRefs, evidence)))
+                dropped.Add((routine, "no_execution_evidence"));
             else admitted.Add(routine);
         }
         return (admitted.ToArray(), dropped.ToArray());
@@ -844,15 +866,28 @@ internal sealed class SkillLearningWorker(
     internal static bool CitesExecution(IEnumerable<string> refs, IReadOnlyList<SkillLearningEvidence> evidence) =>
         refs.Any(reference => evidence.Any(item => item.Ref == reference && item.Kind is "tool" or "job" && item.Origin != "delegation_control"));
 
+    // The user's own message (not a delegated, scheduled or internal one).
+    internal static bool CitesUser(IEnumerable<string> refs, IReadOnlyList<SkillLearningEvidence> evidence) =>
+        refs.Any(reference => evidence.Any(item => item.Ref == reference && item.Kind == "message" && item.Origin == "user_request"));
+
+    // The user asked for this skill: with skill_save, or in words Dreaming's skill stage flagged (explicit_request).
+    internal static bool UserAsked(string? flag) => flag is "requested" or SkillLearningStore.DreamFlagPrefix + "explicit_request";
+    // The user taught the method (Dreaming's procedure_taught flag): their description may stand in for execution evidence.
+    internal static bool UserTaught(string? flag) => flag == SkillLearningStore.DreamFlagPrefix + "procedure_taught";
+    // Dreaming flagged a method that may live in prose (DreamSkillStage.ProseKinds): the user's messages may stand in for
+    // execution evidence, and it is judged as a method of role-play, writing, research or planning.
+    internal static bool ProseFlag(string? flag) => flag?.StartsWith(SkillLearningStore.DreamFlagPrefix, StringComparison.Ordinal) == true
+        && DreamSkillStage.ProseKinds.Contains(flag[SkillLearningStore.DreamFlagPrefix.Length..], StringComparer.Ordinal);
+
     // Deterministic admission of a new distilled skill before its review call: null admits, otherwise a fixed reason code.
-    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false)
+    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool taught = false)
     {
         if (parsed.Candidate is not { } candidate) return "no_candidate";
         if (requested) return candidate.Procedure.Length < 2 ? "single_step" : null;
         if (parsed.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) return "kind_" + kind;
         if (parsed.NonObvious == 0) return "nothing_non_obvious";
         if (candidate.Procedure.Length < 2) return "single_step";
-        if (!CitesExecution(parsed.Refs, evidence)) return "no_execution_evidence";
+        if (!CitesExecution(parsed.Refs, evidence) && !(taught && CitesUser(parsed.Refs, evidence))) return "no_execution_evidence";
         return null;
     }
 

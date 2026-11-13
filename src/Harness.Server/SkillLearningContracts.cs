@@ -83,7 +83,7 @@ internal static class SkillLearningContract
         "single_tool_request", "project_specific_change", "answer_or_explanation", "conversation_or_persona", "agent_self_behaviour"];
     internal static readonly string[] SkillKinds = RoutineKinds[..4];
     internal static readonly string RoutineKindsJson = JsonSerializer.Serialize(RoutineKinds);
-    internal const string RoutineKindDescription = "troubleshooting_fix: a failure diagnosed and fixed; workaround: a constraint or tool limit routed around; technique: a non-obvious method; multi_step_workflow: an ordered multi-tool procedure with a checked outcome; single_tool_request: one tool call made as asked; project_specific_change: an edit or inspection that only fits this project's code, files, element IDs or values; answer_or_explanation: an answer, opinion, analysis or summary; conversation_or_persona: chat, role-play, persona, tone or format; agent_self_behaviour: the agent's own context, memory or reply habits.";
+    internal const string RoutineKindDescription = "troubleshooting_fix: a failure diagnosed and fixed; workaround: a constraint or tool limit routed around; technique: a non-obvious method; multi_step_workflow: an ordered multi-step procedure with a checked outcome (tool work, or prose work the user accepted); single_tool_request: one tool call made as asked; project_specific_change: an edit or inspection that only fits this project's code, files, element IDs or values; answer_or_explanation: an answer, opinion, analysis or summary; conversation_or_persona: small talk, a persona or character description, or a lone tone or format preference (a method for role-play or writing is a technique or workflow); agent_self_behaviour: the agent's own context, memory or reply habits.";
 
     // String bounds mirror Discovery(); ProviderFunctionSchema moves them into descriptions because
     // constrained decoders cannot enforce them without forbidding JSON escapes. The receipt validator
@@ -362,7 +362,7 @@ internal static class SkillLearningContract
     internal static readonly string[] RequestedReviewChecks = ["sourceFidelity", "privacySafe"];
 
     internal static (bool Approved, string[] Refs) Review(string text, SkillLearningReferences references,
-        SkillLearningCorrections? corrections = null, bool requested = false)
+        SkillLearningCorrections? corrections = null, bool requested = false, bool taught = false)
     {
         var root = Parse(text);
         Shape(root, "checks", "evidenceRefs", "issues", "readRequests");
@@ -380,7 +380,9 @@ internal static class SkillLearningContract
             At(path, () => { Shape(check, "reason", "passed"); return true; });
             if (check.GetProperty("passed").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill review returned an invalid check.", reason: "expected_boolean") { SchemaPath = path + ".passed" };
-            if (!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) approved &= check.GetProperty("passed").GetBoolean();
+            // A method the user taught rests on their description: no tool result has to show its outcome.
+            if ((!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) && !(taught && name == "outcomeSupported"))
+                approved &= check.GetProperty("passed").GetBoolean();
             At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
         }
         var refs = Collect(violations, references, () =>

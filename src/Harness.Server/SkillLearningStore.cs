@@ -746,13 +746,15 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         flag is "requested" or "audit" || flag?.StartsWith(DreamFlagPrefix, StringComparison.Ordinal) == true;
 
     internal const string DreamFlagPrefix = "dreaming:";
-    // The flag the evidence gate gives a window with tool work but no error then a fix: the only skipped windows Dreaming's
-    // skill stage can bring to evaluation (a window without tool work has no evidence a skill could be distilled from).
+    // The flags the evidence gate gives a window it skips: tool work without an error then a fix, or no tool work. Dreaming's
+    // skill stage can bring either back; a window without tool work only for a kind a method can show in prose
+    // (DreamSkillStage.ProseKinds), which the evaluation then judges on the user's own messages.
     internal const string PassedOverFlag = "gated:no_error_fix";
+    internal const string NoToolWorkFlag = "gated:no_tool_execution";
 
     // Dreaming's skill stage (DreamSkillStage) reads a page only while the owner learns skills, the conversation may be
     // learned from (a multi-user channel only when its binding allows memory lookups), and a window holding one of the
-    // page's messages was passed over by the evidence gate: otherwise a flag could change nothing.
+    // page's messages was skipped by the evidence gate (with or without tool work): otherwise a flag could change nothing.
     internal async Task<bool> DreamSkillStageWantedAsync(Guid owner, Guid conversation, IReadOnlyCollection<Guid> messages, CancellationToken token)
     {
         if (messages.Count == 0) return false;
@@ -762,7 +764,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
               AND NOT harness_memory_lookups_blocked(@owner,@conversation)
               AND EXISTS(SELECT 1 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                   WHERE s.owner_user_id=@owner AND s.conversation_id=@conversation AND j.stage='done'
-                    AND j.state->>'Flag'='{PassedOverFlag}'
+                    AND j.state->>'Flag' IN ('{PassedOverFlag}','{NoToolWorkFlag}')
                     AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x
                         WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages)));
             """, ownerDb.Connection);
@@ -802,10 +804,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return calls.ToDictionary(item => item.Key, item => DreamSkillStage.Outline(item.Value));
     }
 
-    // Requeues for discovery the windows the evidence gate passed over that hold any of these messages, flagged
-    // "dreaming:<kind>" with Dreaming's note, at most one per conversation scope and only while that scope has no window in
-    // progress (as RetryAsync). A window already evaluated, or flagged once, is not passed over any more, so a flag repeated
-    // after a retry changes nothing. Returns how many were queued.
+    // Requeues for discovery the windows the evidence gate skipped that hold any of these messages (a window without tool
+    // work only for a kind a method can show in prose), flagged "dreaming:<kind>" with Dreaming's note, at most one per
+    // conversation scope and only while that scope has no window in progress (as RetryAsync). A window already evaluated,
+    // or flagged once, is skipped no more, so a flag repeated after a retry changes nothing. Returns how many were queued.
     internal async Task<int> FlagWindowsAsync(Guid owner, IReadOnlyCollection<Guid> messages, string kind, string note, CancellationToken token)
     {
         if (messages.Count == 0) return 0;
@@ -815,7 +817,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 SELECT DISTINCT ON (j.scope_id) j.id,settings.mode,s.evidence_epoch FROM skill_learning_jobs j
                 JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-                WHERE s.owner_user_id=@owner AND j.stage='done' AND j.state->>'Flag'='{PassedOverFlag}'
+                WHERE s.owner_user_id=@owner AND j.stage='done'
+                  AND (j.state->>'Flag'='{PassedOverFlag}' OR (@without_tools AND j.state->>'Flag'='{NoToolWorkFlag}'))
                   AND NOT harness_memory_lookups_blocked(s.owner_user_id,s.conversation_id)
                   AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages))
                   AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
@@ -829,6 +832,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("messages", messages.ToArray());
         command.Parameters.AddWithValue("flag", DreamFlagPrefix + kind); command.Parameters.AddWithValue("note", note);
+        command.Parameters.AddWithValue("without_tools", DreamSkillStage.ProseKinds.Contains(kind, StringComparer.Ordinal));
         return await command.ExecuteNonQueryAsync(token);
     }
 
@@ -1367,7 +1371,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             // A new skill learned in Active mode incubates (shadow, not delivered) until a later independent window shows the
             // same procedure again or the owner activates it; a refinement keeps its skill's status.
             published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token,
-                job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null && job.State.Flag != "requested");
+                job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null && !SkillLearningWorker.UserAsked(job.State.Flag));
         }
         var next = NextRoutine(job.State);
         if (restartMode is not null) next = Restarted(job.State);
