@@ -334,6 +334,28 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(SkillLearningStore.PassedOverFlag, (await scene.WindowAsync(blockedWindow)).Flag);
         }
 
+        // The tool outline beside an assistant message holds only the run's visible completed calls: a rewind that keeps an
+        // earlier reply of the run on the page hides the run's later calls, and hidden content never reaches the model.
+        [PostgreSqlFact]
+        public async Task ToolOutlinesLeaveOutCallsARewindHid()
+        {
+            await using var scene = await CreateSceneAsync("dream-skill-outline", "done", SkillLearningStore.PassedOverFlag);
+            var run = Guid.NewGuid();
+            await scene.ExecuteAsync("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
+                VALUES(@run,@owner,@conversation,'succeeded',@day_start - interval '10 hours',@day_start - interval '10 hours');
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,
+                    command,status,stdout,stderr,exit_code,requested_at,completed_at)
+                SELECT gen_random_uuid(),@owner,@agent,@conversation,@run,n,n,'call-'||n,'step '||n,'succeeded','','',0,
+                    @day_start - interval '10 hours',@day_start - interval '10 hours'
+                FROM generate_series(1,3) n;
+                UPDATE runs SET visible_through_sequence=2 WHERE id=@run;
+                """, ("run", run));
+
+            var outlines = await scene.Learning.DreamToolOutlinesAsync(scene.Owner, [run], TestContext.Current.CancellationToken);
+            Assert.Equal("tool succeeded: step 1\ntool succeeded: step 2", outlines[run]);
+        }
+
         // A full page (finished messages remain beyond it) is dreamed at midnight whatever the conversation is doing; the
         // partial tail only once the conversation has been idle DreamIdlePeriod at the cutoff.
         [PostgreSqlTheory]

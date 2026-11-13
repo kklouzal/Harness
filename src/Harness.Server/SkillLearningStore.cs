@@ -78,6 +78,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             WHERE stage IN ('done','failed','stale');
         CREATE INDEX IF NOT EXISTS skill_learning_jobs_source_changed_idx ON skill_learning_jobs(updated_at,id)
             WHERE stage='stale' AND failure_category='source_changed';
+        -- Windows Dreaming marked and not yet started, which every selection pass looks for (PromoteFlaggedWindowsAsync),
+        -- oldest first per scope; without it the pass reads every finished window the retention keeps.
+        CREATE INDEX IF NOT EXISTS skill_learning_jobs_dream_queued_idx ON skill_learning_jobs(scope_id,created_at,id)
+            WHERE stage='done' AND state->>'Flag' LIKE 'queued:%';
         CREATE INDEX IF NOT EXISTS skill_learning_scopes_checked_idx ON skill_learning_scopes(last_checked_at,scope_id);
         CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -787,20 +791,22 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return reader.GetBoolean(1) ? DreamSkillStageDecision.Run : DreamSkillStageDecision.Skip;
     }
 
-    // The tool outline of each run (DreamSkillStage.Outline): its completed tool calls in run order, bounded per run.
+    // The tool outline of each run (DreamSkillStage.Outline): its visible completed tool calls in run order, bounded per
+    // run. A rewind can hide the end of a run whose earlier reply stays on the page; its hidden calls never reach the model.
     internal async Task<IReadOnlyDictionary<Guid, string>> DreamToolOutlinesAsync(Guid owner, IReadOnlyCollection<Guid> runs, CancellationToken token)
     {
         var calls = new Dictionary<Guid, List<(string Name, string Status, string Text)>>();
         if (runs.Count == 0) return new Dictionary<Guid, string>();
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT run_id,name,status,text FROM (
                 SELECT t.run_id,coalesce(t.provider_tool_name,'tool') AS name,t.status,
                     left(trim(coalesce(t.command,'')||' '||coalesce(t.provider_arguments_json,'')),400) AS text,
                     t.run_sequence,t.id,
                     row_number() OVER (PARTITION BY t.run_id ORDER BY t.run_sequence,t.completed_at,t.id) AS position
                 FROM tool_executions t
-                WHERE t.run_id=ANY(@runs) AND t.owner_user_id=@owner AND t.completed_at IS NOT NULL) calls
+                WHERE t.run_id=ANY(@runs) AND t.owner_user_id=@owner AND t.completed_at IS NOT NULL
+                  AND {TranscriptVisibility.ToolSql("t")}) calls
             WHERE position<=@limit
             ORDER BY run_id,position;
             """, ownerDb.Connection))
