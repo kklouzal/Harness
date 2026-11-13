@@ -40,7 +40,7 @@ export function describeDreamWait(transcript: Transcript, idleHours: number, now
       tone: 'problem',
     }
     case 'next_midnight': return waiting(`New messages are reviewed at the next midnight: full batches always, the rest once the conversation has been quiet for ${idleHours} hours.`)
-    case 'next_stage': return waiting('Its skill review waits a night for skill learning to finish reading the conversation.')
+    case 'next_stage': return waiting('A batch continues its review at the next midnight (a skill review can wait a night for skill learning to finish with the conversation).')
     case 'none': return { when: 'Not scheduled', why: 'Nothing is due; the remaining messages wait for an earlier review to be recorded.', tone: 'waiting' }
   }
 }

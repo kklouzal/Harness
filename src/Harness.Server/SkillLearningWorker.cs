@@ -848,7 +848,7 @@ internal sealed class SkillLearningWorker(
     // A method Dreaming flagged in prose (ProseFlag: taught, corrected, worked out and accepted, or asked for in words) may
     // rest on the user's own message instead of execution; it is otherwise judged as usual and incubates like any learned skill.
     internal static (SkillRoutine[] Admitted, (SkillRoutine Routine, string Reason)[] Dropped) AdmitRoutines(
-        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool taught = false)
+        SkillRoutine[] routines, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool userEvidence = false)
     {
         var admitted = new List<SkillRoutine>();
         var dropped = new List<(SkillRoutine, string)>();
@@ -856,7 +856,7 @@ internal sealed class SkillLearningWorker(
         {
             if (requested) admitted.Add(routine);
             else if (routine.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) dropped.Add((routine, "kind_" + kind));
-            else if (!CitesExecution(routine.EvidenceRefs, evidence) && !(taught && CitesUser(routine.EvidenceRefs, evidence)))
+            else if (!CitesExecution(routine.EvidenceRefs, evidence) && !(userEvidence && CitesUser(routine.EvidenceRefs, evidence)))
                 dropped.Add((routine, "no_execution_evidence"));
             else admitted.Add(routine);
         }
@@ -880,14 +880,14 @@ internal sealed class SkillLearningWorker(
         && DreamSkillStage.ProseKinds.Contains(flag[SkillLearningStore.DreamFlagPrefix.Length..], StringComparer.Ordinal);
 
     // Deterministic admission of a new distilled skill before its review call: null admits, otherwise a fixed reason code.
-    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool taught = false)
+    internal static string? Admit(DistilledCandidate parsed, IReadOnlyList<SkillLearningEvidence> evidence, bool requested = false, bool userEvidence = false)
     {
         if (parsed.Candidate is not { } candidate) return "no_candidate";
         if (requested) return candidate.Procedure.Length < 2 ? "single_step" : null;
         if (parsed.Kind is { } kind && !SkillLearningContract.SkillKinds.Contains(kind, StringComparer.Ordinal)) return "kind_" + kind;
         if (parsed.NonObvious == 0) return "nothing_non_obvious";
         if (candidate.Procedure.Length < 2) return "single_step";
-        if (!CitesExecution(parsed.Refs, evidence) && !(taught && CitesUser(parsed.Refs, evidence))) return "no_execution_evidence";
+        if (!CitesExecution(parsed.Refs, evidence) && !(userEvidence && CitesUser(parsed.Refs, evidence))) return "no_execution_evidence";
         return null;
     }
 

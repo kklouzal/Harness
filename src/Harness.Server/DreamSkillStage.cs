@@ -1,12 +1,13 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-// Dreaming's stage 4 (owner design 2026-11-13): after the three memory stages, a page whose conversation holds tool work the
-// skill evidence gate passed over is read once more, only to flag procedures that may deserve a skill. Stages 1-3 stay
-// memory-only: round 14 measured that asking the memory stage for skill signals cut its memory edits (18 to 13 on six
-// production chunks; review/feature-audit-20261111/skills-wire-r14.md). Stage 4 writes no memory. Each signal requeues the
-// gated skill-learning window holding its evidence (SkillLearningStore.FlagWindowsAsync) for the evaluation, which reads
-// the full tool records and decides; a new learned skill still starts Learning. A false flag costs one evaluation.
+// Dreaming's stage 4 (owner design 2026-11-13): after the three memory stages, a page whose conversation holds a window the
+// skill evidence gate skipped (tool work without an error then a fix, or prose) is read once more, only to flag procedures
+// that may deserve a skill, in tool work or in prose (role-play, writing, research, planning). Stages 1-3 stay memory-only:
+// round 14 measured that asking the memory stage for skill signals cut its memory edits (18 to 13 on six production chunks;
+// review/feature-audit-20261111/skills-wire-r14.md). Stage 4 writes no memory. Each signal marks the skipped skill-learning
+// windows holding its evidence (SkillLearningStore.FlagWindowsAsync) for the evaluation, which reads the original records
+// and decides; a new learned skill still starts Learning. A false flag costs one evaluation.
 internal static class DreamSkillStage
 {
     internal const int Stage = 4;
@@ -19,8 +20,7 @@ internal static class DreamSkillStage
 
     internal static readonly string[] Kinds =
         ["explicit_request", "procedure_taught", "correction", "error_fix", "discovered_technique"];
-    // Kinds the user's own words establish: they need a user_request message, and only they may flag a window without
-    // tool work, where the user's description is the procedure (SkillLearningWorker.UserTaught / UserAsked).
+    // Kinds the user's own words establish: a signal of one must cite a user_request message (Parse).
     internal static readonly string[] UserEvidenceKinds = ["explicit_request", "procedure_taught", "correction"];
     // Kinds a method can show in prose alone (role-play, writing, research, planning): they may flag a window without tool
     // work, and the evaluation then judges a prose method on the user's own messages (SkillLearningWorker.ProseFlag).

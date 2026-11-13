@@ -12,7 +12,7 @@ internal static class MemoryDreamForecast
     internal const string Due = "due";                      // the next scheduling scan creates the run
     internal const string AfterFailure = "after_failure";   // the last run failed; the next midnight retries
     internal const string NextMidnight = "next_midnight";   // new messages came of age after today's run time
-    internal const string NextStage = "next_stage";         // a page's skill review waits a night for skill learning
+    internal const string NextStage = "next_stage";         // an open page continues at the next midnight (usually a deferred skill review)
     internal const string None = "none";                    // nothing the scheduler acts on
 
     internal sealed record Forecast(string State, DateTime? NextRunAt);
