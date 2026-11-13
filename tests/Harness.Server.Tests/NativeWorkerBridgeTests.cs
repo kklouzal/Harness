@@ -689,7 +689,9 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             steerId.TrySetResult(request!.Id);
             try { await Task.Delay(Timeout.InfiniteTimeSpan, context.RequestAborted); }
             catch (OperationCanceledException) { steerAbandoned.TrySetResult(); }
-        }, control: TimeSpan.FromMilliseconds(300));
+        // The control deadline also bounds the client's handshake, which a loaded host (the full gate) took over 300 ms to
+        // answer; two seconds keeps the unanswered steer well past its deadline without timing out the handshake.
+        }, control: TimeSpan.FromSeconds(2));
         var steering = new SingleSteering("Change course.");
 
         var result = await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider,
