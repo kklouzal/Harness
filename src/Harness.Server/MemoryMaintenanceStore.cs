@@ -17,9 +17,11 @@ internal sealed partial class MemoryMaintenanceStore
     internal const int MaxAttempts = 5;
     internal static readonly TimeSpan ConsolidationAssuranceInterval = TimeSpan.FromDays(30);
     internal static readonly TimeSpan ConsolidationOverdueInterval = TimeSpan.FromHours(6);
-    // A transcript message becomes Dream evidence once its turn has been complete this
-    // long. Activity elsewhere in the conversation never defers it.
-    internal static readonly TimeSpan DreamMessageAge = TimeSpan.FromHours(24);
+    // Dreaming runs at local midnight (owner design 2026-11-13). A finished turn is evidence for that night's run: full
+    // pages are dreamed whatever the conversation is doing (a page is full when finished messages remain beyond it, so the
+    // newest exchange is never on it), and the rest once the conversation has been idle this long at the cutoff, so a
+    // rewind or a correction shortly after a turn usually lands first.
+    internal static readonly TimeSpan DreamIdlePeriod = TimeSpan.FromHours(8);
     // Dream production waits while the agent has this many uncurated write candidates
     // (ClaimAsync); maintenance status reports the hold.
     internal const int DreamCandidateHoldLimit = 100;
@@ -137,7 +139,7 @@ internal sealed partial class MemoryMaintenanceStore
                   -- A failure waits for the next local day.
                   AND COALESCE(schedule.last_failure_at, '-infinity'::timestamptz) < @day_start
                   -- One run per conversation per local day: its cutoff is the day's start, and it
-                  -- drains everything due then. Completed stages become due at the next day start.
+                  -- drains everything due then. A page's stages run back to back within the run.
                   AND COALESCE(schedule.last_assessment_at, '-infinity'::timestamptz) < @day_start
             )
             SELECT gen_random_uuid(), conversation.owner_user_id, conversation.agent_id,
@@ -165,7 +167,7 @@ internal sealed partial class MemoryMaintenanceStore
                           SELECT 1 FROM memory_dream_page_messages item
                           WHERE item.source_message_id=message.id)
                       AND ((message.role IN ('user','assistant')
-                            AND {DreamMessageEligibleSql("message", "source_run", "@day_start - @message_age")}
+                            AND {DreamMessageEligibleSql("message", "source_run", "@day_start")}
                             AND NOT EXISTS (
                                 SELECT 1 FROM memory_dream_receipts receipt
                                 WHERE receipt.source_message_id=message.id AND receipt.stage=1))
@@ -296,7 +298,6 @@ internal sealed partial class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("day_start", dayStart);
-        command.Parameters.AddWithValue("message_age", DreamMessageAge);
         command.Parameters.AddWithValue("baseline_calls", BaselineConsolidationProviderCalls);
         command.Parameters.AddWithValue("maximum_calls", MaxConsolidationProviderCallsPerDay);
         command.Parameters.AddWithValue("catch_up_days", ConsolidationCatchUpTargetDays);
@@ -449,7 +450,7 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
         command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
-        command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
+        command.Parameters.AddWithValue("eligible_before", run.CutoffAt);
         command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _zone));
         command.Parameters.AddWithValue("legacy_stage_one", legacyStageOne);
         command.Parameters.AddWithValue("after_created_at", NpgsqlDbType.TimestampTz,
@@ -705,6 +706,59 @@ internal sealed partial class MemoryMaintenanceStore
         var nextItemCursor = page.StageItemCursor + 1;
         return RecordDreamChunkAsync(run, page, [suppliedMessage], [], nextItemCursor, 0,
             nextItemCursor == page.Messages.Count, unprocessable: true, continueToSkillStage, cancellationToken);
+    }
+
+    // Whether the conversation was idle for DreamIdlePeriod at the run's cutoff: no message and no run activity in that
+    // period. Only then does the night's run page its partial tail (CreateNextDreamPageAsync takes full pages otherwise).
+    internal async Task<bool> DreamConversationIdleAsync(MaintenanceRun run, CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null) return false;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT NOT EXISTS (SELECT 1 FROM messages message
+                    WHERE message.owner_user_id=@owner_user_id AND message.conversation_id=@conversation_id
+                      AND message.created_at > @idle_since AND message.created_at <= @cutoff)
+               AND NOT EXISTS (SELECT 1 FROM runs run
+                    WHERE run.owner_user_id=@owner_user_id AND run.conversation_id=@conversation_id
+                      AND run.created_at <= @cutoff
+                      AND (run.completed_at IS NULL OR run.completed_at > @idle_since));
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+        command.Parameters.AddWithValue("cutoff", run.CutoffAt);
+        command.Parameters.AddWithValue("idle_since", run.CutoffAt - DreamIdlePeriod);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    // Holds a page's skill stage until the next night: skill learning has not yet decided the windows holding its
+    // messages, so there is nothing to compare a flag against yet.
+    internal async Task<bool> DeferDreamSkillStageAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
+            || page.ConversationId != run.ConversationId || page.Stage != DreamSkillStage.Stage) return false;
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using var defer = new NpgsqlCommand("""
+            UPDATE memory_dream_pages SET available_at=@next_night, updated_at=clock_timestamp()
+            WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND current_stage=4 AND completed_at IS NULL;
+            """, connection, transaction);
+        defer.Parameters.AddWithValue("next_night", NextDayStart(run.CutoffAt));
+        defer.Parameters.AddWithValue("page_id", page.Id);
+        defer.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        defer.Parameters.AddWithValue("agent_id", run.AgentId);
+        if (await defer.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     // Ends a page's skill stage without reading it: the conversation no longer qualifies (skill learning turned off, the
@@ -1000,11 +1054,7 @@ internal sealed partial class MemoryMaintenanceStore
                     WHEN @stage_complete AND ((current_stage=3 AND NOT @skill_stage) OR current_stage=4)
                         THEN clock_timestamp()
                     ELSE completed_at END,
-                -- The next local day start after the cutoff, so the next daily run finds the stage due.
-                available_at=CASE
-                    WHEN @stage_complete AND (current_stage < 3 OR (current_stage=3 AND @skill_stage))
-                        THEN @next_stage_at
-                    ELSE available_at END,
+                -- The next stage follows at once in the same run (available_at stays due by its cutoff).
                 updated_at=clock_timestamp()
             WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND conversation_id=@conversation_id AND current_stage=@stage
@@ -1016,7 +1066,6 @@ internal sealed partial class MemoryMaintenanceStore
             updatePage.Parameters.AddWithValue("unprocessable", unprocessable);
             updatePage.Parameters.AddWithValue("skill_stage", continueToSkillStage);
             updatePage.Parameters.AddWithValue("max_chunk", (long)page.Messages.Count);
-            updatePage.Parameters.AddWithValue("next_stage_at", NextDayStart(run.CutoffAt));
             updatePage.Parameters.AddWithValue("next_item_cursor", nextItemCursor);
             updatePage.Parameters.AddWithValue("next_character_offset", nextCharacterOffset);
             updatePage.Parameters.AddWithValue("page_id", page.Id);
@@ -2007,7 +2056,7 @@ internal sealed partial class MemoryMaintenanceStore
              AND active.conversation_id=conversation.id
              AND active.kind='dream' AND active.status IN ('pending','processing')
            ORDER BY active.created_at DESC, active.id DESC LIMIT 1),
-          fresh.messages, fresh.first_complete_at + @message_age,
+          fresh.messages, fresh.first_complete_at,
           latest.status, latest.last_error, COALESCE(latest.completed_at, latest.updated_at),
           schedule.last_assessment_at, schedule.last_failure_at,
           conversation.agent_backlog,
@@ -2105,7 +2154,6 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
         command.Parameters.AddWithValue("assurance_interval", ConsolidationAssuranceInterval);
-        command.Parameters.AddWithValue("message_age", DreamMessageAge);
         command.Parameters.AddWithValue("candidate_hold", DreamCandidateHoldLimit);
         command.Parameters.AddWithValue("transcript_limit", MaxStatusTranscripts);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -2284,7 +2332,7 @@ internal sealed partial class MemoryMaintenanceStore
             command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
             command.Parameters.AddWithValue("agent_id", run.AgentId);
             command.Parameters.AddWithValue("conversation_id", run.ConversationId!.Value);
-            command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
+            command.Parameters.AddWithValue("eligible_before", run.CutoffAt);
             command.Parameters.AddWithValue("stage_cutoff", LocalDays.DayStart(run.CutoffAt, _zone));
             command.Parameters.AddWithValue("initial_stage", initialStage);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

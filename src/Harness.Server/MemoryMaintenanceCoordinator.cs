@@ -196,11 +196,16 @@ internal sealed class MemoryMaintenanceCoordinator(
             throw new InvalidOperationException("A Dreaming page cursor exceeded its membership.");
         if (page.Stage == DreamSkillStage.Stage)
         {
-            // The skill stage reads a page only while it can still flag something; otherwise the page ends unread.
-            if (!await SkillStageWantedAsync(run, page, cancellationToken))
+            // The skill stage reads a page only while it can still flag something; otherwise the page ends unread. While
+            // skill learning has not yet decided the page's windows, the stage waits for the next night.
+            switch (await SkillStageAsync(run, page, cancellationToken))
             {
-                await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
-                return new(run, false);
+                case SkillLearningStore.DreamSkillStageDecision.Skip:
+                    await RequireTransitionAsync(store.FinishDreamSkillStageAsync(run, page, cancellationToken), run.Id);
+                    return new(run, false);
+                case SkillLearningStore.DreamSkillStageDecision.Wait:
+                    await RequireTransitionAsync(store.DeferDreamSkillStageAsync(run, page, cancellationToken), run.Id);
+                    return new(run, false);
             }
             page = page with { Messages = await WithToolOutlinesAsync(run, page.Messages, cancellationToken) };
         }
@@ -378,14 +383,15 @@ internal sealed class MemoryMaintenanceCoordinator(
     }
 
     // Whether a page finishing stage 3 goes on to the skill stage (DreamSkillStage): the owner learns skills, the
-    // conversation may be learned from, and a window holding the page's messages was passed over by the evidence gate.
+    // conversation may be learned from, and a window holding the page's messages was skipped by the evidence gate or is
+    // still waiting for it.
     private async Task<bool> ContinuesToSkillStageAsync(
         MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
-        page.Stage == 3 && await SkillStageWantedAsync(run, page, cancellationToken);
+        page.Stage == 3 && await SkillStageAsync(run, page, cancellationToken) != SkillLearningStore.DreamSkillStageDecision.Skip;
 
-    private async Task<bool> SkillStageWantedAsync(
+    private async Task<SkillLearningStore.DreamSkillStageDecision> SkillStageAsync(
         MemoryMaintenanceStore.MaintenanceRun run, MemoryMaintenanceStore.DreamPage page, CancellationToken cancellationToken) =>
-        skillLearning is not null && await skillLearning.DreamSkillStageWantedAsync(
+        skillLearning is null ? SkillLearningStore.DreamSkillStageDecision.Skip : await skillLearning.DreamSkillStageAsync(
             run.OwnerUserId, page.ConversationId, page.Messages.Select(message => message.Id).ToArray(), cancellationToken);
 
     // Each run's tool outline goes beside the first of its assistant messages on the page.
@@ -434,6 +440,15 @@ internal sealed class MemoryMaintenanceCoordinator(
             async length => await FitsDreamPromptAsync(provider, selected, length, prompt,
                 await DreamPromptTokenLimitCachedAsync(provider, stage, promptLimits, cancellationToken), cancellationToken));
         if (count == 0) return null;
+        // A full page (finished messages remain beyond it) is dreamed tonight whatever the conversation is doing; the
+        // partial tail waits until the conversation has been idle for DreamIdlePeriod at the cutoff. Legacy evidence
+        // predates this rule and is long settled.
+        if (!legacyStageOne && selected.Count == count)
+        {
+            var last = selected[^1];
+            var beyond = await store.LoadDreamMessageBatchAsync(run, 1, last.CreatedAt, last.Id, false, cancellationToken);
+            if (beyond.Messages.Count == 0 && !await store.DreamConversationIdleAsync(run, cancellationToken)) return null;
+        }
         selected.RemoveRange(count, selected.Count - count);
 
         var initialStage = legacyStageOne ? 2 : 1;

@@ -22,15 +22,10 @@ export function relativeWhen(iso: string, now: number): string {
 
 const whenWithRelative = (iso: string, now: number) => `${formatDateTime(iso)} (${relativeWhen(iso, now)})`
 
-/** The stage a conversation's open pages are waiting for: the earliest one. */
-function nextReviewNumber(transcript: Transcript): number {
-  return transcript.stageOnePages > 0 ? 1 : transcript.stageTwoPages > 0 ? 2 : 3
-}
-
 export type DreamWait = { when: string; why: string; tone: 'active' | 'waiting' | 'problem' }
 
 /** When Dreaming next reviews this conversation, and why then. `null` from an older server that sends no forecast. */
-export function describeDreamWait(transcript: Transcript, messageAgeHours: number, now: number): DreamWait | null {
+export function describeDreamWait(transcript: Transcript, idleHours: number, now: number): DreamWait | null {
   const state: DreamRunState | undefined = transcript.nextRunState
   if (state === undefined) return null
   const at = transcript.nextRunAt ? whenWithRelative(transcript.nextRunAt, now) : null
@@ -44,16 +39,13 @@ export function describeDreamWait(transcript: Transcript, messageAgeHours: numbe
       why: `The last review failed${transcript.lastRunError ? ` (${maintenanceFailureLabel(transcript.lastRunError)})` : ''}; it is tried again at the next midnight.`,
       tone: 'problem',
     }
-    case 'message_age': return waiting(transcript.newMessagesEligibleAt
-      ? `Its new messages are less than ${messageAgeHours} hours old; the first is old enough at ${formatDateTime(transcript.newMessagesEligibleAt)} and is reviewed at the midnight after.`
-      : `Its new messages are less than ${messageAgeHours} hours old.`)
-    case 'next_midnight': return waiting(`New messages passed ${messageAgeHours} hours after today’s review time; they are reviewed at the next midnight.`)
-    case 'next_stage': return waiting(`Review ${nextReviewNumber(transcript)} of 3 runs one night after the previous review.`)
+    case 'next_midnight': return waiting(`New messages are reviewed at the next midnight: full batches always, the rest once the conversation has been quiet for ${idleHours} hours.`)
+    case 'next_stage': return waiting('Its skill review waits a night for skill learning to finish reading the conversation.')
     case 'none': return { when: 'Not scheduled', why: 'Nothing is due; the remaining messages wait for an earlier review to be recorded.', tone: 'waiting' }
   }
 }
 
-const waitOrder: Record<DreamRunState, number> = { running: 0, queued: 1, due: 2, after_failure: 3, next_stage: 4, next_midnight: 4, message_age: 4, none: 5 }
+const waitOrder: Record<DreamRunState, number> = { running: 0, queued: 1, due: 2, after_failure: 3, next_stage: 4, next_midnight: 4, none: 5 }
 
 /** The conversations in the order a reader cares about: at work now, then failed, then by the next review (soonest first),
  * then by title. The server lists them by title; an older server's list (no forecast) keeps that order. */

@@ -61,7 +61,7 @@ function isRoutine(value: unknown): boolean {
     nullableTimestamp(value.lastSucceededAt) && timestamp(value.nextDueAt)
 }
 
-const dreamRunStates = new Set(['running', 'queued', 'due', 'after_failure', 'message_age', 'next_midnight', 'next_stage', 'none'])
+const dreamRunStates = new Set(['running', 'queued', 'due', 'after_failure', 'next_midnight', 'next_stage', 'none'])
 
 /** The Dream forecast of one conversation: all of it, or (an older server) none of it. */
 function isForecast(transcript: Record<string, unknown>): boolean {
@@ -93,7 +93,7 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
   const progress = isRecord(value) ? value.consolidationProgress : undefined
   if (!isRecord(value) || !isCuration(value.curation) ||
     !['pageCount', 'dreamBacklog', 'pendingDreamPages', 'delayedDreamPages', 'stageOnePages', 'stageTwoPages',
-      'stageThreePages', 'activeDreamTranscripts', 'unprocessableDreamMessages', 'messageAgeHours', 'consolidationAssuranceDays',
+      'stageThreePages', 'activeDreamTranscripts', 'unprocessableDreamMessages', 'idleHours', 'consolidationAssuranceDays',
       'consolidationTargetCatchUpDays', 'consolidationHardCallLimit'].every((field) => count(value[field])) ||
     !(value.stageFourPages === undefined || count(value.stageFourPages)) ||
     !(value.maintenanceTimeZone === undefined || typeof value.maintenanceTimeZone === 'string' && value.maintenanceTimeZone.length > 0) ||

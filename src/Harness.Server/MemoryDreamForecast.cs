@@ -2,7 +2,8 @@
 // rules (MemoryMaintenanceStore.EnsureDueRunsAsync) applied to the evidence maintenance status
 // reads. A run is created at the first scheduling scan of a local day D when the conversation
 // has no active run, no failure and no assessment on or after D, and evidence due by D: an open
-// page available by D, or a completed turn that was a message age old by D.
+// page available by D, or a turn finished by D (its full pages are read that night, the rest once
+// the conversation has been idle MemoryMaintenanceStore.DreamIdlePeriod).
 internal static class MemoryDreamForecast
 {
     // Why the next run is when it is.
@@ -10,9 +11,8 @@ internal static class MemoryDreamForecast
     internal const string Queued = "queued";                // a run waits for the maintenance worker
     internal const string Due = "due";                      // the next scheduling scan creates the run
     internal const string AfterFailure = "after_failure";   // the last run failed; the next midnight retries
-    internal const string MessageAge = "message_age";       // the first new message is not old enough yet
     internal const string NextMidnight = "next_midnight";   // new messages came of age after today's run time
-    internal const string NextStage = "next_stage";         // reviewed pages wait a night for their next review
+    internal const string NextStage = "next_stage";         // a page's skill review waits a night for skill learning
     internal const string None = "none";                    // nothing the scheduler acts on
 
     internal sealed record Forecast(string State, DateTime? NextRunAt);
@@ -36,7 +36,7 @@ internal static class MemoryDreamForecast
         if (next <= LocalDays.DayStart(nowUtc, zone)) return new(Due, null);
         if (afterFailure == next && afterFailure > byEvidence) return new(AfterFailure, next);
         if (pagesFirst) return new(NextStage, next);
-        return new(evidenceAt > nowUtc ? MessageAge : NextMidnight, next);
+        return new(NextMidnight, next);
     }
 
     // The first day start at or after the instant.

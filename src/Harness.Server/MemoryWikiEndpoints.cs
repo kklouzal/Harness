@@ -180,7 +180,8 @@ internal static class MemoryWikiEndpoints
             status.StageFourPages,
             status.ActiveDreamTranscripts,
             status.UnprocessableDreamMessages,
-            messageAgeHours = (int)MemoryMaintenanceStore.DreamMessageAge.TotalHours,
+            // A conversation's unfinished tail is dreamed once it has been idle this long at midnight; full pages always.
+            idleHours = (int)MemoryMaintenanceStore.DreamIdlePeriod.TotalHours,
             maintenanceTimeZone = maintenanceStore.TimeZoneName,
             // The next local midnight, when the next daily Dreaming and consolidation cycle starts.
             nextCycleAt = maintenanceStore.NextCycleAt,

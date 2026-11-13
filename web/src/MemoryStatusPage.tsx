@@ -142,7 +142,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
 
       {status && <section aria-labelledby="memory-status-dreaming" className={`${workspaceClasses.surface} memory-status-section`}>
         <WorkspaceSurfaceHeader
-          description={`Every night Dreaming reads this agent’s conversations and proposes what is worth keeping in the Wiki. A message is read once its turn has been finished for ${status.messageAgeHours} hours, and each batch of messages is reviewed three times on three nights (facts, then decisions, then corrections).`}
+          description={`Every night Dreaming reads this agent’s conversations and proposes what is worth keeping in the Wiki. At midnight it reads full batches of finished messages, and a conversation’s remaining messages once it has been quiet for ${status.idleHours} hours; each batch is reviewed three times in a row (facts, then decisions, then corrections), then once more for possible skills while skill learning is on.`}
           title="Dreaming" titleId="memory-status-dreaming" />
         <dl className="memory-status-facts">
           {nextCycle && <div><dt>Next run</dt><dd>{nextCycle}</dd></div>}
@@ -162,7 +162,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
             <caption className="visually-hidden">Conversations waiting for Dreaming</caption>
             <thead><tr><th scope="col">Conversation</th><th scope="col">Waiting</th><th scope="col">Next review</th><th scope="col">Why then</th></tr></thead>
             <tbody>{sortDreamTranscripts(status.transcripts).map((transcript) => {
-              const wait = describeDreamWait(transcript, status.messageAgeHours, now)
+              const wait = describeDreamWait(transcript, status.idleHours, now)
               return <tr key={transcript.conversationId}>
                 <th scope="row"><button className="memory-conversation-link" onClick={() => showConversation(transcript.conversationId)}
                   title="Open this conversation in Chat" type="button">{transcript.title || 'Untitled conversation'}</button>

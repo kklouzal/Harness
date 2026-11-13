@@ -752,25 +752,33 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     internal const string PassedOverFlag = "gated:no_error_fix";
     internal const string NoToolWorkFlag = "gated:no_tool_execution";
 
+    internal enum DreamSkillStageDecision { Skip, Run, Wait }
+
     // Dreaming's skill stage (DreamSkillStage) reads a page only while the owner learns skills, the conversation may be
     // learned from (a multi-user channel only when its binding allows memory lookups), and a window holding one of the
     // page's messages was skipped by the evidence gate (with or without tool work): otherwise a flag could change nothing.
-    internal async Task<bool> DreamSkillStageWantedAsync(Guid owner, Guid conversation, IReadOnlyCollection<Guid> messages, CancellationToken token)
+    // While such a window is still waiting for its gate (queued, not yet decided), the stage waits for it.
+    internal async Task<DreamSkillStageDecision> DreamSkillStageAsync(Guid owner, Guid conversation, IReadOnlyCollection<Guid> messages, CancellationToken token)
     {
-        if (messages.Count == 0) return false;
+        if (messages.Count == 0) return DreamSkillStageDecision.Skip;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         await using var command = new NpgsqlCommand($"""
+            WITH windows AS MATERIALIZED (
+                SELECT j.stage,j.state->>'Flag' AS flag FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                WHERE s.owner_user_id=@owner AND s.conversation_id=@conversation
+                  AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x
+                      WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages)))
             SELECT EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode<>'disabled')
-              AND NOT harness_memory_lookups_blocked(@owner,@conversation)
-              AND EXISTS(SELECT 1 FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
-                  WHERE s.owner_user_id=@owner AND s.conversation_id=@conversation AND j.stage='done'
-                    AND j.state->>'Flag' IN ('{PassedOverFlag}','{NoToolWorkFlag}')
-                    AND EXISTS(SELECT 1 FROM jsonb_array_elements(j.state->'Sources') x
-                        WHERE x->>'Kind'='message' AND (x->>'Id')::uuid=ANY(@messages)));
+                  AND NOT harness_memory_lookups_blocked(@owner,@conversation),
+              EXISTS(SELECT 1 FROM windows WHERE stage='done' AND flag IN ('{PassedOverFlag}','{NoToolWorkFlag}')),
+              EXISTS(SELECT 1 FROM windows WHERE stage IN ('discovery','distill','review','publish') AND flag IS NULL);
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("conversation", conversation);
         command.Parameters.AddWithValue("messages", messages.ToArray());
-        return await command.ExecuteScalarAsync(token) is true;
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        if (!reader.GetBoolean(0)) return DreamSkillStageDecision.Skip;
+        return reader.GetBoolean(1) ? DreamSkillStageDecision.Run : reader.GetBoolean(2) ? DreamSkillStageDecision.Wait : DreamSkillStageDecision.Skip;
     }
 
     // The tool outline of each run (DreamSkillStage.Outline): its completed tool calls in run order, bounded per run.

@@ -198,7 +198,7 @@ type MemoryMaintenanceRoutine = {
   nextDueAt: string
 }
 
-export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'message_age' | 'next_midnight' | 'next_stage' | 'none'
+export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'next_midnight' | 'next_stage' | 'none'
 
 export type MemoryMaintenanceStatus = {
   curation?: {
@@ -221,7 +221,8 @@ export type MemoryMaintenanceStatus = {
   stageFourPages?: number
   activeDreamTranscripts: number
   unprocessableDreamMessages: number
-  messageAgeHours: number
+  /** A conversation's unfinished tail is dreamed once it has been idle this long at midnight; full pages always. */
+  idleHours: number
   /** The server's local time zone: Dreaming and consolidation start after its midnight. Absent from older servers. */
   maintenanceTimeZone?: string
   consolidationAssuranceDays: number
