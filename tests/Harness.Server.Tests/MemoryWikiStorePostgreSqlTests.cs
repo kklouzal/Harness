@@ -497,6 +497,59 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
         }
     }
 
+    // Production 2026-11-13: a backlog of slow Dream candidates filled every sweep, so Dreaming got one quantum per
+    // eight curation batches. A Dream-only batch ends the sweep; the explicit batch claimed ahead of it does not.
+    [PostgreSqlFact]
+    public async Task CuratorSweepEndsAfterOneDreamOnlyBatch()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-dream-sweep-{Guid.NewGuid():N}", "Memory Worker Dream Sweep"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "dream-sweep-agent");
+            var queue = new MemoryEditQueue(connectionString);
+            for (var index = 0; index < 3 * MemoryCuratorWorker.BatchSize; index++)
+                await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, $"dream-candidate-{index}");
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    "UPDATE memory_write_candidates SET origin='dream', evidence_message_ids=ARRAY[gen_random_uuid()] WHERE owner_user_id=@owner",
+                    connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+            for (var index = 0; index < MemoryCuratorWorker.BatchSize; index++)
+                await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, $"explicit-candidate-{index}");
+            var providerCalls = 0;
+            var handler = new DelegateHandler(async (request, cancellationToken) =>
+            {
+                providerCalls++;
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var sourceJson = JsonDocument.Parse(body.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                return CuratorResponse(new
+                {
+                    operations = Array.Empty<object>(),
+                    suppressMemoryIds = Array.Empty<string>()
+                }, sourceJson.RootElement);
+            });
+            var worker = CreateWorker(queue, new MemoryWikiStore(connectionString), owner.Id, handler);
+
+            // The explicit batch, then one Dream batch.
+            Assert.Equal(2 * MemoryCuratorWorker.BatchSize, await worker.ProcessAvailableAsync());
+            Assert.Equal(2, providerCalls);
+            Assert.Equal(MemoryCuratorWorker.BatchSize, await worker.ProcessAvailableAsync());
+            Assert.Equal(3, providerCalls);
+            Assert.Equal((long)MemoryCuratorWorker.BatchSize, await CandidateCountByOwner(connectionString, owner.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task UpsertPreservesIdentityAndCreation_AdvancesUpdate_AndScopesAllReads()
     {

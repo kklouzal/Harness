@@ -187,8 +187,11 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
 
         await f.Sql("UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE owner_user_id=@owner AND agent_id=@agent");
-        // Each member is now claimed alone: the supported proposal is approved, the other is rejected twice.
-        Assert.Equal(2, await worker.ProcessAvailableAsync(f.Token));
+        // Each member is now claimed alone, one Dream batch per sweep: the supported proposal is approved, the other
+        // is rejected twice.
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal([2, 2, 1], batches);
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal([2, 2, 1, 1, 1], batches);
         Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", supported)));
         Assert.Equal("failed", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", unsupported)));
