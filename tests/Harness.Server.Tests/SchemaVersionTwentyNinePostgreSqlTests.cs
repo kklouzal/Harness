@@ -14,7 +14,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyNinePostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyEightSql = """
+    internal const string RestoreSchemaTwentyEightSql = SchemaVersionThirtyPostgreSqlTests.RestoreSchemaTwentyNineSql + """
         UPDATE harness_schema_version SET version = 28;
         DROP TABLE IF EXISTS skill_curator_events, skill_curator_state, skill_observations, skill_usage_reviews, skill_uses,
             skill_aliases, skill_signatures;

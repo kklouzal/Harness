@@ -687,6 +687,68 @@ public sealed class SkillLearningTests
         }), References)).Reason);
     }
 
+    // A window Dreaming's skill review flagged (dreaming:<kind>) is judged by the usual bar, except that a prose kind may
+    // rest on the user's own message instead of execution evidence, and a method the user stated (procedure_taught, or an
+    // explicit_request found afterwards) need not show its outcome in a tool result. Only skill_save ("requested") is the
+    // user's decision: it alone skips worthiness and publishes active.
+    [Fact]
+    public void DreamingFlagsRelaxAdmissionAndReviewOnlyForProseAndStatedMethods()
+    {
+        string Dreaming(string kind) => SkillLearningStore.DreamFlagPrefix + kind;
+        Assert.True(SkillLearningWorker.UserAsked("requested"));
+        foreach (var flag in new[] { Dreaming("explicit_request"), Dreaming("procedure_taught"), "audit", null })
+            Assert.False(SkillLearningWorker.UserAsked(flag));
+        Assert.Equal([Dreaming("explicit_request"), Dreaming("procedure_taught")],
+            DreamSkillStage.Kinds.Select(Dreaming).Where(SkillLearningWorker.UserStated));
+        Assert.Equal(DreamSkillStage.ProseKinds.Select(Dreaming), DreamSkillStage.Kinds.Select(Dreaming).Where(SkillLearningWorker.ProseFlag));
+        foreach (var flag in new[] { "requested", "audit", SkillLearningStore.PassedOverFlag, "queued:" + Dreaming("correction"), null })
+            Assert.False(SkillLearningWorker.ProseFlag(flag) || SkillLearningWorker.UserStated(flag));
+
+        SkillLearningEvidence Item(string reference, string kind, string origin) => new(reference, kind, "content", false, origin);
+        IReadOnlyList<SkillLearningEvidence> evidence = [Item("m", "message", "user_request"), Item("a", "message", "assistant_report"),
+            Item("o", "message", "delegated_instruction"), Item("t", "tool", "tool_result")];
+        DistilledCandidate Candidate(string[] refs, string kind = "technique", int nonObvious = 1) =>
+            new(SkillContractTests.Example, refs, null, null, kind, nonObvious);
+        // The user's own message stands in for execution only under a prose flag; an assistant's or a delegated one never.
+        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["m"]), evidence));
+        Assert.Null(SkillLearningWorker.Admit(Candidate(["m"]), evidence, userEvidence: true));
+        Assert.Equal("no_execution_evidence", SkillLearningWorker.Admit(Candidate(["a", "o"]), evidence, userEvidence: true));
+        // Every other rule still applies.
+        Assert.Equal("kind_conversation_or_persona", SkillLearningWorker.Admit(Candidate(["m"], "conversation_or_persona"), evidence, userEvidence: true));
+        Assert.Equal("nothing_non_obvious", SkillLearningWorker.Admit(Candidate(["m"], nonObvious: 0), evidence, userEvidence: true));
+        var routines = SkillLearningWorker.AdmitRoutines([new("Outline scenes", "Beats", ["m"], "", "technique"),
+            new("Outline scenes", "Beats", ["a"], "", "technique"), new("Chat", "None", ["m"], "", "conversation_or_persona")], evidence, userEvidence: true);
+        Assert.Equal(["m"], Assert.Single(routines.Admitted).EvidenceRefs);
+        Assert.Equal(["no_execution_evidence", "kind_conversation_or_persona"], routines.Dropped.Select(item => item.Reason));
+
+        // A stated method's review does not hinge on outcomeSupported; every other check still decides it.
+        string Review(bool outcome, bool source = true) => JsonSerializer.Serialize(new
+        {
+            checks = SkillContractTests.ReviewChecks(sourceFidelity: source, outcomeSupported: outcome),
+            evidenceRefs = new[] { Source.ToString("D") },
+            issues = Array.Empty<string>(),
+            readRequests = Array.Empty<SkillLearningRead>()
+        });
+        Assert.False(SkillLearningContract.Review(Review(outcome: false), References).Approved);
+        Assert.True(SkillLearningContract.Review(Review(outcome: false), References, stated: true).Approved);
+        Assert.False(SkillLearningContract.Review(Review(outcome: false, source: false), References, stated: true).Approved);
+        Assert.False(SkillLearningContract.Review(JsonSerializer.Serialize(new
+        {
+            checks = SkillContractTests.ReviewChecks(outcomeSupported: false, reusableClass: false),
+            evidenceRefs = new[] { Source.ToString("D") },
+            issues = Array.Empty<string>(),
+            readRequests = Array.Empty<SkillLearningRead>()
+        }), References, stated: true).Approved);
+
+        // A prose flag is judged as a method: role-play or writing is no longer excluded wholesale, facts still are.
+        var state = new SkillLearningState([], [], 0, null, [], [], Flag: Dreaming("correction"), Note: "Keep the beat order.");
+        var prose = SkillLearningWorker.DiscoveryInput(state, References);
+        Assert.Contains("role-play, writing, research or planning can hold a skill", prose, StringComparison.Ordinal);
+        Assert.DoesNotContain("casual conversation, greetings, role-play", prose, StringComparison.Ordinal);
+        Assert.Contains("casual conversation, greetings, role-play",
+            SkillLearningWorker.DiscoveryInput(state with { Flag = Dreaming("error_fix") }, References), StringComparison.Ordinal);
+    }
+
     // Window signals (shared with the post-run pass): only an error then a fix triggers an evaluation by itself.
     [Fact]
     public void WindowSignalsTriggerOnlyOnAnErrorThenAFix()
