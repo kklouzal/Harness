@@ -1627,7 +1627,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         .Take(MaxConsolidationDeletes)
         .ToArray();
 
-    private static string SerializeDreamSource(
+    internal static string SerializeDreamSource(
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages,
         int stage) => stage == DreamSkillStage.Stage ? DreamSkillStage.Source(messages) :
         JsonSerializer.Serialize(new
@@ -1644,7 +1644,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     // invalid-decision cause (live replay: one mangled hex group); Core maps back.
     internal static string DreamHandle(int index) => $"m{index + 1}";
 
-    private static string DreamPrompt(int stage) => stage switch
+    internal static string DreamPrompt(int stage) => stage switch
     {
         1 => DreamSystemPrompt,
         2 => DreamStageTwoSystemPrompt,
@@ -1654,7 +1654,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     };
 
     // Stages 1-3 decide memory edits; stage 4 returns skill signals (DreamSkillStage) under its own schema.
-    private static HarnessTextCompletionOptions DreamOptions(int stage) =>
+    internal static HarnessTextCompletionOptions DreamOptions(int stage) =>
         stage == DreamSkillStage.Stage ? DreamSkillOptions : DreamCountOptions;
 
     private static int DreamStage(string systemPrompt) =>
