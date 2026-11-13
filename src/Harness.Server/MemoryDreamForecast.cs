@@ -11,7 +11,7 @@ internal static class MemoryDreamForecast
     internal const string Queued = "queued";                // a run waits for the maintenance worker
     internal const string Due = "due";                      // the next scheduling scan creates the run
     internal const string AfterFailure = "after_failure";   // the last run failed; the next midnight retries
-    internal const string NextMidnight = "next_midnight";   // new messages came of age after today's run time
+    internal const string NextMidnight = "next_midnight";   // new messages finished after today's run time, or a tail waits for the conversation to be idle
     internal const string NextStage = "next_stage";         // an open page continues at the next midnight (usually a deferred skill review)
     internal const string None = "none";                    // nothing the scheduler acts on
 
