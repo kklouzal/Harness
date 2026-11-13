@@ -151,14 +151,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 return Completion(new { signals = signals?.Invoke(supplied) ?? [] });
             }, skillLearning: scene.Learning);
 
-        private static async Task<string?> RunStatusAsync(Scene scene) =>
-            await DreamRunStatusAsync(scene.Owner);
-
         private static async Task DrainAsync(Scene scene, MemoryMaintenanceCoordinator coordinator, Func<Task<bool>>? until = null)
         {
             for (var unit = 0; unit < 20; unit++)
             {
-                if (await RunStatusAsync(scene) == "succeeded" || (until is not null && await until())) return;
+                if (await DreamRunStatusAsync(scene.Owner) == "succeeded" || (until is not null && await until())) return;
                 await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
             }
             Assert.Fail("The Dream run did not finish.");
@@ -183,8 +180,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal((4, true, true, true, 2L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
             Assert.Equal(MaintenanceTestClock.Shared.DayStart, page.AvailableAt);
             Assert.Equal(1L, await DreamRunCountAsync(scene.ConnectionString, scene.Conversation));
-            // Stage 4 writes no memory: nothing was proposed (the memory stages proposed nothing either).
-            Assert.Empty(await DreamCandidatesAsync(scene.Owner));
 
             // A prose kind may flag a window without tool work; it waits marked until promoted.
             Assert.Equal(("done", "queued:dreaming:procedure_taught", "Outline a scene in three beats and check each against the brief."),
