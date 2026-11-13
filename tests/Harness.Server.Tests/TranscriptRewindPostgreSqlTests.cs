@@ -341,8 +341,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     SELECT '{retracted:D}'::uuid, 0, @runless_visible UNION ALL SELECT '{retracted:D}'::uuid, 1, @r2_user
                     UNION ALL SELECT '{finished:D}'::uuid, 0, id FROM messages WHERE run_id=@r2 AND role='assistant'
                     UNION ALL SELECT '{visible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0
-                    UNION ALL SELECT '{skillHidden:D}'::uuid, 0, @r2_user
-                    UNION ALL SELECT '{skillVisible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0;
+                    UNION ALL SELECT '{skillHidden:D}'::uuid, 0, @runless_hidden
+                    UNION ALL SELECT '{skillVisible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=1;
                     INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
                         evidence_message_ids, dream_maintenance_run_id, dream_page_id, dream_stage)
                     SELECT gen_random_uuid(), @owner, @agent, 'remember', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
