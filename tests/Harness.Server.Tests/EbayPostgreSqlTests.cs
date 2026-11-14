@@ -186,15 +186,24 @@ public sealed class EbaySettingsPostgreSqlTests
         first.EnsureSuccessStatusCode(); Assert.True(first.Headers.CacheControl!.NoStore);
         using var unknown = await client.PutAsJsonAsync("/api/ebay/settings", new
         {
-            expectedRevision = Guid.Empty, enabled = false, marketplace = "EBAY_US", credentialAction = "replace",
-            clientId = EbayTests.Fake.Id, clientSecret = "PRIVATE_REJECTED", owner = Guid.NewGuid()
+            expectedRevision = Guid.Empty,
+            enabled = false,
+            marketplace = "EBAY_US",
+            credentialAction = "replace",
+            clientId = EbayTests.Fake.Id,
+            clientSecret = "PRIVATE_REJECTED",
+            owner = Guid.NewGuid()
         }, Token);
         Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
         Assert.DoesNotContain("PRIVATE_REJECTED", await unknown.Content.ReadAsStringAsync(Token), StringComparison.Ordinal);
         using var saved = await client.PutAsJsonAsync("/api/ebay/settings", new
         {
-            expectedRevision = Guid.Empty, enabled = true, marketplace = "EBAY_US", credentialAction = "replace",
-            clientId = EbayTests.Fake.Id, clientSecret = EbayTests.Fake.Secret
+            expectedRevision = Guid.Empty,
+            enabled = true,
+            marketplace = "EBAY_US",
+            credentialAction = "replace",
+            clientId = EbayTests.Fake.Id,
+            clientSecret = EbayTests.Fake.Secret
         }, Token);
         saved.EnsureSuccessStatusCode();
         var body = await saved.Content.ReadAsStringAsync(Token);

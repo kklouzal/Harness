@@ -288,8 +288,11 @@ public sealed class EbayTests
             total = 20,
             itemSummaries = Enumerable.Range(0, 20).Select(index => new
             {
-                itemId = $"v1|{index}|0", title, condition = string.Concat(Enumerable.Repeat("Condition ", 30)),
-                price = new { value = "1.00", currency = "USD" }, itemWebUrl = "https://www.ebay.com/itm/" + new string('9', 1500)
+                itemId = $"v1|{index}|0",
+                title,
+                condition = string.Concat(Enumerable.Repeat("Condition ", 30)),
+                price = new { value = "1.00", currency = "USD" },
+                itemWebUrl = "https://www.ebay.com/itm/" + new string('9', 1500)
             })
         }));
         var result = await f.Client.SearchAsync(Fake.Credentials, Search("a", limit: 20), Token);
@@ -307,7 +310,10 @@ public sealed class EbayTests
             Assert.EndsWith("/item/get_item_by_legacy_id", path, StringComparison.Ordinal);
             return Json(JsonSerializer.Serialize(new
             {
-                itemId = "v1|555|0", title = "Camera", conditionDescription = "Small scratch on the screen.", price = new { value = "500.00", currency = "USD" },
+                itemId = "v1|555|0",
+                title = "Camera",
+                conditionDescription = "Small scratch on the screen.",
+                price = new { value = "500.00", currency = "USD" },
                 seller = new { username = "PRIVATE_SELLER", feedbackPercentage = "100.0", feedbackScore = 7, sellerAccountType = "BUSINESS" },
                 returnTerms = new { returnsAccepted = true, returnPeriod = new { value = 30, unit = "DAY" }, returnShippingCostPayer = "BUYER" },
                 localizedAspects = new object[] { new { name = "Brand", value = "Sony" }, new { name = "Model", value = "A7 III" }, new { name = "Brand", value = "Alpha" } },

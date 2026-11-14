@@ -23,19 +23,27 @@ internal static class EbayTool
     // Tool value -> Browse API sort value (item_summary/search "sort"); best_match sends none.
     internal static readonly IReadOnlyDictionary<string, string?> Sorts = new Dictionary<string, string?>(StringComparer.Ordinal)
     {
-        ["best_match"] = null, ["price_low"] = "price", ["price_high"] = "-price", ["newest"] = "newlyListed", ["ending_soon"] = "endingSoonest"
+        ["best_match"] = null,
+        ["price_low"] = "price",
+        ["price_high"] = "-price",
+        ["newest"] = "newlyListed",
+        ["ending_soon"] = "endingSoonest"
     };
 
     // Buy API Field Filters: conditions:{NEW|USED}; refurbished conditions only through conditionIds (Certified, Excellent,
     // Very Good, Good and Seller refurbished: 2000, 2010, 2020, 2030, 2500).
     internal static readonly IReadOnlyDictionary<string, string> Conditions = new Dictionary<string, string>(StringComparer.Ordinal)
     {
-        ["new"] = "conditions:{NEW}", ["used"] = "conditions:{USED}", ["refurbished"] = "conditionIds:{2000|2010|2020|2030|2500}"
+        ["new"] = "conditions:{NEW}",
+        ["used"] = "conditions:{USED}",
+        ["refurbished"] = "conditionIds:{2000|2010|2020|2030|2500}"
     };
 
     internal static readonly IReadOnlyDictionary<string, string> BuyingOptions = new Dictionary<string, string>(StringComparer.Ordinal)
     {
-        ["buy_it_now"] = "FIXED_PRICE", ["auction"] = "AUCTION", ["best_offer"] = "BEST_OFFER"
+        ["buy_it_now"] = "FIXED_PRICE",
+        ["auction"] = "AUCTION",
+        ["best_offer"] = "BEST_OFFER"
     };
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,

@@ -270,9 +270,22 @@ internal static class EbayMarketplaces
     internal const string Default = "EBAY_US";
     internal static readonly IReadOnlyDictionary<string, string> Currencies = new Dictionary<string, string>(StringComparer.Ordinal)
     {
-        ["EBAY_US"] = "USD", ["EBAY_AT"] = "EUR", ["EBAY_AU"] = "AUD", ["EBAY_BE"] = "EUR", ["EBAY_CA"] = "CAD", ["EBAY_CH"] = "CHF",
-        ["EBAY_DE"] = "EUR", ["EBAY_ES"] = "EUR", ["EBAY_FR"] = "EUR", ["EBAY_GB"] = "GBP", ["EBAY_HK"] = "HKD", ["EBAY_IE"] = "EUR",
-        ["EBAY_IT"] = "EUR", ["EBAY_NL"] = "EUR", ["EBAY_PL"] = "PLN", ["EBAY_SG"] = "SGD"
+        ["EBAY_US"] = "USD",
+        ["EBAY_AT"] = "EUR",
+        ["EBAY_AU"] = "AUD",
+        ["EBAY_BE"] = "EUR",
+        ["EBAY_CA"] = "CAD",
+        ["EBAY_CH"] = "CHF",
+        ["EBAY_DE"] = "EUR",
+        ["EBAY_ES"] = "EUR",
+        ["EBAY_FR"] = "EUR",
+        ["EBAY_GB"] = "GBP",
+        ["EBAY_HK"] = "HKD",
+        ["EBAY_IE"] = "EUR",
+        ["EBAY_IT"] = "EUR",
+        ["EBAY_NL"] = "EUR",
+        ["EBAY_PL"] = "PLN",
+        ["EBAY_SG"] = "SGD"
     };
     internal static readonly string[] All = [.. Currencies.Keys];
     internal static string Currency(string marketplace) => Currencies[marketplace];
