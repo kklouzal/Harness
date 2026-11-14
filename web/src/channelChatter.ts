@@ -25,7 +25,7 @@ export type ChatterScore = {
   people: ChatterPerson[]
   decisions: {
     live: ChatterDecision
-    liveReason: 'call' | 'mention' | 'native' | 'always' | 'none'
+    liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'none'
     legacy: ChatterDecision
     /** Null only with an `error`: no shadow decision without scores. */
     shadow: ChatterDecision | null
@@ -56,7 +56,7 @@ export const CHATTER_MAX_HELD = 1_000
 
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
 const DECISIONS = ['respond', 'ignore'] as const
-const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'none'] as const
+const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'none'] as const
 const SHADOW_REASONS = ['call', 'score', 'follow_up', 'native', 'always', 'none'] as const
 const MAX_PEOPLE = 8
 
@@ -447,7 +447,7 @@ export function formatProbability(value: number): string {
 }
 
 export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveReason'], string>> = {
-  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', none: 'not addressed',
+  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold', none: 'not addressed',
 }
 export const SHADOW_REASON_TEXT: Readonly<Record<NonNullable<ChatterScore['decisions']['shadowReason']>, string>> = {
   call: 'name called', score: 'high score', follow_up: 'follow-up', native: 'mention or reply', always: 'always passes', none: 'no trigger',

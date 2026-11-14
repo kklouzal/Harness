@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  audienceThresholdFromPercent,
+  audienceThresholdPercent,
   accountAuthenticationReady,
   applyChannelAuthentication,
   bindingDisabledTools,
@@ -170,7 +172,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
-    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
+    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
   }])
@@ -207,7 +209,7 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
     channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.multiUser, true)
@@ -228,7 +230,7 @@ test('memory lookups are a strict boolean flag that only a multi-user binding ca
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
     channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: true,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: true, audienceThreshold: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.allowMemoryLookups, true)
@@ -237,6 +239,38 @@ test('memory lookups are a strict boolean flag that only a multi-user binding ca
   assert.throws(() => decodeChannelBindings([{ ...base, multiUser: false }]), /bindings response is invalid/)
   for (const invalid of [undefined, null, 0, 1, 'false', 'true'])
     assert.throws(() => decodeChannelBindings([{ ...base, allowMemoryLookups: invalid }]), /bindings response is invalid/)
+})
+
+test('the Audience threshold is null or a fraction in (0, 1] of a multi-user binding', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
+    agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
+    displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
+    nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
+    channelMode: 'text', requireAgentName: true, multiUser: true, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
+  }
+  for (const valid of [null, 0.98, 1, 0.001])
+    assert.equal(decodeChannelBindings([{ ...base, audienceThreshold: valid }])[0]?.audienceThreshold, valid)
+  for (const invalid of [undefined, 0, -0.5, 1.5, '0.9', Number.NaN, Number.POSITIVE_INFINITY, true])
+    assert.throws(() => decodeChannelBindings([{ ...base, audienceThreshold: invalid }]), /bindings response is invalid/)
+  assert.throws(() => decodeChannelBindings([{ ...base, multiUser: false, audienceThreshold: 0.98 }]), /bindings response is invalid/)
+  assert.equal(decodeChannelBindings([{ ...base, multiUser: false }])[0]?.audienceThreshold, null)
+})
+
+test('an Audience threshold percentage converts to the fraction the API takes and back', () => {
+  assert.deepEqual(audienceThresholdFromPercent('98'), { value: 0.98, error: null })
+  assert.deepEqual(audienceThresholdFromPercent(' 100 '), { value: 1, error: null })
+  assert.deepEqual(audienceThresholdFromPercent('92.5'), { value: 0.925, error: null })
+  assert.deepEqual(audienceThresholdFromPercent('0.1'), { value: 0.001, error: null })
+  for (const invalid of ['', '0', '0.05', '100.1', '-5', 'abc', '1e2'])
+    assert.match(audienceThresholdFromPercent(invalid).error ?? '', /percentage from 0.1 to 100/)
+  assert.equal(audienceThresholdPercent(0.98), '98')
+  assert.equal(audienceThresholdPercent(0.925), '92.5')
+  assert.equal(audienceThresholdPercent(1), '100')
 })
 
 test('voice coalescing is a strict boolean flag of voice bindings', () => {
@@ -248,7 +282,7 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single',
     channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, voiceStopPhrases: ['stop'], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.voiceCoalescing, true)
@@ -305,6 +339,7 @@ test('bindings carry their voice stop words as a bounded list of strings', () =>
     projectId: null, projectName: null, attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
     allowMemoryLookups: false,
+    audienceThreshold: null,
   }
   assert.deepEqual(decodeChannelBindings([base])[0]?.voiceStopPhrases, ['cancel', 'be quiet'])
   for (const invalid of [undefined, null, 'stop', [1], [''], ['x'.repeat(41)], Array.from({ length: 17 }, () => 'stop')])
@@ -320,7 +355,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
     channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   const [binding] = decodeChannelBindings([base])
@@ -431,7 +466,7 @@ test('bindings carry the tools switched off for them, as strings', () => {
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
     multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
-    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
+    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null,
   }])
   assert.ok(binding)
   assert.deepEqual(binding.disabledTools, ['exec', 'ssh'])
@@ -446,7 +481,7 @@ test('bindings carry active memory, which is never on for a multi-user binding o
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
     multiUser: false, voiceCoalescing: false, voiceStopPhrases: [], nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
-    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: [], activeMemory: true, activeMemorySummarize: 'off', allowMemoryLookups: false,
+    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: [], activeMemory: true, activeMemorySummarize: 'off', allowMemoryLookups: false, audienceThreshold: null,
   }])
   assert.ok(binding)
   assert.deepEqual([binding.activeMemory, binding.activeMemorySummarize], [true, 'off'])

@@ -277,7 +277,7 @@ try {
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
     nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: ['stop'], nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false }
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
@@ -642,6 +642,53 @@ try {
       assert.equal(await lookups.isChecked(), false)
       await save()
       assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).allowMemoryLookups], [true, false])
+    })
+    await check('the Audience threshold shows only with multi-user and the name requirement, saves a fraction, and clears with multi-user', async () => {
+      const audience = page.getByRole('checkbox', { name: 'Respond when Audience predicts the agent', exact: true })
+      const named = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
+      const threshold = page.getByLabel('Audience threshold (%)', { exact: true })
+      const detail = page.locator('div:has(> dt:text-is("Audience threshold")) > dd').first()
+      assert.equal(await detail.textContent(), 'off')
+      await edit()
+      assert.equal(await named.isChecked(), false)
+      assert.equal(await audience.count(), 0)
+      await named.check()
+      assert.equal(await audience.isChecked(), false)
+      assert.match(await page.locator('#channel-binding-audience-help').textContent(), /by name, mentions and replies always still work/)
+      assert.match(await page.locator('#channel-binding-audience-help').textContent(), /about 98%.*about 65%.*about 85% and 75%/)
+      assert.equal(await threshold.count(), 0)
+      await audience.check()
+      assert.equal(await threshold.inputValue(), '98')
+      await save()
+      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).audienceThreshold], [true, 0.98])
+      await page.getByText('respond at ≥ 98% · name calls still work', { exact: true }).waitFor()
+      await edit()
+      assert.equal(await audience.isChecked(), true)
+      await threshold.fill('0')
+      await page.getByRole('alert').filter({ hasText: 'The Audience threshold must be a percentage from 0.1 to 100.' }).first().waitFor()
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      assert.equal(await page.locator('#channel-binding-panel').isVisible(), true)
+      await threshold.fill('92.5')
+      await save()
+      assert.equal(multiUserSaves.at(-1).audienceThreshold, 0.925)
+      // Without the name requirement the field is hidden and the value kept, with no effect.
+      await edit()
+      await named.uncheck()
+      assert.equal(await audience.count(), 0)
+      await save()
+      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).audienceThreshold], [false, 0.925])
+      await page.getByText('respond at ≥ 92.5% · name calls still work · has no effect while Only respond when named is off', { exact: true }).waitFor()
+      await edit()
+      await option.uncheck()
+      await save()
+      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).audienceThreshold], [false, null])
+      await edit()
+      await option.check()
+      await named.check()
+      assert.equal(await audience.isChecked(), false)
+      await named.uncheck()
+      await save()
+      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).audienceThreshold], [true, null])
     })
     await check('a binding stays restricted until unticked, warns for every device even on Harness, and keeps the choice', async () => {
       const restrict = page.getByRole('checkbox', { name: 'Restrict to this node only', exact: true })

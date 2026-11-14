@@ -31,7 +31,7 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
       {score.unclear !== null && <span title="Probability that the addressee is unclear">unclear {formatProbability(score.unclear)}</span>}
       {score.toGroup !== null && <span title="Probability that the message was addressed to the whole group">group {formatProbability(score.toGroup)}</span>}
       <span className="chatter-decisions">
-        <Decision decision={decisions.live} differs={false} name="Live" reason={null} />
+        <Decision decision={decisions.live} differs={false} name="Live" reason={decisions.liveReason === 'audience' ? 'Audience' : null} />
         <Decision decision={decisions.legacy} differs={legacyDiffers} name="Legacy" reason={null} />
         <Decision decision={decisions.shadow} differs={shadowDiffers} name="Shadow" reason={null} />
       </span>

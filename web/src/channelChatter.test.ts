@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
+  CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, LIVE_REASON_TEXT, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
   formatProbability, mergeChatter, placeChatter, readShowChatter, transcriptRowTime, writeShowChatter,
   type ChannelChatterItem, type ChannelChatterPage, type ChatterQuery, type ChatterState,
 } from './channelChatter.ts'
@@ -301,4 +301,11 @@ test('a disposed runner publishes nothing more', async () => {
   release()
   await settle()
   assert.equal(view.published.filter((state) => state.items.length > 0).length, 0)
+})
+
+test('a message the Audience threshold admitted decodes with its live reason and label', () => {
+  const admitted = item(6, { state: 'admitted', messageId: 'm6', score: score({
+    decisions: { live: 'respond', liveReason: 'audience', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' } }) })
+  assert.equal(admitted.score!.decisions.liveReason, 'audience')
+  assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
 })
