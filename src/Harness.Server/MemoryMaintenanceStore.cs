@@ -347,6 +347,11 @@ internal sealed partial class MemoryMaintenanceStore
                             AND dream.agent_id=queued.agent_id
                             AND dream.kind='dream'
                             AND dream.status IN ('pending', 'processing')))))
+                -- Due Dream runs go oldest first, not by available_at, which every quantum's release, load deferral
+                -- or retry moves to now: ordering by it rotated through every pending conversation, interleaving their
+                -- stages so each page left the provider's prefix cache before its next stage. Oldest first keeps one
+                -- conversation's page chunks and stages back to back (LoadDueDreamPageAsync keeps the page) with its
+                -- byte-identical source warm; curation batches still alternate between quanta. Total work is unchanged.
                 ORDER BY CASE
                              WHEN queued.kind='consolidate'
                                AND queued.created_at <= clock_timestamp() - @consolidation_overdue
@@ -354,6 +359,7 @@ internal sealed partial class MemoryMaintenanceStore
                              WHEN queued.kind='dream' THEN 1
                              ELSE 2
                          END,
+                         CASE WHEN queued.kind='dream' THEN queued.created_at ELSE queued.available_at END,
                          queued.available_at, queued.created_at,
                          queued.id
                 FOR UPDATE SKIP LOCKED
