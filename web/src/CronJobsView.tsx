@@ -11,13 +11,17 @@ import {
   CRON_WEEKDAYS,
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
+  cronChannelLabel,
   cronDeliveryText,
+  cronDestinationText,
+  cronJobDelivers,
   cronJobIsActive,
   cronJobIsSettling,
   cronJobStatus,
   cronNextRunText,
   cronPromptPreview,
   cronScheduleSummary,
+  decodeCronDeliveryChannels,
   decodeCronJob,
   decodeCronJobs,
   decodeCronRuns,
@@ -29,6 +33,7 @@ import {
   mergeCronJobSnapshot,
   validateCronDuration,
   validateCronNextRun,
+  type CronDeliveryChannel,
   type CronJob,
   type CronRunSummary,
   type DurationParts,
@@ -75,8 +80,13 @@ type KeptCronDraft = {
   mode: 'create' | 'edit'; jobId: string | null; revision: number | null
   prompt: string; cadence: DurationParts; maximumDuration: DurationParts; isolated: boolean; oneShot: boolean
   nodeId: string | null; nextRun: string; nextRunEdited: boolean; selection: ConversationProviderSelection | null
-  scheduleKind: ScheduleKind; localTime: string; weekdays: number; deliver: boolean
+  scheduleKind: ScheduleKind; localTime: string; weekdays: number; destination: CronDestination
 }
+/** "Deliver results to": nowhere (Run history only), where the job was created, or a chosen channel binding. */
+type CronDestination = 'none' | 'origin' | `binding:${string}`
+const destinationOf = (job: CronJob): CronDestination =>
+  job.deliveryBinding ? `binding:${job.deliveryBinding.id}` : job.deliverToOrigin ? 'origin' : 'none'
+const destinationBinding = (destination: CronDestination) => destination.startsWith('binding:') ? destination.slice('binding:'.length) : null
 type ScheduleKind = 'interval' | 'calendar'
 const keptCronDrafts = new Map<string, KeptCronDraft>()
 
@@ -154,10 +164,11 @@ function CronRunList({ job, request }: { job: CronJob; request: ApiRequest }) {
   if (!runs || runs.length === 0) return null
   return (
     <details className="cron-run-list" open={runs.length <= 3}>
-      <summary>{runs.length === 50 ? 'Latest 50 runs' : runs.length === 1 ? '1 run' : `${runs.length} runs`}{job.deliverToOrigin ? ' and where each result went' : ''}</summary>
+      <summary>{runs.length === 50 ? 'Latest 50 runs' : runs.length === 1 ? '1 run' : `${runs.length} runs`}{cronJobDelivers(job) ? ' and where each result went' : ''}</summary>
+      <p className="muted">{cronDestinationText(job)}</p>
       <ol aria-label="Runs, newest first">
         {runs.map((run) => {
-          const delivery = cronDeliveryText(run, Boolean(job.deliverToOrigin))
+          const delivery = cronDeliveryText(run, cronJobDelivers(job))
           return (
             <li key={run.id}>
               <span className={`job-status ${run.status}`}>{run.timedOut ? 'timed out' : run.status}</span>
@@ -229,8 +240,10 @@ export function CronJobsView({
   const [scheduleKind, setScheduleKind] = useState<ScheduleKind>('interval')
   const [localTime, setLocalTime] = useState('09:00')
   const [weekdays, setWeekdays] = useState(CRON_WEEKDAYS)
-  // Whether each run's reply goes to where the job was created (only a job with such a place offers it).
-  const [deliver, setDeliver] = useState(false)
+  // Where each run's reply goes, and the agent's channels that can take it (read while the editor is open).
+  const [destination, setDestination] = useState<CronDestination>('none')
+  const [deliveryChannels, setDeliveryChannels] = useState<CronDeliveryChannel[] | null>(null)
+  const [deliveryChannelsError, setDeliveryChannelsError] = useState<string | null>(null)
   // The job whose run history is shown in the editor's place (the editor's own state, a draft included, stays as it is).
   const [historyJobId, setHistoryJobId] = useState<string | null>(null)
   // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
@@ -268,7 +281,7 @@ export function CronJobsView({
   keptDraftRef.current = dirty && formMode !== 'closed' && (formMode === 'create' || editRevision !== null) ? {
     mode: formMode, jobId: formMode === 'edit' ? editRevision!.id : null, revision: formMode === 'edit' ? editRevision!.revision : null,
     prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
-    scheduleKind, localTime, weekdays, deliver,
+    scheduleKind, localTime, weekdays, destination,
   } : null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
@@ -457,6 +470,21 @@ export function CronJobsView({
     return () => controller.abort()
   }, [formMode, request, selection?.providerId, selection?.model])
 
+  // The agent's channels a job can post its results to, read while the editor is open.
+  const editorOpen = formMode !== 'closed'
+  useEffect(() => {
+    setDeliveryChannels(null)
+    setDeliveryChannelsError(null)
+    if (!editorOpen || !agent) return
+    const controller = new AbortController()
+    void request<unknown>(`/api/agents/${encodeURIComponent(agent.id)}/cron-delivery-channels`, { signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) setDeliveryChannels(decodeCronDeliveryChannels(value))
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setDeliveryChannelsError(reason instanceof Error ? reason.message : 'The channels could not be loaded.')
+    })
+    return () => controller.abort()
+  }, [agent?.id, editorOpen, request])
+
   // A restored new-job draft is the editor's own from the render that shows it (until then the cleanup above keeps it).
   useEffect(() => {
     if (dirty && pendingRestoreRef.current?.mode === 'create') pendingRestoreRef.current = null
@@ -478,7 +506,7 @@ export function CronJobsView({
     setScheduleKind(draft.scheduleKind)
     setLocalTime(draft.localTime)
     setWeekdays(draft.weekdays)
-    setDeliver(draft.deliver)
+    setDestination(draft.destination)
     setPromptEdited(true)
     setSaveAttempted(false)
     setSelection(draft.selection)
@@ -540,7 +568,7 @@ export function CronJobsView({
     setScheduleKind('interval')
     setLocalTime('09:00')
     setWeekdays(CRON_WEEKDAYS)
-    setDeliver(false)
+    setDestination('none')
     setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
@@ -568,7 +596,7 @@ export function CronJobsView({
     setScheduleKind(job.localTime && job.weekdays ? 'calendar' : 'interval')
     setLocalTime(job.localTime ?? '09:00')
     setWeekdays(job.weekdays ?? CRON_WEEKDAYS)
-    setDeliver(Boolean(job.deliverToOrigin))
+    setDestination(destinationOf(job))
     setHistoryJobId(null)
     setDirty(false)
     setPromptEdited(false)
@@ -700,8 +728,11 @@ export function CronJobsView({
       ...(nextRunAt ? { nextRunAt } : {}),
       schedule: scheduleKind,
       ...(calendar ? { localTime, weekdays } : {}),
-      // Only a job with a place to report to has the setting.
-      ...(formMode === 'edit' && selectedJob?.origin ? { deliverToOrigin: deliver } : {}),
+      // An edit names the destination in full (a chosen channel, else where the job was created or nowhere); a new job
+      // has no origin, so only a chosen channel is sent.
+      ...(formMode === 'edit'
+        ? { deliverToOrigin: destination === 'origin', deliveryBindingId: destinationBinding(destination) }
+        : destinationBinding(destination) ? { deliveryBindingId: destinationBinding(destination) } : {}),
     }
     loadGenerationRef.current += 1
     setSaving(true)
@@ -1030,7 +1061,8 @@ export function CronJobsView({
                 {selectedJob.lastRun && <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? formatCronTime(selectedJob.lastRun.startedAt) : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? formatCronTime(selectedJob.lastRun.completedAt) : 'Not yet'}</dd></div></dl>}
                 {selectedJob.lastRun?.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
                 {selectedJob.pausedAt && <p className="muted" id="cron-paused-note">Paused {formatCronTime(selectedJob.pausedAt)}. No runs start until it is resumed.</p>}
-                {selectedJob.lastRun && cronDeliveryText(selectedJob.lastRun, Boolean(selectedJob.deliverToOrigin)) && <p className="muted cron-delivery">{cronDeliveryText(selectedJob.lastRun, Boolean(selectedJob.deliverToOrigin))}</p>}
+                <p className="muted cron-delivery">{cronDestinationText(selectedJob)}</p>
+                {selectedJob.lastRun && cronDeliveryText(selectedJob.lastRun, cronJobDelivers(selectedJob)) && <p className="muted cron-delivery">{cronDeliveryText(selectedJob.lastRun, cronJobDelivers(selectedJob))}</p>}
               </section>}
               <section aria-labelledby="cron-prompt-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Sent as a user turn in this job’s private execution history." meta={`${prompt.length.toLocaleString()} / 20,000`} title="Prompt" titleId="cron-prompt-title" />
@@ -1096,27 +1128,56 @@ export function CronJobsView({
                 </label>
                 <label className="cron-option-control" htmlFor="cron-one-shot">
                   <input aria-describedby="cron-one-shot-help" aria-labelledby="cron-one-shot-label" checked={oneShot} disabled={saving} id="cron-one-shot" onChange={(event) => setOneShot(event.target.checked)} type="checkbox" />
-                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time, then remove this job and its private execution history{selectedJob?.deliverToOrigin ? ' (after its result is delivered)' : ''}.</small></span>
+                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time, then remove this job and its private execution history{selectedJob && cronJobDelivers(selectedJob) ? ' (after its result is delivered)' : ''}.</small></span>
                 </label>
                 <p className="muted">{oneShot ? calendar ? 'Runs once, at the next chosen day and time.' : 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
               </section>
               <section aria-labelledby="cron-results-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Where each run’s reply goes. Every run stays in this job’s Run history either way." title="Results" titleId="cron-results-title" />
-                {formMode === 'edit' && selectedJob?.origin ? <>
-                  <label className="cron-option-control" htmlFor="cron-deliver">
-                    <input aria-describedby="cron-deliver-help" aria-labelledby="cron-deliver-label" checked={deliver} disabled={saving || selectedJob.origin.kind === 'voice'} id="cron-deliver" onChange={(event) => setDeliver(event.target.checked)} type="checkbox" />
-                    <span><strong id="cron-deliver-label">Send results to {cronOriginName(selectedJob)}</strong><small id="cron-deliver-help">{selectedJob.origin.kind === 'voice'
-                      ? 'This job was created in a voice session, which scheduled results are never spoken into.'
-                      : selectedJob.origin.kind === 'channel'
-                        ? 'The reply is posted in the channel where the job was created. A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.'
-                        : 'The reply appears in the conversation where the job was created, as a scheduled-job notice. A run that fails repeatedly reports once; a reply of exactly NO_REPLY adds nothing.'}</small></span>
-                  </label>
-                  {!selectedJob.origin.available && selectedJob.origin.kind !== 'voice' && <p className="job-error">{selectedJob.origin.kind === 'channel'
-                    ? 'That channel can no longer be reached (its binding was removed, disabled or moved), so results stay in Run history.'
-                    : 'That conversation no longer exists, so results stay in Run history.'}</p>}
-                </> : <p className="muted">{formMode === 'create'
-                  ? 'A job added here keeps its results in Run history. A job an agent creates in a conversation or a channel sends its results back there.'
-                  : 'This job was not created in a conversation, so its results stay in Run history.'}</p>}
+                {(() => {
+                  const origin = formMode === 'edit' ? selectedJob?.origin ?? null : null
+                  const chosenId = destinationBinding(destination)
+                  const offered = deliveryChannels?.filter((channel) => channel.unavailable === null) ?? []
+                  const chosen = offered.find((channel) => channel.id === chosenId) ?? null
+                  // The job's current channel, when it is not offered now (disabled, moved): kept, and marked.
+                  const saved = formMode === 'edit' && selectedJob?.deliveryBinding && !offered.some((channel) => channel.id === selectedJob.deliveryBinding!.id)
+                    ? selectedJob.deliveryBinding : null
+                  // The agent's other bindings are listed, unselectable, with why (a forum, a direct message, a voice channel …).
+                  const notOffered = deliveryChannels?.filter((channel) => channel.unavailable !== null && channel.id !== saved?.id) ?? []
+                  const help = destination === 'origin'
+                    ? origin?.kind === 'channel'
+                      ? 'The reply is posted in the channel where the job was created. A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.'
+                      : 'The reply appears in the conversation where the job was created, as a scheduled-job notice. A run that fails repeatedly reports once; a reply of exactly NO_REPLY adds nothing.'
+                    : chosenId
+                      ? `The reply is posted in that channel as one message, at most one every five minutes (only the newest waiting result is posted). A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.${chosen?.memoryLookupsBlocked ? ` This multi-user channel does not allow memory lookups, so this job’s runs cannot look up the agent’s memory either.${isolated ? '' : ' A continuous job keeps its earlier runs’ replies in its history, and a run can repeat them there; choose Isolated to start every run fresh.'}` : ''}`
+                      : origin?.kind === 'voice'
+                        ? 'Every run stays in Run history. This job was created in a voice session, which scheduled results are never spoken into.'
+                        : 'Every run stays in Run history; nothing is posted anywhere.'
+                  return <>
+                    <label className="cron-destination" htmlFor="cron-destination">Deliver results to
+                      <select aria-describedby={notOffered.length > 0 ? 'cron-destination-help cron-destination-not-offered' : 'cron-destination-help'} disabled={saving} id="cron-destination" value={destination}
+                        onChange={(event) => { setDestination(event.target.value as CronDestination); setError(null) }}>
+                        <option value="none">Nowhere (Run history only)</option>
+                        {origin && origin.kind !== 'voice' && <option value="origin">Where it was created: {cronOriginName(selectedJob!)}{origin.available ? '' : ' (unreachable)'}</option>}
+                        {saved && <option value={`binding:${saved.id}`}>{cronChannelLabel(saved)} (unavailable)</option>}
+                        {offered.map((channel) => <option key={channel.id} value={`binding:${channel.id}`}>{cronChannelLabel(channel)}</option>)}
+                        {notOffered.map((channel) => <option disabled key={channel.id} value={`binding:${channel.id}`}>{cronChannelLabel(channel)} (not available)</option>)}
+                      </select>
+                      <small id="cron-destination-help">{help}</small>
+                    </label>
+                    {notOffered.length > 0 && <div className="cron-destination-not-offered" id="cron-destination-not-offered">
+                      <small className="muted">Not offered:</small>
+                      <ul>{notOffered.map((channel) => <li key={channel.id}><small className="muted">{cronChannelLabel(channel)}: {channel.unavailable}</small></li>)}</ul>
+                    </div>}
+                    {deliveryChannels === null && !deliveryChannelsError && <small className="muted" role="status">Loading this agent’s channels…</small>}
+                    {deliveryChannelsError && <small className="muted" role="status">This agent’s channels could not be loaded ({deliveryChannelsError}); the saved choice is kept.</small>}
+                    {deliveryChannels && offered.length === 0 && <small className="muted">This agent has no enabled text channel binding to post results to.</small>}
+                    {destination === 'origin' && origin && !origin.available && <p className="job-error">{origin.kind === 'channel'
+                      ? 'That channel can no longer be reached (its binding was removed, disabled or moved), so results stay in Run history.'
+                      : 'That conversation no longer exists, so results stay in Run history.'}</p>}
+                    {saved?.unavailable && chosenId === saved.id && <p className="job-error">{saved.unavailable} Results stay in Run history until it can be reached.</p>}
+                  </>
+                })()}
               </section>
               {selectedJob && <section className="danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton key={selectedJob.id} className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}
                 message="Delete this scheduled job and its execution history? This cannot be undone."

@@ -31,8 +31,8 @@ const names = [
   'setPromptEdited', 'setSaveAttempted',
   'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryJobId',
   'validateCronNextRun', 'localDateTimeInputValue', 'setDirty',
-  'calendar', 'calendarError', 'scheduleKind', 'localTime', 'weekdays', 'deliver',
-  'setScheduleKind', 'setLocalTime', 'setWeekdays', 'setDeliver', 'CRON_WEEKDAYS',
+  'calendar', 'calendarError', 'scheduleKind', 'localTime', 'weekdays', 'destination',
+  'setScheduleKind', 'setLocalTime', 'setWeekdays', 'setDestination', 'CRON_WEEKDAYS', 'destinationOf', 'destinationBinding',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
 ${source.slice(editStart, editEnd)}
@@ -73,12 +73,15 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
     isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
     promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyJobId: null, dirty: false,
-    scheduleKind: 'interval', localTime: '09:00', weekdays: 31, deliver: false,
+    scheduleKind: 'interval', localTime: '09:00', weekdays: 31, destination: 'none',
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,
     maximumDurationError: null, nextRunError: null, selectionErrorTarget: 'cron-provider',
     calendar: false, calendarError: null, CRON_WEEKDAYS: 31,
+    destinationOf: (item: { deliveryBinding?: { id: string } | null; deliverToOrigin?: boolean }) =>
+      item.deliveryBinding ? `binding:${item.deliveryBinding.id}` : item.deliverToOrigin ? 'origin' : 'none',
+    destinationBinding: (value: string) => value.startsWith('binding:') ? value.slice('binding:'.length) : null,
     validateCronNextRun, localDateTimeInputValue,
     selectedJob: mode === 'edit' ? job(selected) : null, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
@@ -468,22 +471,36 @@ test('cron next run: sent as an instant only after the user changed the field; R
   assert.deepEqual([run.state.jobs[0].pending, run.state.mutatingJobId, run.state.error], [true, null, null])
 })
 
-test('a calendar schedule is sent as a time of day and weekdays, without a chosen next run; delivery only for a job with an origin', async () => {
+test('a calendar schedule is sent as a time of day and weekdays, without a chosen next run; the destination as chosen', async () => {
   const interval = fixture('create')
   void interval.handlers.save({ preventDefault() {} })
   const intervalBody = JSON.parse(String(interval.pending[0]!.init!.body))
   assert.equal(intervalBody.schedule, 'interval')
-  assert.equal('localTime' in intervalBody || 'weekdays' in intervalBody || 'deliverToOrigin' in intervalBody, false)
+  // A new job has no origin: nothing about delivery is sent unless a channel is chosen.
+  assert.equal('localTime' in intervalBody || 'weekdays' in intervalBody || 'deliverToOrigin' in intervalBody || 'deliveryBindingId' in intervalBody, false)
+  const channel = fixture('create')
+  void create({ ...calendarEnv(channel), destination: 'binding:0b5c1c3e-7a51-4c35-9b8f-2d9c6f1e4a10' }).save({ preventDefault() {} })
+  const channelBody = JSON.parse(String(channel.pending[0]!.init!.body))
+  assert.deepEqual([channelBody.deliveryBindingId, 'deliverToOrigin' in channelBody], ['0b5c1c3e-7a51-4c35-9b8f-2d9c6f1e4a10', false])
 
   const calendar = fixture('edit')
   // The user had also typed a next run before switching to a time of day: it is not sent.
   const handlers = calendar.render()
-  void create({ ...calendarEnv(calendar), calendar: true, scheduleKind: 'calendar', localTime: '18:30', weekdays: 96, deliver: true,
+  void create({ ...calendarEnv(calendar), calendar: true, scheduleKind: 'calendar', localTime: '18:30', weekdays: 96, destination: 'origin',
     nextRun: '2099-01-01T09:00', nextRunEdited: true, selectedJob: { ...job('job-a'), origin: { kind: 'conversation', title: 'Planning', available: true } } })
     .save({ preventDefault() {} })
   void handlers
   const body = JSON.parse(String(calendar.pending[0]!.init!.body))
-  assert.deepEqual([body.schedule, body.localTime, body.weekdays, body.deliverToOrigin, 'nextRunAt' in body], ['calendar', '18:30', 96, true, false])
+  assert.deepEqual([body.schedule, body.localTime, body.weekdays, body.deliverToOrigin, body.deliveryBindingId, 'nextRunAt' in body],
+    ['calendar', '18:30', 96, true, null, false])
+
+  // An edit names the destination in full: a channel (not the origin), or nowhere.
+  for (const [destination, expected] of [['binding:0b5c1c3e-7a51-4c35-9b8f-2d9c6f1e4a10', [false, '0b5c1c3e-7a51-4c35-9b8f-2d9c6f1e4a10']], ['none', [false, null]]] as const) {
+    const edit = fixture('edit')
+    void create({ ...calendarEnv(edit), destination }).save({ preventDefault() {} })
+    const sent = JSON.parse(String(edit.pending[0]!.init!.body))
+    assert.deepEqual([sent.deliverToOrigin, sent.deliveryBindingId], expected)
+  }
 })
 
 test('pause and resume post to the job and re-read the list; a refusal is shown and nothing is re-read', async () => {

@@ -3856,6 +3856,9 @@ internal sealed class DatabaseInitializer(
         // it converts a schema-29 or schema-30 database in one step), after schema 29's step.
         await using (var dreamStages = new NpgsqlCommand(DreamStagesSchema.SchemaSql, connection, transaction))
             await dreamStages.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 32: a cron job can deliver to a chosen channel binding (CronJobFeaturesSchema.DeliveryBindingSql), after schema 31's step.
+        await using (var cronBinding = new NpgsqlCommand(CronJobFeaturesSchema.DeliveryBindingSql, connection, transaction))
+            await cronBinding.ExecuteNonQueryAsync(cancellationToken);
         // Schema 33: the instance's eBay keyset (EbaySettingsStore.SchemaSql), after schema 32's step.
         await using (var ebaySettings = new NpgsqlCommand(EbaySettingsStore.SchemaSql, connection, transaction))
             await ebaySettings.ExecuteNonQueryAsync(cancellationToken);

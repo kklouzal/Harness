@@ -177,6 +177,9 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false, 
     // A binding's details read its channel name when none is stored; a scenario that does not serve it has no directory.
     if (entry.method === 'GET' && /^\/api\/channel-bindings\/[^/]+\/channel-name$/.test(entry.path))
       return route.fulfill({ json: { name: null, observedAt: null, state: 'none' } }).catch(() => {})
+    // The cron editor reads the agent's channels for "Deliver results to"; a scenario that does not serve them has none.
+    if (entry.method === 'GET' && /^\/api\/agents\/[^/]+\/cron-delivery-channels$/.test(entry.path))
+      return route.fulfill({ json: { items: [] } }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })
@@ -1231,7 +1234,10 @@ try {
   const cronRuns = { jobs: [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
     cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') }),
     cronJob(5, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'conversation', title: 'Planning', available: true }, instanceTimeZone: 'America/Phoenix',
-      lastRun: cronRun('succeeded', { delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' }) })], posts: [] }
+      lastRun: cronRun('succeeded', { delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' }) })], posts: [],
+    channels: [{ id: '88888888-8888-4888-8888-888888888801', displayName: 'Ops room', channelName: 'ops', thread: false, memoryLookupsBlocked: true, unavailable: null },
+      { id: '88888888-8888-4888-8888-888888888802', displayName: 'Ideas', channelName: 'ideas', thread: false, memoryLookupsBlocked: false,
+        unavailable: 'This is a forum, where every message needs a post of its own; results go only to a text channel or thread.' }] }
   const cronRunList = [
     { id: '55555555-5555-4555-8555-555555555503', status: 'succeeded', scheduledFor: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, timedOut: false,
       delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' },
@@ -1258,6 +1264,7 @@ try {
     messages: [cronSnapshot.messages[0], { ...cronSnapshot.messages[1], runSequence: 2, content: 'The build is red. Open an issue?' }] }
   const cronRunsRoutes = async (request, raw) => {
     if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: cronRuns.jobs }
+    if (request.path === `/api/agents/${agentId}/cron-delivery-channels`) return { json: { items: cronRuns.channels } }
     if (request.path === `/api/conversations/${cronConversation}/pending-question`) {
       return { json: { question: cronRuns.question ?? null } }
     }
@@ -1292,7 +1299,9 @@ try {
       cronRuns.posts.push(body)
       Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}),
         ...(body.schedule === 'calendar' ? { localTime: body.localTime, weekdays: body.weekdays } : { localTime: null, weekdays: null }),
-        ...(typeof body.deliverToOrigin === 'boolean' ? { deliverToOrigin: body.deliverToOrigin } : {}) })
+        ...(typeof body.deliverToOrigin === 'boolean' ? { deliverToOrigin: body.deliverToOrigin } : {}),
+        ...('deliveryBindingId' in body ? { deliveryBinding: body.deliveryBindingId
+          ? (({ memoryLookupsBlocked, ...names }) => ({ ...names, unavailable: null }))(cronRuns.channels.find((item) => item.id === body.deliveryBindingId)) : null } : {}) })
       return { json: job }
     }
     return null
@@ -1432,7 +1441,14 @@ try {
         // A calendar sets its own next run: there is no cadence and no Next run field.
         assert.equal(await page.getByLabel('Next run').count(), 0)
         assert.equal(await page.getByRole('group', { name: 'Run every' }).count(), 0)
-        assert.equal(await page.getByRole('checkbox', { name: 'Send results to the conversation “Planning”' }).isChecked(), true)
+        const destination = page.getByLabel('Deliver results to')
+        assert.equal(await destination.inputValue(), 'origin')
+        assert.deepEqual(await destination.locator('option').allTextContents(),
+          ['Nowhere (Run history only)', 'Where it was created: the conversation “Planning”', 'Ops room (#ops)', 'Ideas (#ideas) (not available)'])
+        // A binding that cannot take results is listed, unselectable, with why, so it is never just missing.
+        assert.equal(await destination.locator('option', { hasText: 'Ideas' }).evaluate((option) => option.disabled), true)
+        await page.locator('#cron-destination-not-offered').filter({ hasText: 'Ideas (#ideas): This is a forum, where every message needs a post of its own' }).waitFor()
+        await page.locator('.cron-delivery').filter({ hasText: 'Results: the conversation “Planning”' }).waitFor()
         await page.locator('.cron-delivery').filter({ hasText: 'Shown in the conversation that created this job.' }).waitFor()
         await shot('cron-desktop-calendar')
       })
@@ -1447,11 +1463,14 @@ try {
         assert.deepEqual(cronRuns.posts, [])
         await days.getByRole('button', { name: 'Every day', exact: true }).click()
         await page.locator('#cron-local-time').fill('18:30')
-        await page.getByRole('checkbox', { name: /^Send results to/ }).uncheck()
+        // A channel of the agent takes the results instead; its help says the runs lose memory lookups there.
+        await page.getByLabel('Deliver results to').selectOption({ label: 'Ops room (#ops)' })
+        assert.match(await page.locator('#cron-destination-help').textContent(), /does not allow memory lookups, so this job’s runs cannot look up the agent’s memory either/)
         await page.getByRole('button', { name: 'Save job', exact: true }).click()
         await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
-        assert.deepEqual([cronRuns.posts[0].schedule, cronRuns.posts[0].localTime, cronRuns.posts[0].weekdays, cronRuns.posts[0].deliverToOrigin, 'nextRunAt' in cronRuns.posts[0]],
-          ['calendar', '18:30', 127, false, false])
+        assert.deepEqual([cronRuns.posts[0].schedule, cronRuns.posts[0].localTime, cronRuns.posts[0].weekdays, cronRuns.posts[0].deliverToOrigin,
+          cronRuns.posts[0].deliveryBindingId, 'nextRunAt' in cronRuns.posts[0]], ['calendar', '18:30', 127, false, cronRuns.channels[0].id, false])
+        await page.locator('.cron-delivery').filter({ hasText: 'Results: the channel Ops room (#ops)' }).waitFor()
         assert.match(await row(5).textContent(), /Every day at 6:30 PM/)
       })
       await check('Pause stops the schedule and says so; Resume starts it again', async () => {
@@ -1471,7 +1490,7 @@ try {
         assert.equal(cronRuns.posts[1], `/api/cron-jobs/${cronRuns.jobs[4].id}/resume`)
       })
       await check('Run history lists each run with where its result went, or why it went nowhere', async () => {
-        cronRuns.jobs[4].deliverToOrigin = true
+        Object.assign(cronRuns.jobs[4], { deliverToOrigin: true, deliveryBinding: null })
         await page.getByRole('button', { name: 'Run history', exact: true }).click()
         const runs = page.getByRole('list', { name: 'Runs, newest first' })
         await runs.waitFor()
@@ -1485,7 +1504,10 @@ try {
       await check('a new job chooses between a cadence and a time of day; a time of day needs no next run', async () => {
         await page.getByRole('button', { name: /Add cron job/ }).click()
         assert.equal(await page.getByRole('radio', { name: 'Every so often' }).isChecked(), true)
-        await page.getByText('A job added here keeps its results in Run history.', { exact: false }).waitFor()
+        // A new job has no place it was created: its results stay in Run history unless one of the agent's channels is chosen.
+        assert.equal(await page.getByLabel('Deliver results to').inputValue(), 'none')
+        assert.deepEqual(await page.getByLabel('Deliver results to').locator('option').allTextContents(), ['Nowhere (Run history only)', 'Ops room (#ops)', 'Ideas (#ideas) (not available)'])
+        await page.getByText('Every run stays in Run history; nothing is posted anywhere.', { exact: true }).waitFor()
         await page.getByRole('radio', { name: 'At a time of day' }).check()
         assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')
         assert.equal(await page.getByLabel('Next run').count(), 0)
@@ -1600,7 +1622,11 @@ try {
         assert.deepEqual(await days.getByRole('checkbox').evaluateAll((boxes) => boxes.filter((box) => box.getBoundingClientRect().right > window.innerWidth).length), 0)
         await shot('cron-phone-calendar')
         await page.getByText('That channel can no longer be reached', { exact: false }).scrollIntoViewIfNeeded()
-        await page.getByRole('checkbox', { name: 'Send results to the channel “Build room”' }).waitFor()
+        const destination = page.getByLabel('Deliver results to')
+        await destination.waitFor()
+        assert.equal(await destination.inputValue(), 'origin')
+        assert.equal(await destination.locator('option:checked').textContent(), 'Where it was created: the channel “Build room” (unreachable)')
+        assert.deepEqual(await destination.evaluate((select) => select.getBoundingClientRect().right <= window.innerWidth), true)
         await page.getByText(/^Could not be delivered: the channel that created this job is disabled/).first().waitFor()
         await shot('cron-phone-results')
         assert.equal(await overflow(), 0)
