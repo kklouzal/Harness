@@ -114,6 +114,29 @@ public sealed class EbayTests
     }
 
     [Fact]
+    public async Task ACancelledCallerDoesNotPoisonTheMintForOthers()
+    {
+        using var f = new Fake();
+        using var minter = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        using var waiter = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var attempts = 0;
+        // The first mint hangs until its caller is cancelled; later mints answer at once.
+        f.BeforeMint = () => Interlocked.Increment(ref attempts) == 1 ? Task.Delay(Timeout.Infinite, minter.Token) : Task.CompletedTask;
+        var first = f.Client.SearchAsync(Fake.Credentials, Search("a"), minter.Token);
+        var cancelledWaiter = f.Client.SearchAsync(Fake.Credentials, Search("b"), waiter.Token);
+        var survivor = f.Client.SearchAsync(Fake.Credentials, Search("c"), Token);
+        await waiter.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWaiter);
+        Assert.False(survivor.IsCompleted);
+        await minter.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.NotEmpty((await survivor).Results);
+        Assert.Equal(2, attempts); Assert.Equal(1, f.Mints); Assert.Equal(1, f.Searches);
+        await f.Client.SearchAsync(Fake.Credentials, Search("d"), Token);
+        Assert.Equal(1, f.Mints);
+    }
+
+    [Fact]
     public async Task ARejectedTokenIsReplacedOnceAndASecondRejectionIsTheKeysets()
     {
         using var f = new Fake();
@@ -352,6 +375,7 @@ public sealed class EbayTests
         internal static readonly EbayCredentials Credentials = new(Id, Secret, "EBAY_US");
         internal WebSearchServiceTests.TestClock Clock { get; } = new();
         internal EbayClient Client { get; }
+        // Concurrent requests (ConcurrentCallersShareOneMint) reach the handler on several pool threads at once.
         internal int Mints, Searches, Items;
         internal string? TokenAuthorization, TokenBody, SearchAuthorization, Marketplace;
         internal Func<Task>? BeforeMint;
@@ -375,19 +399,19 @@ public sealed class EbayTests
                     TokenBody = await request.Content!.ReadAsStringAsync(token);
                     if (BeforeMint is not null) await BeforeMint();
                     if (TokenResponse is not null) return TokenResponse();
-                    Mints++;
-                    return Json(JsonSerializer.Serialize(new { access_token = IssuedToken(Mints), expires_in = 7200, token_type = "Application Access Token" }));
+                    var mint = Interlocked.Increment(ref Mints);
+                    return Json(JsonSerializer.Serialize(new { access_token = IssuedToken(mint), expires_in = 7200, token_type = "Application Access Token" }));
                 }
                 Assert.DoesNotContain(Secret, request.RequestUri.ToString(), StringComparison.Ordinal);
                 SearchAuthorization = request.Headers.Authorization!.ToString();
                 Marketplace = request.Headers.GetValues("X-EBAY-C-MARKETPLACE-ID").Single();
                 if (request.RequestUri.AbsolutePath.StartsWith("/buy/browse/v1/item/", StringComparison.Ordinal))
                 {
-                    Items++;
+                    Interlocked.Increment(ref Items);
                     return ItemResponse(request.RequestUri.AbsolutePath);
                 }
                 Assert.Equal("/buy/browse/v1/item_summary/search", request.RequestUri.AbsolutePath);
-                Searches++;
+                Interlocked.Increment(ref Searches);
                 if (SearchStatus.Length > 0)
                 {
                     var status = SearchStatus[0];

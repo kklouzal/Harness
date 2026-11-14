@@ -58,7 +58,7 @@ The application token comes from the OAuth client-credentials grant (`POST https
 | `invalid_arguments` | Refused before sending (see the contract). |
 | `credentials_rejected` | eBay rejected the Client ID / Client Secret (`invalid_client`), or a fresh token twice. Check the production keyset. |
 | `access_denied` | eBay refused the keyset the scope or the Browse API (HTTP 403, `invalid_scope`, `unauthorized_client`). |
-| `rate_limited` | eBay's limit is used up (HTTP 429). `retry_at` is `Retry-After` when eBay sends one, otherwise one minute; until then calls fail locally without reaching eBay. |
+| `rate_limited` | eBay's limit is used up (HTTP 429). `retry_at` is `Retry-After` when eBay sends one, otherwise one minute; until then calls fail locally without reaching eBay (a save that keeps the keyset keeps this window; replacing or removing the keyset ends it). |
 | `request_rejected` | eBay refused this search; the message names eBay's error number (12023, "too many matches", has its own advice). |
 | `not_found`, `item_unavailable` | No listing with that ID (11001, 11003, HTTP 404; a variation listing's item number, 11006), or the listing ended (11004, 11008). |
 | `provider_unavailable`, `redirect_rejected` | eBay 5xx, or a redirect (not followed with a credential). |

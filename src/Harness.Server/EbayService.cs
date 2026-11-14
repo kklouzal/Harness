@@ -23,7 +23,9 @@ internal sealed class EbayService(EbaySettingsStore store, EbayClient client, Ti
     {
         var saved = await store.UpdateAsync(actor, update, () =>
         {
-            lock (sync) { observed = null; blocked = null; }
+            // eBay's limit belongs to the keyset: a save that keeps it (the switch, the marketplace) keeps its window, so a
+            // save cannot be used to spend more refusals; a replaced or removed keyset starts without one.
+            lock (sync) { observed = null; if (update.CredentialAction != "keep") blocked = null; }
             client.Invalidate();
         }, cancellationToken);
         return new(saved, Unobserved(saved.SecretConfigured, saved.Enabled));

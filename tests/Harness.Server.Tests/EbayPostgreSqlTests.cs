@@ -158,6 +158,11 @@ public sealed class EbaySettingsPostgreSqlTests
         Assert.Equal("rate_limited", local.Code); Assert.Equal(limited.RetryAt, local.RetryAt);
         Assert.Equal(searches, instance.Fake.Searches);
         Assert.Equal("rate_limited", (await instance.Service.SettingsAsync(Token)).Availability.State);
+        // The window belongs to the keyset: a save that keeps it (here, the marketplace) does not reopen eBay.
+        var switched = await instance.Service.UpdateAsync(instance.Owner.Id, new(enabled.Settings.Revision, true, "EBAY_GB"), Token);
+        Assert.Equal("rate_limited", (await Assert.ThrowsAsync<EbayException>(() => instance.Service.ExecuteAsync(new("camera"), Token))).Code);
+        Assert.Equal(searches, instance.Fake.Searches);
+        await instance.Service.UpdateAsync(instance.Owner.Id, new(switched.Settings.Revision, true, "EBAY_US"), Token);
         instance.Fake.Clock.Advance(EbayClient.DefaultRateLimitWait + TimeSpan.FromSeconds(1));
         instance.Fake.SearchResponse = _ => new(HttpStatusCode.OK) { Content = new StringContent("""{"total":0}""", Encoding.UTF8, "application/json") };
         Assert.Contains("\"total\":0", await instance.Service.ExecuteAsync(new("camera"), Token), StringComparison.Ordinal);
