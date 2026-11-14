@@ -86,9 +86,9 @@ spec:
     - name: signIn
       expression: "variables.role == 'native-sign-in'"
     - name: execImage
-      expression: "'harness-exec-runtime:b0cef411c765'"
+      expression: "'harness-exec-runtime:62c78a0850ee'"
     - name: nativeImage
-      expression: "'harness-native-worker:b0cef411c765'"
+      expression: "'harness-native-worker:62c78a0850ee'"
     - name: hostVolumes
       expression: "object.spec.volumes.filter(v, has(v.hostPath))"
     - name: expectedHostPaths
