@@ -1,4 +1,7 @@
 import { useContextInjections } from './contextInjections.ts'
+import { createChatterSignals, readShowChatter, transcriptRowTime, writeShowChatter, type ChatterChange } from './channelChatter.ts'
+import { useAccountSession } from './AccountSessionContext.ts'
+import { scopedStorage } from './accountStorage.ts'
 import {
   lazy,
   memo,
@@ -254,6 +257,8 @@ export type ChatWorkspaceHandle = {
   discardPendingAttachments(conversationId: string): void
   /** The rail's New button: an untitled conversation of the selected agent (the "Go to" action). */
   newConversation(): void
+  /** A `channel_chatter` user event, or null when such events may have been missed (the user stream reconnected). */
+  channelChatterChanged(change: ChatterChange): void
 }
 
 type PendingUploadIdentity = { id: string; label: string; byteLength: number; attempt: number; warning: string }
@@ -438,6 +443,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
   const [showInjections, setShowInjections] = useState(false)
+  // Show channel chatter: on unless this account turned it off in this browser; offered only where the conversation has it.
+  const { session: accountSession } = useAccountSession()
+  const viewPreferences = useMemo(() => scopedStorage(() => window.localStorage, accountSession.scope), [accountSession.scope])
+  const [showChatter, setShowChatterState] = useState(() => readShowChatter(viewPreferences))
+  const setShowChatter = useStableCallback((shown: boolean) => { setShowChatterState(shown); writeShowChatter(viewPreferences, shown) })
+  const [chatterSignals] = useState(createChatterSignals)
   const [editingQueuedTurn, setEditingQueuedTurn] = useState<{
     conversationId: string
     original: QueuedTurn
@@ -1033,6 +1044,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setRuns((current) => current.filter(keep.run))
     setToolExecutions((current) => current.filter(keep.ofRun))
   }
+  // Channel chatter covers the transcript's loaded range: from its first row while older history exists, else all of it.
+  const chatterOffered = selectedConversation?.channelChatter === true && shownSubagent === null
+  const chatterFloor = hasOlderHistory && transcriptRows[0] ? transcriptRowTime(transcriptRows[0]) : null
+  const chatterReady = active && chatterOffered && showChatter && !loadingMessages && settledConversationId === selectedConversationId
+  const chatterSource = useMemo(() => chatterReady && selectedConversationId
+    ? { conversationId: selectedConversationId, floor: chatterFloor, signals: chatterSignals } : null,
+  [chatterFloor, chatterReady, chatterSignals, selectedConversationId])
   const chatHistory = useChatHistory(
     transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`,
     hasEarlierCompactions || hasOlderHistory,
@@ -3493,7 +3511,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     showSubagent: (parentConversationId: string, conversationId: string) =>
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
     newConversation: stableCreateQuickConversation,
-  }), [stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
+    channelChatterChanged: (change: ChatterChange) => chatterSignals.emit(change),
+  }), [chatterSignals, stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -4003,6 +4022,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
               injections={showInjections ? contextInjections : null}
+              chatter={chatterSource}
+              olderRowsHidden={chatHistory.hasOlder}
               mcpResourceLinks={mcpResourceLinks}
               presentedQuestionIds={presentedQuestionIds}
               questionAction={buildQuestionAction}
@@ -4116,6 +4137,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           setExpandReasoningBlocks={setExpandReasoningBlocks}
           setShowInjections={setShowInjections}
           showInjections={showInjections}
+          setShowChatter={setShowChatter}
+          showChatter={chatterOffered ? showChatter : null}
           setResumeRuns={setResumeRuns}
           stageMcpAttachments={stableStageMcpAttachments}
           stagedAttachments={visibleStagedAttachments}

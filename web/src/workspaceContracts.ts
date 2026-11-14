@@ -43,7 +43,8 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
       || !(value.parentConversationId === null || id(value.parentConversationId) && value.parentConversationId !== value.id
         && value.projectId === null)
       || ![value.lastActivityAt, value.createdAt].every((time) => time === undefined || time === null
-        || typeof time === 'string' && !Number.isNaN(Date.parse(time))))
+        || typeof time === 'string' && !Number.isNaN(Date.parse(time)))
+      || !(value.channelChatter === undefined || typeof value.channelChatter === 'boolean'))
     throw new Error('Conversation data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, agentId: value.agentId, title: value.title,
@@ -51,6 +52,8 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
     reasoningEffort: value.reasoningEffort, projectId: value.projectId, parentConversationId: value.parentConversationId,
     ...(typeof value.lastActivityAt === 'string' ? { lastActivityAt: value.lastActivityAt } : {}),
     ...(typeof value.createdAt === 'string' ? { createdAt: value.createdAt } : {}),
+    // Always set, so a merged list row (conversationDirectory.ts) loses a flag the server no longer sends.
+    channelChatter: value.channelChatter === true,
   }
 }
 
