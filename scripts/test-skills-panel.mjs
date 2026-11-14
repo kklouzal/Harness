@@ -207,8 +207,9 @@ try {
   await page.getByText('4 provider calls · 120 input tokens · 30 output tokens · usage not reported for 1 call', { exact: true }).waitFor()
   await page.getByRole('button', { name: 'Retry failed', exact: true }).click()
   await page.getByText('1 of 1 failed queued for another attempt.', { exact: true }).waitFor()
+  // The notice is set before the status reload finishes; the button leaves with the reloaded zero-failed status.
+  await page.getByRole('button', { name: 'Retry failed', exact: true }).waitFor({ state: 'detached' })
   assert.match(await progressText(), /In progress 2 Finished 3 Failed 0 Out of date 2/i)
-  assert.equal(await page.getByRole('button', { name: 'Retry failed', exact: true }).count(), 0)
   assert.equal(await page.getByText('Last failure:', { exact: false }).count(), 0)
   assert.equal(await page.getByText('No usable skill-learning provider', { exact: false }).count(), 0)
   await page.getByRole('button', { name: 'Read Archive procedure', exact: true }).click()
