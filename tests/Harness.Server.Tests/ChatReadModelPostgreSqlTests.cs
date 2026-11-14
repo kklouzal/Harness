@@ -93,6 +93,31 @@ public sealed class ChatReadModelPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A dropped chatter change is sent again: the first dropped one of each conversation, so the client rereads from it.
+    [Fact]
+    public void DroppedChatterChangesAreSentAgainOncePerConversation()
+    {
+        using var broadcaster = new UserNotificationBroadcaster();
+        var owner = Guid.NewGuid();
+        using var subscription = Assert.IsType<UserNotificationBroadcaster.Subscription>(broadcaster.Subscribe(owner));
+        Assert.Empty(subscription.ConsumeDroppedChatter());
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var firstEvents = Enumerable.Range(0, 40).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var id in firstEvents) broadcaster.NotifyChannelChatter(owner, first, id);
+        var secondEvent = Guid.NewGuid();
+        broadcaster.NotifyChannelChatter(owner, second, secondEvent);
+        for (var index = 0; index < 30; index++) broadcaster.NotifyChannelChatter(owner, second, Guid.NewGuid());
+        // 71 changes into 64 places: the 7 oldest, all of the first conversation, were dropped; the earliest is kept.
+        var recovered = subscription.ConsumeDroppedChatter();
+        Assert.Equal([new ChannelChatterChange(first, firstEvents[0])], recovered);
+        Assert.Empty(subscription.ConsumeDroppedChatter());
+        // At most MaxDroppedChatter conversations are remembered.
+        for (var index = 0; index < 64 + UserNotificationBroadcaster.Subscription.MaxDroppedChatter + 5; index++)
+            broadcaster.NotifyChannelChatter(owner, Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(UserNotificationBroadcaster.Subscription.MaxDroppedChatter, subscription.ConsumeDroppedChatter().Count);
+    }
+
     // A change dropped from a full subscription is recovered as one resync, never lost.
     [Fact]
     public void ADroppedConversationListChangeBecomesOneResync()
