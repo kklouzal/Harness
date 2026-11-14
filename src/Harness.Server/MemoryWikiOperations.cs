@@ -333,6 +333,18 @@ internal sealed partial class MemoryWikiStore
         { throw new ArgumentException("Wiki cursor is invalid. Restart pagination.", exception); }
     }
 
+    // The agent's Wiki revision: every page insert, update and delete advances it (harness_advance_wiki_revision); 0 before
+    // the first page.
+    internal async Task<long> CurrentRevisionAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand(
+            "SELECT current_revision FROM agent_memory_wiki_state WHERE owner_user_id=@owner AND agent_id=@agent;",
+            ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        return await command.ExecuteScalarAsync(token) is long revision ? revision : 0;
+    }
+
     internal async Task<IReadOnlyList<DirectoryEntry>> TopicDirectoryAsync(Guid owner, Guid agent, string query,
         CancellationToken token)
     {

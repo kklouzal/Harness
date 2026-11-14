@@ -343,6 +343,10 @@ internal sealed class MemoryCuratorWorker(
         // share this bounded attempt inside the existing thirty-minute lease.
         lifetime.CancelAfter(TimeSpan.FromMinutes(8));
         var token = lifetime.Token;
+        // Validation (occupied paths, link targets) and a context request can reach pages outside the partial directory, so
+        // the whole Wiki's revision is part of a remembered failure's input. Read first: a write after it reruns the request.
+        long? wikiRevision = provider.Type == ProviderTypes.TensorFold
+            ? await wikiStore.CurrentRevisionAsync(first.OwnerUserId, first.AgentId, token) : null;
         var recentPages = await wikiStore.ListRecentAsync(first.OwnerUserId, first.AgentId, MaxContextPages, token);
         var pageQuery = BuildPageQuery(requests) ?? "";
         var reconciliationQuery = BuildReconciliationQuery(requests);
@@ -400,13 +404,13 @@ internal sealed class MemoryCuratorWorker(
                 existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Markdown).Issues).Take(24)
             };
             var source = JsonSerializer.Serialize(sourcePayload, MemoryWikiEditorial.Json);
-            // The first source fixes every later generation of the attempt: the directory carries the version of each page
-            // a context request can load, and the proposals, review and correction follow from the outputs.
+            // The first source and the Wiki revision fix every later generation of the attempt: validation and context
+            // requests read that Wiki, and the proposals, review and correction follow from the outputs.
             byte[]? input = null;
-            if (history.Count == 0 && !expanded && provider.Type == ProviderTypes.TensorFold)
+            if (history.Count == 0 && !expanded && wikiRevision is { } revision)
             {
                 input = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(
-                    new object[] { provider.Id, provider.BaseUrl, provider.Model, allowReplacement, source })));
+                    new object?[] { provider.Id, provider.BaseUrl, provider.Model, allowReplacement, revision, source })));
                 RememberedFailure? prior;
                 lock (deterministicFailures) deterministicFailures.TryGetValue(BatchKey(requests), out prior);
                 if (prior is not null && prior.Input.AsSpan().SequenceEqual(input)

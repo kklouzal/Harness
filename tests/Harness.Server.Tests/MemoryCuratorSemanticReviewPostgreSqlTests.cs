@@ -156,6 +156,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     [PostgreSqlTheory]
     [InlineData("same", "failed", 2)]
     [InlineData("page_changed", "pending", 4)]
+    [InlineData("wiki_changed", "pending", 4)]
     [InlineData("requeued", "pending", 4)]
     public async Task AnIdenticalInputThatFailedByItsOutputIsNotSentAgain(string change, string expectedStatus, int expectedGenerations)
     {
@@ -171,6 +172,10 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         if (change == "page_changed")
             await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard. Changed.", f.Token);
+        // A write the source does not show (validation and context requests read the whole Wiki): only its revision moves.
+        if (change == "wiki_changed")
+            await f.Sql("UPDATE agent_memory_wiki_state SET current_revision=current_revision + 1 WHERE owner_user_id=@owner AND agent_id=@agent",
+                ("owner", f.Owner), ("agent", f.Agent));
         await f.Sql(change == "requeued"
             ? "UPDATE memory_write_candidates SET available_at=clock_timestamp(), attempts=0 WHERE id=@id"
             : "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE id=@id", ("id", request));
@@ -406,7 +411,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(1, handler.Generations);
         Assert.Equal(0, handler.ReviewCounts);
         Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
-        Assert.StartsWith("invalid_review_response: ", (string)await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.StartsWith("invalid_review_response: ", Assert.IsType<string>(await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request))));
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(0, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Completed);
