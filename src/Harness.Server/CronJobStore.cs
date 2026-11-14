@@ -26,9 +26,12 @@ internal sealed record CronOrigin(string Kind, string? Title, bool Available);
 /// now (null when it can; <see cref="CronDelivery.BindingUnavailableSql"/>).</summary>
 internal sealed record CronDeliveryBinding(Guid Id, string DisplayName, string? ChannelName, bool Thread, string? Unavailable);
 
-/// <summary>A binding the Cron view offers under "Deliver results to": an enabled text channel of the job's agent.
-/// <c>MemoryLookupsBlocked</c>: a multi-user channel without memory lookups, so the job's runs could not look memory up.</summary>
-internal sealed record CronDeliveryChannel(Guid Id, string DisplayName, string? ChannelName, bool Thread, bool MemoryLookupsBlocked);
+/// <summary>One of the agent's bindings under "Deliver results to": offered when <c>Unavailable</c> is null (an enabled text
+/// channel or thread of a server), otherwise listed with the one-line reason it is not (a forum, a direct message, a voice
+/// channel, disabled), so a binding is never just missing. <c>MemoryLookupsBlocked</c>: a multi-user channel without memory
+/// lookups, so the job's runs could not look memory up.</summary>
+internal sealed record CronDeliveryChannel(Guid Id, string DisplayName, string? ChannelName, bool Thread, bool MemoryLookupsBlocked,
+    string? Unavailable);
 
 internal sealed record CronJobRecord(
     Guid Id,
@@ -392,10 +395,15 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 updated_at=clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner_user_id;
 
-            -- Delivery turned on: runs that ended while it was off stay undelivered (they are in Run history).
-            UPDATE cron_job_runs SET delivery='nothing', delivery_detail='Delivery was off when this run ended.', delivered_at=clock_timestamp()
-            WHERE cron_job_id=@id AND delivery IS NULL AND @deliver_set AND (@deliver OR @binding::uuid IS NOT NULL)
-              AND NOT (SELECT {{CronDelivery.DeliversSql("j")}} FROM cron_jobs j WHERE j.id=@id);
+            -- A new destination takes only results that end from now on: runs that ended while delivery was off, or while it
+            -- went elsewhere and still wait (a busy conversation, the five-minute channel spacing), stay in Run history. A
+            -- result is never posted to a place its run was not told about, nor one whose memory rule it did not run under.
+            UPDATE cron_job_runs SET delivery='nothing', delivered_at=clock_timestamp(),
+                delivery_detail=CASE WHEN delivering THEN 'Where results go changed after this run ended.' ELSE 'Delivery was off when this run ended.' END
+            FROM (SELECT {{CronDelivery.DeliversSql("j")}} AS delivering FROM cron_jobs j
+                  WHERE j.id=@id AND (j.delivery_binding_id IS DISTINCT FROM @binding::uuid
+                      OR (@binding::uuid IS NULL AND j.deliver_to_origin <> @deliver))) current
+            WHERE cron_job_id=@id AND delivery IS NULL AND @deliver_set AND (@deliver OR @binding::uuid IS NOT NULL);
             -- One destination: a chosen binding, or the origin. The origin never without one, nor for a job created in a
             -- voice conversation (results are never spoken); the tool and the API refuse those with the reason before this.
             UPDATE cron_jobs j SET deliver_to_origin=@deliver AND @binding::uuid IS NULL AND j.origin_conversation_id IS NOT NULL
@@ -1299,18 +1307,20 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return reader.IsDBNull(2) ? null : new(CronMutationStatus.Invalid, Error: reader.GetString(2), Code: "binding_unavailable");
     }
 
-    /// <summary>The bindings a job of this agent can post its results to now (the Cron view's choices), by name; null when
-    /// the agent is not the owner's.</summary>
+    /// <summary>Every binding of this agent with whether a job can post its results to it now and, when not, why (the Cron
+    /// view's choices); the offered ones first, each group by name. Null when the agent is not the owner's.</summary>
     internal async Task<IReadOnlyList<CronDeliveryChannel>?> ListDeliveryChannelsAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
-            SELECT b.id, b.display_name, b.native_conversation_name, b.native_thread_id IS NOT NULL, b.multi_user AND NOT b.allow_memory_lookups
+            SELECT b.id, b.display_name, b.native_conversation_name, b.native_thread_id IS NOT NULL, b.multi_user AND NOT b.allow_memory_lookups,
+                   unavailable
             FROM channel_bindings b
             LEFT JOIN channel_routes route ON route.binding_id=b.id AND route.owner_user_id=b.owner_user_id
-            WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND {CronDelivery.BindingUnavailableSql("b", "route", "@agent")} IS NULL
-            ORDER BY b.display_name, b.id;
+            CROSS JOIN LATERAL (SELECT {CronDelivery.BindingUnavailableSql("b", "route", "@agent")} AS unavailable) reason
+            WHERE b.owner_user_id=@owner AND b.agent_id=@agent
+            ORDER BY unavailable IS NOT NULL, b.display_name, b.id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("agent", agentId);
@@ -1321,7 +1331,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var channels = new List<CronDeliveryChannel>();
         while (await reader.ReadAsync(cancellationToken))
             channels.Add(new(reader.GetGuid(0), reader.GetString(1), ChannelBindingNames.Visible(reader.IsDBNull(2) ? null : reader.GetString(2)),
-                reader.GetBoolean(3), reader.GetBoolean(4)));
+                reader.GetBoolean(3), reader.GetBoolean(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
         return channels;
     }
 

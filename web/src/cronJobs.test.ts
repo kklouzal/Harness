@@ -283,8 +283,8 @@ test('a chosen channel is named, never by ID, decoded strictly, and is the job\'
   const wire = { ...scheduled, deliverToOrigin: false, origin: null, deliveryBinding: { ...ops, unavailable: null } }
   const job = decodeCronJob(wire, 'agent')
   assert.equal(cronDestinationText(job), 'Results: the channel Ops room (#ops)')
-  assert.equal(cronDestinationText({ ...job, deliveryBinding: { ...ops, unavailable: 'The chosen channel binding is disabled.' } }),
-    'Results: the channel Ops room (#ops), unreachable now: the chosen channel binding is disabled.')
+  assert.equal(cronDestinationText({ ...job, deliveryBinding: { ...ops, unavailable: 'This channel binding is disabled.' } }),
+    'Results: the channel Ops room (#ops), unreachable now: this channel binding is disabled.')
   assert.equal(cronDestinationText({ ...job, deliveryBinding: null }), 'Results: Run history only')
   assert.equal(cronDestinationText({ deliverToOrigin: true, deliveryBinding: null, origin: { kind: 'conversation', title: 'Planning', available: false } }),
     'Results: the conversation “Planning”, which can no longer be reached')
@@ -294,7 +294,12 @@ test('a chosen channel is named, never by ID, decoded strictly, and is the job\'
     { deliveryBinding: { ...ops, unavailable: null }, deliverToOrigin: true }])
     assert.throws(() => decodeCronJob({ ...wire, ...bad }, 'agent'), /invalid/)
 
-  assert.deepEqual(decodeCronDeliveryChannels({ items: [{ ...ops, memoryLookupsBlocked: true }] }), [{ ...ops, memoryLookupsBlocked: true }])
-  for (const bad of [null, { items: [ops] }, { items: [{ ...ops, displayName: '', memoryLookupsBlocked: false }] }])
+  // Offered channels and the ones not offered, each with its reason.
+  const forum = { ...ops, id: '55555555-5555-4555-8555-555555555502', displayName: 'Ideas', channelName: 'ideas', memoryLookupsBlocked: false,
+    unavailable: 'This is a forum, where every message needs a post of its own; results go only to a text channel or thread.' }
+  assert.deepEqual(decodeCronDeliveryChannels({ items: [{ ...ops, memoryLookupsBlocked: true, unavailable: null }, forum] }),
+    [{ ...ops, memoryLookupsBlocked: true, unavailable: null }, forum])
+  for (const bad of [null, { items: [ops] }, { items: [{ ...ops, displayName: '', memoryLookupsBlocked: false, unavailable: null }] },
+    { items: [{ ...ops, memoryLookupsBlocked: false }] }, { items: [{ ...forum, unavailable: 7 }] }])
     assert.throws(() => decodeCronDeliveryChannels(bad), /invalid/)
 })

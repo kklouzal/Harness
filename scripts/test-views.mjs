@@ -1233,7 +1233,9 @@ try {
     cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') }),
     cronJob(5, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'conversation', title: 'Planning', available: true }, instanceTimeZone: 'America/Phoenix',
       lastRun: cronRun('succeeded', { delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' }) })], posts: [],
-    channels: [{ id: '88888888-8888-4888-8888-888888888801', displayName: 'Ops room', channelName: 'ops', thread: false, memoryLookupsBlocked: true }] }
+    channels: [{ id: '88888888-8888-4888-8888-888888888801', displayName: 'Ops room', channelName: 'ops', thread: false, memoryLookupsBlocked: true, unavailable: null },
+      { id: '88888888-8888-4888-8888-888888888802', displayName: 'Ideas', channelName: 'ideas', thread: false, memoryLookupsBlocked: false,
+        unavailable: 'This is a forum, where every message needs a post of its own; results go only to a text channel or thread.' }] }
   const cronRunList = [
     { id: '55555555-5555-4555-8555-555555555503', status: 'succeeded', scheduledFor: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, timedOut: false,
       delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' },
@@ -1440,7 +1442,10 @@ try {
         const destination = page.getByLabel('Deliver results to')
         assert.equal(await destination.inputValue(), 'origin')
         assert.deepEqual(await destination.locator('option').allTextContents(),
-          ['Nowhere (Run history only)', 'Where it was created: the conversation “Planning”', 'Ops room (#ops)'])
+          ['Nowhere (Run history only)', 'Where it was created: the conversation “Planning”', 'Ops room (#ops)', 'Ideas (#ideas) (not available)'])
+        // A binding that cannot take results is listed, unselectable, with why, so it is never just missing.
+        assert.equal(await destination.locator('option', { hasText: 'Ideas' }).evaluate((option) => option.disabled), true)
+        await page.locator('#cron-destination-not-offered').filter({ hasText: 'Ideas (#ideas): This is a forum, where every message needs a post of its own' }).waitFor()
         await page.locator('.cron-delivery').filter({ hasText: 'Results: the conversation “Planning”' }).waitFor()
         await page.locator('.cron-delivery').filter({ hasText: 'Shown in the conversation that created this job.' }).waitFor()
         await shot('cron-desktop-calendar')
@@ -1499,7 +1504,7 @@ try {
         assert.equal(await page.getByRole('radio', { name: 'Every so often' }).isChecked(), true)
         // A new job has no place it was created: its results stay in Run history unless one of the agent's channels is chosen.
         assert.equal(await page.getByLabel('Deliver results to').inputValue(), 'none')
-        assert.deepEqual(await page.getByLabel('Deliver results to').locator('option').allTextContents(), ['Nowhere (Run history only)', 'Ops room (#ops)'])
+        assert.deepEqual(await page.getByLabel('Deliver results to').locator('option').allTextContents(), ['Nowhere (Run history only)', 'Ops room (#ops)', 'Ideas (#ideas) (not available)'])
         await page.getByText('Every run stays in Run history; nothing is posted anywhere.', { exact: true }).waitFor()
         await page.getByRole('radio', { name: 'At a time of day' }).check()
         assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')

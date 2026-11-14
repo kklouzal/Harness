@@ -18,7 +18,7 @@ internal static class CronJobEndpoints
         app.MapGet("/api/agents/{agentId:guid}/cron-delivery-channels", ListDeliveryChannelsAsync);
     }
 
-    // The channel bindings a job of this agent can deliver to now (the Cron editor's "Deliver results to" choices).
+    // The agent's channel bindings for the Cron editor's "Deliver results to": each offered, or listed with why it is not.
     private static async Task<IResult> ListDeliveryChannelsAsync(Guid agentId, CronJobStore store, CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {

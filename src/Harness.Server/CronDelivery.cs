@@ -47,19 +47,21 @@ internal sealed class CronDelivery(
         """;
 
     /// <summary>
-    /// Why a chosen channel binding (alias <paramref name="binding"/>, its route <paramref name="route"/>) cannot take a
-    /// job's result now, as one line, or NULL when it can: it must still belong to the job's agent, be one enabled text
-    /// channel of a server (not a direct message, whose peer a binding does not record, nor a forum, which needs a post),
-    /// and have an enabled route. A binding has at most one route (channel_routes.binding_id is its key); the message
-    /// goes to that route's address. The Cron view shows the same line before a run.
+    /// Why a channel binding (alias <paramref name="binding"/>, its route <paramref name="route"/>) cannot take a job's
+    /// result now, as one line, or NULL when it can: it must belong to the job's agent and be one enabled text channel
+    /// (or one thread) of a server with an enabled route. A direct message is not one: a message there is addressed to the
+    /// person who wrote the message it answers (channel_outbox.native_target_user_id), which a binding does not record. A
+    /// forum is not one either: Cloak takes a forum message only inside a post, and Harness does not create posts. A
+    /// binding has at most one route (channel_routes.binding_id is its key); the message goes to that route's address. The Cron view shows the same line, for the job's choice and for each
+    /// binding it does not offer.
     /// </summary>
     internal static string BindingUnavailableSql(string binding, string route, string agent) => $"""
-        CASE WHEN {binding}.agent_id <> {agent} THEN 'The chosen channel now belongs to another agent.'
-             WHEN {binding}.channel_mode <> 'text' THEN 'The chosen channel is a voice channel; results are never spoken.'
-             WHEN {binding}.conversation_kind <> 'group' OR {binding}.routing_mode <> 'single'
-                 THEN 'The chosen binding is no longer one text channel.'
-             WHEN NOT {binding}.enabled THEN 'The chosen channel binding is disabled.'
-             WHEN {route}.binding_id IS NULL OR NOT {route}.enabled THEN 'The chosen channel binding has no enabled route.' END
+        CASE WHEN {binding}.agent_id <> {agent} THEN 'This channel binding now belongs to another agent.'
+             WHEN {binding}.channel_mode <> 'text' THEN 'This is a voice channel; results are never spoken.'
+             WHEN {binding}.conversation_kind <> 'group' THEN 'This is a direct message; results go only to a server channel or thread.'
+             WHEN {binding}.routing_mode <> 'single' THEN 'This is a forum, where every message needs a post of its own; results go only to a text channel or thread.'
+             WHEN NOT {binding}.enabled THEN 'This channel binding is disabled.'
+             WHEN {route}.binding_id IS NULL OR NOT {route}.enabled THEN 'This channel binding has no enabled route.' END
         """;
 
     internal enum Outcome { None, Decided, Deferred }
@@ -187,7 +189,7 @@ internal sealed class CronDelivery(
                 queuedChannelMessage = true;
             }
             // The route went away since it was read: nothing guesses another address.
-            else (decision, detail) = ("unavailable", "The chosen channel binding has no enabled route.");
+            else (decision, detail) = ("unavailable", "This channel binding has no enabled route.");
         }
         else if (originConversation is null) (decision, detail) = ("unavailable", "The conversation that created this job no longer exists.");
         else if (voice) (decision, detail) = ("unavailable", "The job was created in a voice conversation; results are never spoken and stay in Run history.");

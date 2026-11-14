@@ -1137,33 +1137,41 @@ export function CronJobsView({
                 {(() => {
                   const origin = formMode === 'edit' ? selectedJob?.origin ?? null : null
                   const chosenId = destinationBinding(destination)
-                  const offered = deliveryChannels?.find((channel) => channel.id === chosenId) ?? null
+                  const offered = deliveryChannels?.filter((channel) => channel.unavailable === null) ?? []
+                  const chosen = offered.find((channel) => channel.id === chosenId) ?? null
                   // The job's current channel, when it is not offered now (disabled, moved): kept, and marked.
-                  const saved = formMode === 'edit' && selectedJob?.deliveryBinding && !deliveryChannels?.some((channel) => channel.id === selectedJob.deliveryBinding!.id)
+                  const saved = formMode === 'edit' && selectedJob?.deliveryBinding && !offered.some((channel) => channel.id === selectedJob.deliveryBinding!.id)
                     ? selectedJob.deliveryBinding : null
+                  // The agent's other bindings are listed, unselectable, with why (a forum, a direct message, a voice channel …).
+                  const notOffered = deliveryChannels?.filter((channel) => channel.unavailable !== null && channel.id !== saved?.id) ?? []
                   const help = destination === 'origin'
                     ? origin?.kind === 'channel'
                       ? 'The reply is posted in the channel where the job was created. A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.'
                       : 'The reply appears in the conversation where the job was created, as a scheduled-job notice. A run that fails repeatedly reports once; a reply of exactly NO_REPLY adds nothing.'
                     : chosenId
-                      ? `The reply is posted in that channel as one message, at most one every five minutes (only the newest waiting result is posted). A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.${offered?.memoryLookupsBlocked ? ' This multi-user channel does not allow memory lookups, so this job’s runs cannot look up the agent’s memory either.' : ''}`
+                      ? `The reply is posted in that channel as one message, at most one every five minutes (only the newest waiting result is posted). A run that fails repeatedly reports once; a reply of exactly NO_REPLY posts nothing.${chosen?.memoryLookupsBlocked ? ` This multi-user channel does not allow memory lookups, so this job’s runs cannot look up the agent’s memory either.${isolated ? '' : ' A continuous job keeps its earlier runs’ replies in its history, and a run can repeat them there; choose Isolated to start every run fresh.'}` : ''}`
                       : origin?.kind === 'voice'
                         ? 'Every run stays in Run history. This job was created in a voice session, which scheduled results are never spoken into.'
                         : 'Every run stays in Run history; nothing is posted anywhere.'
                   return <>
                     <label className="cron-destination" htmlFor="cron-destination">Deliver results to
-                      <select aria-describedby="cron-destination-help" disabled={saving} id="cron-destination" value={destination}
+                      <select aria-describedby={notOffered.length > 0 ? 'cron-destination-help cron-destination-not-offered' : 'cron-destination-help'} disabled={saving} id="cron-destination" value={destination}
                         onChange={(event) => { setDestination(event.target.value as CronDestination); setError(null) }}>
                         <option value="none">Nowhere (Run history only)</option>
                         {origin && origin.kind !== 'voice' && <option value="origin">Where it was created: {cronOriginName(selectedJob!)}{origin.available ? '' : ' (unreachable)'}</option>}
                         {saved && <option value={`binding:${saved.id}`}>{cronChannelLabel(saved)} (unavailable)</option>}
-                        {deliveryChannels?.map((channel) => <option key={channel.id} value={`binding:${channel.id}`}>{cronChannelLabel(channel)}</option>)}
+                        {offered.map((channel) => <option key={channel.id} value={`binding:${channel.id}`}>{cronChannelLabel(channel)}</option>)}
+                        {notOffered.map((channel) => <option disabled key={channel.id} value={`binding:${channel.id}`}>{cronChannelLabel(channel)} (not available)</option>)}
                       </select>
                       <small id="cron-destination-help">{help}</small>
                     </label>
+                    {notOffered.length > 0 && <div className="cron-destination-not-offered" id="cron-destination-not-offered">
+                      <small className="muted">Not offered:</small>
+                      <ul>{notOffered.map((channel) => <li key={channel.id}><small className="muted">{cronChannelLabel(channel)}: {channel.unavailable}</small></li>)}</ul>
+                    </div>}
                     {deliveryChannels === null && !deliveryChannelsError && <small className="muted" role="status">Loading this agent’s channels…</small>}
                     {deliveryChannelsError && <small className="muted" role="status">This agent’s channels could not be loaded ({deliveryChannelsError}); the saved choice is kept.</small>}
-                    {deliveryChannels?.length === 0 && <small className="muted">This agent has no enabled text channel binding to post results to.</small>}
+                    {deliveryChannels && offered.length === 0 && <small className="muted">This agent has no enabled text channel binding to post results to.</small>}
                     {destination === 'origin' && origin && !origin.available && <p className="job-error">{origin.kind === 'channel'
                       ? 'That channel can no longer be reached (its binding was removed, disabled or moved), so results stay in Run history.'
                       : 'That conversation no longer exists, so results stay in Run history.'}</p>}

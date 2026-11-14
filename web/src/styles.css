@@ -939,6 +939,9 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .cron-destination { display: grid; gap: 0.25rem; max-width: 36rem; }
 .cron-destination select { width: 100%; }
 .cron-destination small { color: var(--color-muted); font-size: var(--text-xs); font-weight: 450; line-height: 1.5; }
+.cron-destination-not-offered { max-width: 36rem; overflow-wrap: anywhere; }
+.cron-destination-not-offered ul { margin: 0.125rem 0 0; padding-left: 1.25rem; }
+.cron-destination-not-offered small { font-size: var(--text-xs); line-height: 1.5; }
 .cron-history { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
 .cron-schedule-kind, .cron-weekdays { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; border: 0; }
 .cron-schedule-kind legend, .cron-weekdays legend { padding: 0; color: var(--color-muted); font-size: var(--text-xs); }

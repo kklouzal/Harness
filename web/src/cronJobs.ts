@@ -46,9 +46,10 @@ type CronChannelNames = { id: string; displayName: string; channelName: string |
 /** The text channel binding chosen in the Cron view to take a job's results; `unavailable` says why it cannot now (null: it can). */
 export type CronDeliveryBinding = CronChannelNames & { unavailable: string | null }
 
-/** A binding offered under "Deliver results to": an enabled text channel of the agent. `memoryLookupsBlocked`: a multi-user
- * channel without memory lookups, so the job's runs cannot look up the agent's memory either. */
-export type CronDeliveryChannel = CronChannelNames & { memoryLookupsBlocked: boolean }
+/** One of the agent's bindings under "Deliver results to": offered when `unavailable` is null (an enabled text channel or
+ * thread of a server), otherwise listed unselectable with that reason. `memoryLookupsBlocked`: a multi-user channel without
+ * memory lookups, so the job's runs cannot look up the agent's memory either. */
+export type CronDeliveryChannel = CronChannelNames & { memoryLookupsBlocked: boolean; unavailable: string | null }
 
 /** Weekday bits of a calendar schedule: 1 Monday … 64 Sunday. */
 export const CRON_EVERY_DAY = 127
@@ -152,10 +153,11 @@ function validChannelNames(value: unknown): value is Record<string, unknown> {
     && typeof value.thread === 'boolean'
 }
 
-/** The channels a job of the agent can deliver to (`GET /api/agents/{id}/cron-delivery-channels`). */
+/** The agent's bindings for "Deliver results to", each offered or with why not (`GET /api/agents/{id}/cron-delivery-channels`). */
 export function decodeCronDeliveryChannels(value: unknown): CronDeliveryChannel[] {
   if (!isRecord(value) || !Array.isArray(value.items)
-      || !value.items.every((item) => validChannelNames(item) && typeof item.memoryLookupsBlocked === 'boolean'))
+      || !value.items.every((item) => validChannelNames(item) && typeof item.memoryLookupsBlocked === 'boolean'
+        && (item.unavailable === null || typeof item.unavailable === 'string' && item.unavailable.length <= 500 && hasServerText(item.unavailable))))
     throw new Error('The channel list for scheduled results is invalid.')
   return value.items as CronDeliveryChannel[]
 }

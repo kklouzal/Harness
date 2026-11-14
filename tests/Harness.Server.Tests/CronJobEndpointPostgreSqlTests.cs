@@ -460,6 +460,7 @@ public sealed class CronJobEndpointPostgreSqlTests
             var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
             var (account, text, voice, sibling, siblingAgent) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            var (forum, direct) = (Guid.NewGuid(), Guid.NewGuid());
             await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString, """
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@sibling_agent,@owner,'Virrel','Virrel');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES
@@ -470,8 +471,13 @@ public sealed class CronJobEndpointPostgreSqlTests
                     VALUES(@text,@owner,@account,@agent,@text,'Ops room','group','server','ops','text',TRUE,'ops',clock_timestamp()),
                           (@voice,@owner,@account,@agent,@voice,'Lounge','group','server','lounge','voice',FALSE,NULL,NULL),
                           (@sibling,@owner,@account,@sibling_agent,@sibling,'Other room','group','server','other','text',FALSE,NULL,NULL);
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@forum,@owner,@agent,'Ideas'),(@direct,@owner,@agent,'Kim');
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                        native_scope_id,native_conversation_id,channel_mode,routing_mode)
+                    VALUES(@forum,@owner,@account,@agent,@forum,'Ideas','group','server','ideas','text','subconversation'),
+                          (@direct,@owner,@account,@agent,@direct,'Kim','direct',NULL,'kim','text','single');
                 """, ("owner", owner.Id), ("agent", agent.Id), ("sibling_agent", siblingAgent), ("account", account),
-                ("text", text), ("voice", voice), ("sibling", sibling));
+                ("text", text), ("voice", voice), ("sibling", sibling), ("forum", forum), ("direct", direct));
             Dictionary<string, object?> Body(params (string Name, object? Value)[] fields)
             {
                 var body = new Dictionary<string, object?>
@@ -483,11 +489,18 @@ public sealed class CronJobEndpointPostgreSqlTests
                 return body;
             }
 
-            // Only the agent's enabled text channel is offered, with its names and whether its runs lose memory lookups.
-            var channels = (await client.GetFromJsonAsync<JsonElement>($"/api/agents/{agent.Id}/cron-delivery-channels", token)).GetProperty("items");
-            var offered = Assert.Single(channels.EnumerateArray());
-            Assert.Equal((text, "Ops room", "ops", false, true), (offered.GetProperty("id").GetGuid(), offered.GetProperty("displayName").GetString(),
-                offered.GetProperty("channelName").GetString(), offered.GetProperty("thread").GetBoolean(), offered.GetProperty("memoryLookupsBlocked").GetBoolean()));
+            // Only the agent's enabled text channel is offered, with its names and whether its runs lose memory lookups; its
+            // other bindings follow by name, each with why it is not (the other agent's is not listed).
+            var channels = (await client.GetFromJsonAsync<JsonElement>($"/api/agents/{agent.Id}/cron-delivery-channels", token)).GetProperty("items")
+                .EnumerateArray().ToArray();
+            var offered = channels[0];
+            Assert.Equal((text, "Ops room", "ops", false, true, JsonValueKind.Null), (offered.GetProperty("id").GetGuid(), offered.GetProperty("displayName").GetString(),
+                offered.GetProperty("channelName").GetString(), offered.GetProperty("thread").GetBoolean(), offered.GetProperty("memoryLookupsBlocked").GetBoolean(),
+                offered.GetProperty("unavailable").ValueKind));
+            Assert.Equal([(forum, "This is a forum, where every message needs a post of its own; results go only to a text channel or thread."),
+                    (direct, "This is a direct message; results go only to a server channel or thread."),
+                    (voice, "This is a voice channel; results are never spoken.")],
+                channels[1..].Select(item => (item.GetProperty("id").GetGuid(), item.GetProperty("unavailable").GetString())));
             await using (var otherFactory = new DatabaseApplicationFactory(connectionString, other))
             using (var foreign = otherFactory.CreateClient())
             {
@@ -500,6 +513,8 @@ public sealed class CronJobEndpointPostgreSqlTests
                 (Body(("deliveryBindingId", voice)), "voice_binding"),
                 (Body(("deliveryBindingId", sibling)), "binding_agent"),
                 (Body(("deliveryBindingId", Guid.NewGuid())), "binding_not_found"),
+                (Body(("deliveryBindingId", forum)), "binding_unavailable"),
+                (Body(("deliveryBindingId", direct)), "binding_unavailable"),
                 (Body(("deliveryBindingId", text), ("deliverToOrigin", true)), null),
             })
             {
@@ -524,7 +539,7 @@ public sealed class CronJobEndpointPostgreSqlTests
                 Body(("expectedRevision", job.GetProperty("revision").GetInt64()), ("prompt", "Post the notes.")), token);
             Assert.Equal(HttpStatusCode.OK, keep.StatusCode);
             job = await keep.Content.ReadFromJsonAsync<JsonElement>(token);
-            Assert.Equal("The chosen channel binding is disabled.", job.GetProperty("deliveryBinding").GetProperty("unavailable").GetString());
+            Assert.Equal("This channel binding is disabled.", job.GetProperty("deliveryBinding").GetProperty("unavailable").GetString());
             // Nowhere: both fields name the destination together.
             using var nowhere = await client.PutAsJsonAsync($"/api/cron-jobs/{job.GetProperty("id").GetGuid()}",
                 Body(("expectedRevision", job.GetProperty("revision").GetInt64()), ("deliverToOrigin", false), ("deliveryBindingId", null)), token);
