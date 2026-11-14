@@ -113,7 +113,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
         Assert.Equal(0, queue.Completed);
         Assert.Equal(1, queue.Delayed);
-        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract: an approval has issues.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }
@@ -171,7 +171,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             if (correction == "second_rejection")
                 Assert.EndsWith($" Unresolved: wiki_semantic_missing_qualification ({original.Path})", lastError);
         }
-        else Assert.Equal(expectedError + ": Memory semantic reviewer violated its bounded assessment contract.", lastError);
+        else Assert.Equal(expectedError + ": Memory semantic reviewer violated its bounded assessment contract: an approval has issues.", lastError);
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT cardinality(evidence_message_ids) FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
@@ -202,7 +202,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var worker = SemanticWorker(f, handler);
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(2, handler.Generations);
-        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract: an approval has issues.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         if (change == "page_changed")
             await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard. Changed.", f.Token);
         // A write the source does not show (validation and context requests read the whole Wiki): only its revision moves.
@@ -217,8 +217,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal("invalid_review_response: " + (expectedStatus == "failed"
                 // The repeat keeps the earlier attempt's own cause.
-                ? MemoryCuratorWorker.RepeatedFailureDiagnostic + " Earlier failure: Memory semantic reviewer violated its bounded assessment contract."
-                : "Memory semantic reviewer violated its bounded assessment contract."),
+                ? MemoryCuratorWorker.RepeatedFailureDiagnostic + " Earlier failure: Memory semantic reviewer violated its bounded assessment contract: an approval has issues."
+                : "Memory semantic reviewer violated its bounded assessment contract: an approval has issues."),
             await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(change == "requeued" ? 1 : 2, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }

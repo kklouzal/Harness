@@ -161,25 +161,26 @@ internal static class MemoryCuratorSemanticReview
     {
         ValidateOperationCount(operationCount);
         if (!TextBounds.IsPersistable(content) || Encoding.UTF8.GetByteCount(content) > MaximumContentBytes)
-            throw InvalidResponse();
+            throw InvalidResponse("the answer is empty of valid text or over its byte bound");
         try
         {
             using var document = JsonDocument.Parse(content, new JsonDocumentOptions
             { MaxDepth = 8, AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
             var root = document.RootElement;
             MemoryWikiValidation.ValidateModelText(root);
-            if (!MemoryCuratorWorker.HasExactProperties(root, ["assessment"])) throw InvalidResponse();
+            if (!MemoryCuratorWorker.HasExactProperties(root, ["assessment"])) throw InvalidResponse("the root must hold exactly assessment");
             var assessment = root.GetProperty("assessment");
             if (!MemoryCuratorWorker.HasExactProperties(assessment, ["approved", "issues"])
                 || assessment.GetProperty("approved").ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                 || assessment.GetProperty("issues").ValueKind != JsonValueKind.Array)
-                throw InvalidResponse();
+                throw InvalidResponse("assessment must hold exactly a boolean approved and an issues array");
             var approved = assessment.GetProperty("approved").GetBoolean();
             var reportedIssues = assessment.GetProperty("issues");
             if (reportedIssues.GetArrayLength() > MemoryCuratorWorker.MaxOperations
                 || approved && reportedIssues.GetArrayLength() != 0
                 || !approved && reportedIssues.GetArrayLength() == 0)
-                throw InvalidResponse();
+                throw InvalidResponse(approved ? "an approval has issues" : reportedIssues.GetArrayLength() == 0
+                    ? "a rejection has no issues" : "more issues than the operation limit");
             var issues = new List<Issue>(reportedIssues.GetArrayLength());
             foreach (var issue in reportedIssues.EnumerateArray())
             {
@@ -190,14 +191,14 @@ internal static class MemoryCuratorSemanticReview
                     || issue.GetProperty("code").ValueKind != JsonValueKind.String
                     || issue.GetProperty("code").GetString() is not string code
                     || !FeedbackByCode.ContainsKey(code))
-                    throw InvalidResponse();
+                    throw InvalidResponse($"an issue needs exactly an operationIndex from 0 to {operationCount - 1} and a listed code");
                 issues.Add(new(index, code));
             }
             return new(approved, issues);
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
-            throw new CuratorReviewProtocolException("Memory semantic reviewer violated its bounded assessment contract.", exception)
+            throw new CuratorReviewProtocolException("Memory semantic reviewer violated its bounded assessment contract: the answer is not valid bounded JSON.", exception)
             { FromOutput = true };
         }
     }
@@ -212,8 +213,9 @@ internal static class MemoryCuratorSemanticReview
         ArgumentOutOfRangeException.ThrowIfGreaterThan(operationCount, MemoryCuratorWorker.MaxOperations);
     }
 
-    private static CuratorReviewProtocolException InvalidResponse() =>
-        new("Memory semantic reviewer violated its bounded assessment contract.") { FromOutput = true };
+    // Each rule is named in Core-written text (never the model's answer), so last_error says which one failed.
+    private static CuratorReviewProtocolException InvalidResponse(string rule) =>
+        new("Memory semantic reviewer violated its bounded assessment contract: " + rule + ".") { FromOutput = true };
 }
 
 internal sealed class CuratorReviewProtocolException(string message, Exception? inner = null) : Exception(message, inner)
