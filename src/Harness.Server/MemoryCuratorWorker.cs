@@ -349,6 +349,9 @@ internal sealed class MemoryCuratorWorker(
         // the whole Wiki's revision is part of a remembered failure's input. Read first: a write after it reruns the request.
         long? wikiRevision = provider.Type == ProviderTypes.TensorFold
             ? await wikiStore.CurrentRevisionAsync(first.OwnerUserId, first.AgentId, token) : null;
+        // The advertised context sets the attempt's thinking caps and admission, and it changes with TensorFold's profile, so
+        // it is part of the key too. TensorFold reports no build identity; an upgrade at an unchanged context stays uncovered.
+        var providerContext = wikiRevision is null ? null : await AdvertisedContextAsync(providerAdapters, provider, token);
         var recentPages = await wikiStore.ListRecentAsync(first.OwnerUserId, first.AgentId, MaxContextPages, token);
         var pageQuery = BuildPageQuery(requests) ?? "";
         var reconciliationQuery = BuildReconciliationQuery(requests);
@@ -409,10 +412,10 @@ internal sealed class MemoryCuratorWorker(
             // The first source and the Wiki revision fix every later generation of the attempt: validation and context
             // requests read that Wiki, and the proposals, review and correction follow from the outputs.
             byte[]? input = null;
-            if (history.Count == 0 && !expanded && wikiRevision is { } revision)
+            if (history.Count == 0 && !expanded && wikiRevision is { } revision && providerContext is { } contextMaximum)
             {
                 input = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(
-                    new object?[] { provider.Id, provider.BaseUrl, provider.Model, allowReplacement, revision, source })));
+                    new object?[] { provider.Id, provider.BaseUrl, provider.Model, contextMaximum, allowReplacement, revision, source })));
                 RememberedFailure? prior;
                 lock (deterministicFailures) deterministicFailures.TryGetValue(BatchKey(requests), out prior);
                 if (prior is not null && prior.Input.AsSpan().SequenceEqual(input)
@@ -531,6 +534,24 @@ internal sealed class MemoryCuratorWorker(
                         ? string.Join("; ", unresolved.Issues.Select(issue => $"{issue.Code} ({issue.Path})").Distinct().Take(5))
                         : TextBounds.BoundDiagnostic(exception.Message, 400)), exception);
             }
+        }
+    }
+
+    // Null when the metadata cannot be read: the attempt then remembers nothing, and an unavailable provider fails on its
+    // own when the attempt measures its prompt.
+    private static async Task<int?> AdvertisedContextAsync(ProviderAdapterCatalog adapters, ProviderConfig provider,
+        CancellationToken token)
+    {
+        try
+        {
+            var metadata = ProviderResultContract.Validate(await adapters
+                .ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
+                .GetOrchestrationMetadataAsync(provider, token));
+            return metadata.Capability.ContextMaximum;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !token.IsCancellationRequested)
+        {
+            return null;
         }
     }
 

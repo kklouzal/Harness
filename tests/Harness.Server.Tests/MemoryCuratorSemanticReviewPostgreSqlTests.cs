@@ -190,6 +190,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     [InlineData("same", "failed", 2)]
     [InlineData("page_changed", "pending", 4)]
     [InlineData("wiki_changed", "pending", 4)]
+    [InlineData("context_changed", "pending", 4)]
     [InlineData("requeued", "pending", 4)]
     public async Task AnIdenticalInputThatFailedByItsOutputIsNotSentAgain(string change, string expectedStatus, int expectedGenerations)
     {
@@ -209,6 +210,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         if (change == "wiki_changed")
             await f.Sql("UPDATE agent_memory_wiki_state SET current_revision=current_revision + 1 WHERE owner_user_id=@owner AND agent_id=@agent",
                 ("owner", f.Owner), ("agent", f.Agent));
+        // TensorFold restarted with another profile: its advertised context (thinking caps, admission) is part of the input.
+        // (32,769 keeps every derived thinking budget, so only the advertised context differs.)
+        if (change == "context_changed") handler.ContextLength = 32769;
         await f.Sql(change == "requeued"
             ? "UPDATE memory_write_candidates SET available_at=clock_timestamp(), attempts=0 WHERE id=@id"
             : "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE id=@id", ("id", request));
@@ -534,11 +538,12 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         private readonly Dictionary<bool, (string Schema, int? Budget)> counted = [];
         internal int Generations { get; private set; }
         internal int ReviewCounts { get; private set; }
+        internal int ContextLength { get; set; } = 32768;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
-            if (path == "/v1/models") return NativeResponse(new { data = new[] { new { id = "test-model", max_model_len = 32768 } } });
-            if (path == "/health") return NativeResponse(new { ok = true, backend = "tensorfold", context_length = 32768 });
+            if (path == "/v1/models") return NativeResponse(new { data = new[] { new { id = "test-model", max_model_len = ContextLength } } });
+            if (path == "/health") return NativeResponse(new { ok = true, backend = "tensorfold", context_length = ContextLength });
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var messages = body.RootElement.GetProperty("messages");
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
