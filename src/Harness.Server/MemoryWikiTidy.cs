@@ -16,12 +16,14 @@ using System.Text;
 // first-occurrence order (a section's own blocks, then its subsections); content
 // before the first heading is the root section's own blocks. Within one
 // section's own blocks, a unit that repeats an earlier kept unit verbatim
-// (whitespace-normalized) is dropped: each item of a top-level list (with its
+// (whitespace-normalized; a unit holding code or HTML only ignores trailing
+// whitespace) is dropped: each item of a top-level list (with its
 // nested content; kept items stay one list with their original separators), each
 // other top-level block whole (paragraph, code, table, quote, HTML). Units under
 // MinDedupeLength characters and thematic breaks are never dropped, and nothing
 // is compared across sections. Retained blocks keep their source bytes; a page
-// with nothing to merge or drop is returned unchanged.
+// with nothing to merge or drop is returned unchanged, and a pass whose rewrite
+// would nest a moved block in a list changes nothing.
 internal static class MemoryWikiTidy
 {
     internal const int MinDedupeLength = 12;
@@ -84,7 +86,7 @@ internal static class MemoryWikiTidy
                         // or loose list keeps its shape when an item is dropped.
                         var separator = previousEnd < 0 ? "" : markdown[previousEnd..itemStart];
                         previousEnd = itemEnd;
-                        if (!current.Keep(markdown[itemStart..itemEnd])) { changed = true; continue; }
+                        if (!current.Keep(markdown[itemStart..itemEnd], item)) { changed = true; continue; }
                         if (kept.Length > 0) kept.Append(separator);
                         kept.Append(markdown, itemStart, itemEnd - itemStart);
                         if (keptStart < 0) keptStart = itemStart;
@@ -97,7 +99,7 @@ internal static class MemoryWikiTidy
                     current.Blocks.Add(new(markdown[start..end], start, end, previousBlockEnd));
                     break;
                 default:
-                    if (current.Keep(markdown[start..end])) current.Blocks.Add(new(markdown[start..end], start, end, previousBlockEnd));
+                    if (current.Keep(markdown[start..end], block)) current.Blocks.Add(new(markdown[start..end], start, end, previousBlockEnd));
                     else changed = true;
                     break;
             }
@@ -109,13 +111,34 @@ internal static class MemoryWikiTidy
         // (or leading whitespace); any other join is a blank line, which ends every preceding block.
         var tidied = new StringBuilder(markdown.Length);
         var emittedEnd = 0;
+        var starts = new List<int>(parts.Count);
         foreach (var part in parts)
         {
             tidied.Append(part.PreviousEnd == emittedEnd ? markdown[part.PreviousEnd..part.Start] : "\n\n");
+            starts.Add(tidied.Length);
             tidied.Append(part.Text);
             emittedEnd = part.End;
         }
-        return tidied.Append(markdown, cursor, markdown.Length - cursor).ToString();
+        var result = tidied.Append(markdown, cursor, markdown.Length - cursor).ToString();
+        return KeepsStructure(result, starts) ? result : null;
+    }
+
+    // A blank line ends a paragraph, quote, fence or HTML block, but a moved
+    // part indented to a preceding list's content column (an indented code
+    // block, an indented paragraph or heading) would continue that list item
+    // instead. The rewrite is kept only when every part still starts a
+    // top-level block or a top-level list item (a list may join the list
+    // before it); otherwise the pass changes nothing.
+    private static bool KeepsStructure(string tidied, List<int> starts)
+    {
+        var blockStarts = new HashSet<int>();
+        foreach (var block in Markdown.Parse(tidied, MemoryWikiEditorial.Pipeline))
+        {
+            blockStarts.Add(Lines(tidied, block).Start);
+            if (block is ListBlock list)
+                foreach (var item in list) blockStarts.Add(Lines(tidied, item).Start);
+        }
+        return starts.TrueForAll(blockStarts.Contains);
     }
 
     // A block's source from the start of its first line to the end of its last
@@ -172,10 +195,15 @@ internal static class MemoryWikiTidy
         private readonly HashSet<string> seen = new(StringComparer.Ordinal);
 
         // False for a unit that verbatim repeats a unit already kept in this section.
-        internal bool Keep(string unit)
+        // Code and HTML keep their whitespace (indentation can be meaning there), so a
+        // unit holding either compares by its lines without trailing whitespace.
+        internal bool Keep(string unit, Block block)
         {
+            var exact = block is CodeBlock or HtmlBlock
+                || block is ContainerBlock container && container.Descendants().Any(child => child is CodeBlock or HtmlBlock);
             var normalized = Normalize(unit);
-            return normalized.Length < MinDedupeLength || seen.Add(normalized);
+            return normalized.Length < MinDedupeLength
+                || seen.Add(exact ? "\0" + string.Join('\n', unit.Split('\n').Select(line => line.TrimEnd())) : normalized);
         }
 
         internal void Emit(List<Part> parts)

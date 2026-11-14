@@ -136,4 +136,23 @@ public sealed class MemoryWikiTidyTests
         Assert.Contains("y two is here.", tidied);
         Assert.Contains("b one is here.", tidied);
     }
+
+    // Indentation is meaning in code: two blocks that differ only there are distinct (D13 round 20).
+    [Fact]
+    public void CodeThatDiffersOnlyInIndentationIsKept()
+    {
+        const string page = "## A\n```py\nif ready:\n    start()\nlog_done()\n```\n\n## A\n```py\nif ready:\n    start()\n    log_done()\n```\n\n- item:\n\n      indented code here\n\n## A\n- item:\n\n      indented code here\n\n```py\nif ready:\n    start()\nlog_done()   \n```\n";
+        Assert.Equal("## A\n```py\nif ready:\n    start()\nlog_done()\n```\n\n```py\nif ready:\n    start()\n    log_done()\n```\n\n- item:\n\n      indented code here\n", MemoryWikiTidy.Tidy(page));
+    }
+
+    // A blank line does not end a list for a block indented to its content column, so moving an indented
+    // block after a list would nest it in the last item; such a rewrite is not made (D13 round 20).
+    [Fact]
+    public void AMoveThatWouldNestABlockInAListIsNotMade()
+    {
+        const string page = "## A\n- item one here\n\n## B\nb text here\n\n## A\n    indented code block\n";
+        Assert.Same(page, MemoryWikiTidy.Tidy(page));
+        const string paragraph = "## A\n- item one here\n\n## B\nb text here\n\n## A\nA paragraph after the list.\n";
+        Assert.Equal("## A\n- item one here\n\nA paragraph after the list.\n\n## B\nb text here\n", MemoryWikiTidy.Tidy(paragraph));
+    }
 }
