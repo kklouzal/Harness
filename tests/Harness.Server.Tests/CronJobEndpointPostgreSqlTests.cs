@@ -482,8 +482,14 @@ public sealed class CronJobEndpointPostgreSqlTests
             {
                 var body = new Dictionary<string, object?>
                 {
-                    ["prompt"] = "Post the stand-up notes.", ["intervalSeconds"] = 86_400, ["maxRunDurationSeconds"] = 600,
-                    ["isolated"] = false, ["oneShot"] = false, ["providerId"] = provider.Id, ["model"] = provider.Model, ["reasoningEffort"] = null
+                    ["prompt"] = "Post the stand-up notes.",
+                    ["intervalSeconds"] = 86_400,
+                    ["maxRunDurationSeconds"] = 600,
+                    ["isolated"] = false,
+                    ["oneShot"] = false,
+                    ["providerId"] = provider.Id,
+                    ["model"] = provider.Model,
+                    ["reasoningEffort"] = null
                 };
                 foreach (var (name, value) in fields) body[name] = value;
                 return body;

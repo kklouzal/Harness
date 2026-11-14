@@ -85,6 +85,7 @@ public sealed class EndpointClassificationTests
         "GET /api/account/sessions",
         "GET /api/agents",
         "GET /api/agents/{agentId}/conversations",
+        "GET /api/agents/{agentId}/cron-delivery-channels",
         "GET /api/agents/{agentId}/cron-jobs",
         "GET /api/agents/{agentId}/instruction-files",
         "DELETE /api/agents/{agentId}/active-memory/calibrate",
