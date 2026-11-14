@@ -135,10 +135,15 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedCalls - proposals, reviews);
         Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
         Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
-        var expectedDiagnostic = expectedStatus == "failed"
-            ? expectedError + ": Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests."
-            : expectedError + ": Memory semantic reviewer violated its bounded assessment contract.";
-        Assert.Equal(expectedDiagnostic, await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        var lastError = Assert.IsType<string>(await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        if (expectedStatus == "failed")
+        {
+            // The unresolved concern is named after the fixed diagnostic: a rejection's codes and paths, else the rule.
+            Assert.StartsWith(expectedError + ": " + MemoryCuratorWorker.SemanticRejectionDiagnostic + " Unresolved: ", lastError);
+            if (correction == "second_rejection")
+                Assert.EndsWith($" Unresolved: wiki_semantic_missing_qualification ({original.Path})", lastError);
+        }
+        else Assert.Equal(expectedError + ": Memory semantic reviewer violated its bounded assessment contract.", lastError);
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT cardinality(evidence_message_ids) FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
@@ -232,7 +237,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal([2, 2, 1, 1, 1], batches);
         Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", supported)));
         Assert.Equal("failed", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", unsupported)));
-        Assert.Equal("semantic_review_blocked: Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests.",
+        Assert.Equal("semantic_review_blocked: " + MemoryCuratorWorker.SemanticRejectionDiagnostic + $" Unresolved: wiki_semantic_unsupported_claim ({original.Path})",
             await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", unsupported)));
         Assert.Equal(original.Markdown + "\n\nAlpha: the guard is a preference.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!.Markdown);
     }

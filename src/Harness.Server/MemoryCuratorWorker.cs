@@ -29,6 +29,8 @@ internal sealed class MemoryCuratorWorker(
     internal static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     internal const string SemanticBatchIsolationDiagnostic =
         "Semantic verification remained unresolved for this batch after its one correction; no writes were applied. Each request is curated again on its own.";
+    internal const string SemanticRejectionDiagnostic =
+        "Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests.";
     internal const int MaxResponseBytes = 1_048_576;
     internal const int MaxCompletionTokens = 16_384;
     internal const string RepeatedFailureDiagnostic =
@@ -522,8 +524,12 @@ internal sealed class MemoryCuratorWorker(
                 // A rejected/deferred decision exhausted the attempt's shared
                 // correction with a semantic concern unresolved. Reviewer, transport
                 // and Core context failures retain their separate retry handling.
+                // The unresolved concern is named so the owner can judge the evidence before a requeue: a rejection's issue
+                // codes and destination paths (never model-written text), else the failure's own rule.
                 throw new CuratorSemanticRejectionException(
-                    "Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests.", exception);
+                    SemanticRejectionDiagnostic + " Unresolved: " + (exception is WikiEditorialException unresolved
+                        ? string.Join("; ", unresolved.Issues.Select(issue => $"{issue.Code} ({issue.Path})").Distinct().Take(5))
+                        : TextBounds.BoundDiagnostic(exception.Message, 400)), exception);
             }
         }
     }
