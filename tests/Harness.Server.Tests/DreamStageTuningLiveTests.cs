@@ -44,9 +44,7 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
             var outlines = tools.EnumerateObject().ToDictionary(item => Guid.Parse(item.Name), item => DreamSkillStage.Outline(
                 item.Value.EnumerateArray().Select(call => (call.GetProperty("name").GetString()!, call.GetProperty("status").GetString()!,
                     call.GetProperty("text").GetString() ?? "")).ToArray()));
-            var placed = new HashSet<Guid>();
-            messages = messages.Select(message => message.Role == "assistant" && message.RunId is { } runId
-                && outlines.TryGetValue(runId, out var outline) && placed.Add(runId) ? message with { Tools = outline } : message).ToArray();
+            messages = MemoryMaintenanceCoordinator.PlaceToolOutlines(messages, outlines);
         }
         var contract = string.IsNullOrWhiteSpace(contractFile)
             ? MemoryMaintenanceCoordinator.DreamContract : (await File.ReadAllTextAsync(contractFile, token)).Trim();
