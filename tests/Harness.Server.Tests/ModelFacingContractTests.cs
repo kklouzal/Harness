@@ -137,11 +137,24 @@ public sealed class ModelFacingContractTests
         Assert.Contains("Core binds that path to its supplied identity and version", prompt);
         Assert.Contains("A path absent from existingPages is a provisional new page", prompt);
         Assert.Contains("preserving unaffected valid knowledge", prompt);
+        Assert.Contains("is already_represented with no operation", prompt);
+        Assert.Contains("never a restatement of existing page text", prompt);
         var decision = MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"upsert\",\"path\":\"new/topic\",\"title\":\"Topic\",\"markdown\":\"Verified knowledge.\"}],\"suppressMemoryIds\":[]}");
         var operation = Assert.Single(decision.Operations);
         Assert.Equal(CuratorPageAction.Upsert, operation.Action);
         Assert.Null(operation.ExistingPageId);
         Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"delete\",\"path\":\"new/topic\"}],\"suppressMemoryIds\":[]}"));
+    }
+
+    [Fact]
+    public void SemanticReviewNamesRestatementsAsDuplicatesWithASchemaCode()
+    {
+        var prompt = MemoryCuratorSemanticReview.Prompt;
+        Assert.Contains("is duplicate_existing_knowledge, not unsupported_claim", prompt);
+        Assert.Contains("unsupported_claim means the supplied evidence does not support the claim", prompt);
+        var codes = MemoryCuratorSemanticReview.Schema(1).Schema.GetRawText();
+        Assert.Contains("\"duplicate_existing_knowledge\"", codes);
+        Assert.Contains("\"unsupported_claim\"", codes);
     }
 
     [Fact]
