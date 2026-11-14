@@ -85,6 +85,9 @@ internal sealed record UserNotification(
     };
 }
 
+/// <summary>The <c>channel-chatter</c> event: refetch this conversation's chatter item (docs/api.md).</summary>
+internal sealed record ChannelChatterChange(Guid ConversationId, Guid EventId);
+
 internal sealed class UserNotificationBroadcaster : IDisposable
 {
     internal const int MaxSubscribersPerOwner = 8;
@@ -116,6 +119,10 @@ internal sealed class UserNotificationBroadcaster : IDisposable
     /// <summary>A conversation of the owner's list was created, changed or deleted (ConversationDirectoryListener).</summary>
     internal void NotifyConversationChanged(Guid ownerUserId, ConversationDirectoryChange change) =>
         Broadcast(ownerUserId, new(null, false, change));
+
+    /// <summary>A channel chatter item of the conversation was recorded or changed (ChannelAddresseeShadowWorker).</summary>
+    internal void NotifyChannelChatter(Guid ownerUserId, Guid conversationId, Guid eventId) =>
+        Broadcast(ownerUserId, new(null, false, null, new(conversationId, eventId)));
 
     /// <summary>Conversation list changes may have been missed: every subscriber rereads its list.</summary>
     internal void NotifyConversationsResync()
@@ -161,7 +168,8 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         foreach (var channel in channels) channel.Writer.TryComplete();
     }
 
-    internal sealed record Event(UserNotification? Notification, bool AttentionChanged, ConversationDirectoryChange? Conversation = null)
+    internal sealed record Event(UserNotification? Notification, bool AttentionChanged, ConversationDirectoryChange? Conversation = null,
+        ChannelChatterChange? Chatter = null)
     {
         internal bool InvalidatesAttention => AttentionChanged || Notification?.Kind == "needs_input";
     }
@@ -473,6 +481,8 @@ internal static class UserNotificationEndpoints
                         await publishAttention(cancellationToken);
                     if (item.Conversation is not null)
                         await WriteEventAsync(response, "conversations-changed", item.Conversation, cancellationToken);
+                    if (item.Chatter is not null)
+                        await WriteEventAsync(response, "channel-chatter", item.Chatter, cancellationToken);
                     if (subscription.ConsumeDroppedConversations())
                         await WriteEventAsync(response, "conversations-changed", ConversationDirectoryChange.Resync, cancellationToken);
                     read = subscription.Reader.ReadAsync(cancellationToken).AsTask();

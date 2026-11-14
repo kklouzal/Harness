@@ -138,7 +138,7 @@ internal static class ChannelVoiceCoalescing
     internal sealed record Route(Guid OwnerUserId, Guid AccountId, Guid BindingId, Guid ConversationId,
         ChannelNativeAddress Address, bool MultiUser, string? RequiredAgentName);
 
-    internal sealed record Waiting(IReadOnlyList<Utterance> Joined, IReadOnlyList<(Guid EventId, string Disposition)> Ignored);
+    internal sealed record Waiting(IReadOnlyList<Utterance> Joined, IReadOnlyList<(Guid EventId, string Disposition, string? Detail)> Ignored);
 
     /// <summary>
     /// The events waiting behind the head at its address, in FIFO order and locked: each triggering
@@ -153,7 +153,7 @@ internal static class ChannelVoiceCoalescing
         CancellationToken cancellationToken)
     {
         var joined = new List<Utterance>();
-        var ignored = new List<(Guid, string)>();
+        var ignored = new List<(Guid, string, string?)>();
         if (remainingUtterances <= 0) return new(joined, ignored);
         await using var command = new NpgsqlCommand("""
             SELECT e.id, e.turn_revision, e.native_user_id, e.native_user_display_name, e.content, e.sender_label,
@@ -192,12 +192,12 @@ internal static class ChannelVoiceCoalescing
             var content = reader.GetString(4);
             if (!reader.GetBoolean(7))
             {
-                ignored.Add((id, "not_authorized"));
+                ignored.Add((id, "not_authorized", null));
                 continue;
             }
-            if (route.RequiredAgentName is { } name && !ChannelAgentNameMatcher.IsPresent(content, name))
+            if (route.RequiredAgentName is { } name && ChannelAgentNameMatcher.Classify(content, name) != ChannelNameUse.Called)
             {
-                ignored.Add((id, "agent_name_not_present"));
+                ignored.Add((id, "agent_name_not_present", ChannelAddressedTurns.UnaddressedDetail(content, name)));
                 continue;
             }
             var label = reader.IsDBNull(5)
@@ -386,7 +386,7 @@ internal static class ChannelVoiceCoalescing
     /// </summary>
     internal static async Task RecordAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Route route, Guid combinedRunId, Candidate? superseded, Guid? supersedeId, IReadOnlyList<Utterance> joined,
-        IReadOnlyList<(Guid EventId, string Disposition)> ignored, CancellationToken cancellationToken)
+        IReadOnlyList<(Guid EventId, string Disposition, string? Detail)> ignored, CancellationToken cancellationToken)
     {
         if (superseded is not null)
         {
@@ -411,7 +411,7 @@ internal static class ChannelVoiceCoalescing
         {
             await using var command = new NpgsqlCommand("""
                 UPDATE channel_inbound_events e
-                SET status='admitted', disposition='turn_admitted', binding_id=@binding,
+                SET status='admitted', disposition='turn_admitted', disposition_detail=NULL, binding_id=@binding,
                     conversation_id=@conversation, run_id=@run, sender_label=member.label,
                     lease_until=NULL, error=NULL, updated_at=clock_timestamp()
                 FROM unnest(@ids::uuid[], @labels::text[]) member(id, label)
@@ -430,14 +430,15 @@ internal static class ChannelVoiceCoalescing
         {
             await using var command = new NpgsqlCommand("""
                 UPDATE channel_inbound_events e
-                SET status='ignored', disposition=member.disposition, lease_until=NULL, error=NULL,
+                SET status='ignored', disposition=member.disposition, disposition_detail=member.detail, lease_until=NULL, error=NULL,
                     updated_at=clock_timestamp()
-                FROM unnest(@ids::uuid[], @dispositions::text[]) member(id, disposition)
+                FROM unnest(@ids::uuid[], @dispositions::text[], @details::text[]) member(id, disposition, detail)
                 WHERE e.id=member.id AND e.owner_user_id=@owner AND e.status='received';
                 """, connection, transaction);
             command.Parameters.AddWithValue("owner", route.OwnerUserId);
             command.Parameters.AddWithValue("ids", ignored.Select(item => item.EventId).ToArray());
             command.Parameters.AddWithValue("dispositions", ignored.Select(item => item.Disposition).ToArray());
+            command.Parameters.AddWithValue("details", NpgsqlDbType.Array | NpgsqlDbType.Text, ignored.Select(item => (object?)item.Detail ?? DBNull.Value).ToArray());
             if (await command.ExecuteNonQueryAsync(cancellationToken) != ignored.Count)
                 throw new InvalidOperationException("A waiting voice event changed while it was being ignored.");
         }

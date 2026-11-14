@@ -1,0 +1,630 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// Shadow scoring of channel chatter (docs/channels.md "Shadow scoring", review/feature-audit-20261111/audience-r26-design.md):
+/// every inbound human message of a multi-user Cloak binding, admitted or left unaddressed, is scored by the Audience
+/// model after its admission decision and recorded in channel_addressee_scores with three decisions: live (what Harness
+/// did), legacy (the name-anywhere rule before round 26) and shadow (rules + model, "T4" of the evaluation). Nothing here
+/// changes what Harness does: it reads finished events and writes only its own rows.
+/// </summary>
+internal static class ChannelAddresseeScores
+{
+    internal const int MaxPeople = AudienceRequest.MaxPresent;
+
+    // Schema 35: the scores, and the disposition detail of an unaddressed message ("name mentioned, not called").
+    internal const string SchemaSql = """
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS disposition_detail text;
+        DO $disposition_detail$ BEGIN
+            ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_disposition_detail_check
+                CHECK (disposition_detail IS NULL OR disposition_detail IN ('name_mentioned'));
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $disposition_detail$;
+        -- The binding's messages by time: shadow scoring reads a binding's recent speakers and lines.
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_binding_time_idx
+            ON channel_inbound_events (binding_id, created_at) WHERE kind = 'message';
+        CREATE INDEX IF NOT EXISTS channel_voice_outbox_binding_time_idx
+            ON channel_voice_outbox (binding_id, created_at);
+        CREATE TABLE IF NOT EXISTS channel_addressee_scores (
+            event_id uuid PRIMARY KEY REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            binding_id uuid NOT NULL,
+            conversation_id uuid NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+            channel_mode text NOT NULL CHECK (channel_mode IN ('voice', 'text')),
+            occurred_at timestamp with time zone NOT NULL,
+            scored_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            release text NOT NULL CHECK (char_length(release) BETWEEN 1 AND 40),
+            latency_ms real CHECK (latency_ms IS NULL OR latency_ms >= 0),
+            agent_probability double precision CHECK (agent_probability IS NULL OR agent_probability BETWEEN 0 AND 1),
+            unclear double precision CHECK (unclear IS NULL OR unclear BETWEEN 0 AND 1),
+            to_group double precision CHECK (to_group IS NULL OR to_group BETWEEN 0 AND 1),
+            -- [{ label, isAgent, probability }] in request order, the agent first; NULL once the event's payload is pruned.
+            people jsonb CHECK (people IS NULL OR (jsonb_typeof(people) = 'array' AND jsonb_array_length(people) <= 8)),
+            live_decision text NOT NULL CHECK (live_decision IN ('respond', 'ignore')),
+            live_reason text NOT NULL CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'none')),
+            legacy_decision text NOT NULL CHECK (legacy_decision IN ('respond', 'ignore')),
+            shadow_decision text CHECK (shadow_decision IS NULL OR shadow_decision IN ('respond', 'ignore')),
+            shadow_reason text CHECK (shadow_reason IS NULL OR shadow_reason IN ('call', 'score', 'follow_up', 'none')),
+            history_lines smallint NOT NULL CHECK (history_lines BETWEEN 0 AND 4),
+            error text CHECK (error IS NULL OR char_length(error) BETWEEN 1 AND 1000),
+            CHECK ((error IS NULL) = (shadow_decision IS NOT NULL AND shadow_reason IS NOT NULL AND agent_probability IS NOT NULL
+                AND unclear IS NOT NULL AND to_group IS NOT NULL AND latency_ms IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS channel_addressee_scores_conversation_idx
+            ON channel_addressee_scores (conversation_id, occurred_at, event_id);
+        """;
+}
+
+/// <summary>A human who wrote or spoke in the binding in the week before the line.</summary>
+internal sealed record ShadowHuman(string NativeUserId, string Label, double RecentActivity, long WeekActivity);
+
+/// <summary>
+/// An earlier line of the binding: a human's (<see cref="NativeUserId"/>) or the agent's reply (null), with the human
+/// whose message triggered that reply (<see cref="TriggeredBy"/>).
+/// </summary>
+internal sealed record ShadowLine(DateTime At, string? NativeUserId, string Text, string? TriggeredBy = null);
+
+/// <summary>The agent's last reply before the line: whom it answered and when it ended (playback end, or sent).</summary>
+internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt);
+
+/// <summary>Everything one score reads, from the database or a test.</summary>
+internal sealed record ShadowScene(
+    string ChannelMode, string AgentName, string SpeakerNativeUserId, string Text, DateTime At,
+    IReadOnlyList<ShadowHuman> Humans, IReadOnlyList<ShadowLine> Earlier, ShadowReply? LastReply);
+
+/// <summary>What Harness did with the message: its live decision, and which rule decided it.</summary>
+internal sealed record ShadowLive(bool Responded, string Reason);
+
+internal sealed record ShadowDecisions(string Live, string LiveReason, string Legacy, string? Shadow, string? ShadowReason);
+
+/// <summary>The request construction and decisions of shadow scoring, without storage (the design's "Request construction").</summary>
+internal static class ChannelAddresseeRequests
+{
+    internal const string AgentId = "agent";
+    internal const int MaxOthers = AudienceRequest.MaxPresent - 1;
+    internal static readonly TimeSpan RecentWindow = TimeSpan.FromMinutes(30);
+    internal static readonly TimeSpan RecentHalfLife = TimeSpan.FromMinutes(5); // the e-folding time of exp(-age / 5 min)
+    internal static readonly TimeSpan WeekWindow = TimeSpan.FromDays(7);
+    internal static readonly TimeSpan VoiceHistoryWindow = TimeSpan.FromSeconds(120);
+    internal static readonly TimeSpan TextHistoryWindow = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan FollowUpWindow = TimeSpan.FromSeconds(20);
+    internal const double NamedThreshold = 0.9;
+    internal const double FollowUpThreshold = 0.999;
+
+    internal static readonly AudienceFeature[] VoiceAgentFeatures =
+    [
+        new("role", "AI voice assistant"), new("presents as", "a voice with no body"), new("doing", "listening, answers when spoken to"),
+    ];
+    internal static readonly AudienceFeature[] TextAgentFeatures =
+    [
+        new("role", "AI assistant"), new("presents as", "a bot in the chat"), new("doing", "reading, answers when addressed"),
+    ];
+
+    internal static TimeSpan HistoryWindow(string channelMode) => channelMode == "voice" ? VoiceHistoryWindow : TextHistoryWindow;
+
+    /// <summary>An opaque, stable card id for a native user (never shown to the model).</summary>
+    internal static string PersonId(string nativeUserId) =>
+        "p" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(nativeUserId)))[..16];
+
+    /// <summary>A card label: sanitized as sender labels are, at most 40 code points, never empty.</summary>
+    internal static string Label(string? name) =>
+        ChannelSenderLabel.Sanitize(name) is { } sanitized ? PythonText.RightStrip(PythonText.TakeCodePoints(sanitized, AudienceRequest.MaxLabelCodePoints))
+            : ChannelSenderLabel.UnknownSender;
+
+    /// <summary>A line as the model reads it: whitespace runs collapsed, at most 400 code points.</summary>
+    internal static string Clip(string text) =>
+        PythonText.TakeCodePoints(PythonText.CollapseSpace(text), AudienceRequest.MaxTextCodePoints);
+
+    /// <summary>
+    /// The people besides the speaker, at most seven: by recency-weighted activity (Σ exp(−age / 5 min) over the last 30
+    /// minutes), then by activity over the last week, then by label and native id (a deterministic order).
+    /// </summary>
+    internal static IReadOnlyList<ShadowHuman> Others(ShadowScene scene) =>
+        [.. scene.Humans.Where(human => human.NativeUserId != scene.SpeakerNativeUserId)
+            .OrderByDescending(human => human.RecentActivity).ThenByDescending(human => human.WeekActivity)
+            .ThenBy(human => human.Label, StringComparer.Ordinal).ThenBy(human => human.NativeUserId, StringComparer.Ordinal)
+            .Take(MaxOthers)];
+
+    /// <summary>The request: the agent's card first, then the others; the last lines (up to 4) within the window, oldest first.</summary>
+    internal static AudienceRequest Build(ShadowScene scene)
+    {
+        var others = Others(scene);
+        var ids = others.ToDictionary(human => human.NativeUserId, human => PersonId(human.NativeUserId), StringComparer.Ordinal);
+        var agentName = Label(scene.AgentName);
+        var present = new List<AudienceCard>
+        {
+            new(AgentId, agentName, [], scene.ChannelMode == "voice" ? VoiceAgentFeatures : TextAgentFeatures),
+        };
+        present.AddRange(others.Select(human => new AudienceCard(ids[human.NativeUserId], human.Label, [], [])));
+        string? As(string? nativeUserId) => nativeUserId is null ? null
+            : nativeUserId == scene.SpeakerNativeUserId ? AudienceRequest.Player
+            : ids.GetValueOrDefault(nativeUserId);
+        var history = new List<AudienceHistoryLine>();
+        var from = scene.At - HistoryWindow(scene.ChannelMode);
+        foreach (var line in scene.Earlier.Where(line => line.At < scene.At && line.At >= from).OrderByDescending(line => line.At))
+        {
+            if (history.Count == AudienceRequest.MaxHistory) break;
+            var text = Clip(line.Text);
+            if (text.Length == 0) continue;
+            string speaker;
+            IReadOnlyList<string> to;
+            if (line.NativeUserId is null)
+            {
+                speaker = AgentId;
+                to = As(line.TriggeredBy) is { } triggered ? [triggered] : [];
+            }
+            else
+            {
+                // A line whose speaker is not among the people is left out, as the reference request builder does.
+                if (As(line.NativeUserId) is not { } human) continue;
+                speaker = human;
+                to = ChannelAgentNameMatcher.Classify(line.Text, scene.AgentName) == ChannelNameUse.Called ? [AgentId] : [];
+            }
+            history.Add(new(speaker, to, text));
+        }
+        history.Reverse();
+        return new(Clip(scene.Text), present, history);
+    }
+
+    /// <summary>
+    /// The three decisions. Legacy: respond whenever the name is present (the rule before round 26) or Harness responded
+    /// anyway. Shadow ("T4"): with the name present, respond when it is called or P(agent) ≥ 0.9; without it, respond only
+    /// to a sure follow-up (P(agent) ≥ 0.999, neither unclear nor for the group, the agent's last reply went to this
+    /// speaker and ended at most 20 s before the line). Null shadow when there is no model answer.
+    /// </summary>
+    internal static ShadowDecisions Decide(ShadowScene scene, ShadowLive live, AudienceAnswer? answer)
+    {
+        var present = ChannelAgentNameMatcher.IsPresent(scene.Text, scene.AgentName);
+        var called = present && ChannelAgentNameMatcher.Classify(scene.Text, scene.AgentName) == ChannelNameUse.Called;
+        var legacy = live.Responded || present;
+        string? shadow = null, reason = null;
+        if (answer is not null)
+        {
+            var agent = answer.Probabilities[0];
+            (shadow, reason) = present
+                ? called ? ("respond", "call") : agent >= NamedThreshold ? ("respond", "score") : ("ignore", "none")
+                : agent >= FollowUpThreshold && answer.ToGroup < 0.5 && answer.Unclear < 0.5
+                    && scene.LastReply is { } reply && reply.TriggeredBy == scene.SpeakerNativeUserId
+                    && scene.At - reply.EndedAt <= FollowUpWindow
+                    ? ("respond", "follow_up") : ("ignore", "none");
+        }
+        return new(live.Responded ? "respond" : "ignore", live.Reason, legacy ? "respond" : "ignore", shadow, reason);
+    }
+}
+
+/// <summary>
+/// The process's Audience model, loaded on first use and kept for the process's life (shared by every host the process
+/// runs, so test hosts load it once). A failed load is retried after <see cref="RetryAfter"/>; until then every score
+/// records the failure.
+/// </summary>
+internal sealed class AudienceModelHost(string directory, int threads, TimeProvider clock)
+{
+    internal static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(10);
+    private static readonly object Gate = new();
+    private static readonly Dictionary<(string, int), AudienceModel> Loaded = [];
+    private (DateTimeOffset At, string Error)? _failure;
+
+    internal static AudienceModelHost FromConfiguration(IConfiguration configuration, TimeProvider clock)
+    {
+        var directory = configuration["Channels:Audience:ModelDirectory"] is { Length: > 0 } configured
+            ? configured : Path.Combine(AppContext.BaseDirectory, "AudienceModel");
+        var threads = configuration["Channels:Audience:Threads"] is { } raw
+            ? int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 8
+                ? value : throw new InvalidOperationException("Channels:Audience:Threads must be between 1 and 8.")
+            : 1;
+        return new(Path.GetFullPath(directory), threads, clock);
+    }
+
+    /// <summary>The model, or the reason there is none.</summary>
+    internal (AudienceModel? Model, string? Error) Get()
+    {
+        lock (Gate)
+        {
+            if (Loaded.TryGetValue((directory, threads), out var model)) return (model, null);
+            if (_failure is { } failure && clock.GetUtcNow() - failure.At < RetryAfter) return (null, failure.Error);
+            try
+            {
+                if (!AudienceModel.IsPresent(directory))
+                    throw new FileNotFoundException($"The Audience model files are missing from {directory}.");
+                model = AudienceModel.Load(directory, threads);
+                Loaded.Add((directory, threads), model);
+                _failure = null;
+                return (model, null);
+            }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException
+                or JsonException or KeyNotFoundException or Microsoft.ML.OnnxRuntime.OnnxRuntimeException)
+            {
+                var error = TextBounds.BoundDiagnostic($"model_unavailable: {exception.Message}", 1_000);
+                _failure = (clock.GetUtcNow(), error);
+                return (null, error);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// The background worker that scores. Admission only signals a binding (<see cref="Notify"/>); the worker reads that
+/// binding's finished, unscored messages of the last day and scores them oldest first, one at a time, so scoring never
+/// waits on admission and admission never waits on scoring. The signal queue is bounded: when it is full the signal is
+/// dropped (logged), never the message, and the periodic sweep (every <see cref="SweepInterval"/>, and at start) scores
+/// what a dropped signal left. A score that cannot be computed records its error.
+/// </summary>
+internal sealed class ChannelAddresseeShadowWorker(
+    IConfiguration configuration,
+    AudienceModelHost models,
+    UserNotificationBroadcaster notifications,
+    DatabaseInitializationReadiness readiness,
+    TimeProvider clock,
+    ILogger<ChannelAddresseeShadowWorker> logger) : BackgroundService
+{
+    private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
+        || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
+    internal const int QueueCapacity = 256;
+    internal const int BatchSize = 32;
+    internal static readonly TimeSpan Lookback = TimeSpan.FromDays(1);
+    internal static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(10);
+
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly Channel<(Guid Owner, Guid Binding)> _queue = Channel.CreateBounded<(Guid, Guid)>(
+        new BoundedChannelOptions(QueueCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    private readonly HashSet<(Guid, Guid)> _pending = [];
+    private long _dropped;
+
+    /// <summary>A message of this binding reached its admission decision: score what is new there.</summary>
+    internal void Notify(Guid ownerUserId, Guid bindingId)
+    {
+        if (!_enabled) return;
+        lock (_pending)
+            if (!_pending.Add((ownerUserId, bindingId))) return;
+        if (_queue.Writer.TryWrite((ownerUserId, bindingId))) return;
+        lock (_pending) _pending.Remove((ownerUserId, bindingId));
+        if (Interlocked.Increment(ref _dropped) % 100 == 1 && logger.IsEnabled(LogLevel.Warning))
+            logger.LogWarning("The shadow scoring queue is full; binding {BindingId} waits for the next sweep ({Dropped} signals dropped)",
+                bindingId, Interlocked.Read(ref _dropped));
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (!_enabled) return;
+        try { await readiness.WaitAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        using var sweep = new PeriodicTimer(SweepInterval, clock);
+        var sweeping = SweepAsync(sweep, stoppingToken);
+        try
+        {
+            await foreach (var (owner, binding) in _queue.Reader.ReadAllAsync(stoppingToken))
+            {
+                lock (_pending) _pending.Remove((owner, binding));
+                try { await ScoreBindingAsync(owner, binding, stoppingToken); }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Shadow scoring of binding {BindingId} failed; the next signal or sweep retries it", binding);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        await sweeping;
+    }
+
+    // At start and then periodically: every multi-user Cloak binding is signalled.
+    private async Task SweepAsync(PeriodicTimer timer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            do
+            {
+                try
+                {
+                    foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
+                    {
+                        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+                        await using var command = new NpgsqlCommand("""
+                            SELECT b.id FROM channel_bindings b JOIN channel_accounts a ON a.id=b.account_id
+                            WHERE b.owner_user_id=@owner AND b.multi_user AND a.type='cloak';
+                            """, ownerDb.Connection);
+                        command.Parameters.AddWithValue("owner", owner);
+                        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                        while (await reader.ReadAsync(cancellationToken)) Notify(owner, reader.GetGuid(0));
+                    }
+                }
+                catch (Exception exception) when (exception is NpgsqlException or TimeoutException or InvalidOperationException
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "The shadow scoring sweep failed");
+                }
+            }
+            while (await timer.WaitForNextTickAsync(cancellationToken));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+    }
+
+    private sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId);
+
+    private sealed record Pending(Guid Id, string NativeUserId, string Content, DateTime At, Guid ConversationId, bool Admitted,
+        string? Detail, bool Native);
+
+    // Each read and each write is its own short transaction: nothing is held while the model runs, and the events are
+    // never locked, so admission (which updates them, for example to mark carried context) never waits on scoring. Two
+    // scorers of one event (another server process) both compute it; the first row stays.
+    internal async Task<int> ScoreBindingAsync(Guid ownerUserId, Guid bindingId, CancellationToken cancellationToken)
+    {
+        var scored = 0;
+        while (true)
+        {
+            Binding? binding;
+            List<Pending> pending;
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+            {
+                binding = await ReadBindingAsync(ownerDb.Connection, ownerUserId, bindingId, cancellationToken);
+                if (binding is null) return scored;
+                pending = await ReadPendingAsync(ownerDb.Connection, ownerUserId, bindingId, binding, cancellationToken);
+            }
+            var written = new List<Pending>();
+            foreach (var item in pending)
+            {
+                ShadowScene scene;
+                await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+                    scene = await ReadSceneAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item, cancellationToken);
+                var live = new ShadowLive(item.Admitted,
+                    !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
+                    : item.Native ? "native"
+                    : ChannelAgentNameMatcher.Classify(item.Content, binding.AgentName) == ChannelNameUse.Called ? "call" : "always");
+                var request = ChannelAddresseeRequests.Build(scene);
+                AudienceAnswer? answer = null;
+                double? latency = null;
+                string? error = null;
+                var (model, unavailable) = models.Get();
+                if (model is null) error = unavailable;
+                else if (request.Text.Length == 0) error = "empty_text";
+                else
+                {
+                    var started = clock.GetTimestamp();
+                    try
+                    {
+                        answer = await Task.Run(() => model.Answer(request), cancellationToken);
+                        latency = clock.GetElapsedTime(started).TotalMilliseconds;
+                    }
+                    catch (Microsoft.ML.OnnxRuntime.OnnxRuntimeException exception)
+                    {
+                        error = TextBounds.BoundDiagnostic($"inference_failed: {exception.Message}", 1_000);
+                    }
+                }
+                var decisions = ChannelAddresseeRequests.Decide(scene, live, answer);
+                try
+                {
+                    await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item, request, answer, latency, decisions, error,
+                        cancellationToken);
+                    await ownerDb.CommitAsync(cancellationToken);
+                }
+                catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation)
+                {
+                    // The event or its conversation was deleted meanwhile: nothing to score.
+                    continue;
+                }
+                written.Add(item);
+                scored++;
+                notifications.NotifyChannelChatter(ownerUserId, item.ConversationId, item.Id);
+            }
+            await NotifyCarriedAsync(ownerUserId, written, cancellationToken);
+            if (pending.Count < BatchSize || written.Count == 0) return scored;
+        }
+    }
+
+    // Text messages an addressed message just carried as context change state (dormant to carried): tell the page.
+    private async Task NotifyCarriedAsync(Guid ownerUserId, IReadOnlyList<Pending> pending, CancellationToken cancellationToken)
+    {
+        var admitted = pending.Where(item => item.Admitted).Select(item => item.Id).ToArray();
+        if (admitted.Length == 0) return;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT s.event_id, s.conversation_id FROM channel_inbound_events e
+            JOIN channel_addressee_scores s ON s.event_id=e.id
+            WHERE e.owner_user_id=@owner AND e.context_event_id = ANY(@ids);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("ids", admitted);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            notifications.NotifyChannelChatter(ownerUserId, reader.GetGuid(1), reader.GetGuid(0));
+    }
+
+    private static async Task<Binding?> ReadBindingAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT b.channel_mode, agent.name, b.conversation_id, rt.bot_id
+            FROM channel_bindings b
+            JOIN channel_accounts a ON a.id=b.account_id
+            JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
+            LEFT JOIN channel_account_runtime rt ON rt.account_id=b.account_id
+            WHERE b.id=@binding AND b.owner_user_id=@owner AND b.multi_user AND a.type='cloak';
+            """, connection);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.GetString(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3))
+            : null;
+    }
+
+    // The binding's decided, unscored human messages of the last day, oldest first, with the conversation each belongs to
+    // (its own when it still exists, else the binding's).
+    private async Task<List<Pending>> ReadPendingAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT e.id, e.native_user_id, e.content, COALESCE(e.occurred_at, e.created_at),
+                   COALESCE((SELECT c.id FROM conversations c WHERE c.id=e.conversation_id AND c.owner_user_id=e.owner_user_id), @conversation),
+                   e.status='admitted', e.disposition_detail,
+                   @bot IS NOT NULL AND e.channel_mode='text' AND (
+                       replace(lower(e.native_reply_user_id), '-', '') = replace(lower(@bot), '-', '')
+                       OR EXISTS (SELECT 1 FROM jsonb_array_elements(e.native_mentions) m
+                                  WHERE m->>'Kind'='user' AND replace(lower(m->>'NativeId'), '-', '') = replace(lower(@bot), '-', '')))
+            FROM channel_inbound_events e
+            WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.created_at >= @since
+              AND e.content IS NOT NULL
+              AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
+              AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id)
+            ORDER BY e.created_at, e.id
+            LIMIT @limit;
+            """, connection);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.Add("bot", NpgsqlDbType.Text).Value = (object?)binding.BotId ?? DBNull.Value;
+        command.Parameters.AddWithValue("conversation", binding.ConversationId);
+        command.Parameters.AddWithValue("since", clock.GetUtcNow().UtcDateTime - Lookback);
+        command.Parameters.AddWithValue("limit", BatchSize);
+        var pending = new List<Pending>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            pending.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetDateTime(3),
+                reader.GetGuid(4), reader.GetBoolean(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetBoolean(7)));
+        return pending;
+    }
+
+    private static async Task<ShadowScene> ReadSceneAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
+        Pending item, CancellationToken cancellationToken)
+    {
+        // The week's speakers with their activity and the visible name they last had (else the owner's label for them).
+        var humans = new List<ShadowHuman>();
+        await using (var command = new NpgsqlCommand("""
+            WITH lines AS (
+                SELECT e.native_user_id, COALESCE(e.occurred_at, e.created_at) AS at, e.native_user_display_name, e.native_user_name
+                FROM channel_inbound_events e
+                WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
+                  AND e.created_at >= @week - interval '1 hour' AND e.created_at < @at + interval '1 hour')
+            SELECT l.native_user_id,
+                   COALESCE(sum(exp(-extract(epoch FROM (@at - l.at)) / 300.0)) FILTER (WHERE l.at >= @recent), 0),
+                   count(*),
+                   (array_agg(l.native_user_display_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_display_name IS NOT NULL))[1],
+                   (array_agg(l.native_user_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_name IS NOT NULL))[1],
+                   (SELECT u.display_name FROM channel_allowed_users u
+                    WHERE u.binding_id=@binding AND u.owner_user_id=@owner AND u.native_user_id=l.native_user_id)
+            FROM lines l
+            WHERE l.at >= @week AND l.at < @at
+            GROUP BY l.native_user_id;
+            """, connection))
+        {
+            command.Parameters.AddWithValue("binding", bindingId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
+            command.Parameters.AddWithValue("week", NpgsqlDbType.TimestampTz, item.At - ChannelAddresseeRequests.WeekWindow);
+            command.Parameters.AddWithValue("recent", NpgsqlDbType.TimestampTz, item.At - ChannelAddresseeRequests.RecentWindow);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var name = reader.IsDBNull(3) ? reader.IsDBNull(4) ? reader.IsDBNull(5) ? null : reader.GetString(5) : reader.GetString(4)
+                    : reader.GetString(3);
+                humans.Add(new(reader.GetString(0), ChannelAddresseeRequests.Label(name), reader.GetDouble(1), reader.GetInt64(2)));
+            }
+        }
+        // The window's lines: humans' admitted and unaddressed messages and the agent's replies, each reply with the human
+        // whose message started its run.
+        var window = ChannelAddresseeRequests.HistoryWindow(binding.ChannelMode);
+        var earlier = new List<ShadowLine>();
+        ShadowReply? lastReply = null;
+        var replies = binding.ChannelMode == "voice"
+            ? """
+              SELECT COALESCE(o.first_audio_at, o.completed_at), o.completed_at, o.content, origin.native_user_id
+              FROM channel_voice_outbox o
+              LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+              LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
+                AND origin.owner_user_id=o.owner_user_id
+              WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND o.status='played' AND o.source_run_id IS NOT NULL
+                AND o.completed_at IS NOT NULL AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
+                AND COALESCE(o.first_audio_at, o.completed_at) < @at
+              ORDER BY 1 DESC LIMIT 8
+              """
+            : """
+              SELECT o.dispatched_at, o.dispatched_at, o.content, origin.native_user_id
+              FROM channel_inbound_events source
+              JOIN channel_outbox o ON o.source_event_id=source.id AND o.owner_user_id=source.owner_user_id
+              LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+              LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
+                AND origin.owner_user_id=o.owner_user_id
+              WHERE source.binding_id=@binding AND source.owner_user_id=@owner AND source.kind='message'
+                AND source.created_at >= @from - interval '1 hour' AND source.created_at < @at
+                AND o.status='sent' AND o.source_run_id IS NOT NULL AND o.dispatched_at IS NOT NULL AND o.dispatched_at < @at
+              ORDER BY 1 DESC LIMIT 8
+              """;
+        await using (var command = new NpgsqlCommand($"""
+            SELECT COALESCE(e.occurred_at, e.created_at), e.native_user_id, e.content
+            FROM channel_inbound_events e
+            WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.id<>@event
+              AND e.content IS NOT NULL
+              AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
+              AND e.created_at >= @from - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
+              AND COALESCE(e.occurred_at, e.created_at) >= @from AND COALESCE(e.occurred_at, e.created_at) < @at
+            ORDER BY 1 DESC LIMIT 16;
+            {replies};
+            """, connection))
+        {
+            command.Parameters.AddWithValue("binding", bindingId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("event", item.Id);
+            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
+            command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, item.At - window);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                earlier.Add(new(reader.GetDateTime(0), reader.GetString(1), reader.GetString(2)));
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var trigger = reader.IsDBNull(3) ? null : reader.GetString(3);
+                earlier.Add(new(reader.GetDateTime(0), null, reader.GetString(2), trigger));
+                lastReply ??= new(trigger, reader.GetDateTime(1));
+            }
+        }
+        return new(binding.ChannelMode, binding.AgentName, item.NativeUserId, item.Content, item.At, humans, earlier, lastReply);
+    }
+
+    private static async Task InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Pending item,
+        AudienceRequest request, AudienceAnswer? answer, double? latency, ShadowDecisions decisions, string? error,
+        CancellationToken cancellationToken)
+    {
+        string? people = null;
+        if (answer is not null)
+            people = JsonSerializer.Serialize(request.Present.Select((card, index) => new
+            {
+                label = card.Label,
+                isAgent = card.Id == ChannelAddresseeRequests.AgentId,
+                probability = answer.Probabilities[index],
+            }));
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO channel_addressee_scores (event_id, owner_user_id, binding_id, conversation_id, channel_mode, occurred_at,
+                release, latency_ms, agent_probability, unclear, to_group, people, live_decision, live_reason, legacy_decision,
+                shadow_decision, shadow_reason, history_lines, error)
+            VALUES (@event, @owner, @binding, @conversation, @mode, @at, @release, @latency, @agent, @unclear, @group, @people::jsonb,
+                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error)
+            ON CONFLICT (event_id) DO NOTHING;
+            """, connection);
+        command.Parameters.AddWithValue("event", item.Id);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("conversation", item.ConversationId);
+        command.Parameters.AddWithValue("mode", binding.ChannelMode);
+        command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
+        command.Parameters.AddWithValue("release", AudienceModel.Release);
+        command.Parameters.Add("latency", NpgsqlDbType.Real).Value = latency is { } ms ? (float)ms : DBNull.Value;
+        command.Parameters.Add("agent", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.Probabilities[0];
+        command.Parameters.Add("unclear", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.Unclear;
+        command.Parameters.Add("group", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.ToGroup;
+        command.Parameters.Add("people", NpgsqlDbType.Text).Value = (object?)people ?? DBNull.Value;
+        command.Parameters.AddWithValue("live", decisions.Live);
+        command.Parameters.AddWithValue("live_reason", decisions.LiveReason);
+        command.Parameters.AddWithValue("legacy", decisions.Legacy);
+        command.Parameters.Add("shadow", NpgsqlDbType.Text).Value = (object?)decisions.Shadow ?? DBNull.Value;
+        command.Parameters.Add("shadow_reason", NpgsqlDbType.Text).Value = (object?)decisions.ShadowReason ?? DBNull.Value;
+        command.Parameters.AddWithValue("history", (short)request.History.Count);
+        command.Parameters.Add("error", NpgsqlDbType.Text).Value = (object?)error ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+}

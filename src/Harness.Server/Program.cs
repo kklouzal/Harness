@@ -256,6 +256,9 @@ builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
     sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
+builder.Services.AddSingleton(sp => AudienceModelHost.FromConfiguration(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
+builder.Services.AddSingleton<ChannelAddresseeShadowWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelAddresseeShadowWorker>());
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelActivityWorker>();
@@ -778,6 +781,7 @@ app.MapUpstream();
 app.MapMemoryWiki();
 app.MapActiveMemory();
 app.MapContextInjections();
+app.MapChannelChatter();
 app.MapStorageGovernance();
 app.MapCoding();
 app.MapRemoteRoots();

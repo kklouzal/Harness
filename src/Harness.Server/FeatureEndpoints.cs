@@ -1146,7 +1146,7 @@ internal static class FeatureEndpoints
         }
 
         ConversationResponse response;
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             UPDATE conversations c
             SET provider_id = @provider,
                 selected_model = @model,
@@ -1157,7 +1157,8 @@ internal static class FeatureEndpoints
             RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                       (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
-                      (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = c.id)
+                      (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = c.id),
+                      {ChannelChatterEndpoints.ChatterConversationSql}
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -1168,7 +1169,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
-            response = ReadConversationResponse(reader);
+            response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -1366,7 +1367,7 @@ internal static class FeatureEndpoints
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
                    c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
-                   {ConversationDirectory.LastActivitySql}, c.created_at
+                   {ConversationDirectory.LastActivitySql}, c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN team_members t ON t.conversation_id = c.id
@@ -1397,6 +1398,7 @@ internal static class FeatureEndpoints
             {
                 LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10),
                 CreatedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11),
+                ChannelChatter = reader.GetBoolean(12),
             });
         }
 
@@ -2420,7 +2422,7 @@ internal static class FeatureEndpoints
             return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
         }
 
-        const string sql = """
+        const string sql = $"""
             UPDATE conversations
             SET title = @title
             WHERE id = @id AND owner_user_id = @owner_user_id
@@ -2428,7 +2430,8 @@ internal static class FeatureEndpoints
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
                 selected_model, reasoning_effort,
                 (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id),
-                (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = conversations.id);
+                (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = conversations.id),
+                (SELECT {ChannelChatterEndpoints.ChatterConversationSql} FROM conversations c WHERE c.id = conversations.id);
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2443,7 +2446,7 @@ internal static class FeatureEndpoints
             return ApiErrors.NotFound("conversation");
         }
 
-        var response = ReadConversationResponse(reader);
+        var response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
         await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -3603,7 +3606,10 @@ internal static class FeatureEndpoints
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         DateTime? LastActivityAt = null,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        DateTime? CreatedAt = null);
+        DateTime? CreatedAt = null,
+        // A multi-user conversation of a Cloak channel binding, whose channel chatter the web can show
+        // (ChannelChatterEndpoints.ChatterConversationSql); read by every endpoint that returns a conversation.
+        bool ChannelChatter = false);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

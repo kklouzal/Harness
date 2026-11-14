@@ -12,7 +12,9 @@ COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.StorageContracts/ src/Harness.StorageContracts/
 # libharness_bash.so comes from the glibc-matched bash-parser stage below.
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore \
-    -p:HarnessBuildBashParser=false
+    -p:HarnessBuildBashParser=false \
+    && find /app/runtimes -path '*onnxruntime*' ! -path '/app/runtimes/linux-x64/*' -delete \
+    && find /app/runtimes -mindepth 1 -type d -empty -delete
 
 # tree-sitter-bash for shell deny rules, compiled on the final image's base so the
 # shared object links against the same glibc. Sources are pinned archives verified
@@ -448,6 +450,20 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .
 COPY --from=bash-parser /opt/harness-bash-parser/libharness_bash.so /app/libharness_bash.so
+# The Audience addressee model for shadow scoring (docs/channels.md "Shadow scoring"; AudienceModel/NOTICE.md), pinned by
+# revision and SHA-256 (the release's MANIFEST.json); scripts/fetch-audience-model fetches the same files for local runs.
+ADD --chmod=0644 --checksum=sha256:9d71e550b8e497ed1c96dd6992f5133dc2f244fa708367cc5d024478a11ef7e2 \
+    https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/encoder_fp16.onnx \
+    /app/AudienceModel/encoder_fp16.onnx
+ADD --chmod=0644 --checksum=sha256:78361e61605406bb0d8c13de148847684e55724fe183f24a713df2c4cee18655 \
+    https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/head_fp16.onnx \
+    /app/AudienceModel/head_fp16.onnx
+ADD --chmod=0644 --checksum=sha256:82d1ca5ef2019321c91a01b78653345e6fe8ef25a38b7d83f7857c380649c7cf \
+    https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/tokenizer.json \
+    /app/AudienceModel/tokenizer.json
+ADD --chmod=0644 --checksum=sha256:91460ca6cff39af841f0cf6396aacd834b5acc81d485d1daa7a767d04471cbfd \
+    https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/config.json \
+    /app/AudienceModel/config.json
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/sdk
 COPY --from=bash-parser /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/bash-parser
 COPY --from=cloak-adapter /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-adapter

@@ -109,6 +109,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/message-search",
         "GET /api/conversations/search",
         "GET /api/conversations/{conversationId}/attachments",
+        "GET /api/conversations/{conversationId}/channel-chatter",
         "GET /api/conversations/{conversationId}/checkpoints",
         "GET /api/conversations/{conversationId}/checkpoints/{checkpointId}/diff",
         "GET /api/conversations/{conversationId}/coding",

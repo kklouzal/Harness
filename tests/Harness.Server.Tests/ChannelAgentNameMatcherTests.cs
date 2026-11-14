@@ -65,3 +65,43 @@ public sealed class ChannelAgentNameMatcherTests
         Assert.True(ChannelAgentNameMatcher.IsPresent(transcript, name));
     }
 }
+
+/// <summary>
+/// "Only respond when named" calls for the name used as a call (Audience's rules, guide 0.3), not merely present
+/// (docs/channels.md#only-when-addressed).
+/// </summary>
+public sealed class ChannelAgentNameUseTests
+{
+    [Theory]
+    [InlineData("Claudia, what time is it?", "Claudia", "Called")]
+    [InlineData("Hey Claudia play some jazz", "Claudia", "Called")]
+    [InlineData("What do you think, Claudia?", "Claudia", "Called")]
+    [InlineData("Excuse me Claudia, quick one", "Claudia", "Called")]
+    [InlineData("tell Claudia to stop", "Claudia", "Mentioned")]
+    [InlineData("Claudia's been weird today", "Claudia", "Mentioned")]
+    [InlineData("I was talking to Claudia earlier", "Claudia", "Mentioned")]
+    [InlineData("play some jazz Claudia", "Claudia", "Mentioned")]
+    [InlineData("play some jazz", "Claudia", "Absent")]
+    [InlineData("Claudias", "Claudia", "Absent")]
+    // The name's equivalences stay: without its punctuation, and its possessive is still the name (a mention).
+    [InlineData("Dr Ada, what time is it?", "Dr. Ada", "Called")]
+    [InlineData("ask Dr Ada", "Dr. Ada", "Mentioned")]
+    [InlineData("nova 7, status", "Nova-7", "Called")]
+    [InlineData("Dr., Ada?", "Dr. Ada", "Absent")]
+    // A name with letters outside a-z is read with them (the reference would lose them).
+    [InlineData("Élise, bonjour", "Élise", "Called")]
+    [InlineData("demande à Élise", "Élise", "Mentioned")]
+    [InlineData("Lise, hi", "Élise", "Absent")]
+    // A name the rules cannot read at all is called whenever it is present, as before.
+    [InlineData("hello ...", "...", "Called")]
+    public void ClassifiesHowTheMessageUsesTheName(string text, string name, string expected) =>
+        Assert.Equal(Enum.Parse<ChannelNameUse>(expected), ChannelAgentNameMatcher.Classify(text, name));
+
+    [Fact]
+    public void AnUnaddressedMessageRecordsWhetherItMentionedTheName()
+    {
+        Assert.Equal(ChannelAgentNameMatcher.NameMentionedDetail, ChannelAddressedTurns.UnaddressedDetail("tell Claudia hi", "Claudia"));
+        Assert.Null(ChannelAddressedTurns.UnaddressedDetail("hi all", "Claudia"));
+        Assert.Null(ChannelAddressedTurns.UnaddressedDetail(null, "Claudia"));
+    }
+}

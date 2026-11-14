@@ -60,7 +60,8 @@ internal static class ChannelInsightEndpoints
     /// What became of one utterance or reply, from the voice activity log's outcome and, for speech that was sent on, its
     /// inbound event: the words an Administrator needs to see why the bot did or did not answer. No transcript text.
     /// </summary>
-    internal static (string Outcome, string? Reason) VoiceOutcome(string kind, string? logged, string? eventStatus, string? eventDisposition, bool hasRun)
+    internal static (string Outcome, string? Reason) VoiceOutcome(string kind, string? logged, string? eventStatus, string? eventDisposition, bool hasRun,
+        string? dispositionDetail = null)
     {
         if (kind == "agent_speech")
             return logged switch
@@ -74,7 +75,8 @@ internal static class ChannelInsightEndpoints
             };
         return logged switch
         {
-            "sent_to_agent" => eventDisposition == "agent_name_not_present" ? ("name_not_said", null)
+            // The name was said but not as a call ("tell Claudia"): reason name_mentioned.
+            "sent_to_agent" => eventDisposition == "agent_name_not_present" ? ("name_not_said", dispositionDetail)
                 : hasRun || eventStatus == "admitted" ? ("answered", null)
                 : eventStatus is "received" or "processing" ? ("waiting", null)
                 : eventStatus is null ? ("sent", null)
@@ -103,7 +105,7 @@ internal static class ChannelInsightEndpoints
         }
         await using var command = new NpgsqlCommand($"""
             SELECT v.id, v.kind, v.occurred_at, v.ended_at, v.detail::text, e.status, e.disposition, e.run_id IS NOT NULL,
-                   COALESCE(NULLIF(btrim(e.native_user_display_name), ''), u.display_name)
+                   COALESCE(NULLIF(btrim(e.native_user_display_name), ''), u.display_name), e.disposition_detail
             FROM channel_bindings b
             JOIN channel_voice_activity v
               ON v.account_id=b.account_id AND v.owner_user_id=b.owner_user_id
@@ -129,7 +131,8 @@ internal static class ChannelInsightEndpoints
             var kind = reader.GetString(1);
             var (outcome, reason) = VoiceOutcome(kind,
                 detail.RootElement.TryGetProperty("outcome", out var logged) && logged.ValueKind == System.Text.Json.JsonValueKind.String ? logged.GetString() : null,
-                reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetBoolean(7));
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetBoolean(7),
+                reader.IsDBNull(9) ? null : reader.GetString(9));
             activity.Add(new
             {
                 id = reader.GetGuid(0),

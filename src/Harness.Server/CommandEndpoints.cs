@@ -269,9 +269,9 @@ internal static class CommandEndpoints
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, owner, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id,
-                t.parent_conversation_id
+                t.parent_conversation_id, {ChannelChatterEndpoints.ChatterConversationSql}
             FROM conversations c
             INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
@@ -282,7 +282,7 @@ internal static class CommandEndpoints
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? FeatureEndpoints.ReadConversationResponse(reader)
+            ? FeatureEndpoints.ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) }
             : null;
     }
 

@@ -292,7 +292,8 @@ internal sealed class ChannelInboxStore(
         string status,
         string disposition,
         string? error,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? dispositionDetail = null)
     {
         const string sql = """
             UPDATE channel_inbound_events
@@ -301,6 +302,7 @@ internal sealed class ChannelInboxStore(
                     WHEN disposition='attachment_cleanup_pending' THEN disposition ELSE 'source_changed' END,
                 error = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @error
                     WHEN disposition='attachment_cleanup_pending' THEN error ELSE NULL END,
+                disposition_detail = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @detail END,
                 available_at = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN available_at ELSE clock_timestamp() END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
@@ -315,6 +317,7 @@ internal sealed class ChannelInboxStore(
             command.Parameters.AddWithValue("status", status);
             command.Parameters.AddWithValue("disposition", disposition);
             AddNullableText(command, "error", error is null ? null : Bound(error, 1_000));
+            AddNullableText(command, "detail", dispositionDetail);
             applied = await command.ExecuteScalarAsync(cancellationToken);
         }
         if (applied is not null) wakeSignal.Signal();
@@ -524,7 +527,8 @@ internal sealed class ChannelInboxWorker(
     RunCancellationCoordinator? runCancellation = null,
     ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null,
     ChannelVoiceActivityLog? voiceActivity = null,
-    DeviceConfirmationService? deviceConfirmations = null) : BackgroundService
+    DeviceConfirmationService? deviceConfirmations = null,
+    ChannelAddresseeShadowWorker? addresseeShadow = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -620,6 +624,17 @@ internal sealed class ChannelInboxWorker(
 
     private async Task ProcessClaimedAsync(ChannelInboundReceipt receipt, CancellationToken stoppingToken)
     {
+        try { await ProcessCurrentAsync(receipt, stoppingToken); }
+        finally
+        {
+            // A message of a multi-user Cloak binding is scored in the background once decided (ChannelAddresseeShadowWorker,
+            // which ignores other bindings); a coalesced voice turn decides the waiting messages it joined or ignored too.
+            if (receipt.Kind == "message" && receipt.BindingId is { } bindingId) addresseeShadow?.Notify(receipt.OwnerUserId, bindingId);
+        }
+    }
+
+    private async Task ProcessCurrentAsync(ChannelInboundReceipt receipt, CancellationToken stoppingToken)
+    {
         try { await ProcessAsync(receipt, stoppingToken); }
         catch (ChannelInboxAttachmentCleanupException exception) when (!stoppingToken.IsCancellationRequested)
         {
@@ -667,13 +682,13 @@ internal sealed class ChannelInboxWorker(
     // An ignored event leaves no turn, so a voice utterance that went unanswered is otherwise
     // invisible: say why, without its content (docs/channels.md, "Voice").
     private Task<bool> IgnoreAsync(ChannelInboundReceipt receipt, string disposition, string? error,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? dispositionDetail = null)
     {
         if (receipt.ChannelMode == "voice" && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation(
                 "Ignored voice utterance {EventId} from {NativeUserId}: {Disposition} ({Characters} characters)",
                 receipt.Id, receipt.NativeUserId, disposition, receipt.Content?.Length ?? 0);
-        return store.FinishAsync(receipt, "ignored", disposition, error, cancellationToken);
+        return store.FinishAsync(receipt, "ignored", disposition, error, cancellationToken, dispositionDetail);
     }
 
     internal async Task ProcessAsync(
@@ -771,10 +786,11 @@ internal sealed class ChannelInboxWorker(
 
         // A message nobody addressed to the agent is recorded without fetching its files (ChannelAddressedTurns).
         if (receipt.Attachments.Count > 0
-            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken))
+            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken)
+                is { Skip: true } skip)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken);
+            await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail);
             return;
         }
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
@@ -860,7 +876,7 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.AgentNameNotPresent:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken);
+                await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, admission.DispositionDetail);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
@@ -1065,7 +1081,7 @@ internal sealed class ChannelInboxWorker(
                     ? commandTurn is null && receipt.QuestionId is null
                         && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
                         && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
-                    : !ChannelAgentNameMatcher.IsPresent(receipt.Content!, agentName))
+                    : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) != ChannelNameUse.Called)
             {
                 // The skipped text message belongs to this conversation only (ChannelAddressedTurns.StampAsync).
                 if (addressedOnly)
@@ -1073,7 +1089,8 @@ internal sealed class ChannelInboxWorker(
                     await ChannelAddressedTurns.StampAsync(connection, transaction, receipt.Id, conversationId, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                 }
-                return new(ConversationTurnAdmissionStatus.AgentNameNotPresent);
+                return new(ConversationTurnAdmissionStatus.AgentNameNotPresent,
+                    DispositionDetail: ChannelAddressedTurns.UnaddressedDetail(receipt.Content, agentName));
             }
         }
         // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
@@ -1135,7 +1152,7 @@ internal sealed class ChannelInboxWorker(
         const string admitSql = """
             WITH admitted AS (
                 UPDATE channel_inbound_events
-                SET status='admitted', disposition='turn_admitted',
+                SET status='admitted', disposition='turn_admitted', disposition_detail=NULL,
                     binding_id=@binding_id, conversation_id=@conversation_id,
                     run_id=@run_id, sender_label=@sender_label, reply_label=@reply_label,
                     lease_until=NULL, error=NULL,

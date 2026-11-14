@@ -14,6 +14,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         [Theory]
         [InlineData("utterance", "sent_to_agent", "admitted", "turn_admitted", true, "answered", null)]
         [InlineData("utterance", "sent_to_agent", "ignored", "agent_name_not_present", false, "name_not_said", null)]
+        [InlineData("utterance", "sent_to_agent", "ignored", "agent_name_not_present|name_mentioned", false, "name_not_said", "name_mentioned")]
         [InlineData("utterance", "sent_to_agent", "ignored", "not_authorized", false, "not_answered", "not_authorized")]
         [InlineData("utterance", "sent_to_agent", "received", null, false, "waiting", null)]
         [InlineData("utterance", "sent_to_agent", null, null, false, "sent", null)]
@@ -29,7 +30,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         [InlineData("agent_speech", "failed", null, null, false, "speech_failed", null)]
         public void EveryLoggedOutcomeHasAnAnswerToWhyTheBotDidOrDidNotRespond(string kind, string logged, string? status,
             string? disposition, bool hasRun, string outcome, string? reason) =>
-            Assert.Equal((outcome, reason), ChannelInsightEndpoints.VoiceOutcome(kind, logged, status, disposition, hasRun));
+            Assert.Equal((outcome, reason), ChannelInsightEndpoints.VoiceOutcome(kind, logged, status, disposition?.Split('|')[0], hasRun,
+                disposition?.Split('|') is [_, var detail] ? detail : null));
 
         [PostgreSqlFact]
         public async Task TheBindingsVoiceActivityListsItsOwnRoomNewestFirstWithoutTextOrIds()
