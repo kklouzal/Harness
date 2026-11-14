@@ -51,7 +51,8 @@ internal sealed class RunWorker(
     NodeToolService? nodeTools = null,
     SshService? ssh = null,
     RunProviderPauses? pauses = null,
-    ActiveMemoryService? activeMemory = null) : BackgroundService
+    ActiveMemoryService? activeMemory = null,
+    EbayService? ebay = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -212,7 +213,7 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -844,7 +845,8 @@ internal sealed class RunWorker(
         SshService? ssh = null,
         RunProviderPauses? pauses = null,
         ActiveMemoryService? activeMemory = null,
-        IOwnerRuntimes? ownerRuntimes = null)
+        IOwnerRuntimes? ownerRuntimes = null,
+        EbayService? ebay = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -872,14 +874,14 @@ internal sealed class RunWorker(
                 SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
             claim.DisabledTools, connectionString,
             assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null,
-            claim.MemberDelegates);
+            claim.MemberDelegates, ebay is null ? null : EbaySettingsStore.ConfiguredAsync);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
-            || nodeTools is not null || ssh is not null || assistantAttachments?.GeneratesAudio == true
+            || nodeTools is not null || ssh is not null || assistantAttachments?.GeneratesAudio == true || ebay is not null
             || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
@@ -1059,7 +1061,7 @@ internal sealed class RunWorker(
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
                 voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync,
-                ownerRuntimes);
+                ownerRuntimes, ebay);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1758,7 +1760,7 @@ internal sealed class RunWorker(
                 contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes);
+                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1967,7 +1969,8 @@ internal sealed class RunWorker(
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
-        SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null)
+        SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null,
+        EbayService? ebay = null)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2077,7 +2080,7 @@ internal sealed class RunWorker(
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
             ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes);
+            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -3051,6 +3054,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, WebSearch: arguments)
                 : Malformed(error);
         }
+        if (call.Name == EbayTool.Name)
+        {
+            return EbayTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Ebay: arguments)
+                : Malformed(error);
+        }
         if (call.Name == WebFetchTool.Name)
         {
             return WebFetchTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
@@ -3701,6 +3710,16 @@ internal sealed class RunWorker(
                 var search = context.WebSearch ?? throw new WebSearchException("not_configured",
                     "Web Search is unavailable for this run. Configure it in Settings → Web Search.");
                 content = await search.ExecuteAsync(context.Claim.OwnerUserId, call.WebSearch, cancellationToken);
+                EnsureProviderToolResultBound(content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, content, "succeeded", null, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
+            if (call.Ebay is { } ebayArguments)
+            {
+                var service = context.Ebay ?? throw new EbayException("not_configured", "ebay_search is unavailable for this run. An Administrator can configure it in Settings → eBay.");
+                content = await service.ExecuteAsync(ebayArguments, cancellationToken);
                 EnsureProviderToolResultBound(content);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, content, "succeeded", null, cancellationToken);
@@ -4545,6 +4564,15 @@ internal sealed class RunWorker(
             NotifyChanged();
             return new(content, Success: false);
         }
+        catch (EbayException failure) when (call.Call.Name == EbayTool.Name)
+        {
+            var content = failure.ToolResult();
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", failure.Message, cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
+        }
         catch (WebFetchException failure) when (call.Call.Name == WebFetchTool.Name)
         {
             var content = failure.ToolResult();
@@ -4561,6 +4589,8 @@ internal sealed class RunWorker(
                 publicError = MediaPreparationFailure.WithCleanup(exception, publicError);
             else if (call.Call.Name == WebSearchTool.Name)
                 publicError = "Web Search could not complete or record its result. A remote request may have occurred; no usable result is being claimed.";
+            else if (call.Call.Name == EbayTool.Name)
+                publicError = "ebay_search could not complete or record its result. No listings are being claimed; retry once or continue without them.";
             else if (call.Call.Name == WebFetchTool.Name)
                 publicError = "web_fetch could not complete or record its result. No page content is being claimed; retry once or continue without it.";
             else if (call.Call.Name == SkillLookupTool.Name)
@@ -7435,7 +7465,8 @@ internal sealed class RunWorker(
         LanguageTools.NavigateArguments? Navigate = null,
         McpToolBinding? Mcp = null,
         NodeArguments? Node = null,
-        SshTool.Arguments? Ssh = null);
+        SshTool.Arguments? Ssh = null,
+        EbayTool.Arguments? Ebay = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -7493,7 +7524,8 @@ internal sealed class RunWorker(
         // The provider model's reasoning efforts, which subagent create accepts (HarnessProviderModelSupport).
         IReadOnlyList<string>? ReasoningEfforts = null,
         // Every tool waits for the owner's startup recovery (ExecuteAcceptedToolAsync).
-        IOwnerRuntimes? OwnerRuntimes = null)
+        IOwnerRuntimes? OwnerRuntimes = null,
+        EbayService? Ebay = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

@@ -158,7 +158,8 @@ internal sealed class ConversationCompactionMaintenance(
             var effectiveTools = ConversationToolCatalog.WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(loaded.IsSubagent,
                 configurationSnapshot.CloakBound, coding,
                 configurationSnapshot.LanguageTools, nodeTools: configurationSnapshot.NodeTools, sshTools: configurationSnapshot.SshTools,
-                audioTools: configurationSnapshot.AudioTools, delegates: loaded.Delegates, ownWorktree: ownWorktree),
+                audioTools: configurationSnapshot.AudioTools, delegates: loaded.Delegates, ownWorktree: ownWorktree,
+                ebayTools: configurationSnapshot.EbayTools),
                 configurationSnapshot.DisabledTools), configurationSnapshot.Mcp);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);

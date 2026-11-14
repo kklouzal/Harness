@@ -14,8 +14,9 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionThirtyOnePostgreSqlTests
 {
-    // Schema 32's down-SQL runs first, so this is the whole way down from the current schema.
-    internal const string RestoreSchemaThirtySql = SchemaVersionThirtyTwoPostgreSqlTests.RestoreSchemaThirtyOneSql + """
+    // Schema 33's then schema 32's down-SQL run first, so this is the whole way down from the current schema.
+    internal const string RestoreSchemaThirtySql = SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql
+        + SchemaVersionThirtyTwoPostgreSqlTests.RestoreSchemaThirtyOneSql + """
         -- Idempotent: it runs only on a schema-31 shape (no stage_three_completed_at).
         DO $restore31$
         BEGIN

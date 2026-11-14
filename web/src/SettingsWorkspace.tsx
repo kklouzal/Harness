@@ -79,6 +79,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Web Search',
     description: 'Instance-wide Brave search, protected credentials, and access defaults.',
   },
+  ebay: {
+    title: 'eBay',
+    description: 'Instance-wide eBay listing search for agents, its encrypted keyset and marketplace.',
+  },
   commands: {
     title: 'Commands',
     description: 'Shared slash-command templates for every account\'s conversations.',

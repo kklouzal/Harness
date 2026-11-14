@@ -208,21 +208,22 @@ internal static class HarnessToolCatalog
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
         Array.AsReadOnly(CodingRootTools.Concat(GitTools.DelegatorDefinitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
             .Concat(LanguageTools.Definitions).Concat(NodeTools.DeviceDefinitions).Append(SshTool.ToolDefinition)
-            .Append(GenerateAudioTool.ToolDefinition).ToArray());
+            .Append(GenerateAudioTool.ToolDefinition).Append(EbayTool.ToolDefinition).ToArray());
 
-    // One stable list per (own worktree, audio generation, SSH hosts, node tools, Cloak voice channel, role, Cloak binding,
+    // One stable list per (eBay keyset, own worktree, audio generation, SSH hosts, node tools, Cloak voice channel, role, Cloak binding,
     // coding conversation, language packs installed): the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1;
     // a delegating coding agent's git tools and subagent take subagent handles; a shared child works on its parent's
     // branch and receives git_inspect only, an isolated child owns its branch and gets all three), Cloak tools (plus cloak_music for
     // a bound voice channel), language tools, then device tools, then ssh, then generate_audio while an audio default is
-    // configured. Node tools also add the node parameters to the node-capable tools (companion specification 17.1);
-    // without them the list is unchanged.
+    // configured, then ebay_search while an eBay keyset is enabled (docs/ebay.md). Node tools also add the node parameters to
+    // the node-capable tools (companion specification 17.1); without them the list is unchanged.
     private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-        Enumerable.Range(0, 1024).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
-            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0, (index & 256) != 0, (index & 512) != 0)).ToArray();
+        Enumerable.Range(0, 2048).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
+            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0, (index & 256) != 0, (index & 512) != 0,
+            (index & 1024) != 0)).ToArray();
 
     private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes,
-        bool ssh, bool audio, bool delegates, bool ownWorktree)
+        bool ssh, bool audio, bool delegates, bool ownWorktree, bool ebay)
     {
         // An agent that owns its worktree (a coding root, or an isolated member) can fork isolated members and merge them:
         // its subagent takes isolation and discard_unmerged, its git tools ref and source. A member sharing its parent's
@@ -230,7 +231,7 @@ internal static class HarnessToolCatalog
         var ownsWorktree = coding && (!child || ownWorktree);
         var role = !child ? ownsWorktree ? CodingRootTools : All
             : delegates ? ownsWorktree ? CodingDelegatingChildTools : DelegatingChildTools : ChildTools;
-        if (!cloak && !coding && !language && !nodes && !ssh && !audio) return role;
+        if (!cloak && !coding && !language && !nodes && !ssh && !audio && !ebay) return role;
         var tools = role
             .Concat(!coding ? [] : !ownsWorktree ? GitTools.ChildDefinitions
                 : role.Any(tool => tool.Name == SubagentTools.SubagentName) ? GitTools.DelegatorDefinitions : GitTools.Definitions)
@@ -239,15 +240,16 @@ internal static class HarnessToolCatalog
             .Concat(language ? LanguageTools.Definitions : []);
         return Array.AsReadOnly((nodes
             ? tools.Select(NodeTools.WithNodeParameters).Concat(NodeTools.DeviceDefinitions)
-            : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).Concat(audio ? [GenerateAudioTool.ToolDefinition] : []).ToArray());
+            : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).Concat(audio ? [GenerateAudioTool.ToolDefinition] : [])
+            .Concat(ebay ? [EbayTool.ToolDefinition] : []).ToArray());
     }
 
     // delegates: a member that may create members (meaningful for a subagent only). ownWorktree: the conversation codes in a
     // worktree of its own (always for a coding root; for a subagent, an isolated member).
     internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
         bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false, bool audioTools = false,
-        bool delegates = false, bool ownWorktree = false) =>
-        Conversations[(coding && isSubagent && ownWorktree ? 512 : 0) + (isSubagent && delegates ? 256 : 0) + (audioTools ? 128 : 0)
+        bool delegates = false, bool ownWorktree = false, bool ebayTools = false) =>
+        Conversations[(ebayTools ? 1024 : 0) + (coding && isSubagent && ownWorktree ? 512 : 0) + (isSubagent && delegates ? 256 : 0) + (audioTools ? 128 : 0)
             + (sshTools ? 64 : 0) + (nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0)
             + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 

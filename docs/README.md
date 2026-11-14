@@ -23,6 +23,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |
 | [Media](media.md) | Attachments, speech, image generation, image/video model input, and UI previews. |
 | [Web Search](web-search.md) | Brave Web Search: instance-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state. |
+| [eBay search](ebay.md) | `ebay_search`: the owner's eBay keyset (encrypted, write-only), the Browse API search and listing details, bounds, token handling and failures. |
 | [Web Fetch](web-fetch.md) | Reading one public page as markdown or text: the private-network guard, redirect and size bounds, conversion, pagination and caching. |
 | [Notifications](notifications.md) | Attention state, question reminders, Web Push setup, and troubleshooting. |
 | [SSH hosts](ssh.md) | Devices → SSH: Harness-held keys, host-key pinning, the `ssh` tool's fleet runs and inventory frame, and the relay through the owner's Pod. |

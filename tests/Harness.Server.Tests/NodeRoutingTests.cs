@@ -226,10 +226,11 @@ public sealed class NodeRoutingTests
         var known = new HashSet<string>(HarnessToolCatalog.All.Select(tool => tool.Name)
             .Concat(GitTools.Definitions.Select(tool => tool.Name)).Concat(CloakTools.Definitions.Select(tool => tool.Name))
             .Concat(CloakTools.VoiceDefinitions.Select(tool => tool.Name)).Concat(LanguageTools.Definitions.Select(tool => tool.Name)));
-        // ssh and generate_audio are the other tools outside those catalogs: ssh's Plan-mode rule is per action (below), and
-        // generate_audio (offered while an audio default is set) touches no device or file, so Plan mode allows it.
+        // ssh, generate_audio and ebay_search are the other tools outside those catalogs: ssh's Plan-mode rule is per action
+        // (below); generate_audio (offered while an audio default is set) and ebay_search (while an eBay keyset is enabled)
+        // touch no device or file, so Plan mode allows them.
         var outside = HarnessToolCatalog.KnownTools.Where(tool => !known.Contains(tool.Name) && tool.Name != SshTool.Name
-            && tool.Name != GenerateAudioTool.Name).Select(tool => tool.Name).ToArray();
+            && tool.Name != GenerateAudioTool.Name && tool.Name != EbayTool.Name).Select(tool => tool.Name).ToArray();
         Assert.Equal(NodeTools.DeviceOnly.Order(), outside.Order());
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == SshTool.Name);
 

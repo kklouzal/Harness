@@ -3,7 +3,7 @@ using System.Text;
 
 /// <summary>
 /// At-rest protection of stored secrets: GitHub upstream tokens, MCP server headers and tokens, shared HTTP provider credentials, SSH private keys, the SMTP
-/// password and the Data Protection key ring that protects sessions.
+/// password, the eBay Client Secret and the Data Protection key ring that protects sessions.
 /// A credential is stored only as AES-256-GCM ciphertext bound to its owning record by the
 /// associated data, under a key the operator provisions as a server-only file
 /// (<c>Upstream:CredentialKeyPath</c>: base64 of 32 random bytes, for example a Kubernetes Secret
