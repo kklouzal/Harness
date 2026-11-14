@@ -72,6 +72,7 @@ internal static class MemoryCuratorSemanticReview
         HarnessMessage[] messages = [HarnessMessage.Instruction(Prompt), HarnessMessage.User(source)];
         if (HarnessTranscript.MeasureUtf8(messages) > MaximumInputBytes)
             throw new ProviderContextUnavailableException("Memory semantic review exceeds its input byte bound; no generation was sent.");
+        var generated = false;
         try
         {
             var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
@@ -89,16 +90,18 @@ internal static class MemoryCuratorSemanticReview
                 throw new ProviderContextUnavailableException("Memory semantic review cannot fit with its output reserve; no generation was sent.");
 
             var completionAdapter = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
-            var completion = ProviderResultContract.ValidateTextCompletion(
-                await completionAdapter.CompleteNonStreamingAsync(provider, messages, allowance, 0,
-                    HarnessProviderLimits.MaxProviderResponseBytes, promptCaching, options, cancellationToken), MaximumContentBytes);
+            var response = await completionAdapter.CompleteNonStreamingAsync(provider, messages, allowance, 0,
+                HarnessProviderLimits.MaxProviderResponseBytes, promptCaching, options, cancellationToken);
+            generated = true;
+            var completion = ProviderResultContract.ValidateTextCompletion(response, MaximumContentBytes);
             return Parse(MemoryCuratorWorker.ReadCompletionContent(completion), operationCount);
         }
         catch (ProviderProtocolException exception)
         {
             // Metadata, counting and generation all belong to the reviewer.
             // None of their protocol failures is a rejected proposer decision.
-            throw new CuratorReviewProtocolException("Memory semantic reviewer returned an invalid bounded response.", exception);
+            throw new CuratorReviewProtocolException("Memory semantic reviewer returned an invalid bounded response.", exception)
+            { FromOutput = generated };
         }
     }
 
@@ -193,7 +196,8 @@ internal static class MemoryCuratorSemanticReview
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
-            throw new CuratorReviewProtocolException("Memory semantic reviewer violated its bounded assessment contract.", exception);
+            throw new CuratorReviewProtocolException("Memory semantic reviewer violated its bounded assessment contract.", exception)
+            { FromOutput = true };
         }
     }
 
@@ -208,9 +212,13 @@ internal static class MemoryCuratorSemanticReview
     }
 
     private static CuratorReviewProtocolException InvalidResponse() =>
-        new("Memory semantic reviewer violated its bounded assessment contract.");
+        new("Memory semantic reviewer violated its bounded assessment contract.") { FromOutput = true };
 }
 
-internal sealed class CuratorReviewProtocolException(string message, Exception? inner = null) : Exception(message, inner);
+internal sealed class CuratorReviewProtocolException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    // The reviewer's generation returned and its output broke the contract (not metadata, counting or transport).
+    internal bool FromOutput { get; init; }
+}
 
 internal sealed class CuratorSemanticRejectionException(string message, Exception inner) : Exception(message, inner);

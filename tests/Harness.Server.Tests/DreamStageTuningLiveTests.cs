@@ -66,7 +66,7 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
         var countOptions = MemoryMaintenanceCoordinator.DreamOptions(stage);
         var options = countOptions with
         {
-            ThinkingTokenBudget = ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Dream, capacity)
+            ThinkingTokenBudget = ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, capacity)
         };
         var allowance = ReasoningBudgetPolicy.CompletionAllowance(MemoryMaintenanceCoordinator.MaxDreamCompletionTokens, options.ThinkingTokenBudget);
         var promptLimit = MemoryMaintenanceCoordinator.PromptTokenLimit(capacity, allowance);

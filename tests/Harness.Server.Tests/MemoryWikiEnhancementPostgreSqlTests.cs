@@ -332,6 +332,28 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(page.Markdown + "\n\nThe runtime pacing interval is 0.25 s.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
     }
 
+    // Production 2026-11-13 (replayed): gemma4 returned a complete decision that also named an already-supplied page in
+    // loadPageIds. Loading it would add nothing, so the id is dropped and the decision is published in one generation.
+    [PostgreSqlFact]
+    public async Task ADecisionThatAlsoAsksForAnAlreadySuppliedPageIsPublished()
+    {
+        await using var f = await Fixture.Create();
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the deployment guard.", f.Token);
+        var request = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "The runtime pacing interval is 0.25 s.", f.Token);
+        var calls = 0;
+        var worker = f.Worker((_, source) =>
+        {
+            calls++;
+            var decision = JsonSerializer.SerializeToNode(Decision(source, [New(page.Path, page.Title, "The runtime pacing interval is 0.25 s.")], append: true))!;
+            decision["loadPageIds"] = new System.Text.Json.Nodes.JsonArray(page.Id.ToString("D"));
+            return Task.FromResult<object>(decision);
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(1, calls);
+        Assert.Equal("curated", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request.Id)));
+        Assert.Equal(page.Markdown + "\n\nThe runtime pacing interval is 0.25 s.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
+    }
+
     // A failed explicit request appeared only inside Memory Wiki → Memory status. The attention summary (the Chat badge
     // and rail) now lists the ones a requeue would schedule, across agents, and a requeue removes them.
     [PostgreSqlFact]

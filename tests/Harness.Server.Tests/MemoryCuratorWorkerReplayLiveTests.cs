@@ -92,8 +92,23 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                     }
                 }
                 var queue = new MemoryEditQueue(connectionString);
-                foreach (var request in Requests(input.RootElement, owner.Id, agent))
-                    await queue.EnqueueAsync(owner.Id, agent, request.Action, request.Content, token);
+                foreach (var (request, fixture) in Requests(input.RootElement, owner.Id, agent)
+                             .Zip(input.RootElement.GetProperty("requests").EnumerateArray()))
+                {
+                    var queued = await queue.EnqueueAsync(owner.Id, agent, request.Action, request.Content, token);
+                    // A Dream candidate takes the Dream path (its semantic review included); its evidence ids are opaque.
+                    if (!fixture.TryGetProperty("origin", out var origin) || origin.GetString() != "dream") continue;
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync(token);
+                    await using var dream = new NpgsqlCommand("""
+                        UPDATE memory_write_candidates SET origin='dream', effective_at=@at, evidence_message_ids=@evidence WHERE id=@id;
+                        """, connection);
+                    dream.Parameters.AddWithValue("at", fixture.GetProperty("effectiveAt").GetDateTime());
+                    dream.Parameters.AddWithValue("evidence", fixture.GetProperty("evidenceMessageIds").EnumerateArray()
+                        .Select(id => id.GetGuid()).ToArray());
+                    dream.Parameters.AddWithValue("id", queued.Id);
+                    await dream.ExecuteNonQueryAsync(token);
+                }
 
                 Assert.True(ProviderConfig.TryNormalizeBaseUrl(endpoint, out var baseUrl));
                 var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Curator replay", ProviderTypes.TensorFold,

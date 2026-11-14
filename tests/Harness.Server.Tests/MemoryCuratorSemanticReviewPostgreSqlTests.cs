@@ -85,7 +85,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
         Assert.Equal(0, queue.Completed);
         Assert.Equal(1, queue.Delayed);
-        Assert.Equal("invalid_review_response", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }
@@ -137,7 +137,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
         var expectedDiagnostic = expectedStatus == "failed"
             ? expectedError + ": Semantic verification remains unresolved after its one correction; no writes were applied. Review the evidence before explicitly requeueing these requests."
-            : expectedError;
+            : expectedError + ": Memory semantic reviewer violated its bounded assessment contract.";
         Assert.Equal(expectedDiagnostic, await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(1, await f.Value("SELECT cardinality(evidence_message_ids) FROM memory_write_candidates WHERE id=@id", ("id", request)));
@@ -149,6 +149,43 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedStatus == "pending" ? 1 : 0, queue.Delayed);
         Assert.Equal(0, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(expectedCalls, handler.Generations);
+    }
+
+    // Production 2026-11-12/13: a TensorFold attempt that failed by its output was retried with the same input up to five
+    // times and failed identically each time. The same input is now not sent again; changed input or a requeue is.
+    [PostgreSqlTheory]
+    [InlineData("same", "failed", 2)]
+    [InlineData("page_changed", "pending", 4)]
+    [InlineData("wiki_changed", "pending", 4)]
+    [InlineData("requeued", "pending", 4)]
+    public async Task AnIdenticalInputThatFailedByItsOutputIsNotSentAgain(string change, string expectedStatus, int expectedGenerations)
+    {
+        await using var f = await Fixture.Create();
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard.", f.Token);
+        var request = await EnqueueSemanticSourceAsync(f, MemoryEditAction.Remember, dream: true);
+        var handler = new SemanticNativeHandler((review, _, source) => Task.FromResult(review
+            ? new { assessment = new { approved = true, issues = new[] { new { operationIndex = 0, code = "missing_qualification" } } } }
+            : Decision(source, [New(original.Path, original.Title, "The supported addition remains qualified.")], append: true)));
+        var worker = SemanticWorker(f, handler);
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(2, handler.Generations);
+        Assert.Equal("invalid_review_response: Memory semantic reviewer violated its bounded assessment contract.", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        if (change == "page_changed")
+            await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard. Changed.", f.Token);
+        // A write the source does not show (validation and context requests read the whole Wiki): only its revision moves.
+        if (change == "wiki_changed")
+            await f.Sql("UPDATE agent_memory_wiki_state SET current_revision=current_revision + 1 WHERE owner_user_id=@owner AND agent_id=@agent",
+                ("owner", f.Owner), ("agent", f.Agent));
+        await f.Sql(change == "requeued"
+            ? "UPDATE memory_write_candidates SET available_at=clock_timestamp(), attempts=0 WHERE id=@id"
+            : "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE id=@id", ("id", request));
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(expectedGenerations, handler.Generations);
+        Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal("invalid_review_response: " + (expectedStatus == "failed" ? MemoryCuratorWorker.RepeatedFailureDiagnostic
+                : "Memory semantic reviewer violated its bounded assessment contract."),
+            await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal(change == "requeued" ? 1 : 2, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }
 
     // Production 2026-11-05..12: 55 of 64 semantic_review_blocked rows were members of multi-request batches that
@@ -374,7 +411,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(1, handler.Generations);
         Assert.Equal(0, handler.ReviewCounts);
         Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
-        Assert.Equal("invalid_review_response", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.StartsWith("invalid_review_response: ", Assert.IsType<string>(await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request))));
         Assert.Equal(1, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(0, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Completed);
@@ -472,14 +509,20 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
             var review = messages[0].GetProperty("content").GetString() == MemoryCuratorSemanticReview.Prompt;
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
-            Assert.Equal(review, body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            // Reviews always think; proposals think on TensorFold (this handler's native counts) in additions-only batches.
+            var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
+            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() == "additions_only", thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {
                 Assert.Equal("memory_curator_semantic_review", schema.GetProperty("name").GetString());
                 Assert.Equal(ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 32768), budget);
             }
-            else MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
+            else
+            {
+                Assert.Equal(thinking ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 32768) : null, budget);
+                MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
+            }
             if (path == "/v1/tokenize")
             {
                 counted[review] = (schema.GetProperty("schema").GetRawText(), budget);
