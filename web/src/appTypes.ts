@@ -293,6 +293,8 @@ export type Conversation = {
   lastActivityAt?: string | null
   /** When it was created, from the same reads; absent for a conversation that predates creation times. */
   createdAt?: string | null
+  /** A multi-user conversation bound to a Cloak channel, which has channel chatter (channelChatter.ts). */
+  channelChatter?: boolean
 }
 
 /** Canonical context choices for one owned conversation, read independently

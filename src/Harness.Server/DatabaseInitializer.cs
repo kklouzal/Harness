@@ -3547,7 +3547,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 34;
+    internal const int SchemaVersion = 35;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3866,6 +3866,10 @@ internal sealed class DatabaseInitializer(
         // (MultiUserMemoryLookups.TeamRootSql), after schema 33's step.
         await using (var lookupTeamRoot = new NpgsqlCommand(MultiUserMemoryLookups.TeamRootSql, connection, transaction))
             await lookupTeamRoot.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 35: shadow scores of channel chatter and the unaddressed-message disposition detail
+        // (ChannelAddresseeScores.SchemaSql), after schema 34's step.
+        await using (var addresseeScores = new NpgsqlCommand(ChannelAddresseeScores.SchemaSql, connection, transaction))
+            await addresseeScores.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -86,7 +86,10 @@ export function voiceActivitySummary(entry: VoiceActivity, agentName: string): s
   const who = entry.speaker ?? 'Someone'
   switch (entry.outcome) {
     case 'answered': return `${who} was heard and ${agentName} took it as a turn`
-    case 'name_not_said': return `${who} was heard, but did not say “${agentName}”`
+    // The reason name_mentioned: the name was said, but not as a call ("tell Claudia …"; docs/channels.md).
+    case 'name_not_said': return entry.reason === 'name_mentioned'
+      ? `${who} was heard saying “${agentName}”, but not calling ${agentName}`
+      : `${who} was heard, but did not say “${agentName}”`
     case 'not_allowed': return `${who} was heard, but is not an allowed speaker`
     case 'stop_word': return `${who} said the stop word`
     case 'no_speech': return `${who} made a sound with no recognisable speech`

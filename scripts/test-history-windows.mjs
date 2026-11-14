@@ -7,7 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -194,6 +194,14 @@ const fakeStreams = () => {
       return delivered
     },
     pending: () => pending,
+    // The per-user stream (/api/notifications/events/v2): channel-chatter and the other user events.
+    emitUser(type, value) {
+      let delivered = 0
+      for (const source of sources) if (source.readyState === 1 && source.url.includes('/notifications/events')) {
+        source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) })); delivered++
+      }
+      return delivered
+    },
   }
 }
 
@@ -220,7 +228,8 @@ async function openPage(routes) {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     await page.waitForFunction(() => window.__streams.pending() === 0)
   }
-  return { page, origin, state, emit, idle }
+  const emitUser = async (type, value) => assert.ok(await page.evaluate(([type, value]) => window.__streams.emitUser(type, value), [type, value]) > 0)
+  return { page, origin, state, emit, emitUser, idle }
 }
 // The history reads after `start`: list name and its window cursors.
 const historyReads = (state, conversationId, start = 0) => state.reads.slice(start)
@@ -240,17 +249,18 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // The production App on one conversation; `failWindowStarts` window-start reads fail before the server answers again.
-  async function openApp(data, title, { failWindowStarts = 0, messageHits = null } = {}) {
+  async function openApp(data, title, { failWindowStarts = 0, messageHits = null, chatter = null } = {}) {
     const conversationId = data.conversationId
     const conversation = { id: conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
-      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }
+      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null,
+      ...(chatter ? { channelChatter: true } : {}) }
     const app = await openPage(async (url) => {
       const p = url.pathname, prefix = `/api/conversations/${conversationId}/`
       if (p === '/api/agents') return { json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] }
       if (p === `/api/agents/${agentId}/conversations`) return { json: [conversation] }
       if (p.startsWith(prefix)) {
         const tail = p.slice(prefix.length)
-        if (['history-window', ...lists].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
+        if (['history-window', ...lists, 'channel-chatter'].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
         if (tail === 'history-window' && failWindowStarts > 0) {
           failWindowStarts--
           return { status: 503, json: { error: 'Fixture history outage.' } }
@@ -258,6 +268,7 @@ try {
         const window = historyRoute(data, tail, url)
         if (window) return window
         if (tail === 'execution-scopes') return { json: { selectionRequired: false, scopes: [] } }
+        if (tail === 'channel-chatter') return chatter ? chatter(url) : { status: 404, json: { error: 'Not a channel conversation.' } }
         if (tail === 'context-estimate') return { status: 503, json: { error: 'No estimate' } }
         return { json: [] }
       }
@@ -296,6 +307,9 @@ try {
     assert.equal(await shown('Reply 21').count(), 1)
     assert.equal(await shown('Reply 20').count(), 0)
     assert.equal(await page.getByRole('button', { name: 'Load older history', exact: true }).count(), 1)
+    // Not a multi-user channel conversation: no chatter toggle, no chatter read.
+    assert.equal(await page.getByLabel('Show channel chatter').count(), 0)
+    assert.equal(app.state.reads.some((read) => read.tail === 'channel-chatter'), false)
   })
 
   await check('a live window reaching past the held one adds none of its older rows', async () => {
@@ -784,6 +798,200 @@ try {
       assert.deepEqual(view.state.errors, [])
     })
     await view.page.close()
+  }
+  // Channel chatter (web/src/channelChatter.ts) in a multi-user conversation bound to a Cloak channel: the server's
+  // GET channel-chatter semantics (the newest `limit` items strictly between `after` and `before`, here sent newest
+  // first), the channel-chatter user event, and the transcript's history windows as the range.
+  const screenshots = process.env.HARNESS_HISTORY_SCREENSHOTS || null
+  const chatterScore = (overrides = {}) => ({ release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.04, unclear: 0.1, toGroup: 0.6,
+    top: { label: 'Alice', isAgent: false, probability: 0.81 },
+    people: [{ label: 'Fixture agent', isAgent: true, probability: 0.04 }, { label: 'Alice', isAgent: false, probability: 0.81 },
+      { label: 'Carol', isAgent: false, probability: 0.15 }],
+    decisions: { live: 'ignore', liveReason: 'none', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' }, ...overrides })
+  const chatterItem = (n, occurredAt, overrides = {}) => ({ eventId: id('fffffff1', n), occurredAt, channelMode: 'voice', speaker: 'Bob',
+    text: `Chatter ${n}`, state: 'dormant', messageId: null, score: chatterScore(), ...overrides })
+  const chatterRoute = (items, reads) => (url) => {
+    const after = url.searchParams.get('after'), before = url.searchParams.get('before'), limit = Number(url.searchParams.get('limit'))
+    const beforeEventId = url.searchParams.get('beforeEventId')
+    reads.push({ after, before, limit, ...(beforeEventId === null ? {} : { beforeEventId }) })
+    assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 500)
+    assert.ok(beforeEventId === null || before !== null, 'beforeEventId pairs with before')
+    const range = items.filter((item) => (after === null || Date.parse(item.occurredAt) > Date.parse(after))
+      && (before === null || Date.parse(item.occurredAt) < Date.parse(before)
+        || Date.parse(item.occurredAt) === Date.parse(before) && beforeEventId !== null && item.eventId < beforeEventId))
+    return { json: { items: range.slice(-limit).reverse(), hasMoreBefore: range.length > limit } }
+  }
+  const historyKeys = (page) => page.evaluate(() => [...document.querySelector('[data-transcript-history]').children].map((element) => element.dataset.transcriptKey))
+  {
+    const chatId = '44444444-4444-4444-8444-444444444444'
+    const chat = history(chatId, 'eeeeeee', 3)
+    const userMessage = (n) => chat.messages.find((message) => message.content === `Question ${n}`)
+    const reply = (n) => chat.messages.find((message) => message.content === `Reply ${n}`)
+    const items = [
+      chatterItem(1, at(1, 10), { text: 'Is anyone up for pizza?' }),
+      chatterItem(2, at(2, 30), { state: 'carried', channelMode: 'text', speaker: 'Carol', text: 'The build is red again' }),
+      chatterItem(3, at(3, 1), { state: 'admitted', messageId: userMessage(3).id, speaker: 'Alice', text: 'Question 3', score: chatterScore({
+        agentProbability: 0.97, unclear: 0.02, toGroup: 0.01, top: { label: 'Fixture agent', isAgent: true, probability: 0.97 },
+        decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) }),
+      chatterItem(4, at(3, 40), { text: 'Fixture agent would know this', score: chatterScore({ agentProbability: 0.9995,
+        top: { label: 'Fixture agent', isAgent: true, probability: 0.9995 },
+        decisions: { live: 'ignore', liveReason: 'mention', legacy: 'respond', shadow: 'respond', shadowReason: 'score' } }) }),
+      chatterItem(5, at(3, 45), { text: null, score: null }),
+    ]
+    const reads = []
+    const view = await openApp(chat, 'Voice room', { chatter: chatterRoute(items, reads) })
+    const { page } = view
+    const transcript = page.locator('.messages')
+    const toggle = page.getByLabel('Show channel chatter')
+    await page.goto(view.origin)
+    await transcript.getByText('Reply 3', { exact: true }).waitFor()
+    await transcript.getByText('Is anyone up for pizza?').waitFor()
+    await view.idle()
+
+    await check('chatter: a multi-user channel conversation offers Show channel chatter, on by default, and reads its whole loaded range', async () => {
+      assert.equal(await toggle.isChecked(), true)
+      assert.deepEqual(reads, [{ after: null, before: null, limit: 200 }])
+    })
+
+    await check('chatter: dormant and carried messages are gray bubbles at their time; an admitted one gets its score line under its own bubble', async () => {
+      const keys = await historyKeys(page)
+      const at = (key) => keys.indexOf(key)
+      const run1Tools = keys.find((key) => key.startsWith('tool-group:') && key.includes(chat.runs[0].id))
+      assert.ok(at(run1Tools) < at(`chatter:${items[0].eventId}`) && at(`chatter:${items[0].eventId}`) < at(`message:${reply(1).id}`), keys.join(' '))
+      assert.equal(at(`chatter:${items[1].eventId}`), at(`message:${userMessage(3).id}`) - 1)
+      assert.equal(at(`chatter:${items[2].eventId}`), at(`message:${userMessage(3).id}`) + 1)
+      assert.deepEqual(keys.slice(-2), [`chatter:${items[3].eventId}`, `chatter:${items[4].eventId}`])
+      assert.equal(await transcript.getByText('Question 3', { exact: true }).count(), 1, 'the admitted message is not shown twice')
+      const dormant = transcript.locator('article.chatter-bubble').filter({ hasText: 'Is anyone up for pizza?' })
+      assert.equal(await dormant.getAttribute('data-state'), 'dormant')
+      assert.match(await dormant.innerText(), /Bob[\s\S]*Not sent to the agent[\s\S]*voice/)
+      assert.equal(await dormant.getByRole('time').count(), 1)
+      const carried = transcript.locator('article.chatter-bubble[data-state="carried"]')
+      assert.match(await carried.innerText(), /Carol[\s\S]*Carried into the next addressed turn[\s\S]*text/)
+      assert.equal(await transcript.locator('article.chatter-bubble').filter({ hasText: 'Text no longer kept' }).locator('.chatter-score-none').innerText(), 'Not scored')
+      const attached = page.getByRole('group', { name: 'Audience score of Alice' })
+      assert.match(await attached.innerText(), /For Fixture agent \(agent\) 97%[\s\S]*agent 97%[\s\S]*Live: respond[\s\S]*Shadow: respond/)
+    })
+
+    await check('chatter: the score line shows whom it was for and the decisions, marks a disagreement, and opens by keyboard', async () => {
+      const line = transcript.locator('article.chatter-bubble').filter({ hasText: 'Fixture agent would know this' }).locator('details.chatter-score')
+      const summary = line.locator('summary')
+      assert.match(await summary.innerText(), /For Fixture agent \(agent\) 99\.9%[\s\S]*agent 99\.9%[\s\S]*unclear 10%[\s\S]*group 60%/)
+      assert.equal(await line.getAttribute('data-disagrees'), 'true')
+      assert.deepEqual(await line.locator('.chatter-decision[data-differs]').allTextContents(), ['Legacy: respond (differs from live)', 'Shadow: respond (differs from live)'])
+      await summary.focus()
+      await page.keyboard.press('Enter')
+      assert.equal(await line.evaluate((element) => element.open), true)
+      const details = await line.locator('.chatter-score-details').innerText()
+      for (const expected of [/Alice\s+81%/, /Carol\s+15%/, /Fixture agent \(agent\)\s+4%/, /Live\s+ignore \(name only mentioned\)/, /Shadow\s+respond \(high score\)/,
+        /Latency\s+12\.3 ms/, /Release\s+rc2\.1/]) assert.match(details, expected)
+      // Highest probability first.
+      assert.deepEqual(await line.locator('tbody th').allInnerTexts(), ['Alice', 'Carol', 'Fixture agent (agent)'])
+      if (screenshots) await page.screenshot({ path: `${screenshots}/chatter-desktop-dark.png` })
+    })
+
+    await check('chatter: a channel-chatter event reads after the newest item and adds its bubble without rendering the others again', async () => {
+      await transcript.locator(`[data-transcript-key="chatter:${items[0].eventId}"]`).evaluate((element) => { element.__kept = true })
+      items.push(chatterItem(6, at(3, 50), { text: 'Late arrival' }))
+      const start = reads.length
+      await view.emitUser('channel-chatter', { conversationId: chatId, eventId: items[5].eventId })
+      await transcript.getByText('Late arrival').waitFor()
+      await view.idle()
+      assert.deepEqual(reads.slice(start), [{ after: new Date(Date.parse(at(3, 45)) - 1).toISOString(), before: null, limit: 200 }])
+      assert.equal(await transcript.locator(`[data-transcript-key="chatter:${items[0].eventId}"]`).evaluate((element) => element.__kept), true)
+      // Another conversation's event reads nothing.
+      await view.emitUser('channel-chatter', { conversationId: '55555555-5555-4555-8555-555555555555', eventId: 'other' })
+      await view.idle()
+      assert.equal(reads.length, start + 1)
+    })
+
+    await check('chatter: phone width keeps the bubbles and score lines inside the transcript in both themes', async () => {
+      await page.setViewportSize({ width: 390, height: 844 })
+      await view.idle()
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate((value) => { document.documentElement.dataset.theme = value }, theme)
+        const bubble = transcript.locator('article.chatter-bubble').filter({ hasText: 'Fixture agent would know this' })
+        await bubble.scrollIntoViewIfNeeded()
+        const layout = await page.evaluate(() => {
+          const messages = document.querySelector('.messages')
+          const boxes = [...messages.querySelectorAll('.chatter-bubble, .chatter-attached')].map((element) => element.getBoundingClientRect())
+          return { overflow: messages.scrollWidth - messages.clientWidth, right: Math.max(...boxes.map((box) => box.right)), width: window.innerWidth,
+            background: getComputedStyle(messages.querySelector('.chatter-bubble')).backgroundColor }
+        })
+        assert.ok(layout.overflow <= 0, `${theme}: horizontal overflow ${layout.overflow}`)
+        assert.ok(layout.right <= layout.width, `${theme}: a bubble reaches ${layout.right} of ${layout.width}`)
+        assert.equal(layout.background, theme === 'dark' ? 'rgb(20, 23, 24)' : 'rgb(236, 238, 239)')
+        if (screenshots) await page.screenshot({ path: `${screenshots}/chatter-phone-${theme}.png` })
+      }
+      await page.evaluate(() => { delete document.documentElement.dataset.theme })
+      await page.setViewportSize({ width: 1400, height: 1000 })
+    })
+
+    await check('chatter: turning Show channel chatter off hides it, stops reading, and is remembered for this account', async () => {
+      await toggle.uncheck()
+      await transcript.getByText('Is anyone up for pizza?').waitFor({ state: 'detached' })
+      assert.equal(await transcript.locator('.chatter-attached').count(), 0)
+      const start = reads.length
+      await view.emitUser('channel-chatter', { conversationId: chatId, eventId: items[5].eventId })
+      await view.idle()
+      assert.equal(reads.length, start)
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), fixtureStorageKey('chat.show-channel-chatter.v1')), 'false')
+      await page.reload()
+      await transcript.getByText('Reply 3', { exact: true }).waitFor()
+      await view.idle()
+      assert.equal(await toggle.isChecked(), false)
+      assert.equal(reads.length, start, 'nothing is read while it is off')
+      await toggle.check()
+      await transcript.getByText('Late arrival').waitFor()
+      assert.deepEqual(view.state.errors, [])
+    })
+    await page.close()
+  }
+
+  {
+    // A long channel conversation: chatter follows the held history window, and more than a page of it in that range
+    // is read on request.
+    const chatId = '66666666-6666-4666-8666-666666666666'
+    const chat = history(chatId, '1234567', 60)
+    const items = []
+    for (let n = 1; n <= 60; n++) for (let k = 0; k < 6; k++) items.push(chatterItem(n * 10 + k, at(n, 40 + k), { text: `Chatter ${n}.${k}` }))
+    const reads = []
+    const view = await openApp(chat, 'Busy voice room', { chatter: chatterRoute(items, reads) })
+    const { page } = view
+    const transcript = page.locator('.messages')
+    const shownText = (text) => transcript.getByText(text, { exact: true })
+    await page.goto(view.origin)
+    await shownText('Chatter 60.5').waitFor()
+    await view.idle()
+    const floorTime = chat.messages.find((message) => message.content === 'Question 21').createdAt
+
+    await check('chatter: a long conversation reads the newest page after its held window\'s first row', async () => {
+      assert.deepEqual(reads, [{ after: floorTime, before: null, limit: 200 }])
+      assert.equal(await shownText('Chatter 27.4').count(), 1)
+      assert.equal(await shownText('Chatter 27.3').count(), 0)
+      const keys = await historyKeys(page)
+      assert.ok(keys.indexOf('chatter:earlier') === keys.indexOf(`chatter:${id('fffffff1', 274)}`) - 1, 'Load earlier sits before the oldest bubble')
+    })
+
+    await check('chatter: Load earlier channel chatter reads the page before the oldest item, down to the window', async () => {
+      await page.getByRole('button', { name: 'Load earlier channel chatter' }).click()
+      await shownText('Chatter 21.0').waitFor()
+      await view.idle()
+      assert.deepEqual(reads.at(-1), { after: floorTime, before: at(27, 44), limit: 200, beforeEventId: id('fffffff1', 274) })
+      assert.equal(await shownText('Chatter 20.5').count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Load earlier channel chatter' }).count(), 0)
+    })
+
+    await check('chatter: Load older history reads the chatter of the newly loaded window', async () => {
+      await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+      await shownText('Chatter 1.0').waitFor()
+      await view.idle()
+      assert.deepEqual(reads.at(-1), { after: null, before: at(21, 40), limit: 200, beforeEventId: id('fffffff1', 210) })
+      const keys = await historyKeys(page)
+      assert.equal(keys.indexOf(`chatter:${id('fffffff1', 10)}`), keys.indexOf(`message:${chat.messages.find((message) => message.content === 'Reply 1').id}`) + 1)
+      assert.deepEqual(view.state.errors, [])
+    })
+    await page.close()
   }
   console.log(JSON.stringify({ checks, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {

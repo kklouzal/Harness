@@ -60,6 +60,13 @@ export type TranscriptElementCache = Map<string, { item: unknown; element: React
 const sameTools = (left: unknown, right: readonly unknown[]) => Array.isArray(left) &&
   left.length === right.length && left.every((tool, index) => tool === right[index])
 
+export type TranscriptInterleave = {
+  leading?: readonly ReactElement[]
+  before: ReadonlyMap<string, readonly ReactElement[]>
+  after: ReadonlyMap<string, readonly ReactElement[]>
+  trailing?: readonly ReactElement[]
+}
+
 /** Render only the prepared rows supplied; omitted history never constructs rich content.
  * With `elements`, a row whose data objects are the ones it was last rendered with reuses
  * that element, so React skips the row entirely: moving the history window, or preparing
@@ -79,6 +86,9 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
   decorate?: (key: string) => { before: ReactNode; after: ReactNode } | null,
   /** Rendered first in the history, with its own transcript key. */
   leading?: ReactElement | null,
+  /** Keyed history entries of their own (each with a transcript key) shown before or after a row, first, or last: not part
+   * of the row, so changing them renders no row again. */
+  interleave?: TranscriptInterleave | null,
 ): ReactNode {
   const rendered = rows.map((row) => {
     const item = row.kind === 'message' ? row.message : row.kind === 'tool-group' ? row.tools
@@ -101,9 +111,15 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
     return element
   })
   const history: ReactElement[] = leading ? [leading] : []
+  if (interleave?.leading) history.push(...interleave.leading)
+  const withInterleaved = (index: number): ReactElement[] => {
+    const key = rows[index]!.key
+    const before = interleave?.before.get(key), after = interleave?.after.get(key)
+    return before || after ? [...before ?? [], rendered[index]!, ...after ?? []] : [rendered[index]!]
+  }
   for (let index = 0; index < rows.length;) {
     if (!isRewound(rows[index]!)) {
-      history.push(rendered[index]!)
+      history.push(...withInterleaved(index))
       index++
       continue
     }
@@ -111,13 +127,16 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
     while (index < rows.length && isRewound(rows[index]!)) index++
     const key = `rewound:${rows[start]!.key}`
     const count = index - start
+    const children: ReactElement[] = []
+    for (let at = start; at < index; at++) children.push(...withInterleaved(at))
     history.push(createElement(
       'details',
       { key, 'data-transcript-key': key, className: 'rewound-history' },
       createElement('summary', null, 'Rewound', createElement('span', null, `${count} ${count === 1 ? 'item' : 'items'}`)),
-      ...rendered.slice(start, index),
+      ...children,
     ))
   }
+  if (interleave?.trailing) history.push(...interleave.trailing)
   return createElement('div', { className: 'chat-history', 'data-transcript-history': true, role: 'log' }, history)
 }
 

@@ -33,7 +33,10 @@ internal sealed record ConversationTurnAdmissionOutcome(
     // Set with ProviderDisabled and ProviderUnsupported, for the surface that words the refusal.
     RefusedConversationProvider? RefusedProvider = null,
     // Set with SkillConflict when particular skills were refused (SkillStore.UnattachableAsync).
-    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null);
+    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null,
+    // Set with AgentNameNotPresent when the message names the agent without calling it
+    // (ChannelAgentNameMatcher.NameMentionedDetail).
+    string? DispositionDetail = null);
 
 /// <summary>
 /// The conversation's provider that admission refused: disabled, or (after its Use for changed) no longer for

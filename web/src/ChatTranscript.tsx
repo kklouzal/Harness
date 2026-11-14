@@ -31,6 +31,8 @@ import {
 import { compactByteCount } from './byteCount.ts'
 import { formatDateTime } from './dateTime.ts'
 import { CopyButton } from './CopyButton.ts'
+import { placeChatter, transcriptRowTime, useChannelChatter, type ChatterSource } from './channelChatter.ts'
+import { chatterInterleave } from './ChannelChatter.tsx'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 
@@ -61,6 +63,11 @@ type ChatTranscriptProps = {
   subagentLinks: SubagentLinks | null
   /** "Attach" on resource links of MCP tool receipts; null where nothing can be staged. */
   mcpResourceLinks: McpResourceLinkActions | null
+  /** The conversation's channel chatter while Show channel chatter is on in a conversation that has it; null otherwise.
+   * Read here, so a live item renders this transcript, not the chat owner. */
+  chatter?: ChatterSource | null
+  /** Older rows than `rows` exist and are not shown: chatter before the first row is not shown either. */
+  olderRowsHidden?: boolean
 }
 
 /**
@@ -71,8 +78,12 @@ type ChatTranscriptProps = {
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-  editTurn, subagentLinks, mcpResourceLinks, injections = null,
+  editTurn, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
 }: ChatTranscriptProps) {
+  const chatterView = useChannelChatter(chatter)
+  const chatterItems = chatterView?.items
+  const chatterPlacement = useMemo(() => chatterItems ? placeChatter(rows, transcriptRowTime, chatterItems, olderRowsHidden) : null,
+    [chatterItems, olderRowsHidden, rows])
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // The generate_audio clips this window plays at their calls (ToolGroupBubble): the messages they are published on do not
   // repeat them. Keyed by their ids, so only a newly finished call or a moved window changes it.
@@ -181,6 +192,7 @@ export const ChatTranscript = memo(function ChatTranscript({
         {placement.unplaced.map((injection) => <ContextInjectionCard injection={injection} key={injection.id} />)}
       </details>}
     </div> : null,
+    chatterPlacement && chatterView ? chatterInterleave(chatterPlacement, chatterView) : null,
   )
 })
 

@@ -471,6 +471,7 @@ internal sealed class StorageGovernanceStore
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit
             )
+            , pruned AS (
             UPDATE channel_inbound_events event
             SET content=NULL, native_user_display_name=NULL, native_user_name=NULL, sender_label=NULL, error=NULL,
                 native_reply_message_id=NULL, native_reply_user_id=NULL,
@@ -479,7 +480,15 @@ internal sealed class StorageGovernanceStore
                 native_mentions='[]'::jsonb, native_attachments='[]'::jsonb,
                 payload_pruned_at=clock_timestamp(), updated_at=clock_timestamp()
             FROM candidates
-            WHERE event.id=candidates.id;
+            WHERE event.id=candidates.id
+            RETURNING event.id
+            )
+            -- A shadow score names the people of the scene (personal data like the text): its names go with the payload.
+            , scores AS (
+                UPDATE channel_addressee_scores score SET people=NULL
+                FROM pruned WHERE score.event_id=pruned.id AND score.people IS NOT NULL
+                RETURNING 1)
+            SELECT count(*)::integer FROM pruned;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -487,7 +496,7 @@ internal sealed class StorageGovernanceStore
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default) =>

@@ -42,7 +42,7 @@ internal static class ChannelAddressedTurns
 
     /// <summary>
     /// Whether a text message addresses the agent: it mentions the bot, replies to one of the bot's messages, or
-    /// contains the agent's name as a whole word (the voice rule). Native IDs compare as Cloak writes them in
+    /// calls the agent by name (the voice rule, <see cref="ChannelAgentNameMatcher.Classify"/>). Native IDs compare as Cloak writes them in
     /// either form (case and hyphens ignored).
     /// </summary>
     internal static bool Addresses(ChannelInboundReceipt receipt, string agentName, string? botId)
@@ -53,19 +53,27 @@ internal static class ChannelAddressedTurns
             foreach (var mention in receipt.Mentions)
                 if (mention.Kind == "user" && mention.NativeId is { } id && SameNativeId(id, botId)) return true;
         }
-        return ChannelAgentNameMatcher.IsPresent(receipt.Content ?? "", agentName);
+        return ChannelAgentNameMatcher.Classify(receipt.Content ?? "", agentName) == ChannelNameUse.Called;
     }
+
+    /// <summary>
+    /// The disposition detail of a message that does not address the agent: <see cref="ChannelAgentNameMatcher.NameMentionedDetail"/>
+    /// when it names the agent without calling it, else null (the name is absent).
+    /// </summary>
+    internal static string? UnaddressedDetail(string? content, string agentName) =>
+        ChannelAgentNameMatcher.Classify(content ?? "", agentName) == ChannelNameUse.Mentioned
+            ? ChannelAgentNameMatcher.NameMentionedDetail : null;
 
     /// <summary>
     /// Before a message's files are downloaded: whether admission would record it as unaddressed anyway. A plain read
     /// of what admission decides under its locks; text that may name a command is left to admission.
     /// </summary>
-    internal static async Task<bool> WouldSkipAsync(string connectionString, ChannelInboundReceipt receipt, Guid conversationId,
-        CancellationToken cancellationToken)
+    internal static async Task<(bool Skip, string? Detail)> WouldSkipAsync(string connectionString, ChannelInboundReceipt receipt,
+        Guid conversationId, CancellationToken cancellationToken)
     {
         if (receipt.ChannelMode != "text" || receipt.ConversationKind != "group" || receipt.QuestionId is not null
             || receipt.BindingId is not { } bindingId || CommandNames.TryParseInvocation(receipt.Content, out _, out _))
-            return false;
+            return (false, null);
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id,
@@ -79,11 +87,15 @@ internal static class ChannelAddressedTurns
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         bool skip;
+        string? detail = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
             skip = await reader.ReadAsync(cancellationToken) && !reader.GetBoolean(2)
                 && !Addresses(receipt, reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+            if (skip) detail = UnaddressedDetail(receipt.Content, reader.GetString(0));
+        }
         if (skip) await StampAsync(ownerDb.Connection, null, receipt.Id, conversationId, cancellationToken);
-        return skip;
+        return (skip, detail);
     }
 
     private static bool SameNativeId(string left, string right) =>

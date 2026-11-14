@@ -131,6 +131,10 @@
   --color-login-flow-bg: #0f221e;
   --color-user-bubble-top: #1c2526;
   --color-user-bubble-bottom: #182021;
+  /* Channel chatter: other people's messages that did not reach the model, a neutral gray without the brand tint. */
+  --color-chatter-bubble: #141718;
+  --color-chatter-border: #4a5254;
+  --color-chatter-text: #b8bfc1;
   --color-composer-top: #171e1f;
   --color-composer-bottom: #131819;
   --color-steer-bg: #113a33;
@@ -339,6 +343,9 @@
   --color-login-flow-bg: #e9f5f2;
   --color-user-bubble-top: #edf2f1;
   --color-user-bubble-bottom: #e6edec;
+  --color-chatter-bubble: #eceeef;
+  --color-chatter-border: #949da0;
+  --color-chatter-text: #3d4548;
   --color-composer-top: #ffffff;
   --color-composer-bottom: #f7f9f9;
   --color-steer-bg: #d4ede7;
@@ -1781,6 +1788,40 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .messages article .plain-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .messages article[data-role="user"] .plain-message-body { color: var(--color-text); }
 
+/* Channel chatter (ChannelChatter.tsx): other people's channel messages at their time, gray and on the left while they
+   did not reach the model, each with Audience's score line; an admitted message's score line sits under its own bubble. */
+.messages article.chatter-bubble { width: fit-content; min-width: min(14rem, 100%); max-width: min(42rem, 88%); margin: var(--space-2) 0 var(--space-4); padding: 0.5rem var(--space-3) 0.625rem; border: 1px dashed var(--color-chatter-border); border-radius: 1.125rem 1.125rem 1.125rem 0.375rem; background: var(--color-chatter-bubble); color: var(--color-chatter-text); font-size: var(--text-sm); }
+.messages article.chatter-bubble[data-state="carried"], .messages article.chatter-bubble[data-state="admitted"] { border-style: solid; }
+.messages article.chatter-bubble .message-header { margin-bottom: 0.25rem; }
+.messages article.chatter-bubble .message-header .message-label strong { color: var(--color-chatter-text); letter-spacing: 0; text-transform: none; }
+.messages article.chatter-bubble .plain-message-body { margin: 0; color: var(--color-chatter-text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.messages article.chatter-bubble .chatter-state { font-style: italic; }
+.chatter-pruned { margin: 0; color: var(--color-muted); font-style: italic; }
+.chatter-score { margin: 0.375rem 0 0; color: var(--color-muted); font-size: var(--text-2xs); }
+.chatter-score > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.125rem 0.5rem; cursor: pointer; }
+.chatter-score > summary::before { content: "▸"; }
+.chatter-score[open] > summary::before { content: "▾"; }
+.chatter-score-top { color: var(--color-text-soft); font-weight: 600; }
+.chatter-score-error { color: var(--color-error-text); font-weight: 600; }
+.chatter-decisions { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
+.chatter-decision { padding: 0 0.375rem; border: 1px solid var(--color-border-strong); border-radius: 999px; color: var(--color-text-soft); }
+.chatter-decision[data-decision="respond"] { font-weight: 600; }
+.chatter-decision[data-differs] { border-color: var(--color-warning-border); background: var(--color-warning-bg); color: var(--color-warning); }
+.chatter-score[data-disagrees] > summary::before { color: var(--color-warning); }
+.chatter-score-details { display: grid; gap: 0.375rem; margin-top: 0.375rem; color: var(--color-text-soft); }
+.chatter-score-details table { justify-self: start; border-collapse: collapse; }
+.chatter-score-details th, .chatter-score-details td { padding: 0.0625rem 0.75rem 0.0625rem 0; font-weight: 450; text-align: left; overflow-wrap: anywhere; }
+.chatter-score-details thead th { color: var(--color-muted); }
+.chatter-agent-tag { color: var(--color-muted); }
+.chatter-score-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.0625rem 0.75rem; margin: 0; }
+.chatter-score-details dl > div { display: contents; }
+.chatter-score-details dt { color: var(--color-muted); }
+.chatter-score-details dd { margin: 0; overflow-wrap: anywhere; }
+.chatter-attached { width: fit-content; max-width: min(42rem, 88%); margin: calc(-1 * var(--space-4)) 0 var(--space-5) auto; padding-inline: var(--space-2); font-size: var(--text-2xs); }
+.chatter-attached .chatter-score { margin-top: 0.125rem; }
+.chatter-attached-label { color: var(--color-muted); }
+.chatter-status, .chatter-earlier { margin: var(--space-2) 0; font-size: var(--text-xs); }
+
 /* Rendered markdown (assistant messages and wiki pages). */
 .assistant-message-body { min-width: 0; color: var(--color-text-item); overflow-wrap: anywhere; line-height: 1.7; }
 .assistant-message-body > :first-child { margin-top: 0; }
@@ -2727,7 +2768,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .help-flag-list > div { grid-template-columns: minmax(0, 1fr); gap: 0.2rem; }
 
   .messages { padding-inline: var(--space-3); }
-  .messages article[data-role="user"] { max-width: 92%; }
+  .messages article[data-role="user"], .messages article.chatter-bubble, .chatter-attached { max-width: 92%; }
   .messages article .message-header { flex-wrap: wrap; gap: 0.125rem var(--space-3); }
   /* The composer stacks: the reasoning toggle takes its own row; attach and the three actions share the next one. */
   .message-form { grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) minmax(0, auto) auto; margin: 0 0 var(--space-2); padding-inline: var(--space-2); }

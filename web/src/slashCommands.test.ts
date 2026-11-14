@@ -194,7 +194,7 @@ test('decodes reply, turn and conversation command results', () => {
   assert.deepEqual(commandResultNotice('conversation-1', decodeCommandResult(reply)),
     { conversationId: 'conversation-1', tone: 'info', text: 'Harness status\nConversation: Chat', pending: false })
   const selected = decodeCommandResult({ ...reply, command: 'model', disposition: 'command_model_changed', tone: 'success', conversation })
-  assert.deepEqual(selected.conversation, conversation)
+  assert.deepEqual(selected.conversation, { ...conversation, channelChatter: false })
   const turn = { message: { id: 'message-1' }, run: { id: 'run-1' } }
   const admitted = decodeCommandResult({ command: 'init', outcome: 'turn', disposition: 'command_turn_admitted', tone: 'info', message: null, conversation: null, turn })
   assert.equal(admitted.turn, turn)

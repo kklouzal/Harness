@@ -14,8 +14,9 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionThirtyOnePostgreSqlTests
 {
-    // Schema 34's, 33's then 32's down-SQL run first, so this is the whole way down from the current schema.
-    internal const string RestoreSchemaThirtySql = SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
+    // Schema 35's, 34's, 33's then 32's down-SQL run first, so this is the whole way down from the current schema.
+    internal const string RestoreSchemaThirtySql = SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql
+        + SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
         + SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql
         + SchemaVersionThirtyTwoPostgreSqlTests.RestoreSchemaThirtyOneSql + """
         -- Idempotent: it runs only on a schema-31 shape (no stage_three_completed_at).
