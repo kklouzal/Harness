@@ -135,16 +135,19 @@ public sealed class MemoryCuratorAppendTests
     {
         var old = new string('é', 6_000);
         var context = Context(old);
-        var half = new string('x', (MemoryWikiValidation.MaxMarkdownBytes - Encoding.UTF8.GetByteCount(old) - 4) / 2);
+        // Distinct halves: the tidy would drop a verbatim repeat of the first.
+        var length = (MemoryWikiValidation.MaxMarkdownBytes - Encoding.UTF8.GetByteCount(old) - 4) / 2;
+        var half = new string('x', length);
+        var other = new string('y', length);
         var exact = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
             new { action = "append", path = "systems/deployment", markdown = half },
-            new { action = "append", path = "systems/deployment", markdown = half }), context, allowReplacement: false).Operations);
+            new { action = "append", path = "systems/deployment", markdown = other }), context, allowReplacement: false).Operations);
         Assert.Equal(MemoryWikiValidation.MaxMarkdownBytes, Encoding.UTF8.GetByteCount(exact.Markdown!));
-        Assert.Equal(old + "\n\n" + half + "\n\n" + half, exact.Markdown);
+        Assert.Equal(old + "\n\n" + half + "\n\n" + other, exact.Markdown);
         Assert.True(Encoding.UTF8.GetByteCount(old + "\n\n" + half + "x") < MemoryWikiValidation.MaxMarkdownBytes);
         var overflow = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
             new { action = "append", path = "systems/deployment", markdown = half },
-            new { action = "append", path = "systems/deployment", markdown = half + "x" }), context, allowReplacement: false));
+            new { action = "append", path = "systems/deployment", markdown = other + "y" }), context, allowReplacement: false));
         Assert.Contains(overflow.Issues, issue => issue.Code == "wiki_append_capacity");
         Assert.Equal(old, context[0].Payload.Markdown);
     }
@@ -184,6 +187,65 @@ public sealed class MemoryCuratorAppendTests
             Assert.StartsWith("operations[1] (", error.Message);
             Assert.Contains("and operations[0] (create) both target path systems/new.", error.Message);
         }
+    }
+
+    // Production 2026-11-14: appends restated sections under headings the page already had, so a page grew as a
+    // diary (one heading nine times). The published page is the lossless tidy of the page plus the additions.
+    [Fact]
+    public void AnAppendPublishesTheTidiedPageAndKeepsTheAdditionsForReview()
+    {
+        const string old = "# Game\n\n## The Manifold\n- Research costs Insight per tier.\n\n## Combat\nCombat is turn based.\n\n## The Manifold\n- Research costs Insight per tier.\n- Nodes unlock in order.";
+        var context = Context(old);
+        const string first = "## The Manifold\n- Research costs Insight per tier.\n- A new node: Resonance Lattice.";
+        const string second = "## Combat\nCombat is turn based.\n\nBosses have two phases.";
+        var decision = MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = first },
+            new { action = "append", path = "systems/deployment", markdown = second }), context, allowReplacement: false);
+        var operation = Assert.Single(decision.Operations);
+        Assert.Equal("# Game\n\n## The Manifold\n- Research costs Insight per tier.\n\n- Nodes unlock in order.\n\n- A new node: Resonance Lattice."
+            + "\n\n## Combat\nCombat is turn based.\n\nBosses have two phases.", operation.Markdown);
+        Assert.Equal(first + "\n\n" + second, decision.Additions["systems/deployment"]);
+        Assert.Equal(context[0].PageId, operation.ExistingPageId);
+        Assert.Equal(old, context[0].Payload.Markdown);
+    }
+
+    // Capacity applies to the published (tidied) page: an addition that only repeats the page fits even when the
+    // plain concatenation would not, and a real overflow still rejects without truncation.
+    [Fact]
+    public void AppendCapacityIsCheckedOnTheTidiedPage()
+    {
+        var paragraph = new string('p', 1_000);
+        var old = string.Join("\n\n", Enumerable.Range(0, 600).Select(index => paragraph + index.ToString("D3")));
+        Assert.True(2L * Encoding.UTF8.GetByteCount(old) + 2 > MemoryWikiValidation.MaxMarkdownBytes);
+        var context = Context(old);
+        var repeat = string.Join("\n\n", Enumerable.Range(0, 600).Select(index => paragraph + index.ToString("D3")));
+        Assert.Equal(old, Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = repeat }), context, allowReplacement: false).Operations).Markdown);
+        var fresh = string.Join("\n\n", Enumerable.Range(0, 600).Select(index => paragraph + "n" + index.ToString("D3")));
+        var error = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = fresh }), context, allowReplacement: false));
+        Assert.Contains(error.Issues, issue => issue.Code == "wiki_append_capacity");
+    }
+
+    // An addition that is already verbatim on the page still publishes the (possibly unchanged) page as a guarded
+    // write, so an applied remember naming it passes outcome validation instead of entering a correction loop.
+    [Fact]
+    public void AnAllDuplicateAppendStillWritesItsPageForAnAppliedOutcome()
+    {
+        var context = Context(ExistingBody);
+        var requestId = Guid.NewGuid();
+        var decision = MemoryCuratorWorker.ParseDecision(JsonSerializer.Serialize(new
+        {
+            operations = new[] { new { action = "append", path = "systems/deployment", markdown = "Never deploy without approval.\nThe context is 262144 tokens; keep the 640-token tool budget and a 0.25 s pacing interval.\n中文 café 😀\tPreserve this qualification." } },
+            suppressMemoryIds = Array.Empty<string>(),
+            outcomes = new[] { new { requestId = requestId.ToString("D"), status = "applied", reason = "The fact is on the page.", pagePaths = new[] { "systems/deployment" } } },
+            loadPageIds = Array.Empty<string>()
+        }), context, allowReplacement: false);
+        Assert.Equal(ExistingBody, Assert.Single(decision.Operations).Markdown);
+        var request = new MemoryEditQueue.MemoryEditRequest(requestId, Guid.NewGuid(), Guid.NewGuid(), MemoryEditAction.Remember,
+            "Never deploy without approval.", 0, DateTime.UtcNow, DateTime.UtcNow, Guid.NewGuid(), MemoryEditOrigin.Dream);
+        MemoryWikiEditorial.ValidateOutcomes([request], decision,
+            [new(context[0].Path, context[0].PageId, context[0].PageUpdatedAt)]);
     }
 
     // A verbatim repeat of an operation adds nothing, so it is dropped rather than failing the whole decision

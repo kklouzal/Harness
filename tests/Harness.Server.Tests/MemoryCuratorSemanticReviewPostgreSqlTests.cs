@@ -43,8 +43,10 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal(0, addition.GetProperty("operationIndex").GetInt32());
             Assert.Equal("append", addition.GetProperty("operation").GetProperty("action").GetString());
             Assert.Equal(original.Path, addition.GetProperty("operation").GetProperty("path").GetString());
-            Assert.StartsWith("\n\n", addition.GetProperty("operation").GetProperty("markdown").GetString());
-            Assert.DoesNotContain(original.Markdown, addition.GetProperty("operation").GetProperty("markdown").GetString());
+            // The reviewer sees exactly the proposed addition, not the page around it.
+            Assert.Equal(proposals == 1 ? "The proposed change is already deployed and universally verified."
+                : "A change is proposed; deployment and production verification remain pending.",
+                addition.GetProperty("operation").GetProperty("markdown").GetString());
             Assert.Equal(original.Markdown, Assert.Single(source.GetProperty("curator").GetProperty("existingPages").EnumerateArray()).GetProperty("markdown").GetString());
             return reviews == 1
                 ? new { assessment = new { approved = false, issues = new[] { new { operationIndex = 0, code = "missing_qualification" } } } }
@@ -63,6 +65,32 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(original.Markdown + "\n\nA change is proposed; deployment and production verification remain pending.", stored.Markdown);
         Assert.Equal(1, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Applied);
         Assert.Equal(0, await f.Value("SELECT attempts FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent"));
+    }
+
+    // An append onto a page that already repeats a section publishes the tidied page (repeated sections merged,
+    // verbatim repeats dropped) while the semantic review assesses exactly the proposed addition.
+    [PostgreSqlFact]
+    public async Task ADreamAppendPublishesTheTidiedPageAndTheReviewSeesOnlyTheAddition()
+    {
+        await using var f = await Fixture.Create();
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime",
+            "# Runtime\n\n## Deployment\n- Never deploy without human approval.\n\n## Budget\nKeep the 640-token budget.\n\n## Deployment\n- Never deploy without human approval.", f.Token);
+        await EnqueueSemanticSourceAsync(f, MemoryEditAction.Remember, dream: true);
+        const string proposed = "## Deployment\n- Never deploy without human approval.\n- A change is proposed; deployment and production verification remain pending.";
+        var reviewed = new List<string?>();
+        var handler = new SemanticNativeHandler((review, _, source) =>
+        {
+            if (!review) return Task.FromResult(Decision(source, [New(original.Path, original.Title, proposed)], append: true));
+            reviewed.Add(Assert.Single(source.GetProperty("proposedAdditions").EnumerateArray()).GetProperty("operation").GetProperty("markdown").GetString());
+            return Task.FromResult(SemanticApproval());
+        });
+        Assert.Equal(1, await SemanticWorker(f, handler).ProcessAvailableAsync(f.Token));
+        Assert.Equal([proposed], reviewed);
+        var stored = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!;
+        Assert.Equal(original.Id, stored.Id);
+        Assert.Equal("# Runtime\n\n## Deployment\n- Never deploy without human approval.\n\n"
+            + "- A change is proposed; deployment and production verification remain pending.\n\n## Budget\nKeep the 640-token budget.", stored.Markdown);
+        Assert.Equal(1, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Applied);
     }
 
     [PostgreSqlFact]
