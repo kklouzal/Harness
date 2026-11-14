@@ -163,7 +163,7 @@ public sealed class ClaudeCodeAuthenticationTests
             try { return ClaudeCodeAccountService.StartProcess(actual); }
             catch (ClaudeCodeAuthenticationStartupException failure) { observed = failure; throw; }
         };
-        await using var service = fixture.Service(admission: admission, cleanup: TimeSpan.FromSeconds(5));
+        await using var service = fixture.Service(admission: admission);
         if (login) await Assert.ThrowsAsync<ClaudeCodeAuthenticationStartupException>(() => service.StartAuthenticationAsync());
         else await Assert.ThrowsAsync<ClaudeCodeAuthenticationStartupException>(() => service.ReadAuthenticationAsync());
         Assert.NotNull(observed);
