@@ -21,13 +21,20 @@ test('agents decode to exactly the response fields and reject malformed or dupli
 })
 
 test('conversation lists must belong to the requested agent', () => {
-  assert.deepEqual(decodeConversations([conversation], 'a1'), [conversation])
+  assert.deepEqual(decodeConversations([conversation], 'a1'), [{ ...conversation, channelChatter: false }])
   assert.deepEqual(decodeConversation({ ...conversation, reasoningEffort: 'high' }).reasoningEffort, 'high')
   assert.throws(() => decodeConversations([conversation], 'a2'), /Conversation data is invalid/)
   for (const invalid of [{ ...conversation, title: '' }, { ...conversation, providerId: null }, { ...conversation, selectedModel: '' },
     { ...conversation, reasoningEffort: '' }, { ...conversation, providerName: 7 }])
     assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
   assert.throws(() => decodeConversations([conversation, conversation], 'a1'), /duplicate/)
+})
+
+test('a conversation says whether it has channel chatter; absent is none', () => {
+  assert.equal(decodeConversation({ ...conversation, channelChatter: true }).channelChatter, true)
+  assert.equal(decodeConversation({ ...conversation, channelChatter: false }).channelChatter, false)
+  assert.equal(decodeConversation(conversation).channelChatter, false)
+  assert.throws(() => decodeConversation({ ...conversation, channelChatter: 'yes' }), /Conversation data is invalid/)
 })
 
 test('a conversation names its coding project, or null for an ordinary conversation', () => {

@@ -26,6 +26,7 @@ import { sessionEventSource } from './sessionEventStream.ts'
 import type { AccountSession } from './accountSession.ts'
 import { setCronHistoryOpener } from './cronHistoryLink.ts'
 import { scopedStorage } from './accountStorage.ts'
+import { decodeChannelChatterEvent } from './channelChatter.ts'
 import {
   attentionPagePath,
   attentionSummary,
@@ -679,6 +680,11 @@ export function App({ session }: { session: AccountSession }) {
         chatRef.current?.conversationsDeletedElsewhere(selectedAgentIdRef.current!, [step.conversationId])
       }
     }
+    // A channel message of a conversation recorded or scored (channelChatter.ts): the transcript showing it reads it.
+    const consumeChatter = (event: Event) => {
+      const change = decodeChannelChatterEvent((event as MessageEvent).data)
+      if (change) chatRef.current?.channelChatterChanged(change)
+    }
     let opened = false
     const stop = openReconnectingEventSource(
       sessionEventSource('/api/notifications/events/v2'),
@@ -686,10 +692,11 @@ export function App({ session }: { session: AccountSession }) {
         events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
         events.addEventListener('conversations-changed', consumeConversations)
+        events.addEventListener('channel-chatter', consumeChatter)
       },
       () => {
         // Changes made while the stream was down were not announced: reread once it is back.
-        if (opened) directory.request(true)
+        if (opened) { directory.request(true); chatRef.current?.channelChatterChanged(null) }
         opened = true
       },
       () => undefined,

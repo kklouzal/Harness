@@ -79,6 +79,9 @@ type ChatComposerProps = {
   setResumeRuns: Dispatch<SetStateAction<Record<string, string>>>
   setExpandReasoningBlocks: (value: boolean) => void
   setShowInjections: (value: boolean) => void
+  /** Show channel chatter, or null where the conversation has none (not a multi-user channel conversation). */
+  showChatter: boolean | null
+  setShowChatter: (value: boolean) => void
   postMessage: (event: FormEvent) => void
   cancelQueuedTurnEdit: () => void
   uploadAttachments: (files: Iterable<File> | null) => void
@@ -99,7 +102,7 @@ export const ChatComposer = memo(function ChatComposer({
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
-  setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
+  setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
@@ -410,7 +413,7 @@ export const ChatComposer = memo(function ChatComposer({
           More
         </button>
         <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
-          setShowInjections={setShowInjections} showInjections={showInjections} />
+          setShowInjections={setShowInjections} showInjections={showInjections} setShowChatter={setShowChatter} showChatter={showChatter} />
         <ConfirmButton
           key={selectedConversationId}
           className="manual-compaction"
@@ -450,9 +453,11 @@ export const ChatComposer = memo(function ChatComposer({
 
 /** Expand Reasoning and Show Injections: how the transcript is shown. They sit in the composer, and beside the
  * read-only note of a subagent's transcript, which has no composer. */
-export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, setExpandReasoningBlocks, setShowInjections }: {
+export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, setExpandReasoningBlocks, setShowInjections, showChatter = null, setShowChatter }: {
   expandReasoningBlocks: boolean; showInjections: boolean
   setExpandReasoningBlocks: (value: boolean) => void; setShowInjections: (value: boolean) => void
+  /** Show channel chatter where the conversation has it; null hides the toggle. */
+  showChatter?: boolean | null; setShowChatter?: (value: boolean) => void
 }) {
   return <div className="composer-view-toggles">
     <label className="reasoning-expand-toggle">
@@ -463,5 +468,10 @@ export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, s
       <input checked={showInjections} onChange={(event) => setShowInjections(event.target.checked)} type="checkbox" />
       Show Injections
     </label>
+    {showChatter !== null && setShowChatter && <label className="reasoning-expand-toggle"
+      title="Show the channel's other messages that did not reach the agent, and how Audience scored whom each message was for.">
+      <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
+      Show channel chatter
+    </label>}
   </div>
 }
