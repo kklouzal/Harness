@@ -151,6 +151,37 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(expectedCalls, handler.Generations);
     }
 
+    // Production 2026-11-12/13: a TensorFold attempt that failed by its output was retried with the same input up to five
+    // times and failed identically each time. The same input is now not sent again; changed input or a requeue is.
+    [PostgreSqlTheory]
+    [InlineData("same", "failed", 2)]
+    [InlineData("page_changed", "pending", 4)]
+    [InlineData("requeued", "pending", 4)]
+    public async Task AnIdenticalInputThatFailedByItsOutputIsNotSentAgain(string change, string expectedStatus, int expectedGenerations)
+    {
+        await using var f = await Fixture.Create();
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard.", f.Token);
+        var request = await EnqueueSemanticSourceAsync(f, MemoryEditAction.Remember, dream: true);
+        var handler = new SemanticNativeHandler((review, _, source) => Task.FromResult(review
+            ? new { assessment = new { approved = true, issues = new[] { new { operationIndex = 0, code = "missing_qualification" } } } }
+            : Decision(source, [New(original.Path, original.Title, "The supported addition remains qualified.")], append: true)));
+        var worker = SemanticWorker(f, handler);
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(2, handler.Generations);
+        Assert.Equal("invalid_review_response", await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        if (change == "page_changed")
+            await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime", "Keep the independent deployment guard. Changed.", f.Token);
+        await f.Sql(change == "requeued"
+            ? "UPDATE memory_write_candidates SET available_at=clock_timestamp(), attempts=0 WHERE id=@id"
+            : "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE id=@id", ("id", request));
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(expectedGenerations, handler.Generations);
+        Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal(expectedStatus == "failed" ? "invalid_review_response: " + MemoryCuratorWorker.RepeatedFailureDiagnostic : "invalid_review_response",
+            await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal(change == "requeued" ? 1 : 2, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
+    }
+
     // Production 2026-11-05..12: 55 of 64 semantic_review_blocked rows were members of multi-request batches that
     // failed together on one flagged operation. The batch now takes one counted attempt and each member is curated
     // alone: the supported one is published, the unsupported one still fails terminally on its own review.
