@@ -42,7 +42,7 @@ internal static class ChannelAddressedTurns
 
     /// <summary>
     /// Whether a text message addresses the agent: it mentions the bot, replies to one of the bot's messages, or
-    /// contains the agent's name as a whole word (the voice rule). Native IDs compare as Cloak writes them in
+    /// calls the agent by name (the voice rule, <see cref="ChannelAgentNameMatcher.Classify"/>). Native IDs compare as Cloak writes them in
     /// either form (case and hyphens ignored).
     /// </summary>
     internal static bool Addresses(ChannelInboundReceipt receipt, string agentName, string? botId)

@@ -81,6 +81,12 @@ public sealed class ChannelAddresseeRequestsTests
         Assert.Equal((shadow, reason, legacy, "ignore", "none"),
             (decisions.Shadow, decisions.ShadowReason, decisions.Legacy, decisions.Live, decisions.LiveReason));
         Assert.Null(ChannelAddresseeRequests.Decide(scene, new(true, "always"), null).Shadow);
+        // What Harness answers for a reason other than the name passes under the shadow rule too, as under legacy.
+        foreach (var passed in new[] { "native", "always" })
+        {
+            var other = ChannelAddresseeRequests.Decide(scene, new(true, passed), new([agent, 0.0], unclear, group));
+            Assert.Equal(("respond", shadow == "respond" ? reason : passed), (other.Shadow, other.ShadowReason));
+        }
         Assert.Equal("respond", ChannelAddresseeRequests.Decide(scene, new(true, "always"), null).Legacy);
     }
 

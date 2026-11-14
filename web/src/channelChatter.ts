@@ -6,8 +6,10 @@ import { compareText, compareTimestamps } from './timestampOrder.ts'
 // Channel chatter (docs/channels.md, round 26): in a multi-user conversation bound to a Cloak channel, the other people's
 // messages that did not reach the model ("dormant"), those carried later as context into an addressed turn, and the
 // Audience addressee scores of every scored message, admitted ones included. GET
-// /api/conversations/{id}/channel-chatter?after=&before=&limit= answers the newest `limit` items of the range (both bounds
-// exclusive) and whether older ones exist in it; a `channel-chatter` user event names a newly recorded or scored item.
+// /api/conversations/{id}/channel-chatter?after=&before=&beforeEventId=&limit= answers the newest `limit` items of the range
+// (both bounds exclusive; with beforeEventId the upper bound is the exact (occurredAt, eventId) position, so a page that
+// ends inside a run of equal times continues exactly) and whether older ones exist in it; a `channel-chatter` user event
+// names a newly recorded or scored item.
 
 export type ChatterDecision = 'respond' | 'ignore'
 export type ChatterPerson = { label: string; isAgent: boolean; probability: number }
@@ -27,7 +29,7 @@ export type ChatterScore = {
     legacy: ChatterDecision
     /** Null only with an `error`: no shadow decision without scores. */
     shadow: ChatterDecision | null
-    shadowReason: 'call' | 'score' | 'follow_up' | 'none' | null
+    shadowReason: 'call' | 'score' | 'follow_up' | 'native' | 'always' | 'none' | null
   }
 }
 export type ChannelChatterItem = {
@@ -55,7 +57,7 @@ export const CHATTER_MAX_HELD = 1_000
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
 const DECISIONS = ['respond', 'ignore'] as const
 const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'none'] as const
-const SHADOW_REASONS = ['call', 'score', 'follow_up', 'none'] as const
+const SHADOW_REASONS = ['call', 'score', 'follow_up', 'native', 'always', 'none'] as const
 const MAX_PEOPLE = 8
 
 const text = (value: unknown): value is string => typeof value === 'string'
@@ -78,7 +80,8 @@ function decodeScore(value: unknown): ChatterScore {
   const d = value.decisions
   if (!measured((latency) => typeof latency === 'number' && Number.isFinite(latency) && latency >= 0, value.latencyMs)
     || !measured(probability, value.agentProbability) || !measured(probability, value.unclear) || !measured(probability, value.toGroup)
-    || !(value.top === null ? failed : isRecord(value.top))
+    // No top without people: a failed score, or one whose people retention pruned with the event's text.
+    || !(value.top === null ? failed || value.people.length === 0 : isRecord(value.top) && value.people.length > 0)
     || !isOneOf(DECISIONS, d.live) || !isOneOf(LIVE_REASONS, d.liveReason) || !isOneOf(DECISIONS, d.legacy)
     || !measured((shadow) => isOneOf(DECISIONS, shadow), d.shadow) || !measured((reason) => isOneOf(SHADOW_REASONS, reason), d.shadowReason))
     throw new Error(INVALID)
@@ -121,12 +124,19 @@ export function decodeChannelChatterEvent(data: unknown): { conversationId: stri
   } catch { return null }
 }
 
-export type ChatterQuery = { after: string | null; before: string | null }
+/** `before` with the event id of the item it comes from (the server's exact position); `after` alone (refreshes reread
+ * from just before an item on purpose). */
+export type ChatterQuery = { after: string | null; before: string | null; beforeEventId?: string }
 
-export function channelChatterPath(conversationId: string, { after, before }: ChatterQuery, limit = CHATTER_PAGE_ITEMS): string {
+/** The query that reads the items before `oldest` (after `after`), or the newest ones when there is none. */
+const beforeItem = (after: string | null, oldest: ChannelChatterItem | undefined): ChatterQuery =>
+  oldest ? { after, before: oldest.occurredAt, beforeEventId: oldest.eventId } : { after, before: null }
+
+export function channelChatterPath(conversationId: string, { after, before, beforeEventId }: ChatterQuery, limit = CHATTER_PAGE_ITEMS): string {
   const query = new URLSearchParams()
   if (after !== null) query.set('after', after)
   if (before !== null) query.set('before', before)
+  if (before !== null && beforeEventId !== undefined) query.set('beforeEventId', beforeEventId)
   query.set('limit', String(limit))
   return `/api/conversations/${encodeURIComponent(conversationId)}/channel-chatter?${query}`
 }
@@ -266,7 +276,7 @@ export class ChatterRunner {
         this.set({ loadingEarlier: true })
         const { items, floor } = this.state
         await this.attempt(async () => {
-          const page = await this.read({ after: floor, before: items[0]?.occurredAt ?? null })
+          const page = await this.read(beforeItem(floor, items[0]))
           return { items: mergeChatter(this.state.items, page.items, () => false), complete: !page.hasMoreBefore, loadingEarlier: false }
         }, { loadingEarlier: false })
         continue
@@ -305,13 +315,13 @@ export class ChatterRunner {
     let from = anchor ? justBefore(anchor.occurredAt) : floor
     if (from !== null && floor !== null && compareTimestamps(from, floor) < 0) from = floor
     const read: ChannelChatterItem[] = []
-    let before: string | null = null
+    let oldest: ChannelChatterItem | undefined
     let more = true
     for (let page = 0; page < CHATTER_LIVE_PAGES && more; page++) {
-      const result = await this.read({ after: from, before })
+      const result = await this.read(beforeItem(from, oldest))
       read.push(...result.items)
       more = result.hasMoreBefore && result.items.length > 0
-      before = result.items[0]?.occurredAt ?? null
+      oldest = result.items[0]
     }
     if (more) return { items: mergeChatter(this.state.items, read, () => true), complete: false }
     const merged = mergeChatter(this.state.items, read, (item) => from === null || compareTimestamps(item.occurredAt, from) > 0)
@@ -440,7 +450,7 @@ export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveRe
   call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', none: 'not addressed',
 }
 export const SHADOW_REASON_TEXT: Readonly<Record<NonNullable<ChatterScore['decisions']['shadowReason']>, string>> = {
-  call: 'name called', score: 'high score', follow_up: 'follow-up', none: 'no trigger',
+  call: 'name called', score: 'high score', follow_up: 'follow-up', native: 'mention or reply', always: 'always passes', none: 'no trigger',
 }
 
 export const CHATTER_STATE_TEXT: Readonly<Record<ChannelChatterItem['state'], string>> = {

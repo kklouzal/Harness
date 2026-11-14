@@ -812,10 +812,13 @@ try {
     text: `Chatter ${n}`, state: 'dormant', messageId: null, score: chatterScore(), ...overrides })
   const chatterRoute = (items, reads) => (url) => {
     const after = url.searchParams.get('after'), before = url.searchParams.get('before'), limit = Number(url.searchParams.get('limit'))
-    reads.push({ after, before, limit })
+    const beforeEventId = url.searchParams.get('beforeEventId')
+    reads.push({ after, before, limit, ...(beforeEventId === null ? {} : { beforeEventId }) })
     assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 500)
+    assert.ok(beforeEventId === null || before !== null, 'beforeEventId pairs with before')
     const range = items.filter((item) => (after === null || Date.parse(item.occurredAt) > Date.parse(after))
-      && (before === null || Date.parse(item.occurredAt) < Date.parse(before)))
+      && (before === null || Date.parse(item.occurredAt) < Date.parse(before)
+        || Date.parse(item.occurredAt) === Date.parse(before) && beforeEventId !== null && item.eventId < beforeEventId))
     return { json: { items: range.slice(-limit).reverse(), hasMoreBefore: range.length > limit } }
   }
   const historyKeys = (page) => page.evaluate(() => [...document.querySelector('[data-transcript-history]').children].map((element) => element.dataset.transcriptKey))
@@ -974,7 +977,7 @@ try {
       await page.getByRole('button', { name: 'Load earlier channel chatter' }).click()
       await shownText('Chatter 21.0').waitFor()
       await view.idle()
-      assert.deepEqual(reads.at(-1), { after: floorTime, before: at(27, 44), limit: 200 })
+      assert.deepEqual(reads.at(-1), { after: floorTime, before: at(27, 44), limit: 200, beforeEventId: id('fffffff1', 274) })
       assert.equal(await shownText('Chatter 20.5').count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Load earlier channel chatter' }).count(), 0)
     })
@@ -983,7 +986,7 @@ try {
       await page.getByRole('button', { name: 'Load older history', exact: true }).click()
       await shownText('Chatter 1.0').waitFor()
       await view.idle()
-      assert.deepEqual(reads.at(-1), { after: null, before: at(21, 40), limit: 200 })
+      assert.deepEqual(reads.at(-1), { after: null, before: at(21, 40), limit: 200, beforeEventId: id('fffffff1', 210) })
       const keys = await historyKeys(page)
       assert.equal(keys.indexOf(`chatter:${id('fffffff1', 10)}`), keys.indexOf(`message:${chat.messages.find((message) => message.content === 'Reply 1').id}`) + 1)
       assert.deepEqual(view.state.errors, [])

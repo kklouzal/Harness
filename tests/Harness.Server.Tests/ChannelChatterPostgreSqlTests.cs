@@ -44,6 +44,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                                 'lol', 'ignored', 'agent_name_not_present', NULL, 'voice', @binding, NULL, now() - interval '10 seconds'),
                             (@pending, @owner, @account, 'v4', 'message', 'group', 'server', 'channel', 'allowed', NULL, 'v4',
                                 'still deciding', 'processing', NULL, NULL, 'voice', @binding, NULL, now());
+                        -- The agent's reply to Sam, its audio started 25 seconds ago and still playing.
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, channel_origin_event_id)
+                            VALUES (@run, @owner, @conversation, 'running', now() - interval '29 seconds', @called);
+                        INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                                native_scope_id, native_conversation_id, content, status, first_audio_at, created_at)
+                            VALUES (gen_random_uuid(), @owner, @account, @binding, @called, @run, 'server', 'channel', 'It is noon.',
+                                'playing', now() - interval '25 seconds', now() - interval '28 seconds');
                         """, connection);
                     seed.Parameters.AddWithValue("owner", owner.Id);
                     seed.Parameters.AddWithValue("account", accountId);
@@ -53,10 +60,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     seed.Parameters.AddWithValue("mentioned", mentioned);
                     seed.Parameters.AddWithValue("absent", absent);
                     seed.Parameters.AddWithValue("pending", pending);
+                    seed.Parameters.AddWithValue("run", Guid.NewGuid());
                     await seed.ExecuteNonQueryAsync();
                 }
                 // The hosted worker may be scoring the same binding (its start sweep): both settle on one row per event.
                 await factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>().ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
+                // History before each line: nothing before Sam's; then Sam's line and the agent's reply, still playing (Kyle's
+                // own lines are the player's, the last one's history holds them too).
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var lines = new NpgsqlCommand(
+                        "SELECT history_lines FROM channel_addressee_scores WHERE event_id = ANY(@ids) ORDER BY occurred_at", connection);
+                    lines.Parameters.AddWithValue("ids", new[] { called, mentioned, absent });
+                    var counts = new List<short>();
+                    await using var reader = await lines.ExecuteReaderAsync();
+                    while (await reader.ReadAsync()) counts.Add(reader.GetInt16(0));
+                    Assert.Equal([(short)0, (short)2, (short)3], counts);
+                }
 
                 using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/channel-chatter");
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);

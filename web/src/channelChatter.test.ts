@@ -33,6 +33,10 @@ test('a page decodes its items in time order', () => {
   assert.equal(failed.text, null)
   assert.equal(failed.score!.error, 'model failed to load')
   assert.equal(failed.score!.decisions.shadow, null)
+  // Pruned: the text and the people's names are gone, the numbers and decisions stay (the server's shape).
+  const pruned = decodeChannelChatterPage({ items: [wire(5, { text: null, score: score({ top: null, people: [] }) })], hasMoreBefore: false }).items[0]!
+  assert.equal(pruned.score!.top, null)
+  assert.equal(pruned.score!.agentProbability, 0.97)
 })
 
 test('a malformed page is a read failure, never an empty or partial list', () => {
@@ -48,6 +52,7 @@ test('a malformed page is a read failure, never an empty or partial list', () =>
     { items: [wire(1, { score: score({ agentProbability: 1.2 }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ agentProbability: null }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ top: null }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ people: [] }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ latencyMs: -1 }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ release: '' }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ people: Array.from({ length: 9 }, () => ({ label: 'x', isAgent: false, probability: 0.1 })) }) })], hasMoreBefore: false },
@@ -65,6 +70,8 @@ test('the user event, the request path and the remembered toggle', () => {
   assert.equal(channelChatterPath('a/b', { after: '2026-11-14T12:00:00.000Z', before: null }),
     '/api/conversations/a%2Fb/channel-chatter?after=2026-11-14T12%3A00%3A00.000Z&limit=200')
   assert.equal(channelChatterPath('c', { after: null, before: 'x' }, 5), '/api/conversations/c/channel-chatter?before=x&limit=5')
+  assert.equal(channelChatterPath('c', { after: null, before: 'x', beforeEventId: 'e1' }, 5),
+    '/api/conversations/c/channel-chatter?before=x&beforeEventId=e1&limit=5')
   const values = new Map<string, string>()
   const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) } }
   assert.equal(readShowChatter(storage), true, 'on by default')
@@ -141,7 +148,8 @@ function fakeServer(all: ChannelChatterItem[], limit = 200) {
     reads.push(query)
     if (gate) await gate
     if (fail) throw new Error(fail)
-    const range = all.filter((value) => (query.after === null || value.occurredAt > query.after) && (query.before === null || value.occurredAt < query.before))
+    const range = all.filter((value) => (query.after === null || value.occurredAt > query.after) && (query.before === null
+      || value.occurredAt < query.before || value.occurredAt === query.before && query.beforeEventId !== undefined && value.eventId < query.beforeEventId))
     return { items: range.slice(-limit), hasMoreBefore: range.length > limit }
   }
   return { reads, read, hold() { let open!: () => void; gate = new Promise((resolve) => { open = resolve }); return () => { gate = null; open() } },
@@ -166,7 +174,7 @@ test('the first read takes the newest page after the floor; Load earlier reads t
   assert.equal(view.runner.current.loading, false)
   view.runner.loadEarlier()
   await settle()
-  assert.deepEqual(server.reads[1], { after: at(5), before: at(30) })
+  assert.deepEqual(server.reads[1], { after: at(5), before: at(30), beforeEventId: 'e0030' })
   assert.equal(view.ids()[0], 'e0010')
   view.runner.loadEarlier()
   await settle()
@@ -252,7 +260,7 @@ test('the floor follows the transcript: up lets chatter go, down reads the newly
   assert.equal(server.reads.length, 1)
   view.runner.setFloor(null)
   await settle()
-  assert.deepEqual(server.reads.at(-1), { after: null, before: at(7) })
+  assert.deepEqual(server.reads.at(-1), { after: null, before: at(7), beforeEventId: 'e0007' })
   assert.equal(view.ids().length, 10)
   assert.equal(view.runner.current.complete, true)
 })

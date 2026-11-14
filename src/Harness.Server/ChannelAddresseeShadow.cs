@@ -48,7 +48,7 @@ internal static class ChannelAddresseeScores
             live_reason text NOT NULL CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'none')),
             legacy_decision text NOT NULL CHECK (legacy_decision IN ('respond', 'ignore')),
             shadow_decision text CHECK (shadow_decision IS NULL OR shadow_decision IN ('respond', 'ignore')),
-            shadow_reason text CHECK (shadow_reason IS NULL OR shadow_reason IN ('call', 'score', 'follow_up', 'none')),
+            shadow_reason text CHECK (shadow_reason IS NULL OR shadow_reason IN ('call', 'score', 'follow_up', 'native', 'always', 'none')),
             history_lines smallint NOT NULL CHECK (history_lines BETWEEN 0 AND 4),
             error text CHECK (error IS NULL OR char_length(error) BETWEEN 1 AND 1000),
             CHECK ((error IS NULL) = (shadow_decision IS NOT NULL AND shadow_reason IS NOT NULL AND agent_probability IS NOT NULL
@@ -174,7 +174,9 @@ internal static class ChannelAddresseeRequests
     /// The three decisions. Legacy: respond whenever the name is present (the rule before round 26) or Harness responded
     /// anyway. Shadow ("T4"): with the name present, respond when it is called or P(agent) ≥ 0.9; without it, respond only
     /// to a sure follow-up (P(agent) ≥ 0.999, neither unclear nor for the group, the agent's last reply went to this
-    /// speaker and ended at most 20 s before the line). Null shadow when there is no model answer.
+    /// speaker and ended at most 20 s before the line). The rule replaces only the name rule: a message Harness answered
+    /// for another reason (a bot mention or reply, "native"; a command, an answer, a binding without the requirement,
+    /// "always") passes under it too, as under legacy. Null shadow when there is no model answer.
     /// </summary>
     internal static ShadowDecisions Decide(ShadowScene scene, ShadowLive live, AudienceAnswer? answer)
     {
@@ -191,6 +193,7 @@ internal static class ChannelAddresseeRequests
                     && scene.LastReply is { } reply && reply.TriggeredBy == scene.SpeakerNativeUserId
                     && scene.At - reply.EndedAt <= FollowUpWindow
                     ? ("respond", "follow_up") : ("ignore", "none");
+            if (shadow == "ignore" && live.Responded && live.Reason is "native" or "always") (shadow, reason) = ("respond", live.Reason);
         }
         return new(live.Responded ? "respond" : "ignore", live.Reason, legacy ? "respond" : "ignore", shadow, reason);
     }
@@ -390,9 +393,11 @@ internal sealed class ChannelAddresseeShadowWorker(
                         answer = await Task.Run(() => model.Answer(request), cancellationToken);
                         latency = clock.GetElapsedTime(started).TotalMilliseconds;
                     }
-                    catch (Microsoft.ML.OnnxRuntime.OnnxRuntimeException exception)
+                    // Any failure of this one line (the runtime's, or the tokenizer's or feature builder's on unforeseen text) is
+                    // its error row: rethrown, it would stop the binding's later lines behind it until they leave the day.
+                    catch (Exception exception) when (exception is not OperationCanceledException)
                     {
-                        error = TextBounds.BoundDiagnostic($"inference_failed: {exception.Message}", 1_000);
+                        error = TextBounds.BoundDiagnostic($"inference_failed: {exception.GetType().Name}: {exception.Message}", 1_000);
                     }
                 }
                 var decisions = ChannelAddresseeRequests.Decide(scene, live, answer);
@@ -531,15 +536,18 @@ internal sealed class ChannelAddresseeShadowWorker(
         var window = ChannelAddresseeRequests.HistoryWindow(binding.ChannelMode);
         var earlier = new List<ShadowLine>();
         ShadowReply? lastReply = null;
+        // Voice: a reply whose audio started before the line, played or still playing (scoring follows the line's decision
+        // within seconds, often while the reply still plays); one still playing has not ended, so it ends at the line.
         var replies = binding.ChannelMode == "voice"
             ? """
-              SELECT COALESCE(o.first_audio_at, o.completed_at), o.completed_at, o.content, origin.native_user_id
+              SELECT COALESCE(o.first_audio_at, o.completed_at), COALESCE(o.completed_at, @at), o.content, origin.native_user_id
               FROM channel_voice_outbox o
               LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
               LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
                 AND origin.owner_user_id=o.owner_user_id
-              WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND o.status='played' AND o.source_run_id IS NOT NULL
-                AND o.completed_at IS NOT NULL AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
+              WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND o.source_run_id IS NOT NULL
+                AND (o.status='played' AND o.completed_at IS NOT NULL OR o.status IN ('playing', 'indeterminate') AND o.first_audio_at IS NOT NULL)
+                AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
                 AND COALESCE(o.first_audio_at, o.completed_at) < @at
               ORDER BY 1 DESC LIMIT 8
               """

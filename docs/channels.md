@@ -325,7 +325,7 @@ saying the name) can be measured on real use, and shown in the conversation as [
   labels and cut to 40 characters, with no aliases; card ids are opaque hashes of the native user id. History: the last
   4 lines within 120 s (voice) or 10 minutes (text, unmeasured) before the line, oldest first: people's admitted and
   unaddressed messages (a line of someone not among the people is left out), to the agent when they called it by name,
-  else to nobody known; the agent's replies (voice: played, by playback; text: sent), each to the person whose message
+  else to nobody known; the agent's replies (voice: those whose audio started before the line, played or still playing, by playback start; text: sent), each to the person whose message
   started its run (`runs.channel_origin_event_id`). Lines are cut to 400 characters. No spatial facts.
 - **Decisions** (`channel_addressee_scores`, schema 35, one row per scored event, owner-scoped and deleted with the
   event): `live`, what Harness did (`respond` or `ignore`) and why: `call` (the name called), `native` (a bot mention or a
@@ -333,8 +333,9 @@ saying the name) can be measured on real use, and shown in the conversation as [
   pending question), `mention` (named but not called) or `none`; `legacy`, the name-anywhere rule before round 26;
   `shadow`, the evaluated rule "T4": with the name present, respond when it is called or P(agent) ≥ 0.9; without it,
   only when P(agent) ≥ 0.999, neither unclear nor for the group (both < 0.5), and the agent's last reply went to this
-  speaker and ended at most 20 s before the line (voice: playback end; text: sent; text threshold untuned). With the
-  evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
+  speaker and ended at most 20 s before the line (voice: playback end, and a reply still playing counts as ending at the line; text: sent; text threshold untuned). The rule
+  replaces only the name rule, so what Harness answered for another reason passes under it too (`native`, `always`), as
+  under `legacy`. With the evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
   release, latency, P(agent), unclear, to-group, each person's label and probability, and how many history lines were
   read. The people's labels are personal data like the text: retention pruning of the event's payload removes them
   (`people` becomes null; the numbers stay).
