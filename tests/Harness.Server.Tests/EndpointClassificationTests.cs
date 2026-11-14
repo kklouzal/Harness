@@ -360,6 +360,7 @@ public sealed class EndpointClassificationTests
         "GET /api/runtime",
         "GET /api/settings",
         "GET /api/settings/subagents",
+        "GET /api/ebay/settings",
         "GET /api/web-search/settings",
         "POST /api/admin/feedback/jobs/{jobId}/retry",
         "POST /api/admin/feedback/overview/refresh",
@@ -371,6 +372,7 @@ public sealed class EndpointClassificationTests
         "POST /api/admin/feedback/{feedbackId}/reopen",
         "POST /api/command-templates",
         "POST /api/language-packs/{id}/install",
+        "POST /api/ebay/test",
         "POST /api/web-search/test",
         "PUT /api/admin/feedback/topics/{topicId}/status",
         "PUT /api/admin/feedback/{feedbackId}/note",
@@ -390,6 +392,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/providers/default-text-to-speech/{providerId}",
         "PUT /api/settings",
         "PUT /api/settings/subagents",
+        "PUT /api/ebay/settings",
         "PUT /api/web-search/settings",
     ];
 

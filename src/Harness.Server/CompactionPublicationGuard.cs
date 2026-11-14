@@ -77,7 +77,7 @@ internal static class CompactionPublicationGuard
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
     // are excluded: they are not part of the counted prompt or summary policy.
-    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp, bool NodeTools, bool SshTools, IReadOnlySet<string> DisabledTools, bool AudioTools)> ConfigurationAsync(
+    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp, bool NodeTools, bool SshTools, IReadOnlySet<string> DisabledTools, bool AudioTools, bool EbayTools)> ConfigurationAsync(
         string connectionString, Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
         NpgsqlTransaction? transaction = null, Guid? runId = null)
     {
@@ -131,10 +131,12 @@ internal static class CompactionPublicationGuard
         if (sshTools) parts.Add("ssh-tools"); // Unchanged fingerprints without an SSH host.
         var audioTools = await AudioGenerationAvailability.ConfiguredAsync(connection, current, token);
         if (audioTools) parts.Add("audio-tools"); // Unchanged fingerprints without an audio default.
+        var ebayTools = await EbaySettingsStore.ConfiguredAsync(connection, current, token);
+        if (ebayTools) parts.Add("ebay-tools"); // Unchanged fingerprints without an enabled eBay keyset.
         var disabled = await ChannelToolSwitches.ReadSnapshotAsync(connection, current, owner, conversation, runId, token);
         if (disabled.Count > 0) parts.Add("disabled:" + string.Join(",", disabled.Order(StringComparer.Ordinal)));
         if (snapshot is not null) await snapshot.CommitAsync(token);
-        return (Hash(parts), bindings.Count > 0, languageTools, mcp, nodeTools, sshTools, disabled, audioTools);
+        return (Hash(parts), bindings.Count > 0, languageTools, mcp, nodeTools, sshTools, disabled, audioTools, ebayTools);
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(

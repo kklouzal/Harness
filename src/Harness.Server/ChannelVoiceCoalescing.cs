@@ -41,6 +41,7 @@ internal static class ChannelVoiceCoalescing
     [
         WebSearchTool.Name,           // a search request; nothing is stored
         WebFetchTool.Name,            // an HTTP GET; the body is only returned
+        EbayTool.Name,                // an eBay search or listing read; nothing is stored there
         FileTools.ReadName,           // reads one workspace file
         FileTools.ListName,           // lists a workspace directory
         FileTools.SearchName,         // searches workspace files

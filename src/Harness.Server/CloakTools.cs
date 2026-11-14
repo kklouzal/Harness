@@ -351,12 +351,12 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     Guid ownerUserId, Guid conversationId, ToolAvailabilityProbe? languagePacksInstalled = null,
     McpRunCatalog? mcp = null, ToolAvailabilityProbe? nodeTools = null,
     ToolAvailabilityProbe? sshTools = null, IReadOnlySet<string>? disabledTools = null, string? connectionString = null,
-    ToolAvailabilityProbe? audioTools = null, bool delegates = false)
+    ToolAvailabilityProbe? audioTools = null, bool delegates = false, ToolAvailabilityProbe? ebayTools = null)
 {
     private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
     private readonly IReadOnlySet<string> disabled = disabledTools ?? ChannelToolSwitches.Empty;
     private readonly string? connectionString = connectionString
-        ?? (languagePacksInstalled is null && nodeTools is null && sshTools is null && audioTools is null ? null
+        ?? (languagePacksInstalled is null && nodeTools is null && sshTools is null && audioTools is null && ebayTools is null ? null
             : throw new ArgumentException("Tool availability probes need the database.", nameof(connectionString)));
 
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false, delegates: delegates);
@@ -369,13 +369,13 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
         var scope = CloakToolScope.None;
-        bool language = false, nodes = false, ssh = false, audio = false;
+        bool language = false, nodes = false, ssh = false, audio = false, ebay = false;
         if (connectionString is null)
         {
             if (cloak is not null) scope = await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
         }
         else if (cloak is not null || languagePacksInstalled is not null || nodeTools is not null || sshTools is not null
-            || audioTools is not null)
+            || audioTools is not null || ebayTools is not null)
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
             var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
@@ -386,9 +386,10 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             nodes = nodeTools is not null && await nodeTools(connection, transaction, cancellationToken);
             ssh = sshTools is not null && await sshTools(connection, transaction, cancellationToken);
             audio = audioTools is not null && await audioTools(connection, transaction, cancellationToken);
+            ebay = ebayTools is not null && await ebayTools(connection, transaction, cancellationToken);
         }
         var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree), disabled), mcp);
+            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree, ebay), disabled), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;
@@ -408,6 +409,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         bool nodes;
         bool ssh;
         bool audio;
+        bool ebay;
         IReadOnlySet<string> disabled;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken))
         {
@@ -417,6 +419,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             nodes = await NodeSelectionStore.HasNodeToolsAsync(connection, transaction, ownerUserId, defaultNode, nodeScope, cancellationToken);
             ssh = await SshStore.HasEnabledHostsAsync(connection, transaction, ownerUserId, cancellationToken);
             audio = await AudioGenerationAvailability.ConfiguredAsync(connection, transaction, cancellationToken);
+            ebay = await EbaySettingsStore.ConfiguredAsync(connection, transaction, cancellationToken);
             disabled = await ChannelToolSwitches.ReadSnapshotAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
         }
         var scope = CloakToolService.Scope(
@@ -424,7 +427,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         var (coding, ownWorktree) = await CodingStore.CodingCatalogAsync(connectionString, ownerUserId, conversationId, cancellationToken);
         return WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
             coding, await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh,
-            audio, delegates, ownWorktree), disabled), mcp);
+            audio, delegates, ownWorktree, ebay), disabled), mcp);
     }
 }
 

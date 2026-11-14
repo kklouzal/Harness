@@ -91,6 +91,7 @@ internal static class ChannelToolSwitches
             (AttachFileTool.Name, "Files", "Attach files to replies"),
             (WebSearchTool.Name, "Web", "Web search"),
             (WebFetchTool.Name, "Web", "Read web pages"),
+            (EbayTool.Name, "Web", "eBay search"),
             (PlaywrightPageTool.Name, "Web", "Browser: open pages"),
             (PlaywrightPageTool.ActName, "Web", "Browser: act on pages"),
             (PlaywrightPageTool.InspectName, "Web", "Browser: inspect pages"),
