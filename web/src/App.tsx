@@ -692,7 +692,7 @@ export function App({ session }: { session: AccountSession }) {
         events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
         events.addEventListener('conversations-changed', consumeConversations)
-        events.addEventListener('channel_chatter', consumeChatter)
+        events.addEventListener('channel-chatter', consumeChatter)
       },
       () => {
         // Changes made while the stream was down were not announced: reread once it is back.

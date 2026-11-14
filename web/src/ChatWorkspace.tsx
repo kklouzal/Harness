@@ -257,7 +257,7 @@ export type ChatWorkspaceHandle = {
   discardPendingAttachments(conversationId: string): void
   /** The rail's New button: an untitled conversation of the selected agent (the "Go to" action). */
   newConversation(): void
-  /** A `channel_chatter` user event, or null when such events may have been missed (the user stream reconnected). */
+  /** A `channel-chatter` user event, or null when such events may have been missed (the user stream reconnected). */
   channelChatterChanged(change: ChatterChange): void
 }
 

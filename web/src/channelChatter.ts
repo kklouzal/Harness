@@ -7,7 +7,7 @@ import { compareText, compareTimestamps } from './timestampOrder.ts'
 // messages that did not reach the model ("dormant"), those carried later as context into an addressed turn, and the
 // Audience addressee scores of every scored message, admitted ones included. GET
 // /api/conversations/{id}/channel-chatter?after=&before=&limit= answers the newest `limit` items of the range (both bounds
-// exclusive) and whether older ones exist in it; a `channel_chatter` user event names a newly recorded or scored item.
+// exclusive) and whether older ones exist in it; a `channel-chatter` user event names a newly recorded or scored item.
 
 export type ChatterDecision = 'respond' | 'ignore'
 export type ChatterPerson = { label: string; isAgent: boolean; probability: number }
@@ -112,7 +112,7 @@ export function decodeChannelChatterPage(value: unknown): ChannelChatterPage {
   return { items: items.sort(compareChatter), hasMoreBefore: value.hasMoreBefore }
 }
 
-/** The `channel_chatter` user event, or null when it is not one. */
+/** The `channel-chatter` user event, or null when it is not one. */
 export function decodeChannelChatterEvent(data: unknown): { conversationId: string; eventId: string } | null {
   try {
     const value: unknown = typeof data === 'string' ? JSON.parse(data) : data

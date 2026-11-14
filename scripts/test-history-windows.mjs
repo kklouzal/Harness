@@ -194,7 +194,7 @@ const fakeStreams = () => {
       return delivered
     },
     pending: () => pending,
-    // The per-user stream (/api/notifications/events/v2): channel_chatter and the other user events.
+    // The per-user stream (/api/notifications/events/v2): channel-chatter and the other user events.
     emitUser(type, value) {
       let delivered = 0
       for (const source of sources) if (source.readyState === 1 && source.url.includes('/notifications/events')) {
@@ -801,7 +801,7 @@ try {
   }
   // Channel chatter (web/src/channelChatter.ts) in a multi-user conversation bound to a Cloak channel: the server's
   // GET channel-chatter semantics (the newest `limit` items strictly between `after` and `before`, here sent newest
-  // first), the channel_chatter user event, and the transcript's history windows as the range.
+  // first), the channel-chatter user event, and the transcript's history windows as the range.
   const screenshots = process.env.HARNESS_HISTORY_SCREENSHOTS || null
   const chatterScore = (overrides = {}) => ({ release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.04, unclear: 0.1, toGroup: 0.6,
     top: { label: 'Alice', isAgent: false, probability: 0.81 },
@@ -887,17 +887,17 @@ try {
       if (screenshots) await page.screenshot({ path: `${screenshots}/chatter-desktop-dark.png` })
     })
 
-    await check('chatter: a channel_chatter event reads after the newest item and adds its bubble without rendering the others again', async () => {
+    await check('chatter: a channel-chatter event reads after the newest item and adds its bubble without rendering the others again', async () => {
       await transcript.locator(`[data-transcript-key="chatter:${items[0].eventId}"]`).evaluate((element) => { element.__kept = true })
       items.push(chatterItem(6, at(3, 50), { text: 'Late arrival' }))
       const start = reads.length
-      await view.emitUser('channel_chatter', { conversationId: chatId, eventId: items[5].eventId })
+      await view.emitUser('channel-chatter', { conversationId: chatId, eventId: items[5].eventId })
       await transcript.getByText('Late arrival').waitFor()
       await view.idle()
       assert.deepEqual(reads.slice(start), [{ after: new Date(Date.parse(at(3, 45)) - 1).toISOString(), before: null, limit: 200 }])
       assert.equal(await transcript.locator(`[data-transcript-key="chatter:${items[0].eventId}"]`).evaluate((element) => element.__kept), true)
       // Another conversation's event reads nothing.
-      await view.emitUser('channel_chatter', { conversationId: '55555555-5555-4555-8555-555555555555', eventId: 'other' })
+      await view.emitUser('channel-chatter', { conversationId: '55555555-5555-4555-8555-555555555555', eventId: 'other' })
       await view.idle()
       assert.equal(reads.length, start + 1)
     })
@@ -929,7 +929,7 @@ try {
       await transcript.getByText('Is anyone up for pizza?').waitFor({ state: 'detached' })
       assert.equal(await transcript.locator('.chatter-attached').count(), 0)
       const start = reads.length
-      await view.emitUser('channel_chatter', { conversationId: chatId, eventId: items[5].eventId })
+      await view.emitUser('channel-chatter', { conversationId: chatId, eventId: items[5].eventId })
       await view.idle()
       assert.equal(reads.length, start)
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), fixtureStorageKey('chat.show-channel-chatter.v1')), 'false')
