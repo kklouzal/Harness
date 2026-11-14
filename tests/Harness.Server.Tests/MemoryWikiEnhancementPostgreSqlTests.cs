@@ -396,8 +396,13 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(1, page.MemoryRequests.TotalCount);
 
         // A new identical request supersedes the failed one while it waits, and still once it is curated: the failure no
-        // longer needs the owner (it used to come back as soon as the new request finished).
-        var again = await f.Queue.EnqueueAsync(f.Owner, f.OtherAgent, MemoryEditAction.Revise, "The deploy window moved to Friday.", f.Token);
+        // longer needs the owner (it used to come back as soon as the new request finished). The queue tells the owner's
+        // pages, so the badge refreshes whether the owner or the agent's memory_edit queued it.
+        using var attention = new UserNotificationBroadcaster();
+        using var subscription = attention.Subscribe(f.Owner)!;
+        var again = await new MemoryEditQueue(f.Configuration, f.Wake, attention)
+            .EnqueueAsync(f.Owner, f.OtherAgent, MemoryEditAction.Revise, "The deploy window moved to Friday.", f.Token);
+        Assert.True(subscription.Reader.TryRead(out var changed) && changed.AttentionChanged);
         page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
         Assert.Equal(0, page.MemoryRequests.TotalCount);
         await f.Sql("UPDATE memory_write_candidates SET status='curated' WHERE id=@again", ("again", again.Id));

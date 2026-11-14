@@ -185,17 +185,6 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         _ => throw new ArgumentOutOfRangeException(nameof(triage)),
     };
 
-    /// <summary>A cause by its stored name (the evaluation reports causes as text); null for an unknown one.</summary>
-    internal static SkillMissCause? ParseCause(string? cause) => cause switch
-    {
-        "vocabulary" => SkillMissCause.Vocabulary,
-        "timing" => SkillMissCause.Timing,
-        "mode" => SkillMissCause.Mode,
-        "cap" => SkillMissCause.Cap,
-        "not_selected" => SkillMissCause.NotSelected,
-        _ => null,
-    };
-
     internal static string CauseName(SkillMissCause cause) => cause switch
     {
         SkillMissCause.Vocabulary => "vocabulary",

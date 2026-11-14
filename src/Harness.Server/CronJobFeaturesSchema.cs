@@ -120,24 +120,8 @@ internal static class CronJobFeaturesSchema
         END $cron_binding$;
         CREATE INDEX IF NOT EXISTS cron_jobs_delivery_binding_idx ON cron_jobs (delivery_binding_id) WHERE delivery_binding_id IS NOT NULL;
 
-        -- Memory lookups in multi-user channels (schema 12): a job that posts its results to a multi-user binding without
-        -- memory lookups (where it was created, or the binding chosen for it) cannot retrieve memory either, or the owner's
-        -- saved facts would reach the channel through it. Its runs take the exclusion at claim like the binding's own runs
-        -- (harness_run_tool_exclusions). The rule follows the job's destination even while that is unreachable.
-        CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
-            RETURNS boolean LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE(
-                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_bindings b
-                 WHERE b.conversation_id=p_conversation AND b.owner_user_id=p_owner),
-                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_binding_subconversations sc
-                 INNER JOIN channel_bindings b ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
-                 WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
-                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM cron_jobs j
-                 LEFT JOIN channel_inbound_events e ON e.id=j.origin_event_id AND e.owner_user_id=j.owner_user_id AND j.deliver_to_origin
-                 INNER JOIN channel_bindings b ON b.id=COALESCE(j.delivery_binding_id, e.binding_id) AND b.owner_user_id=j.owner_user_id
-                 WHERE j.conversation_id=p_conversation AND j.owner_user_id=p_owner),
-                FALSE)
-        $body$;
+        -- The memory-lookup rule follows the job's destination the same way; MultiUserMemoryLookups.TeamRootSql (schema 34,
+        -- replayed after this step) defines harness_memory_lookups_blocked with this job branch.
 
         -- Tool switches (ChannelToolSwitches): the same job takes its destination binding's switched-off tools at each run's
         -- claim, so a tool the binding's owner turned off for the channel cannot act through a scheduled result either.

@@ -10,7 +10,8 @@
 /// The retrieval tools join the run's switched-off tools (<see cref="ChannelToolSwitches"/>): a run takes the union at
 /// claim (<c>harness_run_tool_exclusions</c>), so the catalog leaves them out, <see cref="ChannelToolsPolicy"/> refuses
 /// them at dispatch, active memory (which needs memory_search) stays off, and a subagent child takes its parent run's
-/// set through <c>harness_run_disabled_tools</c>.
+/// set through <c>harness_run_disabled_tools</c>; since schema 34 the child is also judged by its team's root conversation
+/// (<see cref="TeamRootSql"/>), which the skill-learning checks read directly.
 /// </summary>
 internal static class MultiUserMemoryLookups
 {
@@ -44,7 +45,8 @@ internal static class MultiUserMemoryLookups
         END $active_memory_lookups$;
 
         -- Whether the conversation's own binding, or the binding whose sub-conversation it is, is multi-user without
-        -- memory lookups allowed. A subagent child is never bound; it inherits through its parent run's set.
+        -- memory lookups allowed. A subagent child is never bound; it inherits through its parent run's set. Schema 34's
+        -- TeamRootSql replaces this body (it is replayed after this step on every migration).
         CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
             RETURNS boolean LANGUAGE sql STABLE AS $body$
             SELECT COALESCE(
@@ -65,6 +67,34 @@ internal static class MultiUserMemoryLookups
                     WITH ORDINALITY AS t(name, position) WHERE NOT name = ANY (disabled) ORDER BY position)
                 ELSE disabled END
             FROM (SELECT harness_run_disabled_tools(p_owner, p_conversation) AS disabled) current
+        $body$;
+        """;
+    /// <summary>
+    /// Schema 34: harness_memory_lookups_blocked judges a subagent member's conversation by its team's root conversation
+    /// (<c>team_members.team_conversation_id</c>, the conversation every member at every depth belongs to), so the rule
+    /// covers every subagent child of a blocked conversation for the checks that read the function directly (skill
+    /// learning, skill outcomes and matching) and not only through the parent run's stored tool set. Then, for the root:
+    /// its own binding, the binding whose sub-conversation it is, or the binding a cron job of it posts its results to
+    /// (where it was created, or the binding chosen for it; schema 32), even while that destination is unreachable, so a
+    /// scheduled result cannot carry the owner's saved facts into the channel either. Replaces the schema-12 and
+    /// schema-32 bodies; applied after schema 33's step; idempotent.
+    /// </summary>
+    internal const string TeamRootSql = """
+        CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
+            RETURNS boolean LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_bindings b
+                 WHERE b.conversation_id=root.id AND b.owner_user_id=p_owner),
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_binding_subconversations sc
+                 INNER JOIN channel_bindings b ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
+                 WHERE sc.conversation_id=root.id AND sc.owner_user_id=p_owner),
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM cron_jobs j
+                 LEFT JOIN channel_inbound_events e ON e.id=j.origin_event_id AND e.owner_user_id=j.owner_user_id AND j.deliver_to_origin
+                 INNER JOIN channel_bindings b ON b.id=COALESCE(j.delivery_binding_id, e.binding_id) AND b.owner_user_id=j.owner_user_id
+                 WHERE j.conversation_id=root.id AND j.owner_user_id=p_owner),
+                FALSE)
+            FROM (SELECT COALESCE((SELECT m.team_conversation_id FROM team_members m
+                WHERE m.conversation_id=p_conversation AND m.owner_user_id=p_owner), p_conversation) AS id) root
         $body$;
         """;
 }

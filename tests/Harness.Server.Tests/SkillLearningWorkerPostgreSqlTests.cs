@@ -644,6 +644,32 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.All(previous.Where(source => !source.RelatedContext), source => Assert.Contains(job.State.Sources, item => item.Id == source.Id));
             Assert.Equal(0L, await context.ScalarAsync<long>(
                 "SELECT count(*) FROM skill_learning_scopes c JOIN execution_scopes s ON s.id=c.scope_id WHERE s.conversation_id=@conversation AND c.requested_at IS NOT NULL", ct));
+            // A subagent child (here a depth-2 member) of a multi-user binding without memory lookups is not learned from
+            // either: its request is refused until the binding allows lookups.
+            var (child, grandchild, member, childRun) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            await using (var team = new NpgsqlCommand("""
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
+                    VALUES(@account,@owner,'Room account','test','{}','authenticated',TRUE);
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
+                        conversation_kind,native_scope_id,native_conversation_id,multi_user)
+                    VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room',TRUE);
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@child,@owner,@agent,'Child'),(@grandchild,@owner,@agent,'Grandchild');
+                INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title)
+                    VALUES(@member,@owner,@conversation,@conversation,@child,'child-1','Child');
+                INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,parent_member_id,depth,conversation_id,handle,title)
+                    VALUES(gen_random_uuid(),@owner,@conversation,@child,@member,2,@grandchild,'grandchild-1','Grandchild');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@child_run,@owner,@grandchild,'running',clock_timestamp());
+                """, context.Connection))
+            {
+                team.Parameters.AddWithValue("account", Guid.NewGuid()); team.Parameters.AddWithValue("owner", context.Owner);
+                team.Parameters.AddWithValue("agent", context.Agent); team.Parameters.AddWithValue("conversation", context.Conversation);
+                team.Parameters.AddWithValue("child", child); team.Parameters.AddWithValue("grandchild", grandchild);
+                team.Parameters.AddWithValue("member", member); team.Parameters.AddWithValue("child_run", childRun);
+                await team.ExecuteNonQueryAsync(ct);
+            }
+            Assert.False(await SkillLearningStore.RequestSkillAsync(context.ConnectionString, context.Owner, childRun, "From the child.", ct));
+            await context.ExecuteAsync("UPDATE channel_bindings SET allow_memory_lookups=TRUE WHERE conversation_id=@conversation", ct);
+            Assert.True(await SkillLearningStore.RequestSkillAsync(context.ConnectionString, context.Owner, childRun, "From the child.", ct));
             // With learning disabled, a request is refused and nothing is marked.
             await context.Catalog.SetModeAsync(context.Owner, SkillMode.Disabled, ct);
             Assert.False(await SkillLearningStore.RequestSkillAsync(context.ConnectionString, context.Owner, run, "Again.", ct));

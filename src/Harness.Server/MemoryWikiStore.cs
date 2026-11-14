@@ -200,10 +200,12 @@ internal sealed partial class MemoryEditQueue
     private readonly string _connectionString;
 
     private readonly MemoryWikiWakeSignal? _wake;
+    private readonly UserNotificationBroadcaster? _attention;
 
-    internal MemoryEditQueue(IConfiguration configuration, MemoryWikiWakeSignal? wake = null)
+    internal MemoryEditQueue(IConfiguration configuration, MemoryWikiWakeSignal? wake = null, UserNotificationBroadcaster? attention = null)
     {
         _wake = wake;
+        _attention = attention;
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     }
@@ -254,8 +256,10 @@ internal sealed partial class MemoryEditQueue
                 throw new InvalidOperationException("Memory edit identity conflicted.");
             receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
         }
-        // Publish the hint only after the durable statement has committed.
+        // Publish the hints only after the durable statement has committed. A request active again supersedes its failed
+        // copy in the attention summary (docs/notifications.md), whether the owner or the agent's memory_edit queued it.
         _wake?.Signal();
+        _attention?.NotifyAttentionChanged(ownerUserId);
         return receipt;
     }
 
