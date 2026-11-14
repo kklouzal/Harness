@@ -548,8 +548,7 @@ internal sealed class MemoryCuratorWorker(
                     action = prior is null ? "create" : "append",
                     operation.Path,
                     operation.Title,
-                    markdown = prior is null ? operation.Markdown
-                        : operation.Markdown![prior.Payload.Markdown.Length..]
+                    markdown = prior is null ? operation.Markdown : proposal.Additions[operation.Path]
                 }
             };
         });
@@ -918,6 +917,7 @@ internal sealed class MemoryCuratorWorker(
             throw new ProviderProtocolException("Memory curator returned invalid operations.");
 
         var parsed = new List<MemoryEditQueue.CuratorPageOperation>();
+        var additions = new Dictionary<string, string>(StringComparer.Ordinal);
         var paths = new Dictionary<string, (int Index, bool Append, int Position, string Action)>(StringComparer.Ordinal);
         var seenOperations = new List<JsonElement>();
         var superseded = allowReplacement ? SupersededByReplacement(operations) : [];
@@ -1004,14 +1004,17 @@ internal sealed class MemoryCuratorWorker(
             if (append)
             {
                 // Several admitted facts may add to one page. Preserve their
-                // model-supplied order and publish one guarded replacement.
-                var old = hasPrior ? parsed[prior.Index].Markdown! : existing!.Payload.Markdown;
-                if ((long)Encoding.UTF8.GetByteCount(old) + 2 + Encoding.UTF8.GetByteCount(markdown!)
-                    > MemoryWikiValidation.MaxMarkdownBytes)
+                // model-supplied order and publish one guarded replacement: the
+                // lossless tidy of the supplied page plus every addition, which
+                // merges restated sections and drops verbatim repeats. The
+                // limit applies to that published page.
+                var addition = hasPrior ? additions[path!] + "\n\n" + markdown : markdown!;
+                additions[path!] = addition;
+                markdown = MemoryWikiTidy.Tidy(existing!.Payload.Markdown + "\n\n" + addition);
+                if (Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes)
                     throw new WikiEditorialException([new("wiki_append_capacity", path!,
                         "The complete page plus addition exceeds the page byte limit. Nothing was truncated or applied; preserve existing knowledge and choose a coherent new topic only when justified.", true)]);
-                title = existing!.Payload.Title;
-                markdown = old + "\n\n" + markdown;
+                title = existing.Payload.Title;
             }
             var parsedOperation = new MemoryEditQueue.CuratorPageOperation(
                 action, path!, title, markdown, existing?.PageId, existing?.PageUpdatedAt);
@@ -1088,7 +1091,7 @@ internal sealed class MemoryCuratorWorker(
                 if (!loads.Contains(id)) loads.Add(id);
             }
         }
-        return new ParsedCuratorDecision(parsed, suppressedMemoryIds) { Outcomes = outcomes, LoadPageIds = loads };
+        return new ParsedCuratorDecision(parsed, suppressedMemoryIds) { Outcomes = outcomes, LoadPageIds = loads, Additions = additions };
     }
 
     internal static ParsedCuratorDecision ParseDecision(string json,
@@ -1153,6 +1156,9 @@ internal sealed class MemoryCuratorWorker(
     {
         internal IReadOnlyList<WikiRequestOutcome> Outcomes { get; init; } = [];
         internal IReadOnlyList<Guid> LoadPageIds { get; init; } = [];
+        // Each appended path's model-supplied additions in order, joined by a blank line: the
+        // proposal's new material, which the tidied page body no longer holds as a suffix.
+        internal IReadOnlyDictionary<string, string> Additions { get; init; } = new Dictionary<string, string>();
     }
 
     internal sealed record SelectedContextPage(

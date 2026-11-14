@@ -27,7 +27,7 @@ internal static class MemoryWikiEditorial
     internal const int MaxInternalLinks = 64;
     internal const int MaxLinkScanBytes = 2 * 1024 * 1024;
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UsePipeTables().UseAutoLinks().Build();
+    internal static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UsePipeTables().UseAutoLinks().Build();
 
     internal static WikiPageStructure Inspect(string path, string markdown)
     {
