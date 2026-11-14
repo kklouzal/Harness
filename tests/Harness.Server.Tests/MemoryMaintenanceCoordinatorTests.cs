@@ -525,14 +525,13 @@ public sealed class MemoryMaintenanceCoordinatorTests
     {
         Assert.Equal(65_536 * 8 / 100,
             ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 65_536));
-        Assert.Equal(16_384, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 262_144));
+        Assert.Equal(8_192, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 262_144));
         Assert.Equal(2_048, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 8_192));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 0));
-        Assert.Equal(65_536 * 8 / 100,
-            ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Dream, 65_536));
-        Assert.Equal(8_192, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Dream, 262_144));
-        Assert.Equal(2_048, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Dream, 8_192));
+        Assert.Equal(4_096, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 262_144));
+        Assert.Equal(32_768 * 8 / 100, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 32_768));
+        Assert.Equal(2_048, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 8_192));
     }
 
     private static MemoryMaintenanceStore.DreamMessage Message(string role, string content) =>

@@ -1334,7 +1334,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             ? countOptions with
             {
                 ThinkingTokenBudget = ReasoningBudgetPolicy.For(
-                    HarnessReasoningWorkload.Dream, contextMaximum)
+                    HarnessReasoningWorkload.MemoryMaintenance, contextMaximum)
             }
             : countOptions;
 

@@ -647,8 +647,6 @@ internal sealed class MemoryCuratorWorker(
                 throw new CuratorAdmissionException("Complete curator input exceeds the byte limit; no inference or counting request was sent.");
             throw new ProviderContextUnavailableException("Curator correction/context input exceeds its transport bound.");
         }
-        var options = new HarnessTextCompletionOptions(EnableThinking: false,
-            JsonSchema: MemoryCompletionSchemas.CuratorForRequests(allowReplacement, requestIds));
         var promptMetrics = providerAdapters
             .ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completionAdapter = providerAdapters
@@ -670,6 +668,17 @@ internal sealed class MemoryCuratorWorker(
             throw new CuratorProviderUnavailableException(
                 "Memory curator provider metadata was unavailable; no generation was sent.", exception);
         }
+        // Without thinking gemma4 restated supplied pages instead of adding only new material: on replayed production
+        // requests it re-appended 7 of 7 already-curated facts, looped one restated page to the 16,384-token reserve and
+        // asked to load a supplied page beside its decision. With a 4,096-token reasoning cap it reported 3 of those 7
+        // as already represented and resolved all three failures (review/feature-audit-20261111/curator-r19.md). Other
+        // providers keep the unmeasured no-thinking path.
+        int? thinkingBudget = provider.Type == ProviderTypes.TensorFold
+            ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
+        var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,
+            JsonSchema: MemoryCompletionSchemas.CuratorForRequests(allowReplacement, requestIds),
+            ThinkingTokenBudget: thinkingBudget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance);
+        var allowance = ReasoningBudgetPolicy.CompletionAllowance(completionTokens, thinkingBudget);
         try
         {
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
@@ -682,7 +691,7 @@ internal sealed class MemoryCuratorWorker(
             throw new CuratorProviderUnavailableException(
                 "Memory curator provider prompt measurement was unreachable; no generation was sent.", exception);
         }
-        if ((long)promptTokens + completionTokens > contextMaximum
+        if ((long)promptTokens + allowance > contextMaximum
             || HarnessTranscript.MeasureUtf8(messages) > HarnessProviderLimits.MaxAggregateContextContentBytes)
         {
             if (allowAdmissionShrink && (feedback is null || feedback.Count == 0))
@@ -691,7 +700,7 @@ internal sealed class MemoryCuratorWorker(
         }
         var completion = ProviderResultContract.ValidateTextCompletion(
             await completionAdapter.CompleteNonStreamingAsync(
-                provider, messages, completionTokens, 0, MaxResponseBytes,
+                provider, messages, allowance, 0, MaxResponseBytes,
                 promptCaching,
                 options,
                 cancellationToken),

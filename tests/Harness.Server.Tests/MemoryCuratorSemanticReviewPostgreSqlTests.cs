@@ -504,14 +504,20 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
             var review = messages[0].GetProperty("content").GetString() == MemoryCuratorSemanticReview.Prompt;
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
-            Assert.Equal(review, body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            // Reviews always think; proposals think on TensorFold (this handler's native counts) only.
+            var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
+            Assert.Equal(review || requireNativeCounts, thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {
                 Assert.Equal("memory_curator_semantic_review", schema.GetProperty("name").GetString());
                 Assert.Equal(ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 32768), budget);
             }
-            else MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
+            else
+            {
+                Assert.Equal(thinking ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 32768) : null, budget);
+                MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
+            }
             if (path == "/v1/tokenize")
             {
                 counted[review] = (schema.GetProperty("schema").GetRawText(), budget);
