@@ -200,6 +200,20 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var status = await new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared)
                     .GetStatusAsync(source.Owner, source.Agent, TestContext.Current.CancellationToken);
                 Assert.Equal(1L, status.UnprocessableDreamMessages);
+                // A skill-review skip leaves the message memory-reviewed: it is not counted as unreviewed.
+                await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString!))
+                {
+                    await connection.OpenAsync(TestContext.Current.CancellationToken);
+                    await using var skillSkip = new NpgsqlCommand("""
+                        INSERT INTO memory_dream_receipts(source_message_id,owner_user_id,agent_id,maintenance_run_id,outcome,content_hash,stage,page_id)
+                        SELECT source_message_id,owner_user_id,agent_id,maintenance_run_id,'unprocessable',content_hash,2,page_id
+                        FROM memory_dream_receipts WHERE source_message_id=@message AND stage=1
+                        """, connection);
+                    skillSkip.Parameters.AddWithValue("message", source.Messages[0]);
+                    Assert.Equal(1, await skillSkip.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+                }
+                Assert.Equal(1L, (await new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared)
+                    .GetStatusAsync(source.Owner, source.Agent, TestContext.Current.CancellationToken)).UnprocessableDreamMessages);
             }
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }

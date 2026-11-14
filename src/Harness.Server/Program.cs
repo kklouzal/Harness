@@ -109,7 +109,8 @@ builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryWikiWakeSignal>();
-builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<MemoryWikiWakeSignal>()));
+builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<MemoryWikiWakeSignal>(),
+    sp.GetRequiredService<UserNotificationBroadcaster>()));
 builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(
     sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();

@@ -50,8 +50,8 @@ public sealed class SchemaVersionThirtyThreePostgreSqlTests
             "INSERT INTO ebay_settings(revision,enabled,marketplace) VALUES(gen_random_uuid(),FALSE,'EBAY_US')"))).SqlState);
 
         // Down, twice (idempotent): the table is gone, version 32, and this build refuses the database.
-        await ExecuteAsync(cs, RestoreSchemaThirtyTwoSql);
-        await ExecuteAsync(cs, RestoreSchemaThirtyTwoSql);
+        await ExecuteAsync(cs, SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql + RestoreSchemaThirtyTwoSql);
+        await ExecuteAsync(cs, SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql + RestoreSchemaThirtyTwoSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, tableSql));
         Assert.Equal(32, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))

@@ -30,7 +30,6 @@ internal static class MemoryWikiEndpoints
         EditRequest request,
         MemoryEditQueue editQueue,
         CurrentIdentity currentIdentity,
-        UserNotificationBroadcaster notifications,
         CancellationToken cancellationToken)
     {
         if (!MemoryEditActionExtensions.TryParse(request.Action, out var action))
@@ -44,9 +43,8 @@ internal static class MemoryWikiEndpoints
             });
         if (!await editQueue.AgentExistsAsync(currentIdentity.User.Id, agentId, cancellationToken))
             return Results.NotFound(new { error = "Memory wiki not found." });
+        // The queue refreshes the attention summary (an identical request active again supersedes its failed copy).
         var queued = await editQueue.EnqueueAsync(currentIdentity.User.Id, agentId, action, content, cancellationToken);
-        // An identical request active again supersedes its failed copy in the attention summary.
-        notifications.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Accepted(value: new
         {
             id = queued.Id,

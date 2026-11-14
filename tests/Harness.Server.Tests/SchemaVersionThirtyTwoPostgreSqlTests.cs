@@ -107,7 +107,8 @@ public sealed class SchemaVersionThirtyTwoPostgreSqlTests
 
         // Down: the column, its key and its check are gone, no stored function names it, the job stays, and this build
         // refuses the database.
-        await ExecuteAsync(cs, SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql + RestoreSchemaThirtyOneSql);
+        await ExecuteAsync(cs, SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
+            + SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql + RestoreSchemaThirtyOneSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_attribute WHERE attrelid='cron_jobs'::regclass AND attname='delivery_binding_id' AND NOT attisdropped"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace=current_schema()::regnamespace AND prosrc LIKE '%delivery_binding_id%'"));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM cron_jobs WHERE id=@job AND NOT deliver_to_origin", ("job", job)));

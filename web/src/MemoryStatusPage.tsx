@@ -142,7 +142,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
 
       {status && <section aria-labelledby="memory-status-dreaming" className={`${workspaceClasses.surface} memory-status-section`}>
         <WorkspaceSurfaceHeader
-          description={`Every night Dreaming reads this agent’s conversations and proposes what is worth keeping in the Wiki. At midnight it reads full batches of finished messages, and a conversation’s remaining messages once it has been quiet for ${status.idleHours} hours; each batch is reviewed three times in a row (facts, then decisions, then corrections), then once more for possible skills while skill learning is on.`}
+          description={`Every night Dreaming reads this agent’s conversations and proposes what is worth keeping in the Wiki. At midnight it reads full batches of finished messages, and a conversation’s remaining messages once it has been quiet for ${status.idleHours} hours; each batch is reviewed once for what is worth remembering, then once more for possible skills while skill learning is on.`}
           title="Dreaming" titleId="memory-status-dreaming" />
         <dl className="memory-status-facts">
           {nextCycle && <div><dt>Next run</dt><dd>{nextCycle}</dd></div>}

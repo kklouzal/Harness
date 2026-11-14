@@ -1918,9 +1918,10 @@ internal sealed partial class MemoryMaintenanceStore
            WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
              AND active.kind='dream' AND active.conversation_id IS NOT NULL
              AND active.status IN ('pending','processing')),
-          (SELECT count(DISTINCT receipt.source_message_id) FROM memory_dream_receipts receipt
+          -- Messages the memory review skipped; a skill-review skip (stage 2) leaves the message memory-reviewed.
+          (SELECT count(*) FROM memory_dream_receipts receipt
            WHERE receipt.owner_user_id=@owner_user_id AND receipt.agent_id=@agent_id
-             AND receipt.outcome='unprocessable'),
+             AND receipt.stage=1 AND receipt.outcome='unprocessable'),
           (SELECT count(*) FROM memory_write_candidates pending
            WHERE pending.owner_user_id=@owner_user_id AND pending.agent_id=@agent_id
              AND pending.status IN ('pending','processing')) >= @candidate_hold,

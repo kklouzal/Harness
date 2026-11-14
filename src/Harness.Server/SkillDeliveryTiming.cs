@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 // Delivery at the right time (docs/goals-and-skills.md "Delivery timing"). The task's words (SkillStore.LookupAsync,
 // with learned aliases) only nominate a skill that has a procedure signature; at each completed tool group the same
 // procedure matcher the maintenance pass uses (SkillProcedure) delivers it once the latest calls perform enough of its
@@ -72,11 +70,8 @@ internal sealed partial class SkillContextSession
             ? TaskSelection.Deliver
             : !signature.Empty ? TaskSelection.Nominate : candidate.Learned ? TaskSelection.Skip : TaskSelection.Deliver;
 
-    internal static long LastTriggerTicks { get; private set; }
-
     private void Trigger(IReadOnlyList<HarnessMessage> messages)
     {
-        var timer = Stopwatch.StartNew();
         var steps = RunSteps(messages, runSteps);
         // Only new calls can trigger: a boundary that adds none (a rebuild) changes nothing.
         if (steps.Count <= observedCalls) { observedCalls = steps.Count; return; }
@@ -91,7 +86,6 @@ internal sealed partial class SkillContextSession
                 : recent >= SkillProcedure.DeliveryFloor || SkillProcedure.PrefixStarted(signature, steps))
                 triggered.Add((candidate.Skill, trigger, steps.Count));
         }
-        LastTriggerTicks = timer.ElapsedTicks;
     }
 
     private void Nominate(IReadOnlyList<StoredSkill> selection)

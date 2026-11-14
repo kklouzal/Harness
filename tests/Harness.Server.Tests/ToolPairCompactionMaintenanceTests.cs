@@ -40,8 +40,9 @@ public sealed partial class SubagentStoreTests
                 """, ("target_conversation", conversationId), ("target_run", runId), ("pinned", pinnedRun));
             // The parent conversation is a multi-user channel now, while the target run was claimed
             // without the block (its stored set is empty): a pinned run measures its snapshot, an unpinned
-            // pass the binding, whose memory lookups are blocked (MultiUserMemoryLookups), and a subagent
-            // child is never bound (docs/channels.md#multi-user-channels).
+            // pass the binding, whose memory lookups are blocked (MultiUserMemoryLookups). A subagent child is
+            // never bound itself, but an unpinned pass judges it by its team's root conversation (schema 34), so
+            // it loses the retrieval tools too (docs/channels.md#multi-user-channels).
             await f.Execute("""
                 INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
@@ -64,8 +65,8 @@ public sealed partial class SubagentStoreTests
                 FROM messages m WHERE m.run_id=@target_run AND m.run_sequence=0 AND m.role='user';
                 """, ("window", SkillContextSession.WindowKey(null, provider, expectedEffort)),
                 ("status", status), ("target_run", runId));
-            var expectedTools = childConversation ? HarnessToolCatalog.ChildTools : pinnedRun ? HarnessToolCatalog.All
-                : HarnessToolCatalog.All.Where(tool => !MultiUserMemoryLookups.IsRetrieval(tool.Name)).ToArray();
+            var catalog = childConversation ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All;
+            var expectedTools = pinnedRun ? catalog : catalog.Where(tool => !MultiUserMemoryLookups.IsRetrieval(tool.Name)).ToArray();
             var plugin = new ToolPairScopedMetricsPlugin(provider.Type, expectedTools, expectedEffort);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
