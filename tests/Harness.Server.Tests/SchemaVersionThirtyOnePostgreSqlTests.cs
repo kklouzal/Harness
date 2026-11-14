@@ -55,6 +55,17 @@ public sealed class SchemaVersionThirtyOnePostgreSqlTests
                 ALTER TABLE memory_dream_receipts DROP CONSTRAINT memory_dream_receipts_stage_check;
                 UPDATE memory_dream_receipts SET stage=4 WHERE stage=2;
                 ALTER TABLE memory_dream_receipts ADD CONSTRAINT memory_dream_receipts_stage_check CHECK (stage BETWEEN 1 AND 4);
+                -- Schema 30 reads a finished memory review from stage-3 receipts (vector retirement, the status backlog):
+                -- the members of a page whose memory review finished get stage-2 and stage-3 copies of their stage-1 receipt.
+                INSERT INTO memory_dream_receipts(source_message_id,owner_user_id,agent_id,maintenance_run_id,outcome,
+                    content_hash,projection_version,created_at,stage,page_id)
+                SELECT receipt.source_message_id,receipt.owner_user_id,receipt.agent_id,receipt.maintenance_run_id,
+                    receipt.outcome,receipt.content_hash,receipt.projection_version,receipt.created_at,later.stage,receipt.page_id
+                FROM memory_dream_receipts receipt
+                JOIN memory_dream_pages page ON page.id=receipt.page_id AND page.stage_three_completed_at IS NOT NULL
+                CROSS JOIN (VALUES (2),(3)) later(stage)
+                WHERE receipt.stage=1
+                ON CONFLICT DO NOTHING;
                 DROP INDEX IF EXISTS memory_write_candidates_dream_page_idx;
                 ALTER TABLE memory_write_candidates DROP CONSTRAINT IF EXISTS memory_write_candidates_dream_page_origin_check,
                     ADD COLUMN IF NOT EXISTS dream_stage smallint;
@@ -77,6 +88,15 @@ public sealed class SchemaVersionThirtyOnePostgreSqlTests
                     AND attname='dream_stage' AND NOT attisdropped)
              + (SELECT count(*) FROM pg_constraint WHERE conrelid='memory_dream_pages'::regclass
                     AND conname='memory_dream_pages_stage_four_state_check')
+        """;
+
+    // Each receipt stage with the ordinals of its messages (m0 is 1).
+    private const string ReceiptStagesSql = """
+        SELECT string_agg(stage || ':' || members, ';' ORDER BY stage) FROM (
+            SELECT stage, string_agg(ord::text, ',' ORDER BY ord) AS members
+            FROM memory_dream_receipts JOIN unnest(ARRAY[@m0,@m1,@m2,@m3,@m4,@m5]) WITH ORDINALITY AS m(source_message_id, ord)
+                USING (source_message_id)
+            GROUP BY stage) receipts
         """;
 
     [PostgreSqlFact]
@@ -166,13 +186,7 @@ public sealed class SchemaVersionThirtyOnePostgreSqlTests
         Assert.Equal(at, await ScalarAsync<DateTime>(cs, "SELECT stage_one_completed_at FROM memory_dream_pages WHERE id=@p1", ids));
         Assert.Equal(at.AddHours(2), await ScalarAsync<DateTime>(cs, "SELECT stage_two_completed_at FROM memory_dream_pages WHERE id=@p5", ids));
         // Receipts: every reviewed message keeps its stage-1 receipt; the finished skill review's is stage 2 now.
-        Assert.Equal("1:2,3,4,5,6;2:6", await ScalarAsync<string>(cs, """
-            SELECT string_agg(stage || ':' || members, ';' ORDER BY stage) FROM (
-                SELECT stage, string_agg(ord::text, ',' ORDER BY ord) AS members
-                FROM memory_dream_receipts JOIN unnest(ARRAY[@m0,@m1,@m2,@m3,@m4,@m5]) WITH ORDINALITY AS m(source_message_id, ord)
-                    USING (source_message_id)
-                GROUP BY stage) receipts
-            """, ids));
+        Assert.Equal("1:2,3,4,5,6;2:6", await ScalarAsync<string>(cs, ReceiptStagesSql, ids));
         Assert.Equal(6L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id=@owner", ids));
         Assert.Equal(3L, await ScalarAsync<long>(cs,
             "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id=@owner AND origin='dream' AND status='pending' AND dream_page_id IS NOT NULL", ids));
@@ -198,7 +212,10 @@ public sealed class SchemaVersionThirtyOnePostgreSqlTests
         Assert.Equal(4L, await ScalarAsync<long>(cs, StageObjectsSql));
         Assert.Equal("1,3,3,3,4,4", await ScalarAsync<string>(cs,
             "SELECT string_agg(current_stage::text, ',' ORDER BY ord) FROM memory_dream_pages JOIN unnest(ARRAY[@p0,@p1,@p2,@p3,@p4,@p5]) WITH ORDINALITY AS p(id, ord) USING (id)", ids));
+        // Schema 30 sees every finished memory review as finished through stage 3; the skill review's receipt is stage 4.
+        Assert.Equal("1:2,3,4,5,6;2:2,3,4,5,6;3:2,3,4,5,6;4:6", await ScalarAsync<string>(cs, ReceiptStagesSql, ids));
         await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.Equal("1:2,3,4,5,6;2:6", await ScalarAsync<string>(cs, ReceiptStagesSql, ids));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
         Assert.Equal(6L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_dream_pages WHERE owner_user_id=@owner", ids));
         Assert.Equal(6L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id=@owner", ids));

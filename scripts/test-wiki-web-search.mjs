@@ -32,15 +32,15 @@ try {
   const conversationId='44444444-4444-4444-8444-444444444444', editId='55555555-5555-4555-8555-555555555555'
   const hours=(count)=>new Date(Date.now()+count*3600000).toISOString()
   const routine=(extra)=>({status:'succeeded',cutoffAt:hours(-10),conversationId:null,providerCalls:7,callLimit:null,processedCount:12,skippedCount:0,targetRevision:null,targetPageCount:0,databasePages:0,databasePageLimit:null,candidateCount:0,ambiguousCount:0,chunkCount:0,consolidationComplete:true,embeddingUnavailable:false,attempts:0,lastError:null,completedAt:hours(-9),lastSucceededAt:hours(-9),nextDueAt:hours(14),...extra})
-  const transcript=(title,extra)=>({conversationId:conversationId.replace(/4$/,String(title.length%10)),title,backlogMessages:12,openPages:0,stageOnePages:0,stageTwoPages:0,stageThreePages:0,nextEligibleAt:null,lastDreamedAt:null,activeStatus:null,newMessages:0,newMessagesEligibleAt:null,lastRunStatus:null,lastRunError:null,lastRunAt:null,nextRunState:'none',nextRunAt:null,...extra})
+  const transcript=(title,extra)=>({conversationId:conversationId.replace(/4$/,String(title.length%10)),title,backlogMessages:12,openPages:0,stageOnePages:0,stageTwoPages:0,nextEligibleAt:null,lastDreamedAt:null,activeStatus:null,newMessages:0,newMessagesEligibleAt:null,lastRunStatus:null,lastRunError:null,lastRunAt:null,nextRunState:'none',nextRunAt:null,...extra})
   const richMaintenance=()=>({
     curation:{readyExplicit:1,readyDream:3,delayed:0,processing:0,failed:0,oldestReadyAt:null,nextRetryAt:null,state:'ready',completed:5,applied:4,alreadyRepresented:1,notRetained:0,headLastError:null,failedErrors:[]},
-    pageCount:2,dreamBacklog:112,pendingDreamPages:1,delayedDreamPages:1,stageOnePages:0,stageTwoPages:0,stageThreePages:0,stageFourPages:1,activeDreamTranscripts:0,unprocessableDreamMessages:0,idleHours:8,maintenanceTimeZone:'America/Chicago',
+    pageCount:2,dreamBacklog:112,pendingDreamPages:1,delayedDreamPages:1,stageOnePages:0,stageTwoPages:1,activeDreamTranscripts:0,unprocessableDreamMessages:0,idleHours:8,maintenanceTimeZone:'America/Chicago',
     nextCycleAt:hours(14),dreamHeldForCuration:false,dreamCandidateHoldLimit:100,quarantinedIndexSources:0,transcriptsTruncated:false,
     consolidationAssuranceDays:30,consolidationTargetCatchUpDays:7,consolidationHardCallLimit:24,consolidationProgress:null,
     transcripts:[
       transcript('Fresh talk',{newMessages:12,newMessagesEligibleAt:hours(-2),nextRunState:'next_midnight',nextRunAt:hours(14)}),
-      transcript('Long project',{backlogMessages:100,openPages:1,stageFourPages:1,nextEligibleAt:hours(14),lastDreamedAt:hours(-9),lastRunStatus:'succeeded',lastRunAt:hours(-9),nextRunState:'next_stage',nextRunAt:hours(14)}),
+      transcript('Long project',{backlogMessages:100,openPages:1,stageTwoPages:1,nextEligibleAt:hours(14),lastDreamedAt:hours(-9),lastRunStatus:'succeeded',lastRunAt:hours(-9),nextRunState:'next_stage',nextRunAt:hours(14)}),
       transcript('Broken',{lastRunStatus:'failed',lastRunError:'provider_timeout',lastRunAt:hours(-9),nextRunState:'after_failure',nextRunAt:hours(14)})],
     dream:routine({conversationId}),consolidation:routine({callLimit:6,providerCalls:2,databasePageLimit:2048})})
   let edits=[]
