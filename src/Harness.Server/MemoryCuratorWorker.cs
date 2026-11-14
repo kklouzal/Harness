@@ -57,7 +57,7 @@ internal sealed class MemoryCuratorWorker(
     // byte. Process-local: a restart or release forgets it (one more attempt), and a requeue resets the attempt count.
     private readonly Dictionary<string, RememberedFailure> deterministicFailures = new(StringComparer.Ordinal);
 
-    private sealed record RememberedFailure(byte[] Input, string Category, IReadOnlyList<int> Attempts);
+    private sealed record RememberedFailure(byte[] Input, string Category, string? Detail, IReadOnlyList<int> Attempts);
 
     // Filled once the attempt's first generation has returned; a failure before it (metadata, admission) is not output.
     private sealed class CurationAttempt
@@ -241,11 +241,24 @@ internal sealed class MemoryCuratorWorker(
                 return (0, true);
             }
             var category = FailureCategory(exception);
+            // An unresolved semantic concern ends a single request's curation. In a batch it names an operation, not a
+            // request, so it is not evidence against every member: the batch takes one counted attempt instead, and
+            // each member, having failed once, is claimed alone (ClaimBatchAsync) and reviewed on its own proposal.
+            var isolate = exception is CuratorSemanticRejectionException && requests.Count > 1;
+            var detail = isolate
+                ? SemanticBatchIsolationDiagnostic
+                : exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException or CuratorSemanticRejectionException or CuratorRepeatedFailureException
+                    ? TextBounds.BoundDiagnostic(exception.Message, 850)
+                    // The reviewer's own rule (an output limit, an invalid assessment) is the actionable part.
+                    : exception is CuratorReviewProtocolException review
+                        ? TextBounds.BoundDiagnostic((review.InnerException as ProviderProtocolException ?? (Exception)review).Message, 850)
+                        : null;
+            var diagnostic = detail is null ? category : category + ": " + detail;
             if (attempt.Input is not null && IsOutputDetermined(exception))
                 lock (deterministicFailures)
                 {
                     if (deterministicFailures.Count >= MaxRememberedFailures) deterministicFailures.Clear();
-                    deterministicFailures[BatchKey(requests)] = new(attempt.Input, category,
+                    deterministicFailures[BatchKey(requests)] = new(attempt.Input, category, detail,
                         requests.Select(request => request.Attempts + 1).ToArray());
                 }
             if (logger.IsEnabled(LogLevel.Warning))
@@ -253,19 +266,6 @@ internal sealed class MemoryCuratorWorker(
                     "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}: {FailureDiagnostic}",
                     leaseId, requests.Select(request => request.Id).ToArray(), category,
                     MaintenanceFailureDiagnostics.Describe(exception));
-            // An unresolved semantic concern ends a single request's curation. In a batch it names an operation, not a
-            // request, so it is not evidence against every member: the batch takes one counted attempt instead, and
-            // each member, having failed once, is claimed alone (ClaimBatchAsync) and reviewed on its own proposal.
-            var isolate = exception is CuratorSemanticRejectionException && requests.Count > 1;
-            var diagnostic = isolate
-                ? category + ": " + SemanticBatchIsolationDiagnostic
-                : exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException or CuratorSemanticRejectionException or CuratorRepeatedFailureException
-                    ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850)
-                    // The reviewer's own rule (an output limit, an invalid assessment) is the actionable part.
-                    : exception is CuratorReviewProtocolException review
-                        ? category + ": " + TextBounds.BoundDiagnostic(
-                            (review.InnerException as ProviderProtocolException ?? (Exception)review).Message, 850)
-                        : category;
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken,
                 environmental: category == ProviderUnavailableCategory,
                 terminal: exception is CuratorSemanticRejectionException && !isolate || exception is CuratorRepeatedFailureException);
@@ -417,7 +417,7 @@ internal sealed class MemoryCuratorWorker(
                 lock (deterministicFailures) deterministicFailures.TryGetValue(BatchKey(requests), out prior);
                 if (prior is not null && prior.Input.AsSpan().SequenceEqual(input)
                     && prior.Attempts.SequenceEqual(requests.Select(request => request.Attempts)))
-                    throw new CuratorRepeatedFailureException(prior.Category);
+                    throw new CuratorRepeatedFailureException(prior.Category, prior.Detail);
             }
             var content = await CompleteAsync(providerAdapters, provider, source, token, history,
                 allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
@@ -1183,8 +1183,10 @@ internal sealed class MemoryCuratorWorker(
 internal sealed class CuratorAdmissionException(string message) : Exception(message);
 
 // The attempt's exact input already failed by its deterministic output (MemoryCuratorWorker.deterministicFailures).
-internal sealed class CuratorRepeatedFailureException(string category)
-    : Exception(MemoryCuratorWorker.RepeatedFailureDiagnostic)
+// It keeps the earlier failure's own diagnostic, so the cause stays visible when the repeat replaces last_error.
+internal sealed class CuratorRepeatedFailureException(string category, string? earlier)
+    : Exception(earlier is null ? MemoryCuratorWorker.RepeatedFailureDiagnostic
+        : MemoryCuratorWorker.RepeatedFailureDiagnostic + " Earlier failure: " + TextBounds.BoundDiagnostic(earlier, 600))
 {
     internal string Category { get; } = category;
 }

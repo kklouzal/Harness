@@ -215,7 +215,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(expectedGenerations, handler.Generations);
         Assert.Equal(expectedStatus, await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", request)));
-        Assert.Equal("invalid_review_response: " + (expectedStatus == "failed" ? MemoryCuratorWorker.RepeatedFailureDiagnostic
+        Assert.Equal("invalid_review_response: " + (expectedStatus == "failed"
+                // The repeat keeps the earlier attempt's own cause.
+                ? MemoryCuratorWorker.RepeatedFailureDiagnostic + " Earlier failure: Memory semantic reviewer violated its bounded assessment contract."
                 : "Memory semantic reviewer violated its bounded assessment contract."),
             await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", request)));
         Assert.Equal(change == "requeued" ? 1 : 2, await f.Value("SELECT attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
