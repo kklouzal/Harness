@@ -90,7 +90,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Equal(1, evidence.GetProperty("minItems").GetInt32());
         Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
             evidence.GetProperty("maxItems").GetInt32());
-        Assert.Contains("at most sixteen message ids, such as m3, copied exactly from messages[].id", MemoryMaintenanceCoordinator.DreamSystemPrompt);
+        Assert.Contains("at most sixteen message ids, such as m3, copied exactly from messages[].id", MemoryMaintenanceCoordinator.DreamStageOneTask);
         Assert.Equal(16, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages);
 
         var messages = Enumerable.Range(0, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1)
@@ -198,20 +198,48 @@ public sealed class MemoryMaintenanceCoordinatorTests
     }
 
     [Fact]
+    public void DreamStagesShareTheContractAndPageSourceByteForByte()
+    {
+        var at = new DateTime(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
+        var run = Guid.NewGuid();
+        MemoryMaintenanceStore.DreamMessage[] page =
+        [
+            new(Guid.NewGuid(), Guid.NewGuid(), "user", "Fix the build.", at),
+            new(Guid.NewGuid(), Guid.NewGuid(), "assistant", "Fixed.", at.AddSeconds(1), run)
+                { Tools = DreamSkillStage.Outline([("exec", "failed", "make"), ("exec", "succeeded", "make -j4")]) }
+        ];
+        var source = MemoryMaintenanceCoordinator.SerializeDreamSource(page);
+        var requests = new[] { 1, 2, 3, DreamSkillStage.Stage }
+            .Select(stage => MemoryMaintenanceCoordinator.DreamMessages(stage, source)).ToArray();
+        // The shared prefix: one system contract and one page source (outlines included, no stage field) for all stages.
+        Assert.All(requests, request => Assert.Equal(3, request.Length));
+        Assert.Single(requests.Select(request => request[0].Content).Distinct());
+        Assert.Single(requests.Select(request => request[1].Content).Distinct());
+        Assert.Equal(4, requests.Select(request => request[2].Content).Distinct().Count());
+        Assert.DoesNotContain("reviewStage", source, StringComparison.Ordinal);
+        Assert.Contains("\"tools\":\"exec failed: make\\nexec succeeded: make -j4\"", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"tools\"", MemoryMaintenanceCoordinator.SerializeDreamSource(page[..1]), StringComparison.Ordinal);
+        // Admission sizes every stage with the longest task, so the stages cut the same chunks.
+        Assert.Equal(new[] { 1, 2, 3, DreamSkillStage.Stage }.Max(stage =>
+                System.Text.Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamTask(stage))),
+            System.Text.Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamTask(MemoryMaintenanceCoordinator.DreamPageSizingStage)));
+    }
+
+    [Fact]
     public void AdmissionByteBoundCountsInstructionsLikeThePreGenerationGuard()
     {
         var limit = HarnessProviderLimits.MaxAggregateContextContentBytes;
         var instructionBytes = System.Text.Encoding.UTF8.GetByteCount(
-            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt);
+            MemoryMaintenanceCoordinator.ConsolidationSystemPrompt);
         Assert.Equal(MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes, limit);
         Assert.False(MemoryMaintenanceCoordinator.FitsContentBound(
-            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            MemoryMaintenanceCoordinator.ConsolidationSystemPrompt,
             new string('x', MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes)));
         Assert.True(MemoryMaintenanceCoordinator.FitsContentBound(
-            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            MemoryMaintenanceCoordinator.ConsolidationSystemPrompt,
             new string('x', limit - instructionBytes)));
         Assert.False(MemoryMaintenanceCoordinator.FitsContentBound(
-            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            MemoryMaintenanceCoordinator.ConsolidationSystemPrompt,
             new string('x', limit - instructionBytes + 1)));
     }
 
@@ -363,7 +391,6 @@ public sealed class MemoryMaintenanceCoordinatorTests
         static int SourceBytes(IEnumerable<MemoryMaintenanceStore.DreamMessage> messages) =>
             System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new
             {
-                reviewStage = 1,
                 messages = messages.Select((message, index) => new Dictionary<string, string>
                 {
                     ["id"] = $"m{index + 1}",

@@ -194,8 +194,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);
 
                 var bytes = Assert.Single(requestContentBytes);
-                Assert.InRange(bytes, HarnessProviderLimits.MaxAggregateContextContentBytes - 64,
-                    HarnessProviderLimits.MaxAggregateContextContentBytes);
+                // Every stage admits with the longest stage task, so this stage-one request falls short of the bound by
+                // exactly the difference between the two tasks.
+                var shortfall = Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamTask(MemoryMaintenanceCoordinator.DreamPageSizingStage))
+                    - Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamStageOneTask);
+                Assert.InRange(bytes, HarnessProviderLimits.MaxAggregateContextContentBytes - shortfall - 64,
+                    HarnessProviderLimits.MaxAggregateContextContentBytes - shortfall);
                 Assert.NotNull(suppliedSegment);
                 Assert.True(suppliedSegment.Length < content.Length);
                 Assert.StartsWith(suppliedSegment, content, StringComparison.Ordinal);
