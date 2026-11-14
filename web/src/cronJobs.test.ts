@@ -6,14 +6,17 @@ import {
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
   cronCadenceText,
+  cronChannelLabel,
   cronDaysText,
   cronDeliveryText,
+  cronDestinationText,
   cronJobIsActive,
   cronJobIsSettling,
   cronJobStatus,
   cronNextRunText,
   cronPromptPreview,
   cronScheduleSummary,
+  decodeCronDeliveryChannels,
   decodeCronJob,
   decodeCronJobs,
   decodeCronRuns,
@@ -270,4 +273,28 @@ test('the decoders accept schedule, origin and delivery fields and refuse malfor
   assert.equal(decodeCronRuns({ items: [run] })[0]!.delivery, 'nothing')
   for (const bad of [null, { items: null }, { items: [{ ...run, id: 'run' }] }, { items: [{ ...run, status: 'done' }] }, { items: [{ ...run, timedOut: null }] }])
     assert.throws(() => decodeCronRuns(bad), /invalid/)
+})
+
+test('a chosen channel is named, never by ID, decoded strictly, and is the job\'s one destination', () => {
+  const ops = { id: '55555555-5555-4555-8555-555555555501', displayName: 'Ops room', channelName: 'ops', thread: false }
+  assert.equal(cronChannelLabel(ops), 'Ops room (#ops)')
+  assert.equal(cronChannelLabel({ ...ops, thread: true }), 'Ops room (a thread in #ops)')
+  assert.equal(cronChannelLabel({ ...ops, channelName: null }), 'Ops room')
+  const wire = { ...scheduled, deliverToOrigin: false, origin: null, deliveryBinding: { ...ops, unavailable: null } }
+  const job = decodeCronJob(wire, 'agent')
+  assert.equal(cronDestinationText(job), 'Results: the channel Ops room (#ops)')
+  assert.equal(cronDestinationText({ ...job, deliveryBinding: { ...ops, unavailable: 'The chosen channel binding is disabled.' } }),
+    'Results: the channel Ops room (#ops), unreachable now: the chosen channel binding is disabled.')
+  assert.equal(cronDestinationText({ ...job, deliveryBinding: null }), 'Results: Run history only')
+  assert.equal(cronDestinationText({ deliverToOrigin: true, deliveryBinding: null, origin: { kind: 'conversation', title: 'Planning', available: false } }),
+    'Results: the conversation “Planning”, which can no longer be reached')
+  // A finished run awaiting delivery to the channel keeps the list fresh.
+  assert.equal(cronJobIsSettling({ ...job, lastRun: ended }), true)
+  for (const bad of [{ deliveryBinding: { ...ops, id: 'ops' } }, { deliveryBinding: { ...ops, unavailable: 3 } }, { deliveryBinding: { ...ops, thread: 'no' } },
+    { deliveryBinding: { ...ops, unavailable: null }, deliverToOrigin: true }])
+    assert.throws(() => decodeCronJob({ ...wire, ...bad }, 'agent'), /invalid/)
+
+  assert.deepEqual(decodeCronDeliveryChannels({ items: [{ ...ops, memoryLookupsBlocked: true }] }), [{ ...ops, memoryLookupsBlocked: true }])
+  for (const bad of [null, { items: [ops] }, { items: [{ ...ops, displayName: '', memoryLookupsBlocked: false }] }])
+    assert.throws(() => decodeCronDeliveryChannels(bad), /invalid/)
 })

@@ -261,6 +261,11 @@ public sealed class ToolResultShapeTests : IDisposable
         var held = Payload(Job(held: "provider"));
         Assert.Contains("provider is disabled", held.GetProperty("on_hold").GetString());
         Assert.True(held.TryGetProperty("next_run_at", out _));
+        // A channel chosen in the Cron view is named as such, never by ID; an unreachable one says so.
+        var chosen = new CronDeliveryBinding(Guid.NewGuid(), "Ops room", "ops", false, null);
+        Assert.Equal("a channel chosen in the Cron view", Payload(Job() with { DeliveryBinding = chosen }).GetProperty("delivers_to").GetString());
+        Assert.StartsWith("unavailable", Payload(Job() with { DeliveryBinding = chosen with { Unavailable = "The chosen channel binding is disabled." } })
+            .GetProperty("delivers_to").GetString());
     }
 
     [Fact]

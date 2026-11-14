@@ -290,7 +290,7 @@ public sealed class CronDeliveryPostgreSqlTests
                 FROM channel_outbox o WHERE o.source_cron_run_id=@run
                 """, ("binding", binding), ("account", account), ("run", first)));
             Assert.False(await FinishedAsync());
-            Assert.Equal("Queued for the channel that created this job.", (await f.Store.GetAsync(f.Owner, job.Id, token))!.LastRun!.DeliveryDetail);
+            Assert.Equal("Queued for the channel.", (await f.Store.GetAsync(f.Owner, job.Id, token))!.LastRun!.DeliveryDetail);
             await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET status='failed', last_error='The reply was older than the reply age limit.' WHERE source_cron_run_id=@run", ("run", first));
             Assert.True(await FinishedAsync());
             var failed = (await f.Store.GetAsync(f.Owner, job.Id, token))!.LastRun!;
@@ -376,6 +376,121 @@ public sealed class CronDeliveryPostgreSqlTests
 
             Task<bool> FinishedAsync() => ScalarAsync<bool>(f.Cs,
                 $"SELECT {CronJobStore.FinishedOneShotSql} FROM cron_jobs j WHERE j.id=@job", ("job", job.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner);
+        }
+    }
+
+    // A job added in the Cron view, posting to a text channel binding chosen there: one message to the binding's route,
+    // with the same spacing, newest-only and NO_REPLY rules as an origin channel; the binding's memory-lookup rule and tool
+    // switches govern its runs; a binding that stops being reachable is reported with why, and nothing guesses another place.
+    [PostgreSqlFact]
+    public async Task AChosenChannelBindingTakesResultsThroughItsRouteUnderItsMemoryRule()
+    {
+        var f = await CreateAsync("binding");
+        var token = TestContext.Current.CancellationToken;
+        var (account, bound, binding, voice, voiceBound, otherAgent, otherBound) =
+            (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        try
+        {
+            await ExecuteAsync(f.Cs, """
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@other_agent,@owner,'Virrel','Virrel');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@bound,@owner,@agent,'Ops'),(@voice_bound,@owner,@agent,'Lounge'),
+                    (@other_bound,@owner,@other_agent,'Ops for Virrel');
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,authentication_display_name,enabled)
+                    VALUES(@account,@owner,'Cloak','cloak','{}'::jsonb,'authenticated','bot',TRUE);
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                        native_scope_id,native_conversation_id,native_thread_id,channel_mode,multi_user)
+                    VALUES(@binding,@owner,@account,@agent,@bound,'Ops room','group','server','ops','thread-7','text',TRUE),
+                          (@voice,@owner,@account,@agent,@voice_bound,'Lounge','group','server','lounge',NULL,'voice',FALSE);
+                """, ("owner", f.Owner), ("agent", f.Agent), ("other_agent", otherAgent), ("account", account), ("bound", bound),
+                ("voice_bound", voiceBound), ("other_bound", otherBound), ("binding", binding), ("voice", voice));
+
+            var listed = Assert.Single((await f.Store.ListDeliveryChannelsAsync(f.Owner, f.Agent, token))!);
+            Assert.Equal(new CronDeliveryChannel(binding, "Ops room", null, true, true), listed);
+            Assert.Null(await f.Store.ListDeliveryChannelsAsync(f.Owner, Guid.NewGuid(), token));
+            var spoken = await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Speak.") with { DeliveryBindingId = voice }, DateTime.UtcNow, token);
+            Assert.Equal((CronMutationStatus.Invalid, "voice_binding"), (spoken.Status, spoken.Code));
+
+            var job = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Check the build.") with { DeliveryBindingId = binding }, DateTime.UtcNow, token)).Job!;
+            Assert.Equal(new CronDeliveryBinding(binding, "Ops room", null, true, null), job.DeliveryBinding);
+            Assert.False(job.DeliverToOrigin);
+            Assert.Null(job.Origin);
+
+            // Privacy: the channel is multi-user without memory lookups, so the job's runs cannot look memory up either; the
+            // binding's tool switches apply too. A job that delivers nowhere keeps both.
+            Assert.True(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", job.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec'] WHERE id=@binding", ("binding", binding));
+            var exclusions = await ScalarAsync<string[]>(f.Cs,
+                "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", job.ConversationId));
+            Assert.Equal(["exec", .. MultiUserMemoryLookups.RetrievalTools], exclusions);
+            var local = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Local."), DateTime.UtcNow, token)).Job!;
+            Assert.Empty(await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", local.ConversationId)));
+
+            // The run is told its reply goes to a channel, and the result is one message to the binding's route.
+            var first = await f.RunAsync(job.Id, "succeeded", "Green.");
+            Assert.Equal(job.Prompt + CronDelivery.ChannelRunNote, await ScalarAsync<string>(f.Cs, "SELECT content FROM messages WHERE run_id=@run AND role='user'", ("run", first)));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal(("delivered", "Posted to the channel “Ops room”."), await f.DecisionAsync(first));
+            Assert.True(await ScalarAsync<bool>(f.Cs, """
+                SELECT o.status='queued' AND o.source_event_id IS NULL AND o.binding_id=@binding AND o.conversation_kind='group'
+                   AND o.native_scope_id='server' AND o.native_conversation_id='ops' AND o.native_thread_id='thread-7'
+                   AND o.native_target_user_id IS NULL AND o.content='[Scheduled: Check the build.]' || chr(10) || 'Green.'
+                   AND o.route_generation=(SELECT generation FROM channel_routes WHERE binding_id=@binding)
+                FROM channel_outbox o WHERE o.source_cron_run_id=@run
+                """, ("binding", binding), ("run", first)));
+
+            // Five minutes between scheduled messages to the binding, newest only, and NO_REPLY posts nothing.
+            var early = await f.RunAsync(job.Id, "succeeded", "Still green.");
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            var quiet = await f.RunAsync(job.Id, "succeeded", "NO_REPLY");
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal(("nothing", "The run had nothing to report."), await f.DecisionAsync(quiet));
+            var newest = await f.RunAsync(job.Id, "succeeded", "Red since 14:02.");
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("delivered", (await f.DecisionAsync(newest)).Delivery);
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.StartsWith("A newer result of this job was posted instead", (await f.DecisionAsync(early)).Detail, StringComparison.Ordinal);
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
+
+            // Unreachable: each reason in one line, before a run (the job) and for it (the decision); nothing is queued.
+            var outbox = await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner));
+            foreach (var (change, reason) in new[]
+            {
+                ("UPDATE channel_bindings SET enabled=FALSE WHERE id=@binding", "The chosen channel binding is disabled."),
+                ("UPDATE channel_bindings SET channel_mode='voice', multi_user=FALSE, native_thread_id=NULL WHERE id=@binding", "The chosen channel is a voice channel; results are never spoken."),
+                ("UPDATE channel_bindings SET agent_id=@other_agent, conversation_id=@other_bound WHERE id=@binding", "The chosen channel now belongs to another agent."),
+            })
+            {
+                await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET enabled=TRUE, channel_mode='text', multi_user=TRUE, native_thread_id='thread-7', agent_id=@agent, conversation_id=@bound WHERE id=@binding",
+                    ("binding", binding), ("agent", f.Agent), ("bound", bound));
+                await ExecuteAsync(f.Cs, change, ("binding", binding), ("other_agent", otherAgent), ("other_bound", otherBound));
+                Assert.Equal(reason, (await f.Store.GetAsync(f.Owner, job.Id, token))!.DeliveryBinding!.Unavailable);
+                var unreachable = await f.RunAsync(job.Id, "succeeded", "Green again.");
+                Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+                Assert.Equal(("unavailable", reason), await f.DecisionAsync(unreachable));
+            }
+            Assert.Equal(outbox, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
+            Assert.Empty(await f.Store.ListDeliveryChannelsAsync(f.Owner, f.Agent, token) ?? []);
+            // The memory rule follows the chosen binding while it is unreachable too.
+            Assert.True(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", job.ConversationId)));
+
+            // Choosing nowhere ends delivery and the rules it brought; the binding removed clears the choice.
+            job = (await f.Store.GetAsync(f.Owner, job.Id, token))!;
+            job = (await f.Store.UpdateAsync(f.Owner, job.Id, job.Revision, f.Input(job.Prompt, deliver: false), DateTime.UtcNow, token)).Job!;
+            Assert.Null(job.DeliveryBinding);
+            Assert.False(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", job.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET agent_id=@agent, conversation_id=@bound WHERE id=@binding",
+                ("binding", binding), ("agent", f.Agent), ("bound", bound));
+            job = (await f.Store.UpdateAsync(f.Owner, job.Id, job.Revision, f.Input(job.Prompt) with { DeliveryBindingId = binding }, DateTime.UtcNow, token)).Job!;
+            Assert.NotNull(job.DeliveryBinding);
+            await ExecuteAsync(f.Cs, "DELETE FROM channel_bindings WHERE id=@binding", ("binding", binding));
+            job = (await f.Store.GetAsync(f.Owner, job.Id, token))!;
+            Assert.Null(job.DeliveryBinding);
+            Assert.False(job.DeliverToOrigin);
         }
         finally
         {

@@ -1,10 +1,11 @@
 using Npgsql;
 
 /// <summary>
-/// Delivers a cron job's results to where the job was created (docs/execution.md#cron-and-isolated-occurrences): the web
-/// conversation, as a Harness notice that starts no provider call, or the channel, as one message through the outbox.
+/// Delivers a cron job's results (docs/execution.md#results-of-a-scheduled-job) to where the job was created, the web
+/// conversation as a Harness notice that starts no provider call or the channel as one message through the outbox, or to
+/// the text channel binding chosen for it in the Cron view, as one message through the outbox to that binding's route.
 /// Every ended run of a delivering job gets exactly one decision (cron_job_runs.delivery): delivered, nothing (there was
-/// nothing to report) or unavailable (the origin cannot be reached), with one line saying where or why.
+/// nothing to report) or unavailable (the destination cannot be reached), with one line saying where or why.
 /// </summary>
 internal sealed class CronDelivery(
     IConfiguration configuration,
@@ -18,6 +19,9 @@ internal sealed class CronDelivery(
     /// to say nothing (the model that created the job is not the one that runs it).</summary>
     internal const string RunNote = "\n\n[Harness: your final reply to this scheduled run is posted to the conversation that " +
         "created the job. Reply exactly " + NothingToReport + " when there is nothing to report.]";
+    /// <summary>The same for a job whose results go to a channel binding chosen in the Cron view (not where it was created).</summary>
+    internal const string ChannelRunNote = "\n\n[Harness: your final reply to this scheduled run is posted to a chat channel. " +
+        "Reply exactly " + NothingToReport + " when there is nothing to report.]";
     /// <summary>The least time between two scheduled messages to one channel binding. The outbox has no rate limit of its
     /// own, so a frequent schedule would flood the channel; results that end sooner wait, and only each job's newest goes.</summary>
     internal static readonly TimeSpan MinimumChannelInterval = TimeSpan.FromMinutes(5);
@@ -42,6 +46,22 @@ internal sealed class CronDelivery(
                AND origin_route.native_conversation_id = {originEvent}.native_conversation_id))
         """;
 
+    /// <summary>
+    /// Why a chosen channel binding (alias <paramref name="binding"/>, its route <paramref name="route"/>) cannot take a
+    /// job's result now, as one line, or NULL when it can: it must still belong to the job's agent, be one enabled text
+    /// channel of a server (not a direct message, whose peer a binding does not record, nor a forum, which needs a post),
+    /// and have an enabled route. A binding has at most one route (channel_routes.binding_id is its key); the message
+    /// goes to that route's address. The Cron view shows the same line before a run.
+    /// </summary>
+    internal static string BindingUnavailableSql(string binding, string route, string agent) => $"""
+        CASE WHEN {binding}.agent_id <> {agent} THEN 'The chosen channel now belongs to another agent.'
+             WHEN {binding}.channel_mode <> 'text' THEN 'The chosen channel is a voice channel; results are never spoken.'
+             WHEN {binding}.conversation_kind <> 'group' OR {binding}.routing_mode <> 'single'
+                 THEN 'The chosen binding is no longer one text channel.'
+             WHEN NOT {binding}.enabled THEN 'The chosen channel binding is disabled.'
+             WHEN {route}.binding_id IS NULL OR NOT {route}.enabled THEN 'The chosen channel binding has no enabled route.' END
+        """;
+
     internal enum Outcome { None, Decided, Deferred }
 
     /// <summary>Decides one ended run of this owner's delivering jobs. Deferred: every undecided run must wait (its web
@@ -54,7 +74,8 @@ internal sealed class CronDelivery(
         Guid runId, jobId;
         string prompt, status;
         string? error, reply;
-        Guid? originConversation, originEvent;
+        Guid? originConversation, originEvent, targetBinding;
+        string? targetUnavailable, targetName;
         bool asked, yielded, repeatedFailure, voice, reachable, originBusy, superseded;
         DateTime endedAt;
         await using (var command = new NpgsqlCommand($"""
@@ -68,31 +89,35 @@ internal sealed class CronDelivery(
                     ORDER BY previous.created_at DESC, previous.run_id DESC LIMIT 1), FALSE),
                 j.origin_event_id IS NOT NULL AND COALESCE(origin_binding.channel_mode, origin_event.channel_mode, 'voice') = 'voice',
                 j.origin_event_id IS NULL OR {ChannelReachableSql("origin_event", "origin_binding")},
-                -- Must wait: a web origin mid-turn (or holding a team wait), or a channel that took a scheduled message
-                -- within the minimum interval (Harness has no other rate limit on channel messages).
-                CASE WHEN j.origin_event_id IS NULL
+                -- Must wait: a web origin mid-turn (or holding a team wait), or a channel (the chosen binding or the origin's)
+                -- that took a scheduled message within the minimum interval (Harness has no other rate limit on channel messages).
+                CASE WHEN j.delivery_binding_id IS NULL AND j.origin_event_id IS NULL
                     THEN EXISTS (SELECT 1 FROM runs busy WHERE busy.conversation_id=origin.id AND busy.owner_user_id=j.owner_user_id AND busy.status IN ('queued','running'))
                         OR EXISTS (SELECT 1 FROM team_waits waiting WHERE waiting.conversation_id=origin.id)
                     ELSE EXISTS (SELECT 1 FROM channel_outbox recent WHERE recent.source_cron_run_id IS NOT NULL
-                        AND recent.owner_user_id=j.owner_user_id AND recent.binding_id=origin_event.binding_id
+                        AND recent.owner_user_id=j.owner_user_id AND recent.binding_id=COALESCE(j.delivery_binding_id, origin_event.binding_id)
                         AND recent.created_at > clock_timestamp() - @minimum_interval) END,
                 COALESCE(r.completed_at, clock_timestamp()),
                 -- A newer result of the same job was posted: only the newest result is posted to a channel. A newer run that
                 -- had nothing to report supersedes nothing, so the last real result is not lost behind it.
                 EXISTS (SELECT 1 FROM cron_job_runs newer
                     WHERE newer.cron_job_id=j.id AND newer.delivery='delivered'
-                      AND (newer.created_at, newer.run_id) > (cr.created_at, cr.run_id))
+                      AND (newer.created_at, newer.run_id) > (cr.created_at, cr.run_id)),
+                j.delivery_binding_id, {BindingUnavailableSql("target", "target_route", "j.agent_id")}, target.display_name
             FROM cron_jobs j
             JOIN cron_job_runs cr ON cr.cron_job_id=j.id
             JOIN runs r ON r.id=cr.run_id AND r.owner_user_id=j.owner_user_id
             LEFT JOIN conversations origin ON origin.id=j.origin_conversation_id AND origin.owner_user_id=j.owner_user_id
             LEFT JOIN channel_inbound_events origin_event ON origin_event.id=j.origin_event_id AND origin_event.owner_user_id=j.owner_user_id
             LEFT JOIN channel_bindings origin_binding ON origin_binding.id=origin_event.binding_id AND origin_binding.owner_user_id=j.owner_user_id
-            WHERE j.owner_user_id=@owner AND j.deliver_to_origin AND cr.delivery IS NULL
+            LEFT JOIN channel_bindings target ON target.id=j.delivery_binding_id AND target.owner_user_id=j.owner_user_id
+            LEFT JOIN channel_routes target_route ON target_route.binding_id=target.id AND target_route.owner_user_id=j.owner_user_id
+            WHERE j.owner_user_id=@owner AND {DeliversSql("j")} AND cr.delivery IS NULL
               AND r.status IN ('succeeded','failed','cancelled')
             -- A run that must wait goes behind the others, so one long turn or one busy channel does not hold every job's results.
             -- A web origin takes its results in order; a channel's are decided newest first, so the newest is the one posted.
-            ORDER BY 14, CASE WHEN j.origin_event_id IS NULL THEN cr.created_at END, cr.created_at DESC, cr.run_id DESC
+            ORDER BY 14, CASE WHEN j.delivery_binding_id IS NULL AND j.origin_event_id IS NULL THEN cr.created_at END,
+                cr.created_at DESC, cr.run_id DESC
             LIMIT 1 FOR UPDATE OF cr SKIP LOCKED;
             """, connection, transaction))
         {
@@ -116,6 +141,9 @@ internal sealed class CronDelivery(
             originBusy = reader.GetBoolean(13);
             endedAt = reader.GetDateTime(14);
             superseded = reader.GetBoolean(15);
+            targetBinding = reader.IsDBNull(16) ? null : reader.GetGuid(16);
+            targetUnavailable = reader.IsDBNull(17) ? null : reader.GetString(17);
+            targetName = reader.IsDBNull(18) ? null : reader.GetString(18);
         }
 
         var preview = Preview(prompt);
@@ -139,30 +167,45 @@ internal sealed class CronDelivery(
         Guid? changedConversation = null;
         var queuedChannelMessage = false;
         if (nothing is not null) (decision, detail) = ("nothing", nothing);
+        else if (targetBinding is { } chosen)
+        {
+            if (targetUnavailable is not null) (decision, detail) = ("unavailable", targetUnavailable);
+            else if (superseded) (decision, detail) = ("nothing", SupersededDetail);
+            else if (originBusy) return Outcome.Deferred;
+            else if (await QueueChannelMessageAsync(connection, transaction, """
+                INSERT INTO channel_outbox (
+                    id, owner_user_id, account_id, binding_id, source_cron_run_id, conversation_kind,
+                    native_scope_id, native_conversation_id, native_thread_id, content)
+                SELECT gen_random_uuid(), route.owner_user_id, route.account_id, route.binding_id, @run, b.conversation_kind,
+                       route.native_scope_id, route.native_conversation_id, route.native_thread_id, @content
+                FROM channel_routes route
+                JOIN channel_bindings b ON b.id=route.binding_id AND b.owner_user_id=route.owner_user_id
+                WHERE route.binding_id=@target AND route.owner_user_id=@owner AND route.enabled;
+                """, runId, chosen, ownerUserId, preview, body!, cancellationToken))
+            {
+                (decision, detail) = ("delivered", $"Posted to the channel “{targetName}”.");
+                queuedChannelMessage = true;
+            }
+            // The route went away since it was read: nothing guesses another address.
+            else (decision, detail) = ("unavailable", "The chosen channel binding has no enabled route.");
+        }
         else if (originConversation is null) (decision, detail) = ("unavailable", "The conversation that created this job no longer exists.");
         else if (voice) (decision, detail) = ("unavailable", "The job was created in a voice conversation; results are never spoken and stay in Run history.");
         else if (!reachable) (decision, detail) = ("unavailable", "The channel that created this job is disabled, removed or bound elsewhere.");
-        else if (originEvent is not null && superseded)
-            (decision, detail) = ("nothing", "A newer result of this job was posted instead; the channel takes one scheduled message every five minutes.");
+        else if (originEvent is not null && superseded) (decision, detail) = ("nothing", SupersededDetail);
         else if (originEvent is { } channelEvent)
         {
             if (originBusy) return Outcome.Deferred;
-            var content = TextBounds.Truncate($"[Scheduled: {preview}]\n{body}", MaximumChannelLength);
-            await using var insert = new NpgsqlCommand("""
+            await QueueChannelMessageAsync(connection, transaction, """
                 INSERT INTO channel_outbox (
                     id, owner_user_id, account_id, binding_id, source_cron_run_id, conversation_kind,
                     native_scope_id, native_conversation_id, native_thread_id, native_target_user_id, native_group_id, content)
                 SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.binding_id, @run, e.conversation_kind,
                        e.native_scope_id, e.native_conversation_id, e.native_thread_id,
                        CASE WHEN e.conversation_kind='direct' THEN e.native_user_id END, e.native_group_id, @content
-                FROM channel_inbound_events e WHERE e.id=@event AND e.owner_user_id=@owner
+                FROM channel_inbound_events e WHERE e.id=@target AND e.owner_user_id=@owner
                 ON CONFLICT DO NOTHING;
-                """, connection, transaction);
-            insert.Parameters.AddWithValue("run", runId);
-            insert.Parameters.AddWithValue("event", channelEvent);
-            insert.Parameters.AddWithValue("owner", ownerUserId);
-            insert.Parameters.AddWithValue("content", content);
-            await insert.ExecuteNonQueryAsync(cancellationToken);
+                """, runId, channelEvent, ownerUserId, preview, body!, cancellationToken);
             (decision, detail) = ("delivered", "Posted to the channel that created this job.");
             queuedChannelMessage = true;
         }
@@ -212,6 +255,25 @@ internal sealed class CronDelivery(
             channelActivity?.Signal();
         }
         return Outcome.Decided;
+    }
+
+    private const string SupersededDetail =
+        "A newer result of this job was posted instead; the channel takes one scheduled message every five minutes.";
+
+    /// <summary>Whether a job (alias <paramref name="job"/>) delivers its results anywhere: to its origin or to a chosen binding.</summary>
+    internal static string DeliversSql(string job) => $"({job}.deliver_to_origin OR {job}.delivery_binding_id IS NOT NULL)";
+
+    // One scheduled channel message, "[Scheduled: <prompt preview>]" then the result, written by the given INSERT (its
+    // @target names the address source); whether a row was written.
+    private static async Task<bool> QueueChannelMessageAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql,
+        Guid runId, Guid target, Guid ownerUserId, string preview, string body, CancellationToken cancellationToken)
+    {
+        await using var insert = new NpgsqlCommand(sql, connection, transaction);
+        insert.Parameters.AddWithValue("run", runId);
+        insert.Parameters.AddWithValue("target", target);
+        insert.Parameters.AddWithValue("owner", ownerUserId);
+        insert.Parameters.AddWithValue("content", TextBounds.Truncate($"[Scheduled: {preview}]\n{body}", MaximumChannelLength));
+        return await insert.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     /// <summary>The request identity of the notice run a cron run's result is shown by: a wake-like turn nobody typed.</summary>

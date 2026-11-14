@@ -4681,7 +4681,9 @@ internal sealed class RunWorker(
                 ? $"{CronSchedule.DescribeCalendar(at, days)} {InstanceTimeZone.Current.Id ?? "instance time"}" : null,
             paused = job.PausedAt is null ? (bool?)null : true,
             // Where each run's final reply is posted, or why it is not.
-            delivers_to = !job.DeliverToOrigin ? null
+            delivers_to = job.DeliveryBinding is { } chosen
+                ? chosen.Unavailable is null ? "a channel chosen in the Cron view" : "unavailable (the channel chosen in the Cron view cannot be reached)"
+                : !job.DeliverToOrigin ? null
                 : job.Origin is not { Available: true } ? "unavailable (the creating conversation or channel is gone)"
                 : job.Origin.Kind == "channel" ? "the channel that created it" : "the conversation that created it",
             max_run_duration_seconds = job.MaxRunDurationSeconds,
@@ -4718,6 +4720,8 @@ internal sealed class RunWorker(
 
     internal const string CronVoiceDeliveryError = "This job was created in a voice conversation; results are never spoken, " +
         "so delivery cannot be turned on. Its results are in the Cron view.";
+    internal const string CronChosenChannelError = "This job's results go to a channel chosen in the Cron view; only the Cron view " +
+        "changes where they go. Leave deliver out.";
     private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
         "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
 
@@ -4829,6 +4833,9 @@ internal sealed class RunWorker(
         if (FirstRunError(arguments.FirstRunAt, now) is { } editFirstRunError) return Failure(editFirstRunError);
         if (arguments.FirstRunAt is not null && arguments.At is null && arguments.IntervalSeconds is null && current.LocalTime is not null)
             return Failure("first_run_at belongs to an interval schedule; this job runs at a clock time. Change at or days instead.");
+        // A channel chosen in the Cron view is the owner's choice; the tool has no binding field and does not undo it.
+        if (arguments.Deliver is not null && current.DeliveryBinding is not null)
+            return Failure(CronChosenChannelError);
         if (arguments.Deliver == true && current.Origin is { Kind: "voice" })
             return Failure(CronVoiceDeliveryError);
         if (arguments.Deliver == true && current.Origin is null)

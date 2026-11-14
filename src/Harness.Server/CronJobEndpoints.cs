@@ -15,6 +15,15 @@ internal static class CronJobEndpoints
         app.MapPost("/api/cron-jobs/{jobId:guid}/resume", (Guid jobId, CronJobStore store, CurrentIdentity identity, CronJobWakeSignal wake,
             TimeProvider time, CancellationToken token) => SetPausedAsync(jobId, false, store, identity, wake, time, token));
         app.MapGet("/api/cron-jobs/{jobId:guid}/runs", ListRunsAsync);
+        app.MapGet("/api/agents/{agentId:guid}/cron-delivery-channels", ListDeliveryChannelsAsync);
+    }
+
+    // The channel bindings a job of this agent can deliver to now (the Cron editor's "Deliver results to" choices).
+    private static async Task<IResult> ListDeliveryChannelsAsync(Guid agentId, CronJobStore store, CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var channels = await store.ListDeliveryChannelsAsync(currentIdentity.User.Id, agentId, cancellationToken);
+        return channels is null ? ApiErrors.NotFound("agent") : Results.Ok(new { items = channels });
     }
 
     private static async Task<IResult> ListAsync(
@@ -67,6 +76,7 @@ internal static class CronJobEndpoints
         public int? Weekdays => job.Weekdays;
         public bool DeliverToOrigin => job.DeliverToOrigin;
         public CronOrigin? Origin => job.Origin;
+        public CronDeliveryBinding? DeliveryBinding => job.DeliveryBinding;
     }
 
     private static async Task<IResult> CreateAsync(
@@ -95,6 +105,7 @@ internal static class CronJobEndpoints
             currentIdentity.User.Id, agentId, validation.Input! with { NextRunAt = nextRunAt },
             now, cancellationToken);
         if (result.Status == CronMutationStatus.NotFound) return ApiErrors.NotFound("agent");
+        if (result.Status == CronMutationStatus.Invalid) return Results.BadRequest(new { error = result.Error, code = result.Code });
         if (result.Status != CronMutationStatus.Succeeded)
             return Results.Conflict(new
             {
@@ -141,6 +152,7 @@ internal static class CronJobEndpoints
             validation.Input! with { NextRunAt = nextRunAt }, now,
             cancellationToken);
         if (result.Status == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
+        if (result.Status == CronMutationStatus.Invalid) return Results.BadRequest(new { error = result.Error, code = result.Code });
         if (result.Status == CronMutationStatus.Active)
             return Results.Conflict(new
             {
@@ -330,13 +342,15 @@ internal static class CronJobEndpoints
         }
         else if (request.LocalTime is not null || request.Weekdays is not null)
             return Invalid("A time of day and weekdays belong to a calendar schedule; send schedule 'calendar' with them.");
+        if (request.DeliverToOrigin == true && request.DeliveryBindingId is not null)
+            return Invalid("Results go to one place: send deliverToOrigin true or a deliveryBindingId, not both.");
 
         return new(new CronJobInput(
             request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
             request.Isolated, request.OneShot,
             provider, request.Model!, reasoningEffort, request.NodeId,
             LocalTime: localTime, Weekdays: weekdays, CalendarSet: request.Schedule is not null,
-            DeliverToOrigin: request.DeliverToOrigin), null);
+            DeliverToOrigin: request.DeliverToOrigin, DeliveryBindingId: request.DeliveryBindingId), null);
     }
 
     // An optional next run names one instant ("Z" or a numeric offset; a time without either is ambiguous), in the
@@ -377,8 +391,11 @@ internal static class CronJobEndpoints
         string? Schedule = null,
         string? LocalTime = null,
         int? Weekdays = null,
-        // Omitted keeps the job's setting; true needs a job that has an origin.
-        bool? DeliverToOrigin = null);
+        // Where results go; both omitted keep the job's setting. deliveryBindingId: a text channel binding of the job's
+        // agent (refused with a code otherwise). Without it, deliverToOrigin true is where the job was created (needs an
+        // origin) and false is nowhere (Run history only).
+        bool? DeliverToOrigin = null,
+        Guid? DeliveryBindingId = null);
 
     private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
 }

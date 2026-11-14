@@ -1,7 +1,8 @@
 /// <summary>
 /// Schema 18 (docs/execution.md#cron-and-isolated-occurrences): a cron job can be paused, can follow a calendar schedule
 /// (a time of day on chosen weekdays, in the instance's time zone) instead of an interval, and can deliver each run's
-/// reply to the conversation or channel that created it. Applied after schema 17's step; idempotent.
+/// reply to the conversation or channel that created it. Applied after schema 17's step; idempotent. Schema 32
+/// (<see cref="DeliveryBindingSql"/>) lets a job deliver to a chosen channel binding instead.
 /// </summary>
 internal static class CronJobFeaturesSchema
 {
@@ -93,10 +94,36 @@ internal static class CronJobFeaturesSchema
             RETURN NEW;
         END
         $lineage$;
+        """;
+
+    /// <summary>
+    /// Schema 32: a job can post its results to a text channel binding of its own agent chosen in the Cron view
+    /// (<c>delivery_binding_id</c>) instead of to where it was created (<c>deliver_to_origin</c>); one destination at a
+    /// time. The binding's owner is part of the key, so a job can only name one of its owner's bindings; removing the
+    /// binding clears the choice (the job then keeps its results in Run history). Whether the binding still belongs to
+    /// the job's agent, is a text channel and has an enabled route is checked when each result is delivered
+    /// (<see cref="CronDelivery.BindingUnavailableSql"/>). The job's runs take the memory-lookup rule and tool switches
+    /// of the binding they post to, whichever way it was chosen. Applied after schema 31's step; idempotent.
+    /// </summary>
+    internal const string DeliveryBindingSql = """
+        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS delivery_binding_id uuid;
+        DO $cron_binding$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cron_jobs_delivery_binding_fkey' AND conrelid = 'cron_jobs'::regclass) THEN
+                ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_delivery_binding_fkey
+                    FOREIGN KEY (delivery_binding_id, owner_user_id) REFERENCES channel_bindings (id, owner_user_id)
+                    ON DELETE SET NULL (delivery_binding_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cron_jobs_one_destination_check' AND conrelid = 'cron_jobs'::regclass) THEN
+                ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_one_destination_check
+                    CHECK (NOT (deliver_to_origin AND delivery_binding_id IS NOT NULL));
+            END IF;
+        END $cron_binding$;
+        CREATE INDEX IF NOT EXISTS cron_jobs_delivery_binding_idx ON cron_jobs (delivery_binding_id) WHERE delivery_binding_id IS NOT NULL;
 
         -- Memory lookups in multi-user channels (schema 12): a job that posts its results to a multi-user binding without
-        -- memory lookups cannot retrieve memory either, or the owner's saved facts would reach the channel through it. Its
-        -- runs take the exclusion at claim like the binding's own runs (harness_run_tool_exclusions).
+        -- memory lookups (where it was created, or the binding chosen for it) cannot retrieve memory either, or the owner's
+        -- saved facts would reach the channel through it. Its runs take the exclusion at claim like the binding's own runs
+        -- (harness_run_tool_exclusions). The rule follows the job's destination even while that is unreachable.
         CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
             RETURNS boolean LANGUAGE sql STABLE AS $body$
             SELECT COALESCE(
@@ -106,15 +133,15 @@ internal static class CronJobFeaturesSchema
                  INNER JOIN channel_bindings b ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
                  WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
                 (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM cron_jobs j
-                 INNER JOIN channel_inbound_events e ON e.id=j.origin_event_id AND e.owner_user_id=j.owner_user_id
-                 INNER JOIN channel_bindings b ON b.id=e.binding_id AND b.owner_user_id=j.owner_user_id
-                 WHERE j.conversation_id=p_conversation AND j.owner_user_id=p_owner AND j.deliver_to_origin),
+                 LEFT JOIN channel_inbound_events e ON e.id=j.origin_event_id AND e.owner_user_id=j.owner_user_id AND j.deliver_to_origin
+                 INNER JOIN channel_bindings b ON b.id=COALESCE(j.delivery_binding_id, e.binding_id) AND b.owner_user_id=j.owner_user_id
+                 WHERE j.conversation_id=p_conversation AND j.owner_user_id=p_owner),
                 FALSE)
         $body$;
 
-        -- Tool switches (ChannelToolSwitches): the same job takes its origin binding's switched-off tools at each run's claim,
-        -- so a tool the binding's owner turned off for the channel cannot act through a scheduled result either. Replaces the
-        -- function ChannelToolSwitches.SchemaSql defines; that step is replayed before this one on every migration.
+        -- Tool switches (ChannelToolSwitches): the same job takes its destination binding's switched-off tools at each run's
+        -- claim, so a tool the binding's owner turned off for the channel cannot act through a scheduled result either.
+        -- Replaces the function ChannelToolSwitches.SchemaSql defines; that step is replayed before this one on every migration.
         CREATE OR REPLACE FUNCTION harness_run_disabled_tools(p_owner uuid, p_conversation uuid)
             RETURNS text[] LANGUAGE plpgsql STABLE AS $body$
         DECLARE
@@ -134,9 +161,9 @@ internal static class CronJobFeaturesSchema
             IF FOUND THEN RETURN result; END IF;
             -- A job that posts its results to a channel runs under that binding's switches, as the binding's own runs do.
             SELECT b.disabled_tools INTO result FROM cron_jobs j
-            JOIN channel_inbound_events e ON e.id = j.origin_event_id AND e.owner_user_id = j.owner_user_id
-            JOIN channel_bindings b ON b.id = e.binding_id AND b.owner_user_id = j.owner_user_id
-            WHERE j.conversation_id = p_conversation AND j.owner_user_id = p_owner AND j.deliver_to_origin;
+            LEFT JOIN channel_inbound_events e ON e.id = j.origin_event_id AND e.owner_user_id = j.owner_user_id AND j.deliver_to_origin
+            JOIN channel_bindings b ON b.id = COALESCE(j.delivery_binding_id, e.binding_id) AND b.owner_user_id = j.owner_user_id
+            WHERE j.conversation_id = p_conversation AND j.owner_user_id = p_owner;
             IF FOUND THEN RETURN result; END IF;
             RETURN '{}';
         END $body$;

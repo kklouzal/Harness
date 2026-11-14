@@ -21,6 +21,15 @@ internal sealed record CronRunRecord(
 /// ID) or a voice binding (never spoken to), and whether that destination can still be reached.</summary>
 internal sealed record CronOrigin(string Kind, string? Title, bool Available);
 
+/// <summary>The text channel binding chosen in the Cron view to take a job's results, by its names (the Harness display name
+/// and the channel's own name as Cloak last listed it; never an ID beyond the binding's own), and why it cannot take them
+/// now (null when it can; <see cref="CronDelivery.BindingUnavailableSql"/>).</summary>
+internal sealed record CronDeliveryBinding(Guid Id, string DisplayName, string? ChannelName, bool Thread, string? Unavailable);
+
+/// <summary>A binding the Cron view offers under "Deliver results to": an enabled text channel of the job's agent.
+/// <c>MemoryLookupsBlocked</c>: a multi-user channel without memory lookups, so the job's runs could not look memory up.</summary>
+internal sealed record CronDeliveryChannel(Guid Id, string DisplayName, string? ChannelName, bool Thread, bool MemoryLookupsBlocked);
+
 internal sealed record CronJobRecord(
     Guid Id,
     Guid OwnerUserId,
@@ -56,7 +65,9 @@ internal sealed record CronJobRecord(
     TimeOnly? LocalTime = null,
     int? Weekdays = null,
     bool DeliverToOrigin = false,
-    CronOrigin? Origin = null);
+    CronOrigin? Origin = null,
+    // The channel binding chosen in the Cron view to take the results instead (never together with DeliverToOrigin).
+    CronDeliveryBinding? DeliveryBinding = null);
 
 internal sealed record CronJobInput(
     string Prompt,
@@ -76,8 +87,11 @@ internal sealed record CronJobInput(
     TimeOnly? LocalTime = null,
     int? Weekdays = null,
     bool CalendarSet = false,
-    // Null keeps the job's setting (false for a new job without an origin).
+    // Where results go. Both null keep the job's setting (on creation: the origin, when there is one). Otherwise the
+    // destination is DeliveryBindingId when given (a text channel binding of the job's agent, validated here), else the
+    // origin when DeliverToOrigin is true, else nowhere (Run history only).
     bool? DeliverToOrigin = null,
+    Guid? DeliveryBindingId = null,
     // Creation only: the run whose cron_edit call created the job. Its conversation is the job's origin, with the inbound
     // event of that turn in a channel; a job created inside a scheduled run inherits that job's origin, and one created by
     // a subagent has none (its conversation is not one people read).
@@ -90,10 +104,12 @@ internal enum CronMutationStatus
     Conflict,
     Active,
     Unavailable,
-    Paused
+    Paused,
+    // The request named a destination the job cannot have; Error says why and Code is the API's code.
+    Invalid
 }
 
-internal sealed record CronMutationResult(CronMutationStatus Status, CronJobRecord? Job = null);
+internal sealed record CronMutationResult(CronMutationStatus Status, CronJobRecord? Job = null, string? Error = null, string? Code = null);
 
 internal sealed record CronToolPage(IReadOnlyList<CronJobRecord> Jobs, bool HasMore);
 internal sealed record CronRetirementCursor(Guid Owner, DateTime CreatedAt, Guid Id);
@@ -119,7 +135,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         CASE WHEN sent.status IN ('failed','rejected','indeterminate') THEN 'unavailable' ELSE cr.delivery END AS delivery,
                CASE WHEN sent.status IN ('failed','rejected','indeterminate')
                         THEN left('The channel message was not sent. ' || COALESCE(sent.last_error, 'Its state: ' || sent.status || '.'), 500)
-                    WHEN sent.status IN ('queued','sending') THEN 'Queued for the channel that created this job.'
+                    WHEN sent.status IN ('queued','sending') THEN 'Queued for the channel.'
                     ELSE cr.delivery_detail END AS delivery_detail,
                cr.delivered_at
         """;
@@ -141,7 +157,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                     WHEN j.origin_conversation_id IS NOT NULL OR j.deliver_to_origin THEN 'conversation' END,
                COALESCE(origin_binding.display_name, origin_conversation.title),
                origin_conversation.id IS NOT NULL AND (j.origin_event_id IS NULL OR {{CronDelivery.ChannelReachableSql("origin_event", "origin_binding")}}),
-               latest.delivery, latest.delivery_detail, latest.delivered_at
+               latest.delivery, latest.delivery_detail, latest.delivered_at,
+               j.delivery_binding_id, target.display_name, target.native_conversation_name, target.native_thread_id IS NOT NULL,
+               {{CronDelivery.BindingUnavailableSql("target", "target_route", "j.agent_id")}}
         FROM cron_jobs j
         INNER JOIN conversations c
             ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
@@ -153,6 +171,10 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             ON origin_event.id=j.origin_event_id AND origin_event.owner_user_id=j.owner_user_id
         LEFT JOIN channel_bindings origin_binding
             ON origin_binding.id=origin_event.binding_id AND origin_binding.owner_user_id=j.owner_user_id
+        LEFT JOIN channel_bindings target
+            ON target.id=j.delivery_binding_id AND target.owner_user_id=j.owner_user_id
+        LEFT JOIN channel_routes target_route
+            ON target_route.binding_id=target.id AND target_route.owner_user_id=j.owner_user_id
         LEFT JOIN LATERAL (
             SELECT r.id AS run_id, r.status, r.created_at, r.started_at,
                    r.completed_at, r.error, cr.scheduled_for,
@@ -235,20 +257,24 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
                 return new(CronMutationStatus.NotFound);
         }
+        if (input.DeliveryBindingId is { } chosen
+            && await DeliveryBindingErrorAsync(connection, transaction, ownerUserId, agentId, chosen, cancellationToken) is { } refused)
+            return refused;
 
         await using (var command = new NpgsqlCommand("""
             INSERT INTO cron_jobs (
                 id, owner_user_id, agent_id, conversation_id, prompt,
                 interval_seconds, max_run_duration_seconds, isolated, one_shot,
                 next_run_at, node_id, local_time, weekdays,
-                origin_conversation_id, origin_event_id, deliver_to_origin)
+                origin_conversation_id, origin_event_id, deliver_to_origin, delivery_binding_id)
             SELECT
                 @id, @owner_user_id, @agent_id, @conversation_id, @prompt,
                 @interval_seconds, @max_run_duration_seconds, @isolated, @one_shot,
                 @next_run_at, CASE WHEN @node_set THEN @node_id END, @local_time, @weekdays,
                 origin.id, origin_event.id,
-                -- Results are never spoken into a voice conversation.
-                @deliver AND origin.id IS NOT NULL AND COALESCE(origin_event.channel_mode, 'text') <> 'voice'
+                -- Results are never spoken into a voice conversation; a chosen binding takes them instead of the origin.
+                @deliver AND @binding::uuid IS NULL AND origin.id IS NOT NULL AND COALESCE(origin_event.channel_mode, 'text') <> 'voice',
+                @binding
             FROM (SELECT 1) one
             LEFT JOIN runs creating ON creating.id=@origin_run AND creating.owner_user_id=@owner_user_id
             LEFT JOIN cron_jobs creator ON creator.conversation_id=creating.conversation_id AND creator.owner_user_id=@owner_user_id
@@ -266,6 +292,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             command.Parameters.Add("origin_run", NpgsqlDbType.Uuid).Value = (object?)input.OriginRunId ?? DBNull.Value;
             // A job created from a conversation delivers to it unless told otherwise.
             command.Parameters.AddWithValue("deliver", input.DeliverToOrigin ?? true);
+            command.Parameters.Add("binding", NpgsqlDbType.Uuid).Value = (object?)input.DeliveryBindingId ?? DBNull.Value;
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -290,7 +317,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var transaction = ownerDb.Transaction;
         await using var lockJob = new NpgsqlCommand("""
             SELECT agent_id, conversation_id, interval_seconds, isolated,
-                   next_run_at, revision, local_time, weekdays,
+                   next_run_at, revision, local_time, weekdays, delivery_binding_id,
                    EXISTS (
                        SELECT 1 FROM cron_job_runs cr
                        INNER JOIN runs r ON r.id=cr.run_id
@@ -310,6 +337,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         bool active;
         TimeOnly? oldLocalTime;
         int? oldWeekdays;
+        Guid? oldBinding;
         await using (var reader = await lockJob.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -321,7 +349,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             revision = reader.GetInt64(5);
             oldLocalTime = reader.IsDBNull(6) ? null : TimeOnly.FromTimeSpan(reader.GetTimeSpan(6));
             oldWeekdays = reader.IsDBNull(7) ? null : (int)reader.GetInt16(7);
-            active = reader.GetBoolean(8);
+            oldBinding = reader.IsDBNull(8) ? null : reader.GetGuid(8);
+            active = reader.GetBoolean(9);
         }
         // An edit that names no calendar fields keeps the job's schedule kind.
         if (!input.CalendarSet) input = input with { LocalTime = oldLocalTime, Weekdays = oldWeekdays };
@@ -332,10 +361,15 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         if (!await LockProviderSnapshotAsync(
                 connection, transaction, ownerUserId, input.Provider, cancellationToken))
             return new(CronMutationStatus.Conflict);
+        // A newly chosen binding must be one this job can post to now; keeping the current one is not re-checked, so an
+        // edit of other fields still saves while it is unreachable (each delivery says why).
+        if (input.DeliveryBindingId is { } chosen && chosen != oldBinding
+            && await DeliveryBindingErrorAsync(connection, transaction, ownerUserId, agentId, chosen, cancellationToken) is { } refused)
+            return refused;
 
         var scheduleUnchanged = oldInterval == input.IntervalSeconds && oldLocalTime == input.LocalTime && oldWeekdays == input.Weekdays;
         var nextRunAt = input.NextRunAt ?? (scheduleUnchanged ? oldNextRunAt : FirstRun(input, utcNow));
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($$"""
             UPDATE conversations
             SET provider_id=@provider_id,
                 selected_model=@model,
@@ -360,20 +394,22 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
 
             -- Delivery turned on: runs that ended while it was off stay undelivered (they are in Run history).
             UPDATE cron_job_runs SET delivery='nothing', delivery_detail='Delivery was off when this run ended.', delivered_at=clock_timestamp()
-            WHERE cron_job_id=@id AND delivery IS NULL AND @deliver_set AND @deliver
-              AND NOT (SELECT deliver_to_origin FROM cron_jobs WHERE id=@id);
-            -- Never on without an origin, nor for a job created in a voice conversation (results are never spoken); the tool
-            -- and the API refuse those with the reason before this.
-            UPDATE cron_jobs j SET deliver_to_origin=@deliver AND j.origin_conversation_id IS NOT NULL
-                AND COALESCE((SELECT e.channel_mode FROM channel_inbound_events e WHERE e.id=j.origin_event_id), 'text') <> 'voice'
+            WHERE cron_job_id=@id AND delivery IS NULL AND @deliver_set AND (@deliver OR @binding::uuid IS NOT NULL)
+              AND NOT (SELECT {{CronDelivery.DeliversSql("j")}} FROM cron_jobs j WHERE j.id=@id);
+            -- One destination: a chosen binding, or the origin. The origin never without one, nor for a job created in a
+            -- voice conversation (results are never spoken); the tool and the API refuse those with the reason before this.
+            UPDATE cron_jobs j SET deliver_to_origin=@deliver AND @binding::uuid IS NULL AND j.origin_conversation_id IS NOT NULL
+                AND COALESCE((SELECT e.channel_mode FROM channel_inbound_events e WHERE e.id=j.origin_event_id), 'text') <> 'voice',
+                delivery_binding_id=@binding
             WHERE j.id=@id AND j.owner_user_id=@owner_user_id AND @deliver_set;
             """, connection, transaction))
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);
             command.Parameters.AddWithValue("id", jobId);
             command.Parameters.AddWithValue("next_run_at", NpgsqlDbType.TimestampTz, nextRunAt);
-            command.Parameters.AddWithValue("deliver_set", input.DeliverToOrigin is not null);
+            command.Parameters.AddWithValue("deliver_set", input.DeliverToOrigin is not null || input.DeliveryBindingId is not null);
             command.Parameters.AddWithValue("deliver", input.DeliverToOrigin ?? false);
+            command.Parameters.Add("binding", NpgsqlDbType.Uuid).Value = (object?)input.DeliveryBindingId ?? DBNull.Value;
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
@@ -840,7 +876,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                          AND {{ConversationWakeStore.HoldsOneShotHistorySql}})
                    -- Its results reach their origin first: every ended run's delivery is decided (CronDelivery), and a
                    -- channel message it queued has left the outbox (the message goes with the run it names).
-                   AND NOT (j.deliver_to_origin AND EXISTS (
+                   AND NOT ({{CronDelivery.DeliversSql("j")}} AND EXISTS (
                        SELECT 1 FROM cron_job_runs undelivered WHERE undelivered.cron_job_id=j.id AND undelivered.delivery IS NULL))
                    AND NOT EXISTS (
                        SELECT 1 FROM cron_job_runs sent JOIN channel_outbox message ON message.source_cron_run_id=sent.run_id
@@ -868,7 +904,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                    j.prompt, j.interval_seconds, j.max_run_duration_seconds,
                    j.isolated, j.one_shot, j.one_shot_run_id,
                    j.next_run_at, j.pending_due_at, j.local_time, j.weekdays, j.paused_at IS NOT NULL,
-                   j.deliver_to_origin AND j.origin_conversation_id IS NOT NULL
+                   CASE WHEN j.delivery_binding_id IS NOT NULL THEN 2 WHEN j.deliver_to_origin AND j.origin_conversation_id IS NOT NULL THEN 1 ELSE 0 END
             FROM cron_jobs j
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
@@ -944,7 +980,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             weekdays = reader.IsDBNull(13) ? null : (int)reader.GetInt16(13);
             paused = reader.GetBoolean(14);
             // The run is told where its reply goes and how to say nothing.
-            if (reader.GetBoolean(15)) prompt += CronDelivery.RunNote;
+            prompt += reader.GetInt32(15) switch { 2 => CronDelivery.ChannelRunNote, 1 => CronDelivery.RunNote, _ => "" };
         }
 
         Guid? activeRunId = null;
@@ -1230,7 +1266,64 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         reader.IsDBNull(31) ? null : TimeOnly.FromTimeSpan(reader.GetTimeSpan(31)),
         reader.IsDBNull(32) ? null : (int)reader.GetInt16(32),
         reader.GetBoolean(33),
-        reader.IsDBNull(34) ? null : new CronOrigin(reader.GetString(34), reader.IsDBNull(35) ? null : reader.GetString(35), reader.GetBoolean(36)));
+        reader.IsDBNull(34) ? null : new CronOrigin(reader.GetString(34), reader.IsDBNull(35) ? null : reader.GetString(35), reader.GetBoolean(36)),
+        reader.IsDBNull(40) ? null : new CronDeliveryBinding(reader.GetGuid(40), reader.GetString(41),
+            ChannelBindingNames.Visible(reader.IsDBNull(42) ? null : reader.GetString(42)), reader.GetBoolean(43),
+            reader.IsDBNull(44) ? null : reader.GetString(44)));
+
+    internal const string CronVoiceBindingError = "A voice channel cannot take scheduled results: they are never spoken. Choose a text channel.";
+
+    // Why this job cannot have the chosen binding as its destination, or null: it must be the owner's (the key), belong to
+    // the job's agent, and be a text channel that can take a message now. The binding is share-locked for the rest of the
+    // transaction, so it cannot be moved to another agent or mode between this check and the job's write.
+    private static async Task<CronMutationResult?> DeliveryBindingErrorAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid agentId, Guid bindingId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT b.agent_id=@agent, b.channel_mode='voice', {CronDelivery.BindingUnavailableSql("b", "route", "@agent")}
+            FROM channel_bindings b
+            LEFT JOIN channel_routes route ON route.binding_id=b.id AND route.owner_user_id=b.owner_user_id
+            WHERE b.id=@binding AND b.owner_user_id=@owner
+            FOR SHARE OF b;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("agent", agentId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return new(CronMutationStatus.Invalid, Error: "The chosen channel binding was not found.", Code: "binding_not_found");
+        if (!reader.GetBoolean(0))
+            return new(CronMutationStatus.Invalid, Error: "That channel binding belongs to another agent; a job posts only to its own agent's channels.",
+                Code: "binding_agent");
+        if (reader.GetBoolean(1)) return new(CronMutationStatus.Invalid, Error: CronVoiceBindingError, Code: "voice_binding");
+        return reader.IsDBNull(2) ? null : new(CronMutationStatus.Invalid, Error: reader.GetString(2), Code: "binding_unavailable");
+    }
+
+    /// <summary>The bindings a job of this agent can post its results to now (the Cron view's choices), by name; null when
+    /// the agent is not the owner's.</summary>
+    internal async Task<IReadOnlyList<CronDeliveryChannel>?> ListDeliveryChannelsAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
+            SELECT b.id, b.display_name, b.native_conversation_name, b.native_thread_id IS NOT NULL, b.multi_user AND NOT b.allow_memory_lookups
+            FROM channel_bindings b
+            LEFT JOIN channel_routes route ON route.binding_id=b.id AND route.owner_user_id=b.owner_user_id
+            WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND {CronDelivery.BindingUnavailableSql("b", "route", "@agent")} IS NULL
+            ORDER BY b.display_name, b.id;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("agent", agentId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return null;
+        await reader.NextResultAsync(cancellationToken);
+        var channels = new List<CronDeliveryChannel>();
+        while (await reader.ReadAsync(cancellationToken))
+            channels.Add(new(reader.GetGuid(0), reader.GetString(1), ChannelBindingNames.Visible(reader.IsDBNull(2) ? null : reader.GetString(2)),
+                reader.GetBoolean(3), reader.GetBoolean(4)));
+        return channels;
+    }
 
     private static async Task LockScheduleAsync(
         NpgsqlConnection connection,
