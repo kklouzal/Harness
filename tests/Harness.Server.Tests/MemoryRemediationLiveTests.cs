@@ -221,7 +221,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
         var retained = MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages,
             Math.Min(selectedMessages, messages.Length));
         messages = messages.Take(retained).ToArray();
-        if (stage is < 1 or > 3) throw new InvalidDataException("Unknown replay Dream stage.");
+        if (stage != 1) throw new InvalidDataException("Unknown replay Dream stage (only the memory review, stage 1, returns edits).");
         var source = JsonSerializer.Serialize(new
         {
             messages = messages.Select((message, index) => new

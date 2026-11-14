@@ -304,7 +304,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     var requestMessages = prompt.RootElement.GetProperty("messages");
                     Assert.Equal(MemoryMaintenanceCoordinator.DreamContract,
                         requestMessages[0].GetProperty("content").GetString());
-                    Assert.Equal(MemoryMaintenanceCoordinator.DreamStageOneTask,
+                    Assert.Equal(MemoryMaintenanceCoordinator.DreamMemoryTask,
                         requestMessages[2].GetProperty("content").GetString());
                     using var source = JsonDocument.Parse(
                         requestMessages[1].GetProperty("content").GetString()!);
@@ -761,11 +761,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 }
 
                 await Assert.ThrowsAsync<DreamProjectionChangedException>(() =>
-                    store.CreateDreamPageAsync(run, [stale], 1, null));
+                    store.CreateDreamPageAsync(run, [stale]));
                 var current = Assert.Single(
                     (await store.LoadDreamMessageBatchAsync(run, 10)).Messages);
                 Assert.Equal("Projection after page sizing.", current.Content);
-                Assert.True(await store.CreateDreamPageAsync(run, [current], 1, null));
+                Assert.True(await store.CreateDreamPageAsync(run, [current]));
                 var page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
                     await store.LoadDueDreamPageAsync(run));
                 Assert.Equal("Projection after page sizing.", Assert.Single(page.Messages).Content);
@@ -830,7 +830,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.True(await store.CompleteAsync(run));
                 var batch = (await store.LoadDreamMessageBatchAsync(run, 10)).Messages;
                 Assert.Equal(posted.Select(message => message.Id), batch.Select(message => message.Id));
-                Assert.True(await store.CreateDreamPageAsync(run, batch, 1, null));
+                Assert.True(await store.CreateDreamPageAsync(run, batch));
                 var page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
                     await store.LoadDueDreamPageAsync(run));
                 Assert.True(await store.RecordDreamProgressAsync(run, page, [page.Messages[0]],
@@ -876,83 +876,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(posted[0].Id, Assert.Single(
                     (await store.LoadDreamMessageBatchAsync(run, 10)).Messages).Id);
                 Assert.True(await store.CompleteAsync(run));
-            }
-            finally
-            {
-                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-            }
-        }
-
-        // A legacy stage-one receipt (no page) schedules Dream only while its message is visible:
-        // the loader never returns a rewound message, so scheduling it would create an empty,
-        // non-substantive run on every scan.
-        [PostgreSqlFact]
-        public async Task ALegacyStageOneReceiptOfARewoundMessageSchedulesNoDream()
-        {
-            var connectionString = InstanceScope.ConnectionString!;
-            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-                connectionString, $"maintenance-legacy-rewind-{Guid.NewGuid():N}",
-                "Maintenance Legacy Rewind"));
-            try
-            {
-                using var factory = new DatabaseApplicationFactory(connectionString, owner);
-                using var client = factory.CreateClient();
-                var conversation = await PostgresTestSupport.CreateConversation(client);
-                using var posted = await client.PostAsJsonAsync(
-                    $"/api/conversations/{conversation.Id}/messages", new { content = "Legacy stage one." });
-                var message = (await posted.Content.ReadFromJsonAsync<MessageResponse>())!;
-
-                await using var connection = new NpgsqlConnection(connectionString);
-                await connection.OpenAsync();
-                await using (var seed = new NpgsqlCommand("""
-                    WITH previous AS (
-                        INSERT INTO memory_maintenance_runs (
-                            id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
-                            completed_at, created_at, updated_at)
-                        SELECT gen_random_uuid(), @owner, c.agent_id, c.id, 'dream', 'succeeded',
-                               clock_timestamp() - interval '30 days', clock_timestamp() - interval '30 days',
-                               clock_timestamp() - interval '30 days', clock_timestamp() - interval '30 days'
-                        FROM conversations c WHERE c.id=@conversation
-                        RETURNING id, agent_id)
-                    INSERT INTO memory_dream_receipts (
-                        source_message_id, owner_user_id, agent_id, maintenance_run_id, outcome,
-                        content_hash, created_at, stage, page_id)
-                    SELECT m.id, @owner, previous.agent_id, previous.id, 'processed',
-                           sha256(convert_to(m.content, 'UTF8')), clock_timestamp() - interval '2 days', 1, NULL
-                    FROM messages m, previous WHERE m.id=@message;
-                    """, connection))
-                {
-                    seed.Parameters.AddWithValue("owner", owner.Id);
-                    seed.Parameters.AddWithValue("conversation", conversation.Id);
-                    seed.Parameters.AddWithValue("message", message.Id);
-                    Assert.Equal(1, await seed.ExecuteNonQueryAsync());
-                }
-
-                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
-                await store.EnsureDueRunsAsync();
-                Assert.Equal(1L, await PendingDreamsAsync());
-                await using (var reset = new NpgsqlCommand("""
-                    DELETE FROM memory_maintenance_runs
-                    WHERE conversation_id=@conversation AND kind='dream' AND status='pending';
-                    UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@message;
-                    """, connection))
-                {
-                    reset.Parameters.AddWithValue("conversation", conversation.Id);
-                    reset.Parameters.AddWithValue("message", message.Id);
-                    await reset.ExecuteNonQueryAsync();
-                }
-                await store.EnsureDueRunsAsync();
-                Assert.Equal(0L, await PendingDreamsAsync());
-
-                async Task<long> PendingDreamsAsync()
-                {
-                    await using var count = new NpgsqlCommand("""
-                        SELECT count(*) FROM memory_maintenance_runs
-                        WHERE conversation_id=@conversation AND kind='dream' AND status='pending';
-                        """, connection);
-                    count.Parameters.AddWithValue("conversation", conversation.Id);
-                    return (long)(await count.ExecuteScalarAsync())!;
-                }
             }
             finally
             {
@@ -1317,32 +1240,24 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     return Admission(request);
                 });
 
-                // One bounded quantum per review: the three stages follow one another in the same run, one
-                // provider call each, without waiting a night (DreamSkillStage design, owner 2026-11-13).
-                for (var expected = 1; expected <= 3; expected++)
-                {
-                    Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                    Assert.Equal(expected, prompts.Count);
-                }
+                // One bounded quantum for the one memory review, one provider call (owner decision 2026-11-13).
+                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+                Assert.Single(prompts);
                 // The run then finds nothing left and completes; no later run is owed for this page.
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Equal(3, prompts.Count);
+                Assert.Single(prompts);
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
                 await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).EnsureDueRunsAsync();
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
 
-                Assert.Equal([
-                    MemoryMaintenanceCoordinator.DreamStageOneTask,
-                    MemoryMaintenanceCoordinator.DreamStageTwoTask,
-                    MemoryMaintenanceCoordinator.DreamStageThreeTask
-                ], prompts);
-                Assert.Equal([1, 2, 3], reviewStages);
+                Assert.Equal([MemoryMaintenanceCoordinator.DreamMemoryTask], prompts);
+                Assert.Equal([1], reviewStages);
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
-                    SELECT page.current_stage, page.stage_three_completed_at IS NOT NULL,
+                    SELECT page.current_stage, page.stage_one_completed_at IS NOT NULL,
                            array_agg(receipt.stage ORDER BY receipt.stage),
-                           page.completed_at IS NOT NULL AND page.stage_four_completed_at IS NULL,
+                           page.completed_at IS NOT NULL AND page.stage_two_completed_at IS NULL,
                            -- available_at is unchanged on stage completion: still the creating run's cutoff.
                            page.available_at = run.cutoff_at AND run.status = 'succeeded',
                            count(DISTINCT receipt.maintenance_run_id)
@@ -1357,10 +1272,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 verify.Parameters.AddWithValue("conversation", conversation.Id);
                 await using var reader = await verify.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
-                Assert.Equal(3, reader.GetInt16(0));
+                Assert.Equal(1, reader.GetInt16(0));
                 Assert.True(reader.GetBoolean(1));
-                Assert.Equal<short[]>([1, 2, 3], reader.GetFieldValue<short[]>(2));
-                // Without skill learning the page ends after stage 3.
+                Assert.Equal<short[]>([1], reader.GetFieldValue<short[]>(2));
+                // Without skill learning the page ends after the memory review.
                 Assert.True(reader.GetBoolean(3));
                 Assert.True(reader.GetBoolean(4));
                 Assert.Equal(1L, reader.GetInt64(5));
@@ -1371,8 +1286,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             }
         }
 
+        // A stage-1 receipt from before pages is the message's memory review: it is not paged or dreamed again.
         [PostgreSqlFact]
-        public async Task LegacyReceiptsBecomeStageOneEvidenceAtTheirOriginalCompletionTime()
+        public async Task LegacyStageOneReceiptsCountAsTheMemoryReview()
         {
             var connectionString = InstanceScope.ConnectionString!;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -1416,43 +1332,17 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(2, await seed.ExecuteNonQueryAsync());
                 }
 
-                string? prompt = null;
-                var coordinator = Coordinator(owner.Id, async request =>
+                await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).EnsureDueRunsAsync();
+                Assert.Equal(0L, await DreamRunCountAsync(connectionString, conversation.Id));
+                var calls = 0;
+                var coordinator = Coordinator(owner.Id, request =>
                 {
-                    if (request.RequestUri!.AbsolutePath.EndsWith(
-                            "/v1/chat/completions", StringComparison.Ordinal))
-                    {
-                        using var requestBody = JsonDocument.Parse(
-                            await request.Content!.ReadAsByteArrayAsync());
-                        prompt = requestBody.RootElement.GetProperty("messages")[2]
-                            .GetProperty("content").GetString();
-                        return Completion(new { edits = Array.Empty<object>() });
-                    }
-                    return Admission(request);
+                    if (request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)) calls++;
+                    return Task.FromResult(Admission(request));
                 });
-
-                Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-                Assert.Equal(MemoryMaintenanceCoordinator.DreamStageTwoTask, prompt);
-
-                await using var verifyConnection = new NpgsqlConnection(connectionString);
-                await verifyConnection.OpenAsync();
-                await using var verify = new NpgsqlCommand("""
-                    SELECT page.stage_one_completed_at, page.current_stage,
-                           (SELECT count(*) FROM memory_dream_receipts receipt
-                            WHERE receipt.source_message_id=@message AND receipt.stage=1),
-                           (SELECT count(*) FROM memory_dream_receipts receipt
-                            WHERE receipt.source_message_id=@message AND receipt.stage=2)
-                    FROM memory_dream_pages page
-                    JOIN memory_dream_page_messages item ON item.page_id=page.id
-                    WHERE item.source_message_id=@message;
-                    """, verifyConnection);
-                verify.Parameters.AddWithValue("message", message.Id);
-                await using var reader = await verify.ExecuteReaderAsync();
-                Assert.True(await reader.ReadAsync());
-                Assert.Equal(legacyCompletedAt, reader.GetDateTime(0), TimeSpan.FromMilliseconds(1));
-                Assert.Equal(3, reader.GetInt16(1));
-                Assert.Equal(1L, reader.GetInt64(2));
-                Assert.Equal(1L, reader.GetInt64(3));
+                await coordinator.ProcessOneAsync();
+                Assert.Equal(0, calls);
+                Assert.Equal(0L, await DreamRunCountAsync(connectionString, conversation.Id));
             }
             finally
             {
@@ -1638,9 +1528,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     if (!(await coordinator.ProcessOneAsync()).Claimed) break;
                     Assert.InRange(completionCalls - previousCalls, 0, 1);
                 }
-                // Two pages, each reviewed three times back to back in this run: at least one call per review (a
-                // stage whose longer prompt leaves less room reads the long message in content segments).
-                Assert.True(completionCalls >= 6);
+                // Two pages, each with its memory review in this run: at least one call per page (the long message may
+                // be read in content segments).
+                Assert.True(completionCalls >= 2);
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
@@ -1667,8 +1557,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(2L, reader.GetInt64(0));
                 Assert.Equal(2L, reader.GetInt64(1));
                 Assert.Equal(completionCalls, reader.GetInt32(2));
-                // One review receipt per message and stage; the same fact is one candidate per page.
-                Assert.Equal(6, reader.GetInt32(3));
+                // One review receipt per message; the same fact is one candidate per page.
+                Assert.Equal(2, reader.GetInt32(3));
                 Assert.Equal(2L, reader.GetInt64(4));
                 Assert.Equal(2L, reader.GetInt64(5));
             }
@@ -2024,7 +1914,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var admitted = messages.Where(item => item.Id == sourceMessage.Id).ToArray();
                 Assert.Contains("birthday is February 8th", Assert.Single(admitted).Content,
                     StringComparison.OrdinalIgnoreCase);
-                Assert.True(await store.CreateDreamPageAsync(run, admitted, 1, null));
+                Assert.True(await store.CreateDreamPageAsync(run, admitted));
                 var page = await store.LoadDueDreamPageAsync(run);
                 Assert.NotNull(page);
                 Assert.True(await store.RecordDreamProgressAsync(run, page, admitted,
@@ -2120,7 +2010,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(1, payload.RootElement.GetProperty("dreamBacklog").GetInt64());
                 Assert.Equal(8, payload.RootElement.GetProperty("idleHours").GetInt32());
                 Assert.False(payload.RootElement.TryGetProperty("messageAgeHours", out _));
-                Assert.Equal(0, payload.RootElement.GetProperty("stageFourPages").GetInt64());
+                Assert.Equal(0, payload.RootElement.GetProperty("stageTwoPages").GetInt64());
+                Assert.False(payload.RootElement.TryGetProperty("stageThreePages", out _));
                 Assert.Equal(0, payload.RootElement.GetProperty("unprocessableDreamMessages").GetInt64());
                 Assert.Equal(ServerTimeZoneName.Describe(TimeZoneInfo.Local, DateTime.UtcNow), payload.RootElement.GetProperty("maintenanceTimeZone").GetString());
                 Assert.Equal(30, payload.RootElement
@@ -2142,7 +2033,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(conversation.Id.ToString("D"),
                     transcript.GetProperty("conversationId").GetString());
                 Assert.Equal(1, transcript.GetProperty("backlogMessages").GetInt64());
-                Assert.Equal(0, transcript.GetProperty("stageFourPages").GetInt64());
+                Assert.Equal(0, transcript.GetProperty("stageTwoPages").GetInt64());
                 // The Dream forecast: a message written just now is evidence at the next local midnight (no message age).
                 Assert.Equal(1, transcript.GetProperty("newMessages").GetInt64());
                 Assert.Equal("next_midnight", transcript.GetProperty("nextRunState").GetString());

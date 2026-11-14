@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Dreaming's skill review (stage 4) answers with signals only; Parse is the validation a model-authored answer must pass
+// Dreaming's skill review (stage 2) answers with signals only; Parse is the validation a model-authored answer must pass
 // before any window is flagged (a violation takes Dreaming's one correction, then narrows the chunk).
 public sealed class DreamSkillStageTests
 {

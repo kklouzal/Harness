@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Opt-in prompt-tuning harness for Dreaming's four stages (round 15, review/feature-audit-20261111/dream-tuning-r15.md):
+// Opt-in prompt-tuning harness for Dreaming's two stages (memory review 1, skill review 2) (round 15, review/feature-audit-20261111/dream-tuning-r15.md):
 // replays one private Dream page as one chunk at one stage against a real TensorFold provider with production's layout
 // (DreamMessages: shared contract, page source, stage task), schema, thinking budget, completion allowance, source
 // serialization (every stage with each run's tool outline beside its first assistant message) and parser, including

@@ -93,9 +93,8 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
   const progress = isRecord(value) ? value.consolidationProgress : undefined
   if (!isRecord(value) || !isCuration(value.curation) ||
     !['pageCount', 'dreamBacklog', 'pendingDreamPages', 'delayedDreamPages', 'stageOnePages', 'stageTwoPages',
-      'stageThreePages', 'activeDreamTranscripts', 'unprocessableDreamMessages', 'idleHours', 'consolidationAssuranceDays',
+      'activeDreamTranscripts', 'unprocessableDreamMessages', 'idleHours', 'consolidationAssuranceDays',
       'consolidationTargetCatchUpDays', 'consolidationHardCallLimit'].every((field) => count(value[field])) ||
-    !(value.stageFourPages === undefined || count(value.stageFourPages)) ||
     !(value.maintenanceTimeZone === undefined || typeof value.maintenanceTimeZone === 'string' && value.maintenanceTimeZone.length > 0) ||
     !(progress === null || isRecord(progress) && ['currentRevision', 'lastConsolidatedRevision', 'dirtyIndexPages',
       'pendingReviewPages', 'embeddedPages', 'activeChunkPages', 'wikiChangesLastSevenDays', 'pagesReviewedLastSevenDays',
@@ -104,9 +103,8 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
       typeof progress.throughputWarning === 'boolean') ||
     !Array.isArray(value.transcripts) || !value.transcripts.every((transcript) => isRecord(transcript) &&
       typeof transcript.conversationId === 'string' && transcript.conversationId.length > 0 &&
-      typeof transcript.title === 'string' && ['backlogMessages', 'openPages', 'stageOnePages', 'stageTwoPages',
-        'stageThreePages'].every((field) => count(transcript[field])) &&
-      (transcript.stageFourPages === undefined || count(transcript.stageFourPages)) &&
+      typeof transcript.title === 'string' && ['backlogMessages', 'openPages', 'stageOnePages', 'stageTwoPages']
+        .every((field) => count(transcript[field])) &&
       nullableTimestamp(transcript.nextEligibleAt) && nullableTimestamp(transcript.lastDreamedAt) &&
       (transcript.activeStatus === null || transcript.activeStatus === 'pending' || transcript.activeStatus === 'processing') &&
       isForecast(transcript)) ||

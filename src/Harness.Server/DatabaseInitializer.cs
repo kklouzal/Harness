@@ -1744,7 +1744,7 @@ internal sealed class DatabaseInitializer(
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             projection_version integer NOT NULL DEFAULT 3 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            -- Dreaming's stages each leave one receipt per message; stages after the first name their page.
+            -- Dreaming's stages each leave one receipt per message (schema 31: stages 1 and 2, DreamStagesSchema).
             stage smallint NOT NULL DEFAULT 1 CONSTRAINT memory_dream_receipts_stage_check CHECK (stage BETWEEN 1 AND 3),
             page_id uuid,
             PRIMARY KEY (source_message_id, stage),
@@ -1768,9 +1768,7 @@ internal sealed class DatabaseInitializer(
             ON memory_write_candidates USING gin (evidence_message_ids)
             WHERE origin = 'dream';
 
-        -- Dreaming is a durable, conversation-scoped three-stage pipeline. Legacy
-        -- receipts are retained as stage-one evidence and are lazily grouped into
-        -- provider-sized pages when their second stage becomes due.
+        -- Dreaming is a durable, conversation-scoped pipeline of pages and stages (DreamStagesSchema).
         -- Schema 5 drops conversations_id_owner_agent_idx, a copy of conversations_id_owner_agent_key's index, unless a
         -- foreign key a database's history created is bound to it (pg_constraint.conindid): DROP INDEX would then fail
         -- the migration, and the copy is only redundant, so it stays there.
@@ -1951,6 +1949,7 @@ internal sealed class DatabaseInitializer(
             ON memory_consolidation_page_state USING gin (search_vector);
 
 
+        -- Created in its schema-4 shape; DreamStagesSchema.SchemaSql converts it to its two stages (schema 31).
         CREATE TABLE IF NOT EXISTS memory_dream_pages (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -1994,9 +1993,9 @@ internal sealed class DatabaseInitializer(
             ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_retry_check
                 CHECK ((stage_retry_stage IS NULL) = (stage_retry_until_item IS NULL)
                     AND (stage_retry_stage IS NULL
-                        OR (stage_retry_stage BETWEEN 1 AND 3 AND stage_retry_until_item > 0)));
+                        OR (stage_retry_stage BETWEEN 1 AND 2 AND stage_retry_until_item > 0)));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        -- The open-page indexes follow schema 30's completed_at (DreamSkillStage.SchemaSql).
+        -- The open-page indexes follow completed_at (DreamStagesSchema.SchemaSql).
         CREATE INDEX IF NOT EXISTS memory_dream_pages_scope_idx
             ON memory_dream_pages (
                 owner_user_id, agent_id, conversation_id, created_at, id);
@@ -2033,28 +2032,16 @@ internal sealed class DatabaseInitializer(
             ON memory_dream_receipts (maintenance_run_id);
 
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_page_id uuid;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_stage smallint;
         DO $$ BEGIN
             ALTER TABLE memory_write_candidates
                 ADD CONSTRAINT memory_write_candidates_dream_page_fkey
                 FOREIGN KEY (dream_page_id) REFERENCES memory_dream_pages (id) ON DELETE SET NULL;
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_write_candidates'::regclass
-                  AND conname='memory_write_candidates_dream_stage_check') THEN
-                ALTER TABLE memory_write_candidates
-                    ADD CONSTRAINT memory_write_candidates_dream_stage_check CHECK (
-                        (origin='explicit' AND dream_stage IS NULL AND dream_page_id IS NULL)
-                        OR (origin='dream' AND (dream_stage IS NULL OR dream_stage BETWEEN 1 AND 3)));
-            END IF;
-        END
-        $migration$;
-        CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_page_idx
-            ON memory_write_candidates (dream_page_id, dream_stage, updated_at)
-            WHERE origin='dream' AND dream_page_id IS NOT NULL;
+        DO $$ BEGIN
+            ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_dream_page_origin_check
+                CHECK (origin='dream' OR dream_page_id IS NULL);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- memory_write_candidates_dream_page_idx follows schema 31 (DreamStagesSchema.SchemaSql).
         CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_run_idx
             ON memory_write_candidates (dream_maintenance_run_id)
             WHERE dream_maintenance_run_id IS NOT NULL;
@@ -3560,7 +3547,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 30;
+    internal const int SchemaVersion = 31;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3865,9 +3852,10 @@ internal sealed class DatabaseInitializer(
         // observations, owner verdicts, the curator's state and events), after schema 28's step.
         await using (var skillOutcomes = new NpgsqlCommand(SkillOutcomeStore.SchemaSql, connection, transaction))
             await skillOutcomes.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 30: Dreaming's fourth stage, which flags possible skills (DreamSkillStage.SchemaSql), after schema 29's step.
-        await using (var dreamSkillStage = new NpgsqlCommand(DreamSkillStage.SchemaSql, connection, transaction))
-            await dreamSkillStage.ExecuteNonQueryAsync(cancellationToken);
+        // Schemas 30 and 31: Dreaming's stages, one memory review and then the skill review (DreamStagesSchema.SchemaSql;
+        // it converts a schema-29 or schema-30 database in one step), after schema 29's step.
+        await using (var dreamStages = new NpgsqlCommand(DreamStagesSchema.SchemaSql, connection, transaction))
+            await dreamStages.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

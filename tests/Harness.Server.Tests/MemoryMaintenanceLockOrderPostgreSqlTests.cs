@@ -109,7 +109,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     connectionString, conversation.Id);
                 var batch = (await dreamStore.LoadDreamMessageBatchAsync(run, 10)).Messages;
                 Assert.Contains(batch, item => item.Id == message.Id);
-                Assert.True(await dreamStore.CreateDreamPageAsync(run, batch, 1, null));
+                Assert.True(await dreamStore.CreateDreamPageAsync(run, batch));
                 var page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
                     await dreamStore.LoadDueDreamPageAsync(run));
                 const string fact = "The user prefers tabs.";
@@ -125,9 +125,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await using (var hold = new NpgsqlCommand("""
                     INSERT INTO memory_write_candidates (
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
-                        evidence_message_ids, dream_page_id, dream_stage)
+                        evidence_message_ids, dream_page_id)
                     VALUES (gen_random_uuid(), @owner, @agent, 'remember', @content,
-                        sha256(convert_to(@content, 'UTF8')), 'dream', ARRAY[@message], @page, 1);
+                        sha256(convert_to(@content, 'UTF8')), 'dream', ARRAY[@message], @page);
                     """, barrier, barrierTransaction))
                 {
                     hold.Parameters.AddWithValue("owner", owner.Id);
@@ -200,7 +200,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     hold.Parameters.AddWithValue("message", message.Id);
                     Assert.Equal(1, await hold.ExecuteScalarAsync(deadline.Token));
                 }
-                var creation = dreamStore.CreateDreamPageAsync(run, batch, 1, null, deadline.Token);
+                var creation = dreamStore.CreateDreamPageAsync(run, batch, deadline.Token);
                 await WaitForLockWaitAsync(monitor, dreamApplication, barrier.ProcessID, deadline.Token);
 
                 var deletion = StartConversationDeletion(connectionString, owner.Id, conversation.Id,

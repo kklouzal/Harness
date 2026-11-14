@@ -181,7 +181,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         </p>}
         <details className="memory-status-details">
           <summary>Details</summary>
-          <p>{plural(status.pendingDreamPages, 'batch', 'batches')} of messages in review: {status.stageOnePages} waiting for review 1, {status.stageTwoPages} for review 2, {status.stageThreePages} for review 3{status.stageFourPages ? `, ${status.stageFourPages} for the skill review` : ''}; {status.delayedDreamPages} of them wait for a later night. {plural(status.activeDreamTranscripts, 'conversation')} queued or running.</p>
+          <p>{plural(status.pendingDreamPages, 'batch', 'batches')} of messages in review: {status.stageOnePages} waiting for the memory review, {status.stageTwoPages} for the skill review; {status.delayedDreamPages} of them wait for a later night. {plural(status.activeDreamTranscripts, 'conversation')} queued or running.</p>
           {status.dream && <p>Latest run: {plural(status.dream.processedCount, 'message review')} recorded · {plural(status.dream.attempts, 'failed attempt')} in a row (a run stops after five).</p>}
         </details>
       </section>}

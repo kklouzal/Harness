@@ -12,7 +12,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var messages = (await store.LoadDreamMessageBatchAsync(run, MemoryMaintenanceCoordinator.MaxDreamPageMessages,
             cancellationToken: TestContext.Current.CancellationToken)).Messages;
         Assert.NotEmpty(messages);
-        Assert.True(await store.CreateDreamPageAsync(run, messages, 1, null, TestContext.Current.CancellationToken));
+        Assert.True(await store.CreateDreamPageAsync(run, messages, TestContext.Current.CancellationToken));
         return (run, store, Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run,
             TestContext.Current.CancellationToken)));
     }
@@ -84,8 +84,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             }).ToArray()
                         });
                 });
-                // Stage 1 only: stage 2 follows at once in the same run.
-                for (var unit = 0; unit < 20 && await InStageOneAsync(source.Owner); unit++)
+                // Until the run settles (without skill learning a page takes the memory review only).
+                for (var unit = 0; unit < 20 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 // Nine is deliberately uneven: both failed ranges must be retained
@@ -98,7 +98,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(Enumerable.Range(1, 9).Select(index => $"Independent durable fact {index}.").Order(StringComparer.Ordinal),
                     (await DreamCandidatesAsync(source.Owner)).Select(candidate => candidate.Content).Order(StringComparer.Ordinal));
                 var state = await RetryWindowStateAsync(source.Owner);
-                Assert.Equal((2, 0, 0, (int?)null, (int?)null, (int?)null), state);
+                Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), state);
             }
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }
@@ -129,8 +129,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             }).ToArray()
                         });
                 });
-                // Stage 1 only: stage 2 follows at once in the same run.
-                for (var unit = 0; unit < 25 && await InStageOneAsync(source.Owner); unit++)
+                // Until the run settles (without skill learning a page takes the memory review only).
+                for (var unit = 0; unit < 25 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 Assert.Equal([16, 8, 4, 2, 1, 1, 1, 2, 4, 7], sizes);
@@ -302,18 +302,18 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 }
                 // An older image may progress/advance the stage while leaving a new
                 // image's advisory metadata behind. Its writes must remain legal.
-                await using (var rollback = new NpgsqlCommand("UPDATE memory_dream_pages SET stage_retry_stage=3,stage_retry_until_item=1 WHERE id=@page;", scopedConnection))
+                await using (var rollback = new NpgsqlCommand("UPDATE memory_dream_pages SET stage_retry_stage=2,stage_retry_until_item=1 WHERE id=@page;", scopedConnection))
                 {
                     rollback.Parameters.AddWithValue("page", pageId);
                     Assert.Equal(1, await rollback.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
                 }
                 await DatabaseInitializer.MigrateAsync(config);
-                await using (var preserved = new NpgsqlCommand("SELECT stage_retry_stage=3 AND stage_retry_until_item=1 FROM memory_dream_pages WHERE id=@page;", scopedConnection))
+                await using (var preserved = new NpgsqlCommand("SELECT stage_retry_stage=2 AND stage_retry_until_item=1 FROM memory_dream_pages WHERE id=@page;", scopedConnection))
                 {
                     preserved.Parameters.AddWithValue("page", pageId);
                     Assert.Equal(true, await preserved.ExecuteScalarAsync(TestContext.Current.CancellationToken));
                 }
-                foreach (var invalid in new[] { "stage_retry_stage=NULL", "stage_retry_until_item=0", "stage_retry_stage=4" })
+                foreach (var invalid in new[] { "stage_retry_stage=NULL", "stage_retry_until_item=0", "stage_retry_stage=3" })
                 {
                     await using var reject = new NpgsqlCommand($"UPDATE memory_dream_pages SET {invalid} WHERE id=@page;", scopedConnection);
                     reject.Parameters.AddWithValue("page", pageId);

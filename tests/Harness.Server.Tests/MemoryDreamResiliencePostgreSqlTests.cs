@@ -71,18 +71,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         return state;
     }
 
-    // Whether the conversation's Dream run is still in its first stage: no page yet, or the page at stage 1, and the run
-    // not settled. A page's stages run back to back in one run, so a test of stage 1 alone stops when this turns false.
-    private static async Task<bool> InStageOneAsync(Guid owner)
-    {
-        if (await DreamRunStatusAsync(owner) is "succeeded" or "failed") return false;
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
-        await connection.OpenAsync(TestContext.Current.CancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT COALESCE(max(current_stage), 1) = 1 FROM memory_dream_pages WHERE owner_user_id=@owner;", connection);
-        command.Parameters.AddWithValue("owner", owner);
-        return (bool)(await command.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
-    }
+    // Whether the conversation's Dream run has not settled yet.
+    private static async Task<bool> DreamRunActiveAsync(Guid owner) =>
+        await DreamRunStatusAsync(owner) is not ("succeeded" or "failed");
 
     private static async Task<IReadOnlyList<(Guid Message, string Outcome)>> StageReceiptsAsync(
         Guid owner, int stage, IReadOnlyList<Guid> order)
@@ -186,8 +177,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal((1, 0, 2), (narrowed.Stage, narrowed.Cursor, narrowed.ChunkLimit));
                 Assert.Equal(0L, await ReceiptCountAsync(source.Owner));
 
-                // Stage 1 only: stage 2 follows at once in the same run.
-                for (var unit = 0; unit < 30 && await InStageOneAsync(source.Owner); unit++)
+                // Until the run settles (without skill learning a page takes the memory review only).
+                for (var unit = 0; unit < 30 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
                 // A valid subchunk cannot regrow into the same rejected range. Retiring
@@ -195,7 +186,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal([4, 2, 1, 1, 1, 1], firstCallSizes);
                 Assert.Equal(9, calls);
                 var completed = await DreamPageStateAsync(source.Owner);
-                Assert.Equal((2, 0, (int?)null), (completed.Stage, completed.Cursor, completed.ChunkLimit));
+                Assert.Equal((1, 0, (int?)null), (completed.Stage, completed.Cursor, completed.ChunkLimit));
                 Assert.Equal(
                     [(source.Messages[0], "processed"), (source.Messages[1], "unprocessable"),
                      (source.Messages[2], "processed"), (source.Messages[3], "processed")],
@@ -287,14 +278,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     cadence.Parameters.AddWithValue("day_start", MaintenanceTestClock.Shared.DayStart);
                     await using var reader = await cadence.ExecuteReaderAsync(TestContext.Current.CancellationToken);
                     Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-                    // The run's cutoff is its local day's start; the three stages ran in it and the page is closed,
+                    // The run's cutoff is its local day's start; the memory review ran in it and the page is closed,
                     // its available_at still that cutoff (a completed stage does not move it to the next night).
-                    Assert.Equal(3, reader.GetInt16(0));
+                    Assert.Equal(1, reader.GetInt16(0));
                     Assert.True(reader.GetBoolean(1));
                     Assert.True(reader.GetBoolean(2));
                     Assert.False(await reader.ReadAsync(TestContext.Current.CancellationToken));
                 }
-                Assert.Equal([(source.Messages[0], "processed")], await StageReceiptsAsync(source.Owner, 3, source.Messages));
+                Assert.Equal([(source.Messages[0], "processed")], await StageReceiptsAsync(source.Owner, 1, source.Messages));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);

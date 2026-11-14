@@ -88,7 +88,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     // The correction keeps the shared prefix and the stage task, then appends the rejected reply and feedback.
                     Assert.Equal(5, messages.GetArrayLength());
                     Assert.Equal(originalSource, messages[1].GetProperty("content").GetString());
-                    Assert.Equal(MemoryMaintenanceCoordinator.DreamStageOneTask, messages[2].GetProperty("content").GetString());
+                    Assert.Equal(MemoryMaintenanceCoordinator.DreamMemoryTask, messages[2].GetProperty("content").GetString());
                     Assert.Equal("assistant", messages[3].GetProperty("role").GetString());
                     Assert.Equal(rejected, messages[3].GetProperty("content").GetString());
                     using var feedback = JsonDocument.Parse(messages[4].GetProperty("content").GetString()!);
@@ -184,7 +184,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 state.Parameters.AddWithValue("owner", source.Owner);
                 await using var reader = await state.ExecuteReaderAsync(TestContext.Current.CancellationToken);
                 Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-                Assert.Equal(skipped ? 2 : 1, reader.GetInt16(0));
+                Assert.Equal(1, reader.GetInt16(0));
                 Assert.Equal(skipped ? "unprocessable:1" : null, reader.IsDBNull(1) ? null : reader.GetString(1));
                 Assert.Equal(skipped ? 1 : 0, reader.GetInt32(2));
             }

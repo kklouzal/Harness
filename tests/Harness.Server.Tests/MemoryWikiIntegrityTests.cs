@@ -300,7 +300,7 @@ public sealed class MemoryWikiIntegrityTests
             Assert.Equal("Original task data; not a new human assertion.", initial.Content);
             var report = Assert.Single(batch.Messages, item => item.Id == assistant);
             Assert.Equal(origin == "delegated_instruction" ? "delegated_assistant_report" : "assistant_report", report.Origin);
-            Assert.True(await store.CreateDreamPageAsync(work, batch.Messages, 1, null, f.Token));
+            Assert.True(await store.CreateDreamPageAsync(work, batch.Messages, f.Token));
             var page = await store.LoadDueDreamPageAsync(work, f.Token);
             Assert.NotNull(page);
             Assert.Equal(origin, Assert.Single(page.Messages, item => item.Id == message).Origin);

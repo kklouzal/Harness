@@ -1,15 +1,15 @@
 using System.Text.Json;
 
-// Dreaming's stage 4 (owner design 2026-11-13): after the three memory stages, a page whose conversation holds a window the
-// skill evidence gate skipped (tool work without an error then a fix, or prose) is read once more, only to flag procedures
-// that may deserve a skill, in tool work or in prose (role-play, writing, research, planning). Stages 1-3 stay memory-only:
+// Dreaming's stage 2 (owner design 2026-11-13): after the memory review (stage 1), a page whose conversation holds a window
+// the skill evidence gate skipped (tool work without an error then a fix, or prose) is read once more, only to flag procedures
+// that may deserve a skill, in tool work or in prose (role-play, writing, research, planning). Stage 1 stays memory-only:
 // round 14 measured that asking the memory stage for skill signals cut its memory edits (18 to 13 on six production chunks;
-// review/feature-audit-20261111/skills-wire-r14.md). Stage 4 writes no memory. Each signal marks the skipped skill-learning
+// review/feature-audit-20261111/skills-wire-r14.md). Stage 2 writes no memory. Each signal marks the skipped skill-learning
 // windows holding its evidence (SkillLearningStore.FlagWindowsAsync) for the evaluation, which reads the original records
 // and decides; a new learned skill still starts Learning. A false flag costs one evaluation.
 internal static class DreamSkillStage
 {
-    internal const int Stage = 4;
+    internal const int Stage = 2;
     internal const int MaxSignals = 4;
     internal const int MaxSignalEvidence = 8;
     internal const int MaxNoteRunes = 200;
@@ -26,9 +26,9 @@ internal static class DreamSkillStage
     // error_fix needs a failed step and its fix, which only tool work shows.
     internal static readonly string[] ProseKinds = ["explicit_request", "procedure_taught", "correction", "discovered_technique"];
 
-    // Stage 4's task, the final user turn after Dreaming's shared contract and page source (MemoryMaintenanceCoordinator.DreamMessages).
+    // Stage 2's task, the final user turn after Dreaming's shared contract and page source (MemoryMaintenanceCoordinator.DreamMessages).
     internal const string Task =
-        "Review stage 4 of 4, skills. You read this page for reusable procedures that may deserve a skill: a written method another agent could follow later on a different task of the same kind. " +
+        "Review stage 2 of 2, skills. You read this page for reusable procedures that may deserve a skill: a written method another agent could follow later on a different task of the same kind. " +
         "You only flag. A separate evaluation reads the original records of each flagged part and decides whether a skill is written, so flag a plausible procedure rather than miss it. " +
         "Procedures live in tool work and in prose alike: role-play, writing, research and planning can hold a skill, such as a way to run a kind of scene, structure a kind of document, or work through a kind of question, that the user stated, shaped with corrections, or accepted. A procedure is a method another agent could follow, not a fact: facts about people, characters, settings or the world are memory. " +
         "Return only JSON with exactly one property, signals. signals is an array of at most four objects with exactly kind, evidenceMessageIds and note; return signals:[] when the page holds no procedure. " +
@@ -143,54 +143,4 @@ internal static class DreamSkillStage
         if (lines.Count > MaxOutlineCalls) lines[MaxOutlineCalls] = "(more calls not shown)";
         return string.Join('\n', lines);
     }
-
-    // Schema 30: pages may hold a fourth stage. completed_at marks a page that finished every stage it takes (stage 3, or
-    // stage 4 when its conversation qualified); open pages are completed_at IS NULL. stage_three_completed_at keeps its
-    // memory meaning (the memory review is done), which retention of memory vectors relies on.
-    internal const string SchemaSql = """
-        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_four_completed_at timestamp with time zone;
-        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS completed_at timestamp with time zone;
-        -- Pages that finished stage 3 before stage 4 existed are finished.
-        UPDATE memory_dream_pages SET completed_at=stage_three_completed_at
-        WHERE completed_at IS NULL AND current_stage=3 AND stage_three_completed_at IS NOT NULL;
-        DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='memory_dream_pages'::regclass
-                AND conname='memory_dream_pages_stage_four_state_check') THEN
-                ALTER TABLE memory_dream_pages DROP CONSTRAINT IF EXISTS memory_dream_pages_current_stage_check;
-                ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_current_stage_check
-                    CHECK (current_stage BETWEEN 1 AND 4);
-                ALTER TABLE memory_dream_pages DROP CONSTRAINT memory_dream_pages_stage_state_check;
-                ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_state_check CHECK (
-                    (current_stage=1 AND stage_one_completed_at IS NULL
-                        AND stage_two_completed_at IS NULL AND stage_three_completed_at IS NULL)
-                    OR (current_stage=2 AND stage_one_completed_at IS NOT NULL
-                        AND stage_two_completed_at IS NULL AND stage_three_completed_at IS NULL)
-                    OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
-                        AND stage_two_completed_at IS NOT NULL)
-                    OR (current_stage=4 AND stage_three_completed_at IS NOT NULL));
-                ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_four_state_check CHECK (
-                    (stage_four_completed_at IS NULL OR (current_stage=4 AND completed_at IS NOT NULL))
-                    AND (completed_at IS NULL OR stage_three_completed_at IS NOT NULL)
-                    AND (current_stage<>4 OR completed_at IS NULL OR stage_four_completed_at IS NOT NULL)
-                    AND (current_stage<>3 OR stage_three_completed_at IS NULL OR completed_at IS NOT NULL));
-                ALTER TABLE memory_dream_pages DROP CONSTRAINT memory_dream_pages_stage_retry_check;
-                ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_retry_check
-                    CHECK ((stage_retry_stage IS NULL) = (stage_retry_until_item IS NULL)
-                        AND (stage_retry_stage IS NULL
-                            OR (stage_retry_stage BETWEEN 1 AND 4 AND stage_retry_until_item > 0)));
-                ALTER TABLE memory_dream_receipts DROP CONSTRAINT memory_dream_receipts_stage_check;
-                ALTER TABLE memory_dream_receipts ADD CONSTRAINT memory_dream_receipts_stage_check
-                    CHECK (stage BETWEEN 1 AND 4);
-            END IF;
-        END $$;
-        DROP INDEX IF EXISTS memory_dream_pages_due_idx;
-        DROP INDEX IF EXISTS memory_dream_pages_conversation_due_idx;
-        CREATE INDEX IF NOT EXISTS memory_dream_pages_open_idx
-            ON memory_dream_pages (available_at, created_at, id)
-            WHERE completed_at IS NULL;
-        CREATE INDEX IF NOT EXISTS memory_dream_pages_conversation_open_idx
-            ON memory_dream_pages (
-                owner_user_id, conversation_id, available_at, created_at, id)
-            WHERE completed_at IS NULL;
-        """;
 }

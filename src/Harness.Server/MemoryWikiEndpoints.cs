@@ -176,8 +176,6 @@ internal static class MemoryWikiEndpoints
             status.DelayedDreamPages,
             status.StageOnePages,
             status.StageTwoPages,
-            status.StageThreePages,
-            status.StageFourPages,
             status.ActiveDreamTranscripts,
             status.UnprocessableDreamMessages,
             // A conversation's unfinished tail is dreamed once it has been idle this long at midnight; full pages always.
@@ -221,8 +219,6 @@ internal static class MemoryWikiEndpoints
                     transcript.OpenPages,
                     transcript.StageOnePages,
                     transcript.StageTwoPages,
-                    transcript.StageThreePages,
-                    transcript.StageFourPages,
                     transcript.NextEligibleAt,
                     transcript.LastDreamedAt,
                     transcript.ActiveStatus,

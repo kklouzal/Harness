@@ -4,17 +4,15 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 30 (DreamSkillStage.SchemaSql): Dreaming pages may take a fourth stage, the skill review. memory_dream_pages gains
-/// stage_four_completed_at and completed_at (a page is open while completed_at IS NULL; pages that finished stage 3 before
-/// are backfilled as finished), current_stage, stage_retry_stage and memory_dream_receipts.stage allow 4, a constraint ties
-/// the stage-4 and completion times together, and the open-page indexes follow completed_at. RestoreSchemaTwentyNineSql is
-/// the release's down-SQL: a page in stage 4 has finished its memory review and is closed as a stage-3 page (losing only
-/// its pending skill review and stage-4 receipts); windows Dreaming marked keep their flag, which the schema-29 image
-/// never promotes. Run the schema-29 image's migration job afterwards, as for every rollback.
+/// Schema 30 added Dreaming's fourth stage, the skill review, after three memory reviews; schema 31 keeps one memory
+/// review and the skill review (DreamStagesSchema.SchemaSql converts a schema-29 database in the same step).
+/// RestoreSchemaTwentyNineSql is schema 30's down-SQL, after schema 31's: a page in stage 4 has finished its memory review
+/// and is closed as a stage-3 page (losing only its pending skill review and stage-4 receipts); windows Dreaming marked keep
+/// their flag, which the schema-29 image never promotes. Run the schema-29 image's migration job afterwards.
 /// </summary>
 public sealed class SchemaVersionThirtyPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyNineSql = """
+    internal const string RestoreSchemaTwentyNineSql = SchemaVersionThirtyOnePostgreSqlTests.RestoreSchemaThirtySql + """
         UPDATE harness_schema_version SET version = 29;
         DELETE FROM memory_dream_receipts WHERE stage=4;
         DROP INDEX IF EXISTS memory_dream_pages_open_idx, memory_dream_pages_conversation_open_idx;
@@ -48,17 +46,8 @@ public sealed class SchemaVersionThirtyPostgreSqlTests
             WHERE stage_three_completed_at IS NULL;
         """;
 
-    private const string ObjectsSql = """
-        SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid='memory_dream_pages'::regclass
-                    AND attname IN ('stage_four_completed_at','completed_at') AND NOT attisdropped)
-             + (SELECT count(*) FROM pg_constraint WHERE conrelid='memory_dream_pages'::regclass
-                    AND conname='memory_dream_pages_stage_four_state_check')
-             + (SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
-                    AND indexname IN ('memory_dream_pages_open_idx','memory_dream_pages_conversation_open_idx'))
-        """;
-
     [PostgreSqlFact]
-    public async Task TheSkillStageMigratesSchemaTwentyNinePagesInPlaceAndTheDownSqlClosesStageFourPages()
+    public async Task SchemaTwentyNinePagesConvertStraightToTheTwoStages()
     {
         var token = TestContext.Current.CancellationToken;
         await using var fresh = new PrivatePostgresSchema();
@@ -69,17 +58,10 @@ public sealed class SchemaVersionThirtyPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema30-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
-        Assert.Equal(5L, await ScalarAsync<long>(cs, ObjectsSql));
 
-        // Down to schema 29, then pages in each schema-29 state: stage 1 and 2 open, stage 3 open, stage 3 finished.
         await ExecuteAsync(cs, RestoreSchemaTwentyNineSql);
-        Assert.Equal(0L, await ScalarAsync<long>(cs, ObjectsSql));
-        await using (var connection = new Npgsql.NpgsqlConnection(cs))
-        {
-            await connection.OpenAsync(token);
-            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseInitializer.RequireSchemaVersionAsync(connection, token));
-            Assert.Contains($"version is 29 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
-        }
+        Assert.Equal(29, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        // Pages in each schema-29 state: stage 1 open (with a retry range), stage 2 and 3 open, stage 3 finished.
         var (agent, conversation, run) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var (first, second, third, finished, message) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var finishedAt = new DateTime(2026, 11, 10, 6, 0, 0, DateTimeKind.Utc);
@@ -102,59 +84,19 @@ public sealed class SchemaVersionThirtyPostgreSqlTests
                 SELECT @message,@owner,@agent,@run,'processed',sha256(convert_to('A fact.','UTF8')),stage,@finished FROM generate_series(1,3) stage;
             """, ids);
 
-        // Up, twice: only the finished page is backfilled as complete, with its stage-3 time; the rest stay open.
+        // Up, twice: the stage-1 page stays open with its retry range; the others finished their memory review.
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal(5L, await ScalarAsync<long>(cs, ObjectsSql));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, SchemaVersionThirtyOnePostgreSqlTests.StageObjectsSql));
+        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
+        Assert.Equal(1L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM memory_dream_pages WHERE id=@first AND current_stage=1 AND completed_at IS NULL AND stage_retry_stage=1 AND stage_retry_until_item=2", ids));
         Assert.Equal(finishedAt, await ScalarAsync<DateTime>(cs,
-            "SELECT completed_at FROM memory_dream_pages WHERE id=@finished AND stage_four_completed_at IS NULL", ids));
-        Assert.Equal(3L, await ScalarAsync<long>(cs,
-            "SELECT count(*) FROM memory_dream_pages WHERE id IN (@first,@second,@third) AND completed_at IS NULL AND stage_four_completed_at IS NULL", ids));
-        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
-
-        // The stage-4 states: a page open in stage 4 after its memory review, with a stage-4 retry window and receipt.
-        await ExecuteAsync(cs, """
-            UPDATE memory_dream_pages SET current_stage=4, completed_at=NULL, stage_retry_stage=4, stage_retry_until_item=1 WHERE id=@finished;
-            INSERT INTO memory_dream_receipts(source_message_id,owner_user_id,agent_id,maintenance_run_id,outcome,content_hash,stage,page_id)
-                VALUES(@message,@owner,@agent,@run,'processed',sha256(convert_to('A fact.','UTF8')),4,@finished);
-            """, ids);
-        // Refused: a stage-4 page before its memory review, a finished stage-3 page left open, a stage-4 time on an
-        // open page or before stage 4, a finished stage-4 page without its stage-4 time, completion before stage 3,
-        // and stages beyond 4.
-        foreach (var refused in new[]
-        {
-            "UPDATE memory_dream_pages SET current_stage=4 WHERE id=@third",
-            "UPDATE memory_dream_pages SET stage_three_completed_at=@finished_at WHERE id=@third",
-            "UPDATE memory_dream_pages SET stage_four_completed_at=@finished_at WHERE id=@finished",
-            "UPDATE memory_dream_pages SET stage_four_completed_at=@finished_at, completed_at=@finished_at, stage_three_completed_at=@finished_at WHERE id=@third",
-            "UPDATE memory_dream_pages SET completed_at=@finished_at WHERE id=@finished",
-            "UPDATE memory_dream_pages SET completed_at=@finished_at WHERE id=@second",
-            "UPDATE memory_dream_pages SET current_stage=5 WHERE id=@finished",
-            "UPDATE memory_dream_pages SET stage_retry_stage=5 WHERE id=@finished",
-            "UPDATE memory_dream_receipts SET stage=5 WHERE stage=4",
-        })
-            Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ExecuteAsync(cs, refused, ids))).SqlState);
-        // Accepted: the stage-4 page finishes with both times; a stage-3 page finishes with its completion.
-        await ExecuteAsync(cs, """
-            UPDATE memory_dream_pages SET stage_four_completed_at=@finished_at, completed_at=@finished_at, stage_retry_stage=NULL,
-                stage_retry_until_item=NULL WHERE id=@finished;
-            UPDATE memory_dream_pages SET stage_three_completed_at=@finished_at, completed_at=@finished_at WHERE id=@third;
-            """, ids);
-
-        // Down again with an open stage-4 page: it is closed as a finished stage-3 page and its stage-4 receipt goes.
-        await ExecuteAsync(cs, """
-            UPDATE memory_dream_pages SET stage_four_completed_at=NULL, completed_at=NULL, stage_retry_stage=4,
-                stage_retry_until_item=1 WHERE id=@finished;
-            """, ids);
-        await ExecuteAsync(cs, RestoreSchemaTwentyNineSql);
-        Assert.Equal(0L, await ScalarAsync<long>(cs, ObjectsSql));
+            "SELECT completed_at FROM memory_dream_pages WHERE id=@finished AND current_stage=1 AND stage_one_completed_at=@finished_at", ids));
         Assert.Equal(2L, await ScalarAsync<long>(cs,
-            "SELECT count(*) FROM memory_dream_pages WHERE id IN (@third,@finished) AND current_stage=3 AND stage_three_completed_at IS NOT NULL AND stage_retry_stage IS NULL", ids));
-        Assert.Equal(3L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@message", ids));
-        await TestDatabase.EnsureMigratedAsync(configuration, token);
-        Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
-        Assert.Equal(2L, await ScalarAsync<long>(cs,
-            "SELECT count(*) FROM memory_dream_pages WHERE id IN (@third,@finished) AND completed_at IS NOT NULL", ids));
+            "SELECT count(*) FROM memory_dream_pages WHERE id IN (@second,@third) AND current_stage=1 AND stage_one_completed_at=@finished_at AND completed_at IS NOT NULL", ids));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@message AND stage=1", ids));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@message", ids));
     }
 }

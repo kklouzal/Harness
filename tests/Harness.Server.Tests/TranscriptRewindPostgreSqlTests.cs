@@ -331,12 +331,12 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                         cutoff_at, completed_at)
                     VALUES ('{run:D}', @owner, @agent, @conversation, 'dream', 'succeeded', clock_timestamp(), clock_timestamp());
                     INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
-                        stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, completed_at)
-                    VALUES ('{retracted:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL, NULL),
-                           ('{finished:D}', @owner, @agent, @conversation, 3, clock_timestamp(), clock_timestamp(), clock_timestamp(), clock_timestamp()),
-                           ('{visible:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL, NULL),
-                           ('{skillHidden:D}', @owner, @agent, @conversation, 4, clock_timestamp(), clock_timestamp(), clock_timestamp(), NULL),
-                           ('{skillVisible:D}', @owner, @agent, @conversation, 4, clock_timestamp(), clock_timestamp(), clock_timestamp(), NULL);
+                        stage_one_completed_at, completed_at)
+                    VALUES ('{retracted:D}', @owner, @agent, @conversation, 1, NULL, NULL),
+                           ('{finished:D}', @owner, @agent, @conversation, 1, clock_timestamp(), clock_timestamp()),
+                           ('{visible:D}', @owner, @agent, @conversation, 1, NULL, NULL),
+                           ('{skillHidden:D}', @owner, @agent, @conversation, 2, clock_timestamp(), NULL),
+                           ('{skillVisible:D}', @owner, @agent, @conversation, 2, clock_timestamp(), NULL);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                     SELECT '{retracted:D}'::uuid, 0, @runless_visible UNION ALL SELECT '{retracted:D}'::uuid, 1, @r2_user
                     UNION ALL SELECT '{finished:D}'::uuid, 0, id FROM messages WHERE run_id=@r2 AND role='assistant'
@@ -344,9 +344,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     UNION ALL SELECT '{skillHidden:D}'::uuid, 0, @runless_hidden
                     UNION ALL SELECT '{skillVisible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=1;
                     INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
-                        evidence_message_ids, dream_maintenance_run_id, dream_page_id, dream_stage)
+                        evidence_message_ids, dream_maintenance_run_id, dream_page_id)
                     SELECT gen_random_uuid(), @owner, @agent, 'remember', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
-                        ARRAY[@runless_visible], '{run:D}', page, 1
+                        ARRAY[@runless_visible], '{run:D}', page
                     FROM (VALUES ('Retracted fact.', '{retracted:D}'::uuid), ('Visible fact.', '{visible:D}'::uuid)) v(fact, page);
                     """);
                 await f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2));
@@ -355,7 +355,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal(new HashSet<Guid> { visible, skillVisible }, ((Guid[])(await f.ScalarAsync(
                     "SELECT array_agg(id) FROM memory_dream_pages WHERE conversation_id=@conversation AND completed_at IS NULL"))!).ToHashSet());
                 Assert.Equal(true, await f.ScalarAsync($"""
-                    SELECT current_stage=4 AND stage_four_completed_at IS NOT NULL AND completed_at IS NOT NULL
+                    SELECT current_stage=2 AND stage_two_completed_at IS NOT NULL AND completed_at IS NOT NULL
                         AND stage_item_cursor=0 FROM memory_dream_pages WHERE id='{skillHidden:D}'
                     """));
                 Assert.Equal("Visible fact.", await f.ScalarAsync(

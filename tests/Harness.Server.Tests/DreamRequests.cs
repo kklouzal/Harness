@@ -12,7 +12,7 @@ internal static class DreamRequests
             || messages[0].GetProperty("content").GetString() != MemoryMaintenanceCoordinator.DreamContract)
             return null;
         var task = messages[2].GetProperty("content").GetString();
-        foreach (var stage in new[] { 1, 2, 3, DreamSkillStage.Stage })
+        foreach (var stage in new[] { 1, DreamSkillStage.Stage })
             if (task == MemoryMaintenanceCoordinator.DreamTask(stage)) return stage;
         throw new InvalidDataException("A Dreaming request carried an unknown stage task.");
     }

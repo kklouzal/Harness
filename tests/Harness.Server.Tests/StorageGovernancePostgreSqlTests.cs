@@ -336,14 +336,11 @@ public sealed class StorageGovernancePostgreSqlTests
                        0, 0, 6, TRUE);
                     INSERT INTO memory_dream_pages (
                         id, owner_user_id, agent_id, conversation_id, current_stage,
-                        stage_one_completed_at, stage_two_completed_at,
-                        stage_three_completed_at, completed_at, available_at, created_at, updated_at)
+                        stage_one_completed_at, completed_at, available_at, created_at, updated_at)
                     VALUES
-                      (@dream_page, @owner, @agent, @conversation, 3,
-                       @dream_at - interval '2 days', @dream_at - interval '1 day',
+                      (@dream_page, @owner, @agent, @conversation, 1,
                        @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at),
-                      (@blocked_dream_page, @owner, @agent, @conversation, 3,
-                       @dream_at - interval '2 days', @dream_at - interval '1 day',
+                      (@blocked_dream_page, @owner, @agent, @conversation, 1,
                        @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                     VALUES (@dream_page, 0, @eligible),
@@ -355,27 +352,27 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO memory_dream_receipts (
                         source_message_id, owner_user_id, agent_id, maintenance_run_id,
                         outcome, content_hash, created_at, stage, page_id, projection_version)
-                    -- One stage could not review @unreviewed; later stages processed it.
+                    -- The memory review could not review @unreviewed.
                     SELECT message.id, @owner, @agent, @dream,
-                           CASE WHEN message.id=@unreviewed AND stage=1
+                           CASE WHEN message.id=@unreviewed
                                 THEN 'unprocessable' ELSE 'processed' END,
                            sha256(convert_to(message.content, 'UTF8')),
                            @dream_at, stage,
                            CASE WHEN message.id IN (@blocked, @blocked_sibling)
                                 THEN @blocked_dream_page ELSE @dream_page END, @projection_version
                     FROM messages message
-                    CROSS JOIN generate_series(1, 3) stage
+                    CROSS JOIN generate_series(1, 1) stage
                     WHERE message.id IN (
                         @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling, @unreviewed);
                     INSERT INTO memory_write_candidates (
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
                         effective_at, evidence_message_ids, status, attempts, available_at,
                         created_at, updated_at, dream_maintenance_run_id,
-                        dream_page_id, dream_stage)
+                        dream_page_id)
                     VALUES (gen_random_uuid(), @owner, @agent, 'remember', 'unresolved fact',
                         sha256(convert_to('unresolved fact', 'UTF8')), 'dream', @dream_at,
                         ARRAY[@blocked]::uuid[], 'failed', 5, @dream_at, @dream_at, @dream_at,
-                        @dream, @blocked_dream_page, 3);
+                        @dream, @blocked_dream_page);
                     """, connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("agent", agent);
@@ -452,7 +449,7 @@ public sealed class StorageGovernancePostgreSqlTests
                     includeNewPage.Parameters.AddWithValue("agent", agent);
                     Assert.Equal(1, await includeNewPage.ExecuteNonQueryAsync());
                 }
-                // A message any stage recorded unprocessable never certifies retirement.
+                // A message the memory review recorded unprocessable never certifies retirement.
                 Assert.Equal(2L, (await store.GetStatusAsync(owner.Id)).EligibleSemanticIndexCount);
                 Assert.Equal(2, await store.RetireSemanticIndexesAsync());
                 var status = await store.GetStatusAsync(owner.Id);
@@ -574,10 +571,8 @@ public sealed class StorageGovernancePostgreSqlTests
                        @consolidated_at, @consolidated_at, @consolidated_at, 0, 0, 6, TRUE);
                     INSERT INTO memory_dream_pages (
                         id, owner_user_id, agent_id, conversation_id, current_stage,
-                        stage_one_completed_at, stage_two_completed_at,
-                        stage_three_completed_at, completed_at, available_at, created_at, updated_at)
-                    SELECT page.id, @owner, @agent, page.conversation_id, 3,
-                           @dream_at - interval '2 days', @dream_at - interval '1 day',
+                        stage_one_completed_at, completed_at, available_at, created_at, updated_at)
+                    SELECT page.id, @owner, @agent, page.conversation_id, 1,
                            @dream_at, @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at
                     FROM (VALUES (@kept_page, @kept), (@deleted_page, @deleted)) page(id, conversation_id);
                     INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
@@ -589,7 +584,7 @@ public sealed class StorageGovernancePostgreSqlTests
                            sha256(convert_to(message.content, 'UTF8')), @dream_at, stage,
                            CASE WHEN message.id=@first THEN @kept_page ELSE @deleted_page END,
                            @projection_version
-                    FROM messages message CROSS JOIN generate_series(1, 3) stage
+                    FROM messages message CROSS JOIN generate_series(1, 1) stage
                     WHERE message.id IN (@first, @second);
                     """, connection);
                 command.Parameters.AddWithValue("owner", owner.Id);

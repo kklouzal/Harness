@@ -215,11 +215,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES
                             (@done, @owner, @agent, 'done'), (@queued, @owner, @agent, 'queued'), (@idle, @owner, @agent, 'idle');
                         INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at) VALUES
-                            (@reviewed, @owner, @conversation, 'user', 'Reviewed three times.', '2026-07-01T00:00:00Z'),
+                            (@reviewed, @owner, @conversation, 'user', 'Reviewed.', '2026-07-01T00:00:00Z'),
                             (@paged, @owner, @conversation, 'assistant', 'On an open page.', '2026-07-02T00:00:00Z'),
                             (@fresh, @owner, @conversation, 'user', 'New and old enough.', '2026-07-08T00:00:00Z'),
                             (@young, @owner, @conversation, 'user', 'New and young.', '2026-07-10T14:00:00Z'),
-                            (@done_message, @owner, @done, 'user', 'Reviewed three times.', '2026-07-01T00:00:00Z');
+                            (@done_message, @owner, @done, 'user', 'Reviewed.', '2026-07-01T00:00:00Z');
                         INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
                             completed_at, created_at, updated_at) VALUES
                             (@run, @owner, @agent, @conversation, 'dream', 'succeeded', '2026-07-09T05:00:00Z',
@@ -227,18 +227,18 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at)
                         VALUES (@queued_run, @owner, @agent, @queued, 'dream', 'pending', '2026-07-10T05:00:00Z');
                         INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
-                            stage_one_completed_at, stage_two_completed_at, stage_three_completed_at, completed_at, available_at) VALUES
-                            (@closed_page, @owner, @agent, @conversation, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
-                            (@done_page, @owner, @agent, @done, 3, '2026-07-07T05:10:00Z', '2026-07-08T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
-                            (@open_page, @owner, @agent, @conversation, 2, '2026-07-09T05:10:00Z', NULL, NULL, NULL, '2026-07-11T05:00:00Z');
+                            stage_one_completed_at, completed_at, available_at) VALUES
+                            (@closed_page, @owner, @agent, @conversation, 1, '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@done_page, @owner, @agent, @done, 1, '2026-07-09T05:10:00Z', '2026-07-09T05:10:00Z', '2026-07-09T05:00:00Z'),
+                            (@open_page, @owner, @agent, @conversation, 1, NULL, NULL, '2026-07-11T05:00:00Z');
                         INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id) VALUES
                             (@closed_page, 0, @reviewed), (@open_page, 0, @paged), (@done_page, 0, @done_message);
                         INSERT INTO memory_dream_receipts (source_message_id, owner_user_id, agent_id, maintenance_run_id,
                             outcome, content_hash, projection_version, stage, page_id)
                         SELECT message.id, @owner, @agent, @run, 'processed', sha256(convert_to(message.content, 'UTF8')), @projection,
                                stage.number, CASE message.id WHEN @reviewed THEN @closed_page WHEN @paged THEN @open_page ELSE @done_page END
-                        FROM messages message CROSS JOIN (VALUES (1), (2), (3)) stage(number)
-                        WHERE message.id IN (@reviewed, @done_message) OR (message.id=@paged AND stage.number=1);
+                        FROM messages message CROSS JOIN (VALUES (1)) stage(number)
+                        WHERE message.id IN (@reviewed, @done_message);
                         """, connection);
                     foreach (var (name, value) in new (string, Guid)[]
                     {
@@ -275,9 +275,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var zone = TimeZoneInfo.FindSystemTimeZoneById("America/Chicago");
             var now = Utc("2026-07-10T15:00:00Z");
             MemoryMaintenanceStore.DreamTranscriptStatus Transcript(DateTime? pageAt, string? active = null, DateTime? assessed = null) =>
-                new(Guid.NewGuid(), "t", 3, pageAt is null ? 0 : 1, 0, pageAt is null ? 0 : 1, 0, pageAt, null, active,
+                new(Guid.NewGuid(), "t", 3, pageAt is null ? 0 : 1, 0, pageAt is null ? 0 : 1, pageAt, null, active,
                     LastAssessmentAt: assessed);
-            // Stage one finished in the run cut off at 10 July 00:00 CDT: stage two is due at 11 July 00:00 CDT.
+            // The memory review finished in the run cut off at 10 July 00:00 CDT: the deferred skill review is due at 11 July 00:00 CDT.
             Assert.Equal(new(MemoryDreamForecast.NextStage, Utc("2026-07-11T05:00:00Z")),
                 MemoryDreamForecast.For(Transcript(Utc("2026-07-11T05:00:00Z"), assessed: Utc("2026-07-10T05:00:00Z")), now, zone));
             // A page due at an odd time of day (the former rolling schedule) waits for the first midnight after it.
@@ -309,16 +309,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
         }
 
-        // State written by the rolling 24-hour schedule (cutoff 8 July 19:30 CDT): its legacy stage-one receipt
-        // is due in the catch-up run the deploy scan creates (cut off at 9 July 00:00 CDT); its stage-two page,
-        // due at the old cutoff plus 24 hours, waits for the first midnight after that and is then loaded.
+        // State written by the rolling 24-hour schedule (cutoff 8 July 19:30 CDT): its open page, due at the old cutoff
+        // plus 24 hours, waits for the first midnight after that and is then loaded.
         [PostgreSqlFact]
         public async Task RollingScheduleStateBecomesDueAtLocalMidnights()
         {
             var scope = await CreateScopeAsync("dream-day-transition");
             var clock = MaintenanceTestClock.Manual("America/Chicago", default);
             var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
-            Guid legacyMessage = Guid.NewGuid(), pageMessage = Guid.NewGuid(), page = Guid.NewGuid();
+            Guid pageMessage = Guid.NewGuid(), page = Guid.NewGuid();
             try
             {
                 await using (var connection = new NpgsqlConnection(scope.ConnectionString))
@@ -326,30 +325,28 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     await connection.OpenAsync();
                     await using var seed = new NpgsqlCommand("""
                         INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
-                        VALUES (@legacy_message, @owner, @conversation, 'user', 'A fact dreamed once.', '2026-07-01T00:00:00Z'),
-                               (@page_message, @owner, @conversation, 'user', 'A fact on a page.', '2026-07-01T01:00:00Z');
+                        VALUES (@page_message, @owner, @conversation, 'user', 'A fact on a page.', '2026-07-01T01:00:00Z');
                         INSERT INTO memory_maintenance_runs (
                             id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
                             completed_at, created_at, updated_at)
                         VALUES (@run, @owner, @agent, @conversation, 'dream', 'succeeded', '2026-07-09T00:30:00Z',
                             '2026-07-09T00:50:00Z', '2026-07-09T00:30:00Z', '2026-07-09T00:50:00Z');
-                        INSERT INTO memory_dream_receipts (
-                            source_message_id, owner_user_id, agent_id, maintenance_run_id,
-                            outcome, content_hash, projection_version, stage, created_at)
-                        SELECT id, @owner, @agent, @run, 'processed',
-                            sha256(convert_to(content, 'UTF8')), @projection, 1, '2026-07-09T00:40:00Z'
-                        FROM messages WHERE id=@legacy_message;
                         INSERT INTO memory_dream_pages (
                             id, owner_user_id, agent_id, conversation_id, current_stage,
                             stage_one_completed_at, available_at)
                         VALUES (@page, @owner, @agent, @conversation, 2, '2026-07-09T00:45:00Z', '2026-07-10T00:30:00Z');
                         INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
                         VALUES (@page, 0, @page_message);
+                        INSERT INTO memory_dream_receipts (
+                            source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                            outcome, content_hash, projection_version, stage, page_id, created_at)
+                        SELECT id, @owner, @agent, @run, 'processed',
+                            sha256(convert_to(content, 'UTF8')), @projection, 1, @page, '2026-07-09T00:45:00Z'
+                        FROM messages WHERE id=@page_message;
                         """, connection);
                     seed.Parameters.AddWithValue("owner", scope.Owner);
                     seed.Parameters.AddWithValue("agent", scope.Agent);
                     seed.Parameters.AddWithValue("conversation", scope.Conversation);
-                    seed.Parameters.AddWithValue("legacy_message", legacyMessage);
                     seed.Parameters.AddWithValue("page_message", pageMessage);
                     seed.Parameters.AddWithValue("page", page);
                     seed.Parameters.AddWithValue("run", Guid.NewGuid());
@@ -367,16 +364,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     }
                 }
 
-                // Deployed 9 July 14:00 CDT: one catch-up run for the day that has started.
-                Assert.Equal(Utc("2026-07-09T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-07-09T19:00:00Z"))[^1]);
-                var catchUp = await ClaimDreamAsync();
-                var legacy = await store.LoadDreamMessageBatchAsync(catchUp, 10, legacyStageOne: true);
-                Assert.Equal([legacyMessage], legacy.Messages.Select(message => message.Id));
-                Assert.Null(await store.LoadDueDreamPageAsync(catchUp));
-                Assert.True(await store.CompleteAsync(catchUp));
-
-                // The page came due at 19:30 that evening; it waits for midnight, then is loaded.
-                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-07-10T01:00:00Z")).Count);
+                // Deployed 9 July 14:00 CDT: nothing is due yet. The page came due at 19:30 that evening; it waits for
+                // midnight, then is loaded.
+                Assert.Single(await PassAsync(scope, clock, store, "2026-07-09T19:00:00Z"));
+                Assert.Single(await PassAsync(scope, clock, store, "2026-07-10T01:00:00Z"));
                 Assert.Equal(Utc("2026-07-10T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-07-10T05:00:10Z"))[^1]);
                 var midnight = await ClaimDreamAsync();
                 var due = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(midnight));

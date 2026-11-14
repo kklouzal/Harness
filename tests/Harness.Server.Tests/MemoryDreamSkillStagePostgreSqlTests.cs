@@ -8,8 +8,8 @@ namespace Harness.Server.Tests;
 
 public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 {
-    /// <summary>Dreaming's stage 4 (DreamSkillStage, schema 30) and the schedule that came with it: a page continues from
-    /// stage 3 to the skill stage only while skill learning is on, the conversation may be learned from and a window
+    /// <summary>Dreaming's skill stage (DreamSkillStage, stage 2 since schema 31) and the schedule that came with it: a page
+    /// continues from the memory review to the skill stage only while skill learning is on, the conversation may be learned from and a window
     /// holding its messages was skipped by the evidence gate or is undecided; the stage decides Run, Skip or Wait once as
     /// it starts, writes no memory, and marks the skipped windows it flags for one-per-scope promotion. Full pages are
     /// dreamed at midnight; a conversation's partial tail only once it has been idle.</summary>
@@ -75,15 +75,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 return (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2));
             }
 
-            // The conversation's one Dream page: (stage, stage 3 done, stage 4 done, closed, available_at, stage-4 receipts).
+            // The conversation's one Dream page: (stage, memory review done, skill review done, closed, available_at, skill receipts).
             internal async Task<(int Stage, bool MemoryDone, bool SkillDone, bool Completed, DateTime AvailableAt, long SkillReceipts)> PageAsync()
             {
                 await using var connection = new NpgsqlConnection(ConnectionString);
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using var command = new NpgsqlCommand("""
-                    SELECT current_stage, stage_three_completed_at IS NOT NULL, stage_four_completed_at IS NOT NULL,
+                    SELECT current_stage, stage_one_completed_at IS NOT NULL, stage_two_completed_at IS NOT NULL,
                            completed_at IS NOT NULL, available_at,
-                           (SELECT count(*) FROM memory_dream_receipts receipt WHERE receipt.page_id=page.id AND receipt.stage=4)
+                           (SELECT count(*) FROM memory_dream_receipts receipt WHERE receipt.page_id=page.id AND receipt.stage=2)
                     FROM memory_dream_pages page WHERE conversation_id=@conversation;
                     """, connection);
                 command.Parameters.AddWithValue("conversation", Conversation);
@@ -130,7 +130,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             }
         }
 
-        // The memory stages return no edits; the skill stage returns the signals given (citing supplied handles).
+        // The memory review returns no edits; the skill stage returns the signals given (citing supplied handles).
         private static MemoryMaintenanceCoordinator SkillCoordinator(Scene scene, List<(int Stage, int Messages)> reviews,
             Func<int, object[]>? signals = null, List<string>? prefixes = null) =>
             Coordinator(scene.Owner, async request =>
@@ -175,12 +175,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
             await DrainAsync(scene, coordinator);
 
-            // The three memory reviews and the skill review, back to back in one run; the page then closes.
-            Assert.Equal([(1, 2), (2, 2), (3, 2), (4, 2)], reviews);
-            // All four send the same contract and page source, byte for byte: only the stage task differs.
+            // The memory review and the skill review, back to back in one run; the page then closes.
+            Assert.Equal([(1, 2), (2, 2)], reviews);
+            // Both send the same contract and page source, byte for byte: only the stage task differs.
             Assert.Single(prefixes.Distinct());
             var page = await scene.PageAsync();
-            Assert.Equal((4, true, true, true, 2L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
+            Assert.Equal((2, true, true, true, 2L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
             Assert.Equal(MaintenanceTestClock.Shared.DayStart, page.AvailableAt);
             Assert.Equal(1L, await DreamRunCountAsync(scene.ConnectionString, scene.Conversation));
 
@@ -205,25 +205,25 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var coordinator = SkillCoordinator(scene, reviews,
                 supplied => [Signal("discovered_technique", "Check each planned beat against the brief before writing.", "m1")]);
             await DrainAsync(scene, coordinator, async () => await scene.ScalarAsync<long>(
-                "SELECT count(*) FROM memory_dream_pages WHERE conversation_id=@conversation AND current_stage=4") == 1);
-            // Hold the stage to one message per chunk (a retained retry window of stage 4, which schema 30 allows).
+                "SELECT count(*) FROM memory_dream_pages WHERE conversation_id=@conversation AND current_stage=2") == 1);
+            // Hold the stage to one message per chunk (a retained retry window of the skill stage).
             await scene.ExecuteAsync("""
-                UPDATE memory_dream_pages SET stage_chunk_limit=1, stage_retry_stage=4, stage_retry_until_item=2
-                WHERE conversation_id=@conversation AND current_stage=4;
+                UPDATE memory_dream_pages SET stage_chunk_limit=1, stage_retry_stage=2, stage_retry_until_item=2
+                WHERE conversation_id=@conversation AND current_stage=2;
                 """);
 
             await DrainAsync(scene, coordinator);
 
-            Assert.Equal([(1, 2), (2, 2), (3, 2), (4, 1), (4, 1)], reviews);
+            Assert.Equal([(1, 2), (2, 1), (2, 1)], reviews);
             Assert.Equal("queued:dreaming:discovered_technique", (await scene.WindowAsync(scene.Window)).Flag);
             var page = await scene.PageAsync();
-            Assert.Equal((4, true, true, 2L), (page.Stage, page.SkillDone, page.Completed, page.SkillReceipts));
+            Assert.Equal((2, true, true, 2L), (page.Stage, page.SkillDone, page.Completed, page.SkillReceipts));
         }
 
         // Without skill learning, from a conversation whose binding blocks memory lookups, or with no window left to
-        // flag, a page ends after the memory review and never takes stage 4.
+        // flag, a page ends after the memory review and never takes the skill stage.
         [PostgreSqlFact]
-        public async Task APageEndsAfterStageThreeWhenItsConversationDoesNotQualify()
+        public async Task APageEndsAfterTheMemoryReviewWhenItsConversationDoesNotQualify()
         {
             foreach (var (name, stage, flag, mode, blocked) in new[]
             {
@@ -243,14 +243,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         """, ("account", Guid.NewGuid()), ("type", CloakChannelAdapter.Type));
                 var reviews = new List<(int Stage, int Messages)>();
                 await DrainAsync(scene, SkillCoordinator(scene, reviews));
-                Assert.Equal([(1, 2), (2, 2), (3, 2)], reviews);
+                Assert.Equal([(1, 2)], reviews);
                 var page = await scene.PageAsync();
-                Assert.Equal((3, true, false, true, 0L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
+                Assert.Equal((1, true, false, true, 0L), (page.Stage, page.MemoryDone, page.SkillDone, page.Completed, page.SkillReceipts));
                 Assert.Equal(flag, (await scene.WindowAsync(scene.Window)).Flag);
             }
         }
 
-        // A window still waiting for the evidence gate makes the page continue to stage 4, which then waits a night (the
+        // A window still waiting for the evidence gate makes the page continue to the skill stage, which then waits a night (the
         // page stays open, reported as a skill review). Two days after the memory review it stops waiting and, with no
         // skipped window to flag, the page ends unread.
         [PostgreSqlFact]
@@ -262,21 +262,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var store = new MemoryMaintenanceStore(scene.ConnectionString, MaintenanceTestClock.Shared);
 
             await DrainAsync(scene, coordinator);
-            Assert.Equal([(1, 2), (2, 2), (3, 2)], reviews);
+            Assert.Equal([(1, 2)], reviews);
             var waiting = await scene.PageAsync();
-            Assert.Equal((4, true, false, false, 0L), (waiting.Stage, waiting.MemoryDone, waiting.SkillDone, waiting.Completed, waiting.SkillReceipts));
+            Assert.Equal((2, true, false, false, 0L), (waiting.Stage, waiting.MemoryDone, waiting.SkillDone, waiting.Completed, waiting.SkillReceipts));
             Assert.Equal(MaintenanceTestClock.Shared.DayStart.AddDays(1), waiting.AvailableAt);
             var status = await store.GetStatusAsync(scene.Owner, scene.Agent, TestContext.Current.CancellationToken);
-            Assert.Equal((1L, 1L, 0L), (status.PendingDreamPages, status.StageFourPages, status.StageThreePages));
+            Assert.Equal((1L, 1L, 0L), (status.PendingDreamPages, status.StageTwoPages, status.StageOnePages));
             var transcript = Assert.Single(status.Transcripts);
-            Assert.Equal(1L, transcript.StageFourPages);
+            Assert.Equal((1L, 0L), (transcript.StageTwoPages, transcript.StageOnePages));
             Assert.Equal(new(MemoryDreamForecast.NextStage, MaintenanceTestClock.Shared.DayStart.AddDays(1)), store.DreamForecast(transcript));
 
             // Three days after the memory review, at a later night's run: the wait is over and nothing was skipped.
             await scene.ExecuteAsync("""
-                UPDATE memory_dream_pages SET stage_one_completed_at=@day_start - interval '3 days',
-                    stage_two_completed_at=@day_start - interval '3 days', stage_three_completed_at=@day_start - interval '3 days',
-                    available_at=@day_start
+                UPDATE memory_dream_pages SET stage_one_completed_at=@day_start - interval '3 days', available_at=@day_start
                 WHERE conversation_id=@conversation;
                 UPDATE memory_maintenance_runs SET cutoff_at=cutoff_at - interval '24 hours 1 minute',
                     created_at=created_at - interval '24 hours 1 minute', completed_at=completed_at - interval '24 hours 1 minute'
@@ -285,9 +283,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
             Assert.Equal(2L, await DreamRunCountAsync(scene.ConnectionString, scene.Conversation));
             await DrainAsync(scene, coordinator);
-            Assert.Equal(3, reviews.Count);
+            Assert.Single(reviews);
             var ended = await scene.PageAsync();
-            Assert.Equal((4, true, true, 0L), (ended.Stage, ended.SkillDone, ended.Completed, ended.SkillReceipts));
+            Assert.Equal((2, true, true, 0L), (ended.Stage, ended.SkillDone, ended.Completed, ended.SkillReceipts));
             Assert.Equal(("discovery", (string?)null), ((await scene.WindowAsync(scene.Window)).Stage, (await scene.WindowAsync(scene.Window)).Flag));
         }
 

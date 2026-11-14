@@ -51,20 +51,15 @@ internal sealed class StorageGovernanceStore
     internal const int CleanupBatchSize = 100;
     // One predicate governs status and final locked retirement selection. Age
     // does not retire files still participating in active source/run work.
-    // A memory vector whose message was dreamed through stage three on a finished page and certified by a complete
-    // consolidation after its last Dream candidate and Wiki change. Aliases: memory, message, conversation, receipt
-    // (stage 3) and dream_page. The status count and the retirement selection use exactly this predicate.
+    // A memory vector whose message the memory review (Dreaming's stage 1) processed on its page and certified by a
+    // complete consolidation after its last Dream candidate and Wiki change. Aliases: memory, message, conversation,
+    // receipt (stage 1) and dream_page. The status count and the retirement selection use exactly this predicate.
     private const string RetirableSemanticIndexSql = """
         receipt.outcome='processed'
         AND receipt.content_hash=memory.content_hash
         AND receipt.projection_version=@projection_version
-        AND dream_page.stage_three_completed_at IS NOT NULL
-        -- A stage-3 receipt proves the whole memory review only when no memory stage
-        -- recorded this message as unprocessable; such a message stays indexed. The skill
-        -- stage (4) reads no memory and does not count.
-        AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
-          WHERE unreviewed.source_message_id=message.id
-            AND unreviewed.outcome='unprocessable' AND unreviewed.stage<=3)
+        -- A message the memory review recorded as unprocessable stays indexed (its receipt is not 'processed').
+        AND dream_page.stage_one_completed_at IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
           WHERE active_candidate.owner_user_id=message.owner_user_id
             AND active_candidate.agent_id=conversation.agent_id
@@ -181,7 +176,7 @@ internal sealed class StorageGovernanceStore
                  JOIN messages message ON message.id=memory.source_message_id
                  JOIN conversations conversation ON conversation.id=message.conversation_id
                  JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-                    AND receipt.stage=3
+                    AND receipt.stage=1
                  JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
                 WHERE memory.owner_user_id=@owner AND message.created_at < @cutoff
                   AND {RetirableSemanticIndexSql}),
@@ -196,7 +191,7 @@ internal sealed class StorageGovernanceStore
                   AND {TranscriptVisibility.MessageSql("message")}
                   AND {MemoryMaintenanceStore.DreamMessageEligibleSql("message", "run", "'infinity'::timestamptz")}
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                    WHERE receipt.source_message_id=message.id AND receipt.stage=3
+                    WHERE receipt.source_message_id=message.id AND receipt.stage=1
                       AND receipt.projection_version=@projection_version)),
               (SELECT count(*) FROM channel_inbound_events
                 WHERE owner_user_id=@owner AND content IS NOT NULL),
@@ -271,7 +266,7 @@ internal sealed class StorageGovernanceStore
                 AND agent.owner_user_id=conversation.owner_user_id
             JOIN users owner ON owner.id=message.owner_user_id
             JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-                AND receipt.stage=3
+                AND receipt.stage=1
             JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
             WHERE message.owner_user_id=@owner_user_id AND message.created_at < @cutoff
               AND {RetirableSemanticIndexSql}

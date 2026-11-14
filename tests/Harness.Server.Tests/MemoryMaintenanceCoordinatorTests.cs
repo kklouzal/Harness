@@ -90,7 +90,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Equal(1, evidence.GetProperty("minItems").GetInt32());
         Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
             evidence.GetProperty("maxItems").GetInt32());
-        Assert.Contains("at most sixteen message ids, such as m3, copied exactly from messages[].id", MemoryMaintenanceCoordinator.DreamStageOneTask);
+        Assert.Contains("at most sixteen message ids, such as m3, copied exactly from messages[].id", MemoryMaintenanceCoordinator.DreamMemoryTask);
         Assert.Equal(16, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages);
 
         var messages = Enumerable.Range(0, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1)
@@ -209,18 +209,18 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 { Tools = DreamSkillStage.Outline([("exec", "failed", "make"), ("exec", "succeeded", "make -j4")]) }
         ];
         var source = MemoryMaintenanceCoordinator.SerializeDreamSource(page);
-        var requests = new[] { 1, 2, 3, DreamSkillStage.Stage }
+        var requests = new[] { 1, DreamSkillStage.Stage }
             .Select(stage => MemoryMaintenanceCoordinator.DreamMessages(stage, source)).ToArray();
         // The shared prefix: one system contract and one page source (outlines included, no stage field) for all stages.
         Assert.All(requests, request => Assert.Equal(3, request.Length));
         Assert.Single(requests.Select(request => request[0].Content).Distinct());
         Assert.Single(requests.Select(request => request[1].Content).Distinct());
-        Assert.Equal(4, requests.Select(request => request[2].Content).Distinct().Count());
+        Assert.Equal(2, requests.Select(request => request[2].Content).Distinct().Count());
         Assert.DoesNotContain("reviewStage", source, StringComparison.Ordinal);
         Assert.Contains("\"tools\":\"exec failed: make\\nexec succeeded: make -j4\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("\"tools\"", MemoryMaintenanceCoordinator.SerializeDreamSource(page[..1]), StringComparison.Ordinal);
-        // Admission sizes every stage with the longest task, so the stages cut the same chunks.
-        Assert.Equal(new[] { 1, 2, 3, DreamSkillStage.Stage }.Max(stage =>
+        // Admission sizes both stages with the longer task, so the stages cut the same chunks.
+        Assert.Equal(new[] { 1, DreamSkillStage.Stage }.Max(stage =>
                 System.Text.Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamTask(stage))),
             System.Text.Encoding.UTF8.GetByteCount(MemoryMaintenanceCoordinator.DreamTask(MemoryMaintenanceCoordinator.DreamPageSizingStage)));
     }

@@ -10,7 +10,7 @@ import {
 type Transcript = MemoryMaintenanceStatus['transcripts'][number]
 const now = Date.parse('2026-11-10T18:00:00Z')
 const transcript = (overrides: Partial<Transcript>): Transcript => ({
-  conversationId: 'c', title: 'Plan', backlogMessages: 12, openPages: 0, stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0,
+  conversationId: 'c', title: 'Plan', backlogMessages: 12, openPages: 0, stageOnePages: 0, stageTwoPages: 0,
   nextEligibleAt: null, lastDreamedAt: null, activeStatus: null, newMessages: 0, newMessagesEligibleAt: null, lastRunStatus: null,
   lastRunError: null, lastRunAt: null, nextRunState: 'none', nextRunAt: null, ...overrides,
 })
@@ -19,7 +19,7 @@ const routine = { status: 'succeeded' as const, cutoffAt: '2026-11-10T06:00:00Z'
   ambiguousCount: 0, chunkCount: 0, consolidationComplete: false, embeddingUnavailable: false, attempts: 0, lastError: null,
   completedAt: '2026-11-10T06:40:00Z', lastSucceededAt: '2026-11-10T06:40:00Z', nextDueAt: '2026-11-11T06:00:00Z' }
 const status = (overrides: Partial<MemoryMaintenanceStatus>): MemoryMaintenanceStatus => ({
-  pageCount: 87, dreamBacklog: 40, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0,
+  pageCount: 87, dreamBacklog: 40, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0,
   activeDreamTranscripts: 0, unprocessableDreamMessages: 0, idleHours: 8, consolidationAssuranceDays: 30,
   consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 24, consolidationProgress: null, transcripts: [], dream: null,
   consolidation: null, ...overrides,
@@ -51,7 +51,7 @@ test('a conversation\'s Dream wait says when it is next reviewed and why not soo
   assert.doesNotMatch(failed.why, /provider_timeout/)
 
   // A page's stages run back to back, so an open page waiting a night is usually a deferred skill review.
-  const nextStage = describeDreamWait(transcript({ nextRunState: 'next_stage', nextRunAt: at, openPages: 2, stageFourPages: 2 }), 8, now)!
+  const nextStage = describeDreamWait(transcript({ nextRunState: 'next_stage', nextRunAt: at, openPages: 2, stageTwoPages: 2 }), 8, now)!
   assert.match(nextStage.why, /^A batch continues its review at the next midnight \(a skill review can wait a night/)
   assert.doesNotMatch(nextStage.why, /of 3/)
   assert.match(describeDreamWait(transcript({ nextRunState: 'next_midnight', nextRunAt: at }), 6, now)!.why, /quiet for 6 hours\.$/)

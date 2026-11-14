@@ -214,11 +214,10 @@ export type MemoryMaintenanceStatus = {
   dreamBacklog: number
   pendingDreamPages: number
   delayedDreamPages: number
+  /** Open batches in the memory review (Dreaming's stage 1). */
   stageOnePages: number
+  /** Open batches waiting for the skill review (Dreaming's stage 2). */
   stageTwoPages: number
-  stageThreePages: number
-  /** Open batches waiting for the skill review (Dreaming's stage 4). Absent from older servers. */
-  stageFourPages?: number
   activeDreamTranscripts: number
   unprocessableDreamMessages: number
   /** A conversation's unfinished tail is dreamed once it has been idle this long at midnight; full pages always. */
@@ -249,8 +248,6 @@ export type MemoryMaintenanceStatus = {
     openPages: number
     stageOnePages: number
     stageTwoPages: number
-    stageThreePages: number
-    stageFourPages?: number
     nextEligibleAt: string | null
     lastDreamedAt: string | null
     activeStatus: 'pending' | 'processing' | null
