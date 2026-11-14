@@ -40,6 +40,17 @@ export type CronRunSummary = CronRunDelivery & {
 /** Where a job was created and its results go; `available` is whether that place can still be reached. */
 export type CronOrigin = { kind: 'conversation' | 'channel' | 'voice'; title: string | null; available: boolean }
 
+/** A channel named as the bindings page names it: the Harness display name, and the channel's own name as Cloak last listed it. */
+type CronChannelNames = { id: string; displayName: string; channelName: string | null; thread: boolean }
+
+/** The text channel binding chosen in the Cron view to take a job's results; `unavailable` says why it cannot now (null: it can). */
+export type CronDeliveryBinding = CronChannelNames & { unavailable: string | null }
+
+/** One of the agent's bindings under "Deliver results to": offered when `unavailable` is null (an enabled text channel or
+ * thread of a server), otherwise listed unselectable with that reason. `memoryLookupsBlocked`: a multi-user channel without
+ * memory lookups, so the job's runs cannot look up the agent's memory either. */
+export type CronDeliveryChannel = CronChannelNames & { memoryLookupsBlocked: boolean; unavailable: string | null }
+
 /** Weekday bits of a calendar schedule: 1 Monday … 64 Sunday. */
 export const CRON_EVERY_DAY = 127
 export const CRON_WEEKDAYS = 31
@@ -80,6 +91,8 @@ export type CronJob = Partial<NodeAssignment> & {
   /** Whether each run's reply is sent to where the job was created. */
   deliverToOrigin?: boolean
   origin?: CronOrigin | null
+  /** The channel chosen to take each run's reply instead (never together with deliverToOrigin). */
+  deliveryBinding?: CronDeliveryBinding | null
 }
 
 /** The owned create endpoint supplies this exact relative resource Location.
@@ -112,7 +125,10 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
       || !(value.deliverToOrigin === undefined || typeof value.deliverToOrigin === 'boolean')
       || !(value.origin === undefined || value.origin === null || isRecord(value.origin)
         && (value.origin.kind === 'conversation' || value.origin.kind === 'channel' || value.origin.kind === 'voice')
-        && (value.origin.title === null || typeof value.origin.title === 'string') && typeof value.origin.available === 'boolean'))
+        && (value.origin.title === null || typeof value.origin.title === 'string') && typeof value.origin.available === 'boolean')
+      || !(value.deliveryBinding === undefined || value.deliveryBinding === null || validChannelNames(value.deliveryBinding)
+        && (value.deliveryBinding.unavailable === null || text(value.deliveryBinding.unavailable, 500)))
+      || value.deliverToOrigin === true && isRecord(value.deliveryBinding))
     throw new Error('Scheduled job data is invalid, stale, or belongs to another agent. Refresh the job list.')
   if (expectedRevision !== undefined && value.revision !== expectedRevision)
     throw new Error('Scheduled job changed after this write. Review the current server revision before saving this draft.')
@@ -129,6 +145,46 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
 }
 
 const CRON_LOCAL_TIME = /^([01]\d|2[0-3]):[0-5]\d$/
+
+function validChannelNames(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && isUuid(value.id) && typeof value.displayName === 'string' && value.displayName.length >= 1
+    && value.displayName.length <= 200 && hasServerText(value.displayName)
+    && (value.channelName === null || typeof value.channelName === 'string' && value.channelName.length <= 500 && hasServerText(value.channelName))
+    && typeof value.thread === 'boolean'
+}
+
+/** The agent's bindings for "Deliver results to", each offered or with why not (`GET /api/agents/{id}/cron-delivery-channels`). */
+export function decodeCronDeliveryChannels(value: unknown): CronDeliveryChannel[] {
+  if (!isRecord(value) || !Array.isArray(value.items)
+      || !value.items.every((item) => validChannelNames(item) && typeof item.memoryLookupsBlocked === 'boolean'
+        && (item.unavailable === null || typeof item.unavailable === 'string' && item.unavailable.length <= 500 && hasServerText(item.unavailable))))
+    throw new Error('The channel list for scheduled results is invalid.')
+  return value.items as CronDeliveryChannel[]
+}
+
+/** A channel's label, by names only: "Ops room (#ops)", "Ops room (a thread in #ops)", or the display name when Cloak sent no name. */
+export function cronChannelLabel(channel: CronChannelNames): string {
+  if (channel.channelName === null) return channel.displayName
+  return `${channel.displayName} (${channel.thread ? `a thread in #${channel.channelName}` : `#${channel.channelName}`})`
+}
+
+/** Whether the job sends its results anywhere: where it was created, or a chosen channel. */
+export function cronJobDelivers(job: Pick<CronJob, 'deliverToOrigin' | 'deliveryBinding'>): boolean {
+  return Boolean(job.deliverToOrigin || job.deliveryBinding)
+}
+
+/** Where the job's results go, for its summary: "Results: Run history only", "Results: the channel Ops room (#ops)" … */
+export function cronDestinationText(job: Pick<CronJob, 'deliverToOrigin' | 'deliveryBinding' | 'origin'>): string {
+  if (job.deliveryBinding) {
+    const where = `Results: the channel ${cronChannelLabel(job.deliveryBinding)}`
+    return job.deliveryBinding.unavailable ? `${where}, unreachable now: ${lowerFirst(job.deliveryBinding.unavailable)}` : where
+  }
+  if (job.deliverToOrigin && job.origin) {
+    const where = `Results: ${job.origin.kind === 'conversation' ? 'the conversation' : 'the channel'}${job.origin.title ? ` “${job.origin.title}”` : ' that created it'}`
+    return job.origin.available ? where : `${where}, which can no longer be reached`
+  }
+  return 'Results: Run history only'
+}
 
 function validCalendar(localTime: unknown, weekdays: unknown): boolean {
   if ((localTime ?? null) === null && (weekdays ?? null) === null) return true
@@ -265,7 +321,7 @@ export function cronJobIsActive(job: CronJob): boolean {
 export function cronJobIsSettling(job: CronJob): boolean {
   return cronJobIsActive(job) || (job.pending && job.held !== 'provider' && !job.pausedAt)
     // A finished run whose reply is still to be delivered (a few seconds, or once its conversation is free).
-    || Boolean(job.deliverToOrigin && job.lastRun && job.lastRun.completedAt && !job.lastRun.delivery)
+    || Boolean(cronJobDelivers(job) && job.lastRun && job.lastRun.completedAt && !job.lastRun.delivery)
 }
 
 export function cronJobStatus(job: CronJob): string {

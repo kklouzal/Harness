@@ -345,6 +345,8 @@ async function runScenario(index, name, view, body, configure = () => {}) {
       return json(receipt === 'laterRevision' ? external : saved, method === 'POST' ? 201 : 200)
     }
     if (p === `/api/agents/${ids.agent}/cron-jobs` && method === 'GET') return json(state.jobs)
+    // The cron editor's "Deliver results to" channels: this agent has none.
+    if (p === `/api/agents/${ids.agent}/cron-delivery-channels` && method === 'GET') return json({ items: [] })
     if (p === `/api/agents/${ids.agent}/cron-jobs` && method === 'POST' || p.startsWith('/api/cron-jobs/') && method === 'PUT') {
       const values = request.postDataJSON(), current = state.jobs.find(job => job.id === p.split('/').at(-1))
       if (method === 'PUT' && values.expectedRevision !== current.revision)

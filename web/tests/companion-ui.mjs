@@ -247,6 +247,7 @@ async function open(browser, origin, width, height, s) {
     if (pathname === '/api/notifications/state/v2') return json(attentionPage(url))
     if (pathname === '/api/skills/settings') return json({ mode: 'disabled' })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Not part of this fixture.' } })
+    if (pathname === `/api/agents/${agentId}/cron-delivery-channels`) return json({ items: [] })
     if (pathname === `/api/agents/${agentId}/cron-jobs`) {
       if (method === 'POST') { s.jobs = [...s.jobs, cronJob({ id: '77777777-7777-4777-8777-777777777778', revision: 0, ...request.postDataJSON() })]; return route.fulfill({ status: 201, headers: { Location: '/api/cron-jobs/77777777-7777-4777-8777-777777777778' }, json: s.jobs.at(-1) }) }
       return json(s.jobs)

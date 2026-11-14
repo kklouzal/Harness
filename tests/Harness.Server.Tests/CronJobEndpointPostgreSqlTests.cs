@@ -440,6 +440,122 @@ public sealed class CronJobEndpointPostgreSqlTests
         }
     }
 
+    // "Deliver results to" in the Cron editor: the choices are the agent's enabled text channels, by name; a voice, foreign
+    // or other agent's binding is refused with a code, and one destination is chosen at a time.
+    [PostgreSqlFact]
+    public async Task AChosenChannelBindingIsOfferedValidatedAndShownByName()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-binding-{Guid.NewGuid():N}", "Cron Binding User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"cron-binding-other-{Guid.NewGuid():N}", "Other Binding User"));
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var handler = new ModelCatalogHandler();
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => handler));
+            using var client = factory.CreateClient();
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Byte", systemPrompt = "Work carefully." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            var (account, text, voice, sibling, siblingAgent) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            var (forum, direct) = (Guid.NewGuid(), Guid.NewGuid());
+            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString, """
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@sibling_agent,@owner,'Virrel','Virrel');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES
+                    (@text,@owner,@agent,'Ops'),(@voice,@owner,@agent,'Lounge'),(@sibling,@owner,@sibling_agent,'Other');
+                INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state) VALUES(@account,@owner,'Cloak','cloak','not_required');
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                        native_scope_id,native_conversation_id,channel_mode,multi_user,native_conversation_name,native_conversation_name_observed_at)
+                    VALUES(@text,@owner,@account,@agent,@text,'Ops room','group','server','ops','text',TRUE,'ops',clock_timestamp()),
+                          (@voice,@owner,@account,@agent,@voice,'Lounge','group','server','lounge','voice',FALSE,NULL,NULL),
+                          (@sibling,@owner,@account,@sibling_agent,@sibling,'Other room','group','server','other','text',FALSE,NULL,NULL);
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@forum,@owner,@agent,'Ideas'),(@direct,@owner,@agent,'Kim');
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                        native_scope_id,native_conversation_id,channel_mode,routing_mode)
+                    VALUES(@forum,@owner,@account,@agent,@forum,'Ideas','group','server','ideas','text','subconversation'),
+                          (@direct,@owner,@account,@agent,@direct,'Kim','direct',NULL,'kim','text','single');
+                """, ("owner", owner.Id), ("agent", agent.Id), ("sibling_agent", siblingAgent), ("account", account),
+                ("text", text), ("voice", voice), ("sibling", sibling), ("forum", forum), ("direct", direct));
+            Dictionary<string, object?> Body(params (string Name, object? Value)[] fields)
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["prompt"] = "Post the stand-up notes.", ["intervalSeconds"] = 86_400, ["maxRunDurationSeconds"] = 600,
+                    ["isolated"] = false, ["oneShot"] = false, ["providerId"] = provider.Id, ["model"] = provider.Model, ["reasoningEffort"] = null
+                };
+                foreach (var (name, value) in fields) body[name] = value;
+                return body;
+            }
+
+            // Only the agent's enabled text channel is offered, with its names and whether its runs lose memory lookups; its
+            // other bindings follow by name, each with why it is not (the other agent's is not listed).
+            var channels = (await client.GetFromJsonAsync<JsonElement>($"/api/agents/{agent.Id}/cron-delivery-channels", token)).GetProperty("items")
+                .EnumerateArray().ToArray();
+            var offered = channels[0];
+            Assert.Equal((text, "Ops room", "ops", false, true, JsonValueKind.Null), (offered.GetProperty("id").GetGuid(), offered.GetProperty("displayName").GetString(),
+                offered.GetProperty("channelName").GetString(), offered.GetProperty("thread").GetBoolean(), offered.GetProperty("memoryLookupsBlocked").GetBoolean(),
+                offered.GetProperty("unavailable").ValueKind));
+            Assert.Equal([(forum, "This is a forum, where every message needs a post of its own; results go only to a text channel or thread."),
+                    (direct, "This is a direct message; results go only to a server channel or thread."),
+                    (voice, "This is a voice channel; results are never spoken.")],
+                channels[1..].Select(item => (item.GetProperty("id").GetGuid(), item.GetProperty("unavailable").GetString())));
+            await using (var otherFactory = new DatabaseApplicationFactory(connectionString, other))
+            using (var foreign = otherFactory.CreateClient())
+            {
+                using var hidden = await foreign.GetAsync($"/api/agents/{agent.Id}/cron-delivery-channels", token);
+                Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            }
+
+            foreach (var (refusedBody, code) in new[]
+            {
+                (Body(("deliveryBindingId", voice)), "voice_binding"),
+                (Body(("deliveryBindingId", sibling)), "binding_agent"),
+                (Body(("deliveryBindingId", Guid.NewGuid())), "binding_not_found"),
+                (Body(("deliveryBindingId", forum)), "binding_unavailable"),
+                (Body(("deliveryBindingId", direct)), "binding_unavailable"),
+                (Body(("deliveryBindingId", text), ("deliverToOrigin", true)), null),
+            })
+            {
+                using var refused = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs", refusedBody, token);
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+                var error = await refused.Content.ReadFromJsonAsync<JsonElement>(token);
+                if (code is not null) Assert.Equal(code, error.GetProperty("code").GetString());
+            }
+            Assert.Equal(0L, await SchemaVersionFivePostgreSqlTests.ScalarAsync<long>(connectionString, "SELECT count(*) FROM cron_jobs WHERE owner_user_id=@owner", ("owner", owner.Id)));
+
+            using var create = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs", Body(("deliveryBindingId", text)), token);
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var job = await create.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.False(job.GetProperty("deliverToOrigin").GetBoolean());
+            var chosen = job.GetProperty("deliveryBinding");
+            Assert.Equal((text, "Ops room", "ops", JsonValueKind.Null), (chosen.GetProperty("id").GetGuid(), chosen.GetProperty("displayName").GetString(),
+                chosen.GetProperty("channelName").GetString(), chosen.GetProperty("unavailable").ValueKind));
+
+            // Disabled later: an edit that keeps the choice still saves and says why it cannot be reached; choosing it anew is refused.
+            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString, "UPDATE channel_bindings SET enabled=FALSE WHERE id=@text", ("text", text));
+            using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{job.GetProperty("id").GetGuid()}",
+                Body(("expectedRevision", job.GetProperty("revision").GetInt64()), ("prompt", "Post the notes.")), token);
+            Assert.Equal(HttpStatusCode.OK, keep.StatusCode);
+            job = await keep.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal("This channel binding is disabled.", job.GetProperty("deliveryBinding").GetProperty("unavailable").GetString());
+            // Nowhere: both fields name the destination together.
+            using var nowhere = await client.PutAsJsonAsync($"/api/cron-jobs/{job.GetProperty("id").GetGuid()}",
+                Body(("expectedRevision", job.GetProperty("revision").GetInt64()), ("deliverToOrigin", false), ("deliveryBindingId", null)), token);
+            job = await nowhere.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("deliveryBinding").ValueKind);
+            using var disabled = await client.PutAsJsonAsync($"/api/cron-jobs/{job.GetProperty("id").GetGuid()}",
+                Body(("expectedRevision", job.GetProperty("revision").GetInt64()), ("deliveryBindingId", text)), token);
+            Assert.Equal(HttpStatusCode.BadRequest, disabled.StatusCode);
+            Assert.Equal("binding_unavailable", (await disabled.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("code").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     private sealed class ModelCatalogHandler : HttpMessageHandler
     {
         internal List<string> Paths { get; } = [];
