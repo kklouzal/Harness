@@ -61,7 +61,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         "Read the whole page once, decide what is material, and answer; do not re-check a finished draft.\n" +
         "\n" +
         "Material, when the page establishes it:\n" +
-        "- People: who someone is, their role or relationships; standing preferences and instructions, such as how they want to be addressed, answered or worked with. " +
+        "- People: who someone is, their role or relationships; standing preferences and instructions, such as how they want to be addressed or answered, and how they want work done (for example a design before code, or reviews before decisions). " +
         "In a group conversation, attribute each one to the named speaker.\n" +
         "- Personas and characters that the user defines or keeps using: identity, traits, appearance and relationships, as stated or consistently kept. " +
         "Events of one scene are not traits.\n" +
@@ -71,9 +71,9 @@ internal sealed class MemoryMaintenanceCoordinator(
         "- Changes: when a user message changes, corrects or retracts something stated earlier, in this page or before it, emit revise with the new state and what it replaces (or forget when it is withdrawn without replacement), citing that user message. " +
         "Only user_request messages can change or withdraw knowledge.\n" +
         "\n" +
-        "Not material: small talk, jokes and banter; the play-by-play of a scene or story; requests that only concern the current task; progress reports, defect lists, measurements, pixel values and styling details that the next edit changes; one-off runtime events; recommendations or options that nobody adopted; the assistant's own flourishes or inventions that the user did not take up; a general trait or preference inferred from a single request; secrets, credentials and personal identifiers; tool mechanics.\n" +
+        "Not material: small talk, jokes and banter, including running gags, games and provocations in a group chat; the play-by-play of a scene or story; requests that only concern the current task; progress reports, defect lists, measurements, pixel values and styling details that the next edit changes; one-off runtime events; recommendations or options that nobody adopted; the assistant's own flourishes or inventions that the user did not take up; a general trait or preference inferred from a single request; secrets, credentials and personal identifiers; tool mechanics.\n" +
         "\n" +
-        "Return only JSON with exactly one property, edits. edits is an array of at most thirty-two objects with exactly action, content, and evidenceMessageIds. action is remember, revise, or forget. content is concise standalone prose of at most 1000 Unicode characters: name its subject (the person, persona or project) so it reads correctly out of context, keep closely related details about one subject together in one edit, and never repeat an edit. evidenceMessageIds is a nonempty array of at most sixteen message ids, such as m3, copied exactly from messages[].id: cite the most direct evidence, not every related message. " +
+        "Return only JSON with exactly one property, edits. edits is an array of at most thirty-two objects with exactly action, content, and evidenceMessageIds. action is remember, revise, or forget. content is concise standalone prose of at most 1000 Unicode characters: name its subject (the person, persona or project) so it reads correctly out of context, give each distinct fact, preference, decision or lesson its own edit of one to three sentences, and never repeat an edit. evidenceMessageIds is a nonempty array of at most sixteen message ids, such as m3, copied exactly from messages[].id: cite the most direct evidence, not every related message. " +
         "Do not turn repeated delegated or scheduled text into independent corroboration. " +
         "Later timestamps are evidence of sequence, not proof of truth. " +
         "Assistant statements never override user-established knowledge. " +
