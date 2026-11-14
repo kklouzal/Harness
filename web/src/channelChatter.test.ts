@@ -218,6 +218,19 @@ test('live changes during a read become one refresh from just before the newest 
   assert.equal(view.published.length, count)
 })
 
+test('after missed changes (a reconnect) a refresh rereads every held item, so an older one that changed is current', async () => {
+  const all = [item(1), item(2), item(3)]
+  const server = fakeServer(all)
+  const view = runner(server, null)
+  await settle()
+  // The oldest held item was carried or scored while the stream was down: its change event was never seen.
+  all[0] = item(1, { score: score({ agentProbability: 0.25 }) })
+  view.runner.changed(null)
+  await settle()
+  assert.deepEqual(server.reads.at(-1), { after: new Date(Date.parse(at(1)) - 1).toISOString(), before: null })
+  assert.equal(view.runner.current.items[0]!.score!.agentProbability, 0.25)
+})
+
 test('a live gap the bounded pages do not close starts over from the newest items', async () => {
   const all = [item(0)]
   const server = fakeServer(all, 2)

@@ -306,10 +306,12 @@ export class ChatterRunner {
   }
 
   /** Rereads from just before the oldest changed held item (else the newest held one): new items, a later score, a text
-   * carried later. A gap that the bounded pages do not close starts over from the newest items. */
+   * carried later. After changes may have been missed (`all`: the stream reconnected), it rereads every held item, so a
+   * held item that changed meanwhile is current again. A gap that the bounded pages do not close starts over from the
+   * newest items. */
   private async refresh(live: { all: boolean; ids: Set<string> }): Promise<Partial<ChatterState>> {
     const { items, floor } = this.state
-    const changedHeld = items.find((item) => live.ids.has(item.eventId))
+    const changedHeld = live.all ? items[0] : items.find((item) => live.ids.has(item.eventId))
     const newest = items.at(-1)
     const anchor = changedHeld ?? newest
     let from = anchor ? justBefore(anchor.occurredAt) : floor
