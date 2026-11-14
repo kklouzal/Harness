@@ -26,6 +26,7 @@
     <Content Include="Fixtures/fake-formatter.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-check.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/project-checks/*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/audience/*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

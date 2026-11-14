@@ -6,6 +6,8 @@
 web/node_modules/
 src/Harness.CloakAdapter/node_modules/
 src/Harness.CloakAdapter/voice-turn-models/*.onnx
+src/Harness.Server/AudienceModel/*.onnx
+src/Harness.Server/AudienceModel/*.json
 src/Harness.BrowserRuntime/node_modules/
 .playwright-cli/
 web/dist/
