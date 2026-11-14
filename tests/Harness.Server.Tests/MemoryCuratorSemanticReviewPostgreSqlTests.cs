@@ -504,9 +504,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
             var review = messages[0].GetProperty("content").GetString() == MemoryCuratorSemanticReview.Prompt;
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
-            // Reviews always think; proposals think on TensorFold (this handler's native counts) only.
+            // Reviews always think; proposals think on TensorFold (this handler's native counts) in additions-only batches.
             var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
-            Assert.Equal(review || requireNativeCounts, thinking);
+            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() == "additions_only", thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {

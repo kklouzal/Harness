@@ -672,8 +672,8 @@ internal sealed class MemoryCuratorWorker(
         // requests it re-appended 7 of 7 already-curated facts, looped one restated page to the 16,384-token reserve and
         // asked to load a supplied page beside its decision. With a 4,096-token reasoning cap it reported 3 of those 7
         // as already represented and resolved all three failures (review/feature-audit-20261111/curator-r19.md). Other
-        // providers keep the unmeasured no-thinking path.
-        int? thinkingBudget = provider.Type == ProviderTypes.TensorFold
+        // providers and revise/forget batches (rare, none replayed) keep the unmeasured no-thinking path.
+        int? thinkingBudget = provider.Type == ProviderTypes.TensorFold && !allowReplacement
             ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,
             JsonSchema: MemoryCompletionSchemas.CuratorForRequests(allowReplacement, requestIds),
