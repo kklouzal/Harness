@@ -134,9 +134,12 @@ internal static class ChannelVoiceCoalescing
 
     internal static int ContentBytes(Utterance utterance) => Encoding.UTF8.GetByteCount(utterance.Content);
 
-    /// <summary>The waiting address the head event was claimed from.</summary>
+    /// <summary>
+    /// The waiting address the head event was claimed from. <see cref="AudienceScored"/>: the binding has an Audience
+    /// threshold, so an utterance that does not call the agent is decided only after its own score (ChannelAudienceAdmission).
+    /// </summary>
     internal sealed record Route(Guid OwnerUserId, Guid AccountId, Guid BindingId, Guid ConversationId,
-        ChannelNativeAddress Address, bool MultiUser, string? RequiredAgentName);
+        ChannelNativeAddress Address, bool MultiUser, string? RequiredAgentName, bool AudienceScored = false);
 
     internal sealed record Waiting(IReadOnlyList<Utterance> Joined, IReadOnlyList<(Guid EventId, string Disposition, string? Detail)> Ignored);
 
@@ -145,8 +148,9 @@ internal static class ChannelVoiceCoalescing
     /// utterance of an enabled allowed speaker joins (within the remaining count and byte budget), and
     /// each one the head's admission would have ignored on its own (unknown speaker, agent name not
     /// spoken) is ignored with the same disposition. The scan stops at the first message that cannot be
-    /// taken now (another mode, a claimed or annotated message, or the budget), so the inbox's message
-    /// order stays strictly FIFO (commands are outside that order, as in the inbox claim).
+    /// taken now (another mode, a claimed or annotated message, an utterance a binding's Audience threshold has yet to
+    /// score, or the budget), so the inbox's message order stays strictly FIFO (commands are outside that order, as in
+    /// the inbox claim).
     /// </summary>
     internal static async Task<Waiting> ReadWaitingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Route route, Guid headId, DateTime headCreatedAt, int remainingUtterances, long remainingBytes,
@@ -197,6 +201,9 @@ internal static class ChannelVoiceCoalescing
             }
             if (route.RequiredAgentName is { } name && ChannelAgentNameMatcher.Classify(content, name) != ChannelNameUse.Called)
             {
+                // Scored outside this transaction when it is claimed itself: the scan stops here, as at any message
+                // that cannot be taken now, and the turn carries what came before it.
+                if (route.AudienceScored) break;
                 ignored.Add((id, "agent_name_not_present", ChannelAddressedTurns.UnaddressedDetail(content, name)));
                 continue;
             }

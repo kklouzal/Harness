@@ -1,0 +1,301 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Npgsql;
+
+/// <summary>
+/// An <c>audienceThreshold</c> request field that tells omitted (keep it) from null (off). Absent, the default value has
+/// <see cref="Set"/> false; present, the converter runs, including for JSON null.
+/// </summary>
+[JsonConverter(typeof(AudienceThresholdFieldConverter))]
+internal readonly record struct AudienceThresholdField(bool Set, double? Value);
+
+internal sealed class AudienceThresholdFieldConverter : JsonConverter<AudienceThresholdField>
+{
+    public override bool HandleNull => true;
+
+    public override AudienceThresholdField Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType == JsonTokenType.Null ? new(true, null)
+        : reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out var value) ? new(true, value)
+        : throw new JsonException(ChannelAudienceAdmission.RangeError);
+
+    public override void Write(Utf8JsonWriter writer, AudienceThresholdField value, JsonSerializerOptions options)
+    {
+        if (value.Value is { } threshold) writer.WriteNumberValue(threshold);
+        else writer.WriteNullValue();
+    }
+}
+
+/// <summary>
+/// The Audience model for live admission (<see cref="ChannelAudienceAdmission"/>): answers only while the process's model is
+/// loaded, never waiting for a load (a missing model starts one in the background). Tests replace it.
+/// </summary>
+internal interface IAudienceLiveModel
+{
+    /// <summary>Null when <see cref="Answer"/> can run now, else why it cannot (loading, or the load failed).</summary>
+    string? Unavailable();
+
+    AudienceAnswer Answer(AudienceRequest request);
+}
+
+internal sealed class AudienceLiveModel(AudienceModelHost models, ILogger<AudienceLiveModel> logger) : IAudienceLiveModel
+{
+    private int _loading;
+    private string? _reported;
+
+    public string? Unavailable()
+    {
+        if (models.Current is not null) return null;
+        if (Interlocked.CompareExchange(ref _loading, 1, 0) == 0)
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    // A failed load is retried after AudienceModelHost.RetryAfter; until then each attempt returns its error, told once.
+                    var (_, error) = models.Get();
+                    if (error is not null && error != Interlocked.Exchange(ref _reported, error) && logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning("The Audience model could not be loaded for live admission: {Error}", error);
+                }
+                catch (Exception exception)
+                {
+                    if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "Loading the Audience model failed");
+                }
+                finally { Volatile.Write(ref _loading, 0); }
+            });
+        return "model_unavailable: the model is not loaded yet";
+    }
+
+    public AudienceAnswer Answer(AudienceRequest request) =>
+        (models.Current ?? throw new InvalidOperationException("The Audience model is not loaded.")).Answer(request);
+}
+
+/// <summary>
+/// A binding's Audience threshold (docs/channels.md "Audience threshold", <c>channel_bindings.audience_threshold</c>): on a
+/// multi-user group binding with "Only respond when named", a message that does not otherwise address the agent (no name
+/// call, bot mention or reply to the bot) is scored by the Audience model before admission decides, and it addresses the
+/// agent when the agent is the model's top person with a probability at or above the threshold (live reason
+/// <see cref="LiveReason"/>). The score is the shadow worker's (<see cref="ChannelAddresseeShadowWorker"/>): the same scene,
+/// request and decisions, written to the same row, so the worker does not score that message again.
+/// <para>
+/// Bounded: the scene read and the model together get <see cref="Timeout"/>; a model that is not loaded, busy (at most
+/// <see cref="MaxInferences"/> live inferences, a timed-out one included until it ends), failing or late leaves the
+/// message to the name rule at once, with the error on its row. Live inference never waits behind the shadow worker's
+/// queue: it calls the shared, thread-safe model directly on its own thread pool work item.
+/// </para>
+/// </summary>
+internal sealed class ChannelAudienceAdmission(
+    IConfiguration configuration,
+    IAudienceLiveModel model,
+    UserNotificationBroadcaster notifications,
+    TimeProvider clock,
+    ILogger<ChannelAudienceAdmission> logger)
+{
+    internal const string LiveReason = "audience";
+    internal const string RangeError = "The Audience threshold must be greater than 0 and at most 1 (a share: 0.98 is 98%), or null to turn it off.";
+    internal const string MultiUserOnlyError = "An Audience threshold is available only on a multi-user binding.";
+    internal const int MaxInferences = 2;
+    internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(500);
+
+    // Schema 36: the binding's threshold (multi-user bindings only) and the live reason it gives a score row.
+    internal const string SchemaSql = """
+        ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS audience_threshold double precision;
+        DO $audience_threshold$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_audience_threshold_check
+                CHECK (audience_threshold IS NULL OR (multi_user AND audience_threshold > 0 AND audience_threshold <= 1));
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $audience_threshold$;
+        DO $audience_live_reason$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_addressee_scores'::regclass
+                AND conname='channel_addressee_scores_live_reason_check' AND pg_get_constraintdef(oid) LIKE '%audience%') THEN
+                ALTER TABLE channel_addressee_scores DROP CONSTRAINT IF EXISTS channel_addressee_scores_live_reason_check;
+                ALTER TABLE channel_addressee_scores ADD CONSTRAINT channel_addressee_scores_live_reason_check
+                    CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'audience', 'none'));
+            END IF;
+        END $audience_live_reason$;
+        """;
+
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
+        || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
+    private readonly UserNotificationBroadcaster _notifications = notifications;
+    private readonly ILogger<ChannelAudienceAdmission> _logger = logger;
+    private readonly ConcurrentDictionary<Guid, byte> _scoring = new();
+    private readonly SemaphoreSlim _inferences = new(MaxInferences, MaxInferences);
+
+    /// <summary>The bound on one live score (scene read and model), <c>Channels:Audience:LiveTimeoutMilliseconds</c> (1 to 5000).</summary>
+    internal TimeSpan Timeout { get; } = configuration["Channels:Audience:LiveTimeoutMilliseconds"] is { } raw
+        ? int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var ms) && ms is >= 1 and <= 5_000
+            ? TimeSpan.FromMilliseconds(ms) : throw new InvalidOperationException("Channels:Audience:LiveTimeoutMilliseconds must be between 1 and 5000.")
+        : DefaultTimeout;
+
+    /// <summary>Whether the message is being scored live now: its row is written when its admission is decided.</summary>
+    internal bool IsScoring(Guid eventId) => _scoring.ContainsKey(eventId);
+
+    /// <summary>
+    /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
+    /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
+    /// message already scored live (a requeued one) keeps its first score and is not scored again. Dispose the verdict
+    /// once the message is finished.
+    /// </summary>
+    internal async Task<Verdict?> ScoreAsync(ChannelInboundReceipt receipt, Guid conversationId, CancellationToken cancellationToken)
+    {
+        if (!_enabled || receipt.Kind != "message" || receipt.ConversationKind != "group" || receipt.BindingId is not { } bindingId
+            || receipt.QuestionId is not null || receipt.Content is null
+            || receipt.ChannelMode == "text" && CommandNames.TryParseInvocation(receipt.Content, out _, out _))
+            return null;
+        Candidate? candidate;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, cancellationToken))
+            candidate = await ReadCandidateAsync(ownerDb.Connection, receipt, bindingId, cancellationToken);
+        if (candidate is null) return null;
+        var binding = new ChannelAddresseeShadowWorker.Binding(receipt.ChannelMode, candidate.AgentName, conversationId, candidate.BotId);
+        var addressed = receipt.ChannelMode == "text"
+            ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
+            : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName) == ChannelNameUse.Called;
+        if (addressed) return null;
+        if (candidate.Scored is { } scored)
+            return new(this, receipt, bindingId, binding, candidate, Admits(scored.AgentProbability, scored.AgentTop, candidate.Threshold),
+                null, null, null, null, null, Registered: false);
+
+        // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
+        // leaves it to the name rule and writes nothing.
+        if (!_scoring.TryAdd(receipt.Id, 0))
+            return new(this, receipt, bindingId, binding, candidate, false, null, null, null, null, null, Registered: false);
+        try
+        {
+            var (scene, request, answer, latency, error) = await AnswerAsync(receipt, bindingId, binding, candidate, cancellationToken);
+            var admits = answer is not null && Admits(answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]),
+                candidate.Threshold);
+            if (error is not null && _logger.IsEnabled(LogLevel.Warning))
+                _logger.LogWarning("Audience live scoring of channel event {EventId} failed; the name rule decides: {Error}", receipt.Id, error);
+            return new(this, receipt, bindingId, binding, candidate, admits, scene, request, answer, latency, error, Registered: true);
+        }
+        catch
+        {
+            _scoring.TryRemove(receipt.Id, out _);
+            throw;
+        }
+    }
+
+    private static bool Admits(double? agentProbability, bool agentTop, double threshold) =>
+        agentProbability is { } probability && agentTop && probability >= threshold;
+
+    private async Task<(ShadowScene? Scene, AudienceRequest? Request, AudienceAnswer? Answer, double? Latency, string? Error)> AnswerAsync(
+        ChannelInboundReceipt receipt, Guid bindingId, ChannelAddresseeShadowWorker.Binding binding, Candidate candidate,
+        CancellationToken cancellationToken)
+    {
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bounded.CancelAfter(Timeout);
+        ShadowScene? scene = null;
+        AudienceRequest? request = null;
+        try
+        {
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, bounded.Token))
+                scene = await ChannelAddresseeShadowWorker.ReadSceneAsync(ownerDb.Connection, receipt.OwnerUserId, bindingId, binding,
+                    receipt.Id, receipt.NativeUserId, candidate.Content, candidate.At, bounded.Token);
+            request = ChannelAddresseeRequests.Build(scene);
+            if (request.Text.Length == 0) return (scene, request, null, null, "empty_text");
+            if (model.Unavailable() is { } unavailable) return (scene, request, null, null, unavailable);
+            if (!_inferences.Wait(0)) return (scene, request, null, null, "busy: earlier live scores are still running");
+            // The row's latency is the model's, as the shadow worker records it; the bound covers the scene read too.
+            var started = clock.GetTimestamp();
+            var inference = Task.Run(() => model.Answer(request), CancellationToken.None);
+            // The slot is held until the inference itself ends, a late one included, so late work stays bounded.
+            _ = inference.ContinueWith(_ => _inferences.Release(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            var answer = await inference.WaitAsync(bounded.Token);
+            return (scene, request, answer, clock.GetElapsedTime(started).TotalMilliseconds, null);
+        }
+        catch (OperationCanceledException) when (bounded.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return (scene, request, null, null, $"timeout: no answer within {Timeout.TotalMilliseconds:0} ms");
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            return (scene, request, null, null, TextBounds.BoundDiagnostic($"scene_unavailable: {exception.Message}", 1_000));
+        }
+        // Any failure of the model on this one line (the runtime's, the tokenizer's or feature builder's) is its error row.
+        catch (Exception exception) when (exception is not OperationCanceledException && request is not null)
+        {
+            return (scene, request, null, null, TextBounds.BoundDiagnostic($"inference_failed: {exception.GetType().Name}: {exception.Message}", 1_000));
+        }
+    }
+
+    internal sealed record Scored(double? AgentProbability, bool AgentTop);
+
+    internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, Scored? Scored);
+
+    // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
+    // when it has one. A plain read: admission decides again under its locks.
+    private static async Task<Candidate?> ReadCandidateAsync(NpgsqlConnection connection, ChannelInboundReceipt receipt, Guid bindingId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT agent.name, rt.bot_id, b.audience_threshold, e.content, COALESCE(e.occurred_at, e.created_at),
+                   s.event_id IS NOT NULL, s.agent_probability,
+                   s.people IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.people) p
+                       WHERE NOT (p->>'isAgent')::boolean AND (p->>'probability')::double precision > s.agent_probability)
+            FROM channel_bindings b
+            JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
+            LEFT JOIN channel_account_runtime rt ON rt.account_id=b.account_id
+            JOIN channel_inbound_events e ON e.id=@event AND e.owner_user_id=b.owner_user_id AND e.content IS NOT NULL
+            LEFT JOIN channel_addressee_scores s ON s.event_id=e.id
+            WHERE b.id=@binding AND b.owner_user_id=@owner AND b.multi_user AND b.require_agent_name
+              AND b.audience_threshold IS NOT NULL AND b.channel_mode=@mode;
+            """, connection);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("event", receipt.Id);
+        command.Parameters.AddWithValue("mode", receipt.ChannelMode);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetDouble(2), reader.GetString(3),
+            reader.GetDateTime(4), reader.GetBoolean(5) ? new(reader.IsDBNull(6) ? null : reader.GetDouble(6), reader.GetBoolean(7)) : null);
+    }
+
+    /// <summary>
+    /// One message's live score. <see cref="Admits"/> tells admission whether the threshold addresses the agent;
+    /// <see cref="RecordAsync"/> writes the score row with the decision admission took (once).
+    /// </summary>
+    internal sealed record Verdict(
+        ChannelAudienceAdmission Owner, ChannelInboundReceipt Receipt, Guid BindingId, ChannelAddresseeShadowWorker.Binding Binding,
+        Candidate Message, bool Admits, ShadowScene? Scene, AudienceRequest? Request, AudienceAnswer? Answer, double? Latency,
+        string? Error, bool Registered) : IDisposable
+    {
+        private int _recorded;
+
+        /// <summary>
+        /// The row for the decision admission took: responded (by the threshold, or for a reason that always passes) or
+        /// left unaddressed (<paramref name="detail"/>: the name was mentioned, not called). A message that already had
+        /// its row, or whose scene could not be read, writes nothing (the shadow worker scores the latter later). A
+        /// failed write leaves the message as decided: logged, and the shadow worker scores it.
+        /// </summary>
+        internal async Task RecordAsync(bool responded, string? detail, CancellationToken cancellationToken)
+        {
+            if (!Registered || Scene is null || Request is null || Interlocked.Exchange(ref _recorded, 1) == 1) return;
+            var live = new ShadowLive(responded,
+                responded ? Admits ? LiveReason : "always" : detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none");
+            var decisions = ChannelAddresseeRequests.Decide(Scene, live, Answer);
+            try
+            {
+                await using var ownerDb = await OwnerDb.ScopeAsync(Owner._connectionString, Receipt.OwnerUserId, cancellationToken);
+                await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
+                    Binding.ConversationId, Message.At, Request, Answer, Latency, decisions, Error, cancellationToken);
+                await ownerDb.CommitAsync(cancellationToken);
+            }
+            catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+            {
+                if (Owner._logger.IsEnabled(LogLevel.Warning))
+                    Owner._logger.LogWarning(exception, "The live Audience score of channel event {EventId} was not saved; shadow scoring retries it",
+                        Receipt.Id);
+                return;
+            }
+            Owner._notifications.NotifyChannelChatter(Receipt.OwnerUserId, Binding.ConversationId, Receipt.Id);
+        }
+
+        public void Dispose()
+        {
+            if (Registered) Owner._scoring.TryRemove(Receipt.Id, out _);
+        }
+    }
+}
