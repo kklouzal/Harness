@@ -167,6 +167,8 @@ internal sealed class ChannelActivityWorker(
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(1);
     internal const int MinimumProviderDelaySeconds = 5;
+    // With the 1, 2, 4 … 60 s backoff this is about five minutes of attempts.
+    internal const int MaxCleanupFailures = 10;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -259,6 +261,19 @@ internal sealed class ChannelActivityWorker(
                 var failures = _retries.TryGetValue(projection.EventId, out retry)
                                && retry.Activity == desired
                     ? retry.FailureCount + 1 : 1;
+                // Clearing a finished turn's reaction is bounded: a channel that keeps refusing it (production 2026-11-14:
+                // Cloak "server error" on two messages, retried every minute for hours and again after each restart) is
+                // given up and recorded clean, so it is not retried forever. Live phases keep retrying while their run lasts.
+                if (desired == ChannelTurnActivity.None && failures >= MaxCleanupFailures)
+                {
+                    _retries.Remove(projection.EventId);
+                    await MarkCleanAsync(projection, cancellationToken);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Channel activity for inbound event {EventId} was not cleared after {Failures} attempts; given up",
+                            projection.EventId, failures);
+                    continue;
+                }
                 var retryDelay = TimeSpan.FromSeconds(
                     Math.Min(60, 1 << Math.Min(failures - 1, 6)));
                 _retries[projection.EventId] = new(

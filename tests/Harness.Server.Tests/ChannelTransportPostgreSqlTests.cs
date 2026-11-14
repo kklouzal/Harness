@@ -2273,6 +2273,34 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.False(await ScalarAsync<bool>(connectionString,
                     "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id",
                     orphaned.Id));
+
+                // A channel that keeps refusing to clear a finished turn's reaction is given up after a bounded number of
+                // attempts and recorded clean, instead of being retried every minute forever.
+                await inbox.ReceiveAsync(account, Envelope("refused-cleanup", "allowed", "work"), CancellationToken.None);
+                var refused = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await inboxWorker.ProcessAsync(refused, CancellationToken.None);
+                var refusedRunId = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", refused.Id);
+                await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+                Assert.True(await ScalarAsync<bool>(connectionString,
+                    "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id", refused.Id));
+                await ExecuteAsync(connectionString, """
+                    UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id;
+                    UPDATE channel_inbound_events
+                    SET status='failed', run_id=NULL, disposition='replacement_failed', updated_at=clock_timestamp()
+                    WHERE run_id=@id;
+                    """, refusedRunId, owner.Id);
+                recorder.FailuresRemaining = int.MaxValue;
+                var attemptsBefore = recorder.Attempts.Count;
+                for (var attempt = 0; attempt < ChannelActivityWorker.MaxCleanupFailures + 3; attempt++)
+                {
+                    await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+                    activityTime.Advance(TimeSpan.FromSeconds(61));
+                }
+                Assert.Equal(ChannelActivityWorker.MaxCleanupFailures, recorder.Attempts.Count - attemptsBefore);
+                Assert.False(await ScalarAsync<bool>(connectionString,
+                    "SELECT activity_reaction_cleanup_required FROM channel_inbound_events WHERE id=@id", refused.Id));
+                recorder.FailuresRemaining = 0;
             }
             finally
             {
