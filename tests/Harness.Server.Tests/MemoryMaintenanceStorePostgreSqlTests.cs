@@ -295,7 +295,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     // Dream reasons, then answers within its own completion allowance. Its schema
                     // decodes the reply after reasoning, and Core validates the reply.
                     Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamCompletionTokens
-                            + ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 32768),
+                            + ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Dream, 32768),
                         prompt.RootElement.GetProperty("max_tokens").GetInt32());
                     Assert.True(prompt.RootElement.GetProperty("chat_template_kwargs")
                         .GetProperty("enable_thinking").GetBoolean());
