@@ -62,9 +62,9 @@ internal sealed class MemoryMaintenanceCoordinator(
     internal static readonly string DreamStageOneTask =
         "Review stage 1 of 4, memory. " + DreamMemoryTask + " Focus on stable facts, preferences, identity, and relationships. Do not emit project mechanics or short-lived plans unless they establish durable personal or organizational knowledge.";
     internal static readonly string DreamStageTwoTask =
-        "Review stage 2 of 4, memory. " + DreamMemoryTask + " Focus on durable decisions, commitments, project knowledge, and reusable lessons that remain useful beyond this exchange.";
+        "Review stage 2 of 4, memory. " + DreamMemoryTask + " Focus on durable decisions, commitments, project knowledge, and reusable lessons that remain useful beyond this exchange. Prefer what a later session needs to continue the work: where the source of truth lives and how it is built and verified, decisions and what is still open, and lessons from failures (the cause and the fix); not inventories of features or styling, defect lists, measurements or verification results that the next edit changes.";
     internal static readonly string DreamStageThreeTask =
-        "Review stage 3 of 4, memory. " + DreamMemoryTask + " Focus on corrections, contradictions, obsolete knowledge, and genuinely durable omissions that earlier reviews may have missed. Prefer revise or forget when direct user evidence makes prior knowledge obsolete.";
+        "Review stage 3 of 4, memory. " + DreamMemoryTask + " Focus on corrections, contradictions, obsolete knowledge, and genuinely durable omissions that earlier reviews may have missed. Prefer revise or forget when direct user evidence makes prior knowledge obsolete. Look first for user messages that change, correct or retract something stated earlier, in this page or before it: emit revise with the new state and what it replaces, citing that user message.";
 
     internal static string DreamTask(int stage) => stage switch
     {
