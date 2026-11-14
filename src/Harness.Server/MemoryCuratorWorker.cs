@@ -69,7 +69,7 @@ internal sealed class MemoryCuratorWorker(
     // Failures decided by the model's output, which repeats for the same input; timeouts, outages, conflicts and
     // admission are not, and a semantic block is already terminal (or isolates each member, a different input).
     private static bool IsOutputDetermined(Exception exception) => exception is WikiEditorialException
-        or ProviderProtocolException or CuratorReviewProtocolException or MemoryCurationDeferredException;
+        or ProviderProtocolException or CuratorReviewProtocolException { FromOutput: true } or MemoryCurationDeferredException;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -258,7 +258,12 @@ internal sealed class MemoryCuratorWorker(
             var diagnostic = isolate
                 ? category + ": " + SemanticBatchIsolationDiagnostic
                 : exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException or CuratorSemanticRejectionException or CuratorRepeatedFailureException
-                    ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
+                    ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850)
+                    // The reviewer's own rule (an output limit, an invalid assessment) is the actionable part.
+                    : exception is CuratorReviewProtocolException review
+                        ? category + ": " + TextBounds.BoundDiagnostic(
+                            (review.InnerException as ProviderProtocolException ?? (Exception)review).Message, 850)
+                        : category;
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken,
                 environmental: category == ProviderUnavailableCategory,
                 terminal: exception is CuratorSemanticRejectionException && !isolate || exception is CuratorRepeatedFailureException);
@@ -420,6 +425,13 @@ internal sealed class MemoryCuratorWorker(
                 var proof = context.Select(page => new MemoryEditQueue.ContextPage(page.Path, page.PageId, page.PageUpdatedAt)).ToArray();
                 var parsed = ParseDecision(content, context,
                     allowReplacement: allowReplacement);
+                // A decision that also asks for pages whose complete bodies are already supplied asks for nothing: those
+                // ids are dropped and the decision stands (production 2026-11-12/13: gemma4 appended such an id to a
+                // complete decision, was told a context request holds only loadPageIds, and then asked for the
+                // supplied page alone until the attempt failed, five attempts running).
+                if (parsed.LoadPageIds.Count > 0 && parsed.LoadPageIds.All(id => context.Any(page => page.PageId == id))
+                    && (parsed.Operations.Count > 0 || parsed.SuppressedMemoryIds.Count > 0 || parsed.Outcomes.Count > 0))
+                    parsed = parsed with { LoadPageIds = [] };
                 if (parsed.LoadPageIds.Count > 0)
                 {
                     if (parsed.Operations.Count > 0 || parsed.SuppressedMemoryIds.Count > 0 || parsed.Outcomes.Count > 0)
