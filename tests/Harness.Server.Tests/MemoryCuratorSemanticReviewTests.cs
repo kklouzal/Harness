@@ -28,21 +28,23 @@ public sealed class MemoryCuratorSemanticReviewTests
     }
 
     [Theory]
-    [InlineData("[]")]
-    [InlineData("{}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[]},\"extra\":0}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[]},\"assessment\":{\"approved\":true,\"issues\":[]}}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"approved\":false,\"issues\":[]}}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[],\"reason\":\"secret-marker\"}}")]
-    [InlineData("{\"assessment\":{\"approved\":\"true\",\"issues\":[]}}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":null}}")]
-    [InlineData("{\"assessment\":{\"approved\":false,\"issues\":[]}}")]
-    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[{\"operationIndex\":0,\"code\":\"unsupported_claim\"}]}}")]
-    [InlineData("```json\n{\"assessment\":{\"approved\":true,\"issues\":[]}}\n```")]
-    public void RejectsMalformedShapesWithoutPromotingCritiqueToAProposerProtocolFailure(string json)
+    [InlineData("[]", "the root must hold exactly assessment")]
+    [InlineData("{}", "the root must hold exactly assessment")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[]},\"extra\":0}", "the root must hold exactly assessment")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[]},\"assessment\":{\"approved\":true,\"issues\":[]}}", "the root must hold exactly assessment")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"approved\":false,\"issues\":[]}}", "assessment must hold exactly a boolean approved and an issues array")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[],\"reason\":\"secret-marker\"}}", "assessment must hold exactly a boolean approved and an issues array")]
+    [InlineData("{\"assessment\":{\"approved\":\"true\",\"issues\":[]}}", "assessment must hold exactly a boolean approved and an issues array")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":null}}", "assessment must hold exactly a boolean approved and an issues array")]
+    [InlineData("{\"assessment\":{\"approved\":false,\"issues\":[]}}", "a rejection has no issues")]
+    [InlineData("{\"assessment\":{\"approved\":true,\"issues\":[{\"operationIndex\":0,\"code\":\"unsupported_claim\"}]}}", "an approval has issues")]
+    [InlineData("```json\n{\"assessment\":{\"approved\":true,\"issues\":[]}}\n```", "the answer is not valid bounded JSON")]
+    public void RejectsMalformedShapesWithoutPromotingCritiqueToAProposerProtocolFailure(string json, string rule)
     {
         var error = Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(json, 2));
         Assert.IsNotAssignableFrom<ProviderProtocolException>(error);
+        // The diagnostic names the broken rule (docs/memory.md), in Core text only.
+        Assert.Equal("Memory semantic reviewer violated its bounded assessment contract: " + rule + ".", error.Message);
         Assert.DoesNotContain("secret-marker", error.ToString());
     }
 
@@ -63,6 +65,7 @@ public sealed class MemoryCuratorSemanticReviewTests
         var error = Assert.Throws<CuratorReviewProtocolException>(() =>
             MemoryCuratorSemanticReview.Parse("{\"assessment\":{\"approved\":false,\"issues\":[" + issue + "]}}", 2));
         Assert.DoesNotContain("secret-marker", error.ToString());
+        Assert.EndsWith(": an issue needs exactly an operationIndex from 0 to 1 and a listed code.", error.Message);
     }
 
     [Fact]
@@ -87,9 +90,11 @@ public sealed class MemoryCuratorSemanticReviewTests
         }
         var tooMany = JsonSerializer.Serialize(new
         { assessment = new { approved = false, issues = Enumerable.Range(0, 6).Select(_ => new { operationIndex = 0, code = "unsupported_claim" }) } });
-        Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(tooMany, 1));
-        Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(
-            Approval + new string(' ', MemoryCuratorSemanticReview.MaximumContentBytes), 1));
+        Assert.EndsWith(": more issues than the operation limit.",
+            Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(tooMany, 1)).Message);
+        Assert.EndsWith(": the answer has NUL or invalid Unicode or exceeds its byte bound.",
+            Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(
+                Approval + new string(' ', MemoryCuratorSemanticReview.MaximumContentBytes), 1)).Message);
         Assert.Throws<CuratorReviewProtocolException>(() => MemoryCuratorSemanticReview.Parse(
             "{\"assessment\":{\"approved\":false,\"issues\":[{\"operationIndex\":0,\"code\":\"unsupported_claim\\u0000\"}]}}", 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => MemoryCuratorSemanticReview.Schema(0));

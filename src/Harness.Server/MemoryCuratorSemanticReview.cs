@@ -161,7 +161,7 @@ internal static class MemoryCuratorSemanticReview
     {
         ValidateOperationCount(operationCount);
         if (!TextBounds.IsPersistable(content) || Encoding.UTF8.GetByteCount(content) > MaximumContentBytes)
-            throw InvalidResponse("the answer is empty of valid text or over its byte bound");
+            throw InvalidResponse("the answer has NUL or invalid Unicode or exceeds its byte bound");
         try
         {
             using var document = JsonDocument.Parse(content, new JsonDocumentOptions
