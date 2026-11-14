@@ -9,6 +9,7 @@
 | Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
 | Browser work across turns | `playwright_page`, `playwright_act` and `playwright_inspect`; one conversation-scoped managed browser, subject to idle expiry. |
 | Commands on the user's registered SSH hosts (routers, servers, NAS) | `ssh`; `list` the hosts, or `run` one command on names, `tag:<tag>` or `all`, with per-host results. Harness holds the keys ([SSH hosts](ssh.md)). |
+| Find things to buy on eBay | `ebay_search`; listings or one listing's details through eBay's Browse API, offered while an Administrator has enabled an eBay keyset ([eBay search](ebay.md)). |
 | Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the conversation's execution root. |
 | Compiler/type-checker problems, semantic navigation | `diagnostics`, `code_navigate`; offered while a [language pack](language-packs.md) is installed. |

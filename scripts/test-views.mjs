@@ -33,6 +33,7 @@ import { SkillLibraryView } from '/src/SkillLibraryView.tsx'
 import { SkillModeSettings } from '/src/SkillModeSettings.tsx'
 import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
+import { EbaySettings } from '/src/EbaySettings.tsx'
 import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
 import { RulesSettings } from '/src/RulesSettings.tsx'
 import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
@@ -90,6 +91,7 @@ const views = {
   'skill-mode': () => h(SkillModeSettings),
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
+  ebay: () => h(EbaySettings),
   'language-packs': () => h(LanguagePackSettings, { agents: fixture.agents ?? [] }),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   'command-templates': () => h(CommandTemplateSettings),
@@ -1789,6 +1791,33 @@ try {
         await page.getByText('Loading skill mode…', { exact: true }).waitFor()
         assert.equal(await page.getByText('Saving skill mode…', { exact: true }).count(), 0)
       } finally { modeState.held.release(); modeState.held = null }
+    })
+  })
+
+  await scenario('eBay settings', 'ebay', {}, async (request) => {
+    if (request.path !== '/api/ebay/settings') return null
+    return { json: { settings: { revision: '10000000-0000-0000-0000-000000000001', enabled: false, clientId: 'Harness-PRD-0123', secretConfigured: true,
+      marketplace: 'EBAY_US', marketplaces: ['EBAY_US', 'EBAY_GB'] }, availability: { state: 'disabled', checkedAt: null, detail: null, retryAt: null } } }
+  }, async ({ page, check }) => {
+    await check('the saved keyset shows its Client ID, never a secret, and the secret field is a password field', async () => {
+      await page.locator('#ebay-client-secret').waitFor()
+      assert.equal(await page.locator('#ebay-client-secret').getAttribute('type'), 'password')
+      assert.equal(await page.locator('#ebay-client-secret').inputValue(), '')
+      assert.equal(await page.getByText('Harness-PRD-0123', { exact: true }).count(), 1)
+      assert.equal(await page.locator('#ebay-marketplace').inputValue(), 'EBAY_US')
+      assert.equal(await page.getByRole('option', { name: 'United Kingdom (ebay.co.uk)' }).count(), 1)
+    })
+    await check('testing is offered for the saved keyset and saving only after a change', async () => {
+      assert.equal(await page.getByRole('button', { name: 'Test connection', exact: true }).isEnabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Save eBay settings', exact: true }).isEnabled(), false)
+      await page.locator('#ebay-marketplace').selectOption('EBAY_GB')
+      assert.equal(await page.getByRole('button', { name: 'Save eBay settings', exact: true }).isEnabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Test connection', exact: true }).isEnabled(), false)
+    })
+    await check('the section is a settings surface titled below the page heading', async () => {
+      const heading = page.getByRole('heading', { name: 'eBay search', exact: true })
+      assert.equal(await heading.evaluate((element) => element.tagName), 'H3')
+      assert.equal(await heading.evaluate((element) => element.closest('section')?.classList.contains('workspace-surface')), true)
     })
   })
 

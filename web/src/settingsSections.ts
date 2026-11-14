@@ -15,6 +15,7 @@ export const settingsRailSections = [
   { section: 'accounts', label: 'Accounts', hint: 'Sign-ins, roles and audit', keywords: 'users sign-ins roles audit invitations mail' },
   { section: 'runtime', label: 'Runtime', hint: 'Context and command limits', keywords: 'context headroom timeouts goal ledger subagents limits devices captures' },
   { section: 'web-search', label: 'Web Search', hint: 'Brave API key and search defaults', keywords: 'brave api key' },
+  { section: 'ebay', label: 'eBay', hint: 'Listing search keyset', keywords: 'ebay shopping listings buy keyset client id secret' },
   { section: 'rules', label: 'Rules', hint: 'Tool, shell and path deny rules', keywords: 'deny tool shell path guardrails' },
   { section: 'commands', label: 'Commands', hint: 'Slash-command templates', keywords: 'slash templates' },
   { section: 'language-packs', label: 'Language packs', hint: 'Language servers and toolchains', keywords: 'language servers toolchains diagnostics' },
