@@ -93,9 +93,10 @@ public sealed class ChatReadModelPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
-    // A dropped chatter change is sent again: the first dropped one of each conversation, so the client rereads from it.
+    // Every distinct dropped chatter change is sent again once: a later change can name an older item (a score, a carried
+    // state), so the first dropped one of a conversation alone would not let the client reread it.
     [Fact]
-    public void DroppedChatterChangesAreSentAgainOncePerConversation()
+    public void DroppedChatterChangesAreSentAgainOnceEach()
     {
         using var broadcaster = new UserNotificationBroadcaster();
         var owner = Guid.NewGuid();
@@ -103,16 +104,19 @@ public sealed class ChatReadModelPostgreSqlTests
         Assert.Empty(subscription.ConsumeDroppedChatter());
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
-        var firstEvents = Enumerable.Range(0, 40).Select(_ => Guid.NewGuid()).ToArray();
-        foreach (var id in firstEvents) broadcaster.NotifyChannelChatter(owner, first, id);
-        var secondEvent = Guid.NewGuid();
-        broadcaster.NotifyChannelChatter(owner, second, secondEvent);
-        for (var index = 0; index < 30; index++) broadcaster.NotifyChannelChatter(owner, second, Guid.NewGuid());
-        // 71 changes into 64 places: the 7 oldest, all of the first conversation, were dropped; the earliest is kept.
+        var olderItem = Guid.NewGuid();
+        var firstEvents = Enumerable.Range(0, 6).Select(_ => Guid.NewGuid()).ToArray();
+        broadcaster.NotifyChannelChatter(owner, first, firstEvents[0]);
+        broadcaster.NotifyChannelChatter(owner, first, firstEvents[0]);
+        foreach (var id in firstEvents.Skip(1)) broadcaster.NotifyChannelChatter(owner, first, id);
+        broadcaster.NotifyChannelChatter(owner, first, olderItem);
+        for (var index = 0; index < 64; index++) broadcaster.NotifyChannelChatter(owner, second, Guid.NewGuid());
+        // 72 changes into 64 places: the 8 oldest, all of the first conversation, were dropped; the repeated one is kept once.
         var recovered = subscription.ConsumeDroppedChatter();
-        Assert.Equal([new ChannelChatterChange(first, firstEvents[0])], recovered);
+        Assert.Equal([.. firstEvents.Append(olderItem).Select(id => new ChannelChatterChange(first, id)).OrderBy(change => change.EventId)],
+            recovered.OrderBy(change => change.EventId));
         Assert.Empty(subscription.ConsumeDroppedChatter());
-        // At most MaxDroppedChatter conversations are remembered.
+        // At most MaxDroppedChatter changes wait at once.
         for (var index = 0; index < 64 + UserNotificationBroadcaster.Subscription.MaxDroppedChatter + 5; index++)
             broadcaster.NotifyChannelChatter(owner, Guid.NewGuid(), Guid.NewGuid());
         Assert.Equal(UserNotificationBroadcaster.Subscription.MaxDroppedChatter, subscription.ConsumeDroppedChatter().Count);

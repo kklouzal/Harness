@@ -181,11 +181,13 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         private readonly Guid _id;
         private int _droppedAttention;
         private int _droppedConversations;
-        // The first dropped chatter change of each conversation (DropOldest drops in arrival order, so the client rereads
-        // from it and recovers it and every later one), for at most MaxDroppedChatter conversations; beyond that the
-        // client recovers on its next reconnect, as before.
-        internal const int MaxDroppedChatter = 32;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, ChannelChatterChange> _droppedChatter = new();
+        // Every distinct dropped chatter change, sent again. Not only the first of each conversation: arrival order is not
+        // item order (a score or a dormant-to-carried change names an item older than one recorded before it), and the
+        // client rereads from the oldest held item it is told about. At most MaxDroppedChatter changes wait at once (the
+        // Count check races with concurrent drop callbacks, so a few more can be kept); beyond that the client sees new
+        // items on its next change or reconnect, as before.
+        internal const int MaxDroppedChatter = 256;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ChannelChatterChange, byte> _droppedChatter = new();
 
         internal Subscription(UserNotificationBroadcaster owner, Guid ownerUserId, Guid id)
         {
@@ -205,7 +207,7 @@ internal sealed class UserNotificationBroadcaster : IDisposable
                 if (dropped.Conversation is not null)
                     Interlocked.Exchange(ref _droppedConversations, 1);
                 if (dropped.Chatter is { } chatter && _droppedChatter.Count < MaxDroppedChatter)
-                    _droppedChatter.TryAdd(chatter.ConversationId, chatter);
+                    _droppedChatter.TryAdd(chatter, 0);
             });
         }
 
@@ -225,12 +227,12 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         // A dropped conversation list change is recovered as one resync, like a dropped attention change.
         internal bool ConsumeDroppedConversations() => Interlocked.Exchange(ref _droppedConversations, 0) != 0;
 
-        // Dropped chatter changes are sent again, one per conversation.
+        // A change dropped while this runs stays for the next read or heartbeat.
         internal IReadOnlyList<ChannelChatterChange> ConsumeDroppedChatter()
         {
             var taken = new List<ChannelChatterChange>();
-            foreach (var conversation in _droppedChatter.Keys)
-                if (_droppedChatter.TryRemove(conversation, out var change)) taken.Add(change);
+            foreach (var change in _droppedChatter.Keys)
+                if (_droppedChatter.TryRemove(change, out _)) taken.Add(change);
             return taken;
         }
 
