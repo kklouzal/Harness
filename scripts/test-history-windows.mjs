@@ -807,7 +807,7 @@ try {
     top: { label: 'Alice', isAgent: false, probability: 0.81 },
     people: [{ label: 'Fixture agent', isAgent: true, probability: 0.04 }, { label: 'Alice', isAgent: false, probability: 0.81 },
       { label: 'Carol', isAgent: false, probability: 0.15 }],
-    decisions: { live: 'ignore', liveReason: 'none', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' }, ...overrides })
+    decisions: { live: 'ignore', liveReason: 'none', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' }, roster: null, ...overrides })
   const chatterItem = (n, occurredAt, overrides = {}) => ({ eventId: id('fffffff1', n), occurredAt, channelMode: 'voice', speaker: 'Bob',
     text: `Chatter ${n}`, state: 'dormant', messageId: null, score: chatterScore(), ...overrides })
   const chatterRoute = (items, reads) => (url) => {
