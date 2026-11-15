@@ -125,10 +125,11 @@ public sealed class MemoryCuratorChangeReviewTests
             Decision(replace, direct, "applied", [page.Path]), replaceDiffs, new Dictionary<string, bool>())).Issues).Code);
         Assert.Contains(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(direct,
             Decision(append, direct, "not_retained", []), appendDiffs, new Dictionary<string, bool>())).Issues, issue => issue.Code == "wiki_outcome_target");
-        // A suppression without a page change has no diff to review (E35): direct only.
+        // Only direct removes or suppresses (speaker is add-only), so a suppression without a page change (E35) is direct too.
         var speaker = Nomination(MemoryAuthority.Speaker);
-        Assert.Equal("wiki_change_authority", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(speaker,
-            Decision([], speaker, "removed", [], Guid.NewGuid()), [], new Dictionary<string, bool>())).Issues).Code);
+        Assert.All(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(speaker,
+            Decision([], speaker, "removed", [], Guid.NewGuid()), [], new Dictionary<string, bool>())).Issues,
+            issue => Assert.Equal("wiki_change_authority", issue.Code));
         MemoryCuratorChangeReview.ValidateGates(direct, Decision([], direct, "removed", [], Guid.NewGuid()), [], new Dictionary<string, bool>());
     }
 
@@ -138,7 +139,7 @@ public sealed class MemoryCuratorChangeReviewTests
         var reported = Nomination(MemoryAuthority.Reported, change: false);
         var direct = Nomination(MemoryAuthority.Direct, change: false);
         Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([reported, direct]));
-        Assert.Equal(CuratorMode.Change, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Speaker)]));
+        Assert.Equal(CuratorMode.Change, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Direct)]));
         // A change-stage nomination whose evidence no longer carries change authority is curated additively (E25).
         Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Reported)]));
         Assert.False(MemoryCuratorChangeReview.MayNeedChange(reported));
@@ -146,13 +147,18 @@ public sealed class MemoryCuratorChangeReviewTests
         // The GB10-tuned nomination block (round 34): the change check comes first, observed is add-only like reported.
         Assert.Contains("never append the change as an update, a 'changed from' note or a new section", MemoryCuratorChangeReview.NominationRules);
         Assert.Contains("is needs_change too, never not_retained or a withdrawal note", MemoryCuratorChangeReview.NominationRules);
-        Assert.Contains("With authority observed or reported, never change existing knowledge", MemoryCuratorChangeReview.NominationRules);
+        Assert.Contains("With authority speaker, observed or reported, never change existing knowledge", MemoryCuratorChangeReview.NominationRules);
+        Assert.Contains("fiction_as_fact when in-story material (role-play, pretend or a story) changes real facts", MemoryCuratorSemanticReview.ChangePrompt);
         Assert.Contains(MemoryCuratorChangeReview.NominationRules, MemoryCuratorWorker.SystemPrompt);
-        // Observed is add-only (GB10 round 34 fallback): never offered needs_change, a change-stage row is curated additively.
-        Assert.False(MemoryCuratorChangeReview.MayNeedChange(Nomination(MemoryAuthority.Observed, change: false)));
-        Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Observed)]));
+        // Speaker and observed are add-only (GB10 round 34 fallbacks): never offered needs_change, a change-stage row is curated additively.
+        foreach (var addOnly in new[] { MemoryAuthority.Speaker, MemoryAuthority.Observed })
+        {
+            Assert.False(MemoryCuratorChangeReview.MayNeedChange(Nomination(addOnly, change: false)));
+            Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(addOnly)]));
+        }
         Assert.False(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Observed)));
-        Assert.True(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Speaker)));
+        Assert.True(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Direct)));
+        Assert.False(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Speaker)));
 
         var page = new MemoryEditQueue.ContextPage("projects/harness", Guid.NewGuid(), PageTime);
         MemoryCuratorWorker.ParsedCuratorDecision Outcome(MemoryEditQueue.MemoryEditRequest request, string status, params string[] paths) =>

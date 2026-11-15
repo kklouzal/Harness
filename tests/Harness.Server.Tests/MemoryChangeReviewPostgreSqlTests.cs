@@ -286,7 +286,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 outcomes = new[] { report, group }.Select(id => new { requestId = id.ToString("D"), status = "not_retained", reason = "Withdrawn or not durable.", pagePaths = Array.Empty<string>() }).ToArray()
             });
         });
-        // The handler's schema check (AssertScopedOutcomeIdentities) sees both ids; only the speaker's shape offers needs_change.
+        // The handler's schema check (AssertScopedOutcomeIdentities) sees both ids; neither is offered needs_change (speaker and
+        // reported are add-only). The schema builder's per-id shape is checked directly below.
         var worker = SemanticWorker(f, handler);
         Assert.Equal(2, await worker.ProcessAvailableAsync(f.Token));
         Assert.NotNull(body);
@@ -327,7 +328,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         await using var f = await Fixture.Create();
         var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "people/kai", "Kai", "Kai prefers coffee.", f.Token);
-        var request = await NominateAsync(f, "Dana says Kai prefers tea now.", [n.GroupDana], change: true, conflicts: [page.Path]);
+        var said = await n.MessageAsync(n.WebConversation, "user", "Kai told me he prefers tea now.", false, f.Token);
+        var request = await NominateAsync(f, "Kai prefers tea now.", [said], change: true, conflicts: [page.Path]);
         var reviews = 0;
         var handler = new SemanticNativeHandler((review, messages, source) =>
         {

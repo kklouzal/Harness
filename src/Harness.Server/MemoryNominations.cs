@@ -45,12 +45,13 @@ internal static class MemoryAuthority
     internal const string Observed = "observed";
     internal const string Reported = "reported";
 
-    // May return needs_change in the additive pass. Observed is add-only, like reported: on GB10 (round 34,
-    // review/feature-audit-20261111/stage1-r34-tuning.md) an observed tool report changed a person's preference and
-    // profession with both reviews approving, so the predeclared fallback ships it without change authority.
-    internal static bool MayChange(string? authority) => authority is Direct or Speaker;
+    // May return needs_change in the additive pass. Only direct: speaker and observed are add-only, like reported. On GB10
+    // (round 34, review/feature-audit-20261111/stage1-r34-tuning.md) an observed tool report changed a person's preference
+    // and profession with both reviews approving, and every tuned change-review wording approved a speaker's older claim
+    // about another person, so the predeclared fallbacks ship both classes without change authority.
+    internal static bool MayChange(string? authority) => authority is Direct;
     // May remove knowledge, delete a page or suppress recall.
-    internal static bool MayWithdraw(string? authority) => authority is Direct or Speaker;
+    internal static bool MayWithdraw(string? authority) => authority is Direct;
 
     internal static IReadOnlyList<MemoryEvidence> ParseProvenance(string json)
     {
