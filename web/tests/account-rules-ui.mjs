@@ -196,7 +196,8 @@ try {
       await own.getByRole('button', { name: 'Delete', exact: true }).click()
       await own.getByRole('button', { name: 'Confirm deletion', exact: true }).click()
       await page.getByRole('status').filter({ hasText: "Rule 'npm publish *' deleted." }).waitFor()
-      assert.equal(await page.getByRole('heading', { name: /^Agent: Coder/ }).count(), 0)
+      // The notice is set before the list re-renders without the group: wait for the heading to go, then check.
+      await page.getByRole('heading', { name: /^Agent: Coder/ }).waitFor({ state: 'detached' })
       assert.equal(state.writes.at(-1).path, `/api/rules/${id(13)}`)
     })
     assert.deepEqual(state.errors, [])
