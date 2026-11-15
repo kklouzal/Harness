@@ -125,9 +125,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await using (var hold = new NpgsqlCommand("""
                     INSERT INTO memory_write_candidates (
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
-                        evidence_message_ids, dream_page_id)
-                    VALUES (gen_random_uuid(), @owner, @agent, 'remember', @content,
-                        sha256(convert_to(@content, 'UTF8')), 'dream', ARRAY[@message], @page);
+                        evidence_message_ids, dream_page_id, authority, evidence_provenance)
+                    VALUES (gen_random_uuid(), @owner, @agent, 'nominate', @content,
+                        sha256(convert_to(@content, 'UTF8')), 'dream', ARRAY[@message], @page, 'direct', '[]'::jsonb);
                     """, barrier, barrierTransaction))
                 {
                     hold.Parameters.AddWithValue("owner", owner.Id);

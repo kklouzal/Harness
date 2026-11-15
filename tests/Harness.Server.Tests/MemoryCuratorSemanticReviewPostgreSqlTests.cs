@@ -383,8 +383,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     [PostgreSqlTheory]
     [InlineData(false, true, "remember", false)]
     [InlineData(true, false, "remember", false)]
-    [InlineData(true, true, "revise", false)]
-    [InlineData(true, true, "forget", false)]
+    [InlineData(true, false, "revise", false)]
+    [InlineData(true, false, "forget", false)]
     [InlineData(true, true, "remember", true)]
     public async Task SemanticReviewDoesNotAddCallsOutsideItsQualifiedDreamAdditionRegion(bool tensorFold, bool dream, string actionValue, bool noOp)
     {
@@ -510,7 +510,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         }
     }
 
-    private static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true) =>
+    internal static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true) =>
         MemoryWikiStorePostgreSqlTests.CreateWorker(fixture.Queue, fixture.Wiki, fixture.Owner, handler,
             fixtureAnswersMeasurement: !tensorFold, providerType: tensorFold ? ProviderTypes.TensorFold : ProviderTypes.Vllm);
 
@@ -531,9 +531,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         return request.Id;
     }
 
-    private static object SemanticApproval() => new { assessment = new { approved = true, issues = Array.Empty<object>() } };
+    internal static object SemanticApproval() => new { assessment = new { approved = true, issues = Array.Empty<object>() } };
 
-    private sealed class SemanticNativeHandler(Func<bool, JsonElement, JsonElement, Task<object>> response, bool requireNativeCounts = true) : HttpMessageHandler
+    internal sealed class SemanticNativeHandler(Func<bool, JsonElement, JsonElement, Task<object>> response, bool requireNativeCounts = true) : HttpMessageHandler
     {
         private readonly Dictionary<bool, (string Schema, int? Budget)> counted = [];
         internal int Generations { get; private set; }
@@ -547,11 +547,11 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var messages = body.RootElement.GetProperty("messages");
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
-            var review = messages[0].GetProperty("content").GetString() == MemoryCuratorSemanticReview.Prompt;
+            var review = messages[0].GetProperty("content").GetString() is MemoryCuratorSemanticReview.Prompt or MemoryCuratorSemanticReview.ChangePrompt;
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
             // Reviews always think; proposals think on TensorFold (this handler's native counts) in additions-only batches.
             var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
-            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() == "additions_only", thinking);
+            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() is "additions_only" or "change_review", thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {

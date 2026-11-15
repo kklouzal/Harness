@@ -1074,7 +1074,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             : op.Action == CuratorPageAction.Upsert
             ? (object)new
             {
-                action = source.GetProperty("editRequests").EnumerateArray().All(request => request.GetProperty("action").GetString() == "remember")
+                action = source.GetProperty("editRequests").EnumerateArray().All(request => request.GetProperty("action").GetString() is "remember" or "nominate")
                     && !source.GetProperty("existingPages").EnumerateArray().Any(page => page.GetProperty("path").GetString() == op.Path)
                     ? "create" : "upsert",
                 path = op.Path,
@@ -1141,7 +1141,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             var messages = body.RootElement.GetProperty("messages");
             Assert.False(body.RootElement.TryGetProperty("tools", out _));
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
-            var additionsOnly = source.RootElement.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() == "remember");
+            var additionsOnly = source.RootElement.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() is "remember" or "nominate");
             Assert.Equal(additionsOnly ? "additions_only" : "revision", source.RootElement.GetProperty("editMode").GetString());
             Assert.Equal((additionsOnly ? MemoryCompletionSchemas.AdditiveCurator : MemoryCompletionSchemas.Curator).Name,
                 body.RootElement.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());

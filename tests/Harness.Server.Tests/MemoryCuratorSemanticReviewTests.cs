@@ -80,7 +80,10 @@ public sealed class MemoryCuratorSemanticReviewTests
             .GetProperty("enum").EnumerateArray().Select(value => value.GetInt32()));
         var codes = issueSchema.GetProperty("properties").GetProperty("code").GetProperty("enum").EnumerateArray()
             .Select(value => value.GetString()!).ToArray();
-        Assert.Equal(6, codes.Length);
+        // The tuned six and withdrawn_knowledge_restored; the change review's codes are its own schema's (design 8).
+        Assert.Equal(7, codes.Length);
+        Assert.Contains("withdrawn_knowledge_restored", codes);
+        Assert.DoesNotContain("authority_exceeded", codes);
         foreach (var code in codes)
         {
             Assert.NotEmpty(MemoryCuratorSemanticReview.FeedbackFor(code));

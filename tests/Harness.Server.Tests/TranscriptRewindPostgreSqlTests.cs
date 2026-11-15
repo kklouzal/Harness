@@ -344,9 +344,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     UNION ALL SELECT '{skillHidden:D}'::uuid, 0, @runless_hidden
                     UNION ALL SELECT '{skillVisible:D}'::uuid, 0, id FROM messages WHERE run_id=@r1 AND run_sequence=1;
                     INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
-                        evidence_message_ids, dream_maintenance_run_id, dream_page_id)
-                    SELECT gen_random_uuid(), @owner, @agent, 'remember', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
-                        ARRAY[@runless_visible], '{run:D}', page
+                        evidence_message_ids, dream_maintenance_run_id, dream_page_id, authority, evidence_provenance)
+                    SELECT gen_random_uuid(), @owner, @agent, 'nominate', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
+                        ARRAY[@runless_visible], '{run:D}', page, 'direct', '[]'::jsonb
                     FROM (VALUES ('Retracted fact.', '{retracted:D}'::uuid), ('Visible fact.', '{visible:D}'::uuid)) v(fact, page);
                     """);
                 await f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2));

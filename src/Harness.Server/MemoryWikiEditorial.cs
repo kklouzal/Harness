@@ -193,23 +193,25 @@ internal static class MemoryWikiEditorial
             }
             var written = writes.Count == 0 ? "this batch writes no page" : $"this batch writes {string.Join(", ", writes)}";
             var additive = request.Action is MemoryEditAction.Remember or MemoryEditAction.Nominate;
-            var problem = outcome.Status != "removed" && outcome.PagePaths.FirstOrDefault(removed.Contains) is { } deleted
+            // An explicit revise or forget keeps its applied rules; Core only records what it did (NormalizeRevisionOutcomes).
+            var status = mode == CuratorMode.Revision && outcome.Status is "updated" or "removed" ? "applied" : outcome.Status;
+            var problem = status != "removed" && outcome.PagePaths.FirstOrDefault(removed.Contains) is { } deleted
                     ? $"pagePaths names {deleted}, which this batch deletes"
-                : outcome.Status == "removed" && outcome.PagePaths.FirstOrDefault(path => !writes.Contains(path) && !removed.Contains(path)) is { } kept
+                : status == "removed" && outcome.PagePaths.FirstOrDefault(path => !writes.Contains(path) && !removed.Contains(path)) is { } kept
                     ? $"removed names {kept}, which this batch neither changes nor deletes"
-                : outcome.Status is "updated" or "removed" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
-                    ? $"{outcome.Status}, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
-                : outcome.Status == "updated" && !outcome.PagePaths.Any(writes.Contains)
+                : status is "updated" or "removed" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
+                    ? $"{status}, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
+                : status == "updated" && !outcome.PagePaths.Any(writes.Contains)
                     ? $"updated, but its pagePaths [{string.Join(", ", outcome.PagePaths)}] name no page written by this batch ({written})"
                 : outcome.PagePaths.FirstOrDefault(path => !known.Contains(path) && !writes.Contains(path)) is { } unknown
                     ? $"pagePaths names {unknown}, which is neither a supplied existing page nor written by this batch ({written})"
-                : outcome.Status == "already_represented" && outcome.PagePaths.FirstOrDefault(path => !known.Contains(path)) is { } fresh
+                : status == "already_represented" && outcome.PagePaths.FirstOrDefault(path => !known.Contains(path)) is { } fresh
                     ? $"already_represented names {fresh}, which is not a supplied existing page; mark a request whose page this batch writes applied"
-                : outcome.Status == "already_represented" && additive && outcome.PagePaths.Length == 0
+                : status == "already_represented" && additive && outcome.PagePaths.Length == 0
                     ? "already_represented needs the supplied existing page that represents it"
-                : outcome.Status == "applied" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
+                : status == "applied" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
                     ? "applied, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
-                : outcome.Status == "applied" && additive && !outcome.PagePaths.Any(writes.Contains)
+                : status == "applied" && additive && !outcome.PagePaths.Any(writes.Contains)
                     ? $"applied, but its pagePaths [{string.Join(", ", outcome.PagePaths)}] name no page written by this batch ({written})"
                 : null;
             if (problem is not null)
