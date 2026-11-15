@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1fe16d409fa3"
   annotations:
-    harness.openclaw.dev/source-commit: 8c74497d110e3852b26438ab3aa9b5f81d5efd10
+    harness.openclaw.dev/source-commit: 3e2c0177992146df2a50ab58c9ac9ba975f1c22a
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -27,7 +27,7 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "1fe16d409fa3"
       annotations:
-        harness.openclaw.dev/source-commit: 8c74497d110e3852b26438ab3aa9b5f81d5efd10
+        harness.openclaw.dev/source-commit: 3e2c0177992146df2a50ab58c9ac9ba975f1c22a
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -35,7 +35,7 @@ spec:
       initContainers:
         # The schema, with its own credentials: the serving role below cannot change it, and owns nothing.
         - name: migrate-schema
-          image: harness-server:8c74497d110e
+          image: harness-server:3e2c01779921
           imagePullPolicy: IfNotPresent
           args:
             - --migrate
@@ -91,7 +91,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
         - name: initialize-workspace-permissions
-          image: harness-server:8c74497d110e
+          image: harness-server:3e2c01779921
           imagePullPolicy: IfNotPresent
           command:
             - /bin/bash
@@ -159,7 +159,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: server
-          image: harness-server:8c74497d110e
+          image: harness-server:3e2c01779921
           imagePullPolicy: IfNotPresent
           # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
           # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
@@ -308,9 +308,9 @@ spec:
             - name: Execution__Node
               value: k8s-cp-03
             - name: Execution__ExecutionImage
-              value: harness-exec-runtime:8c74497d110e
+              value: harness-exec-runtime:3e2c01779921
             - name: Execution__NativeImage
-              value: harness-native-worker:8c74497d110e
+              value: harness-native-worker:3e2c01779921
             - name: Execution__HostWorkspaceRoot
               value: /srv/harness/workspaces
             - name: Execution__HostNativeRoot
