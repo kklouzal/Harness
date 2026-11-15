@@ -35,7 +35,7 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
         <Decision decision={decisions.legacy} differs={legacyDiffers} name="Legacy" reason={null} />
         <Decision decision={decisions.shadow} differs={shadowDiffers} name="Shadow" reason={null} />
       </span>
-      {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: the threshold did not admit">crowded</span>}
+      {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: its threshold does not admit such a message">crowded</span>}
     </summary>
     <div className="chatter-score-details">
       {people.length > 0 && <table>

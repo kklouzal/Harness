@@ -351,7 +351,7 @@ Who, besides the agent, a line's request offers Audience (`AudienceRoster`, roun
 people who were not in the voice channel: until then the people were the binding's speakers of the whole week.
 
 - **Voice: present at the line's time** (`roster_source` `presence`). The people in the voice room when the line was
-  said (`occurred_at`, the utterance's start), never the bot itself (the bridge's roster includes it; matched to the
+  said (`occurred_at`: for voice the utterance's end, as the bridge's receiver stamped it), never the bot itself (the bridge's roster includes it; matched to the
   account's bot id with case and hyphens ignored) and never the speaker. A speaker missing from the roster (a late
   roster update) is still the speaker. Labels: the name they last had in the binding's lines, else the account's latest
   known display name or username for them (preferring the same server, as `ChannelKnownNames` reads it), else the
@@ -363,7 +363,8 @@ people who were not in the voice channel: until then the people were the binding
   keeps who joined and left when, and when the roster was observed at all, for the last **2 hours**, at most 4,096
   ended stays and 256 observed spans per room and 64 rooms (rooms still observed are kept; there are at most 16
   accounts). Leaving, losing listening, a bridge stop or a retired context ends the observed span. Times are the
-  server's at the roster's arrival. It is process-local, so it is empty after a server restart.
+  server's wall clock at the roster's arrival; the bridge runs on the same host, so they compare with `occurred_at` up to
+  event delivery (milliseconds) and any wall-clock step. It is process-local, so it is empty after a server restart.
 - **Voice, presence not known** (`recent_speakers`): the server started after the line, the bridge was down, the bot was
   not listening, or the line is older than the timeline (the shadow sweep scores lines up to a day old). Then the
   people are those who spoke in the binding in the **10 minutes** before the line, never the week's regulars. Only
@@ -380,8 +381,9 @@ people who were not in the voice channel: until then the people were the binding
   roster churn costs only a new person's first encoding.
 - **Text** (`activity`): unchanged, the binding's writers of the week, by recent activity, then the week's, then label.
   A text channel has no presence to read, and a reader does not have to be "in" it to be addressed; the evaluation
-  measured listing the week's regulars as better than recent writers only. Anyone who wrote in the last 5 minutes
-  already ranks above everyone who did not, so the admission guarantee holds there too while the room is not crowded.
+  measured listing the week's regulars as better than recent writers only. Text has no reserved slots: recent activity
+  is a sum, so a burst of earlier messages can outrank a single recent one (five lines 10 minutes ago, 5·e⁻² ≈ 0.68,
+  beat one line 4 minutes ago, e⁻⁰·⁸ ≈ 0.45), and with more than 7 writers a recent one can be left out.
 - **Equal labels** (both modes). A person whose label equals the agent's or another chosen person's (ignoring case)
   gets their username in parentheses when it differs ("Sam (sam_two)"); any still equal are numbered by native id
   ("Sam (2)"; a person named like the agent starts at 2), the suffix kept whole within 40 characters.

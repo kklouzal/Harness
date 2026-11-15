@@ -40,7 +40,7 @@ export type ChatterRoster = {
   present: number | null
   /** People besides the speaker who spoke in the 5 minutes before the line. */
   speakers: number
-  /** Too many people for Audience: the threshold did not admit. */
+  /** Too many people for Audience: its threshold does not admit (recorded whether or not the binding has one). */
   crowded: boolean
 }
 export type ChannelChatterItem = {
