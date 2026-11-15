@@ -97,6 +97,47 @@ public sealed class ChannelAgentNameUseTests
     public void ClassifiesHowTheMessageUsesTheName(string text, string name, string expected) =>
         Assert.Equal(Enum.Parse<ChannelNameUse>(expected), ChannelAgentNameMatcher.Classify(text, name));
 
+    // Speech-to-text variants of a one-word name of seven letters or more call the agent in voice (round 35).
+    [Theory]
+    [InlineData("Gladia, what time is it?", "Claudia", "Called")]
+    [InlineData("Laudia, turn it down.", "Claudia", "Called")]
+    [InlineData("Play the next one, Baudia.", "Claudia", "Called")]
+    [InlineData("hey glaudia play something", "Claudia", "Called")]
+    // A variant is never a mention, and a word that is not one does not call.
+    [InlineData("tell Gladia to stop", "Claudia", "Absent")]
+    [InlineData("Claude, write the tests", "Claudia", "Absent")]
+    [InlineData("Claudette, hi", "Claudia", "Absent")]
+    [InlineData("Lydia, hi", "Claudia", "Absent")]
+    // The name itself is read as before.
+    [InlineData("tell Claudia to stop", "Claudia", "Mentioned")]
+    [InlineData("Claudia, play it", "Claudia", "Called")]
+    // Shorter names and names of several words have no variants; letters outside the basic plane stay in their word.
+    [InlineData("Jervis, lights", "Jarvis", "Absent")]
+    [InlineData("Organ, lights", "Morgan", "Absent")]
+    [InlineData("\U0001D406ladia, hi", "\U0001D402laudia", "Called")]
+    [InlineData("Noca, status", "Nova", "Absent")]
+    [InlineData("Adda Lovelace, hi", "Ada Lovelace", "Absent")]
+    public void ClassifiesSpeechVariantsOfTheName(string text, string name, string expected)
+    {
+        Assert.Equal(Enum.Parse<ChannelNameUse>(expected), ChannelAgentNameMatcher.Classify(text, name, speech: true));
+        // Typed text has no speech-to-text errors: only the name itself counts.
+        Assert.Equal(text.Contains(name, StringComparison.OrdinalIgnoreCase) ? Enum.Parse<ChannelNameUse>(expected) : ChannelNameUse.Absent,
+            ChannelAgentNameMatcher.Classify(text, name));
+    }
+
+    [Theory]
+    [InlineData("Gladia", "Claudia", true)]
+    [InlineData("GLAUDIA", "Claudia", true)]
+    [InlineData("Claudia", "Claudia", false)]
+    [InlineData("Claude", "Claudia", false)]
+    [InlineData("Claud", "Claudia", false)]
+    [InlineData("Cloudiaaa", "Claudia", false)]
+    [InlineData("Élisa", "Élise", false)]
+    [InlineData("Jervis", "Jarvis", false)]
+    [InlineData("Gladia's", "Claudia", false)]
+    public void RecognisesSpeechVariants(string word, string name, bool expected) =>
+        Assert.Equal(expected, ChannelAgentNameMatcher.IsSpeechVariant(word, name));
+
     [Fact]
     public void AnUnaddressedMessageRecordsWhetherItMentionedTheName()
     {

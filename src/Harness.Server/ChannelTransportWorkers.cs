@@ -1113,7 +1113,7 @@ internal sealed class ChannelInboxWorker(
                 ? commandTurn is not null || receipt.QuestionId is not null
                     || ChannelAddressedTurns.Addresses(receipt, agentName, botId)
                     || await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
-                : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) == ChannelNameUse.Called;
+                : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called;
             if (!addressed && audienceAdmits && audienceThreshold) admittedDetail = ChannelAudienceAdmission.LiveReason;
             else if (!addressed)
             {

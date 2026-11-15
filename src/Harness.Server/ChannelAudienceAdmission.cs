@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Text.Json.Serialization;
 using Npgsql;
 
@@ -177,7 +178,7 @@ internal sealed class ChannelAudienceAdmission(
             candidate.Room);
         var addressed = receipt.ChannelMode == "text"
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
-            : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName) == ChannelNameUse.Called;
+            : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName, speech: true) == ChannelNameUse.Called;
         if (addressed) return null;
         // A requeued message (it waited for a busy conversation) keeps a threshold decision its row records, even when the
         // threshold changed meanwhile. A row that says it passed for another reason (a pending question) records a
@@ -185,7 +186,7 @@ internal sealed class ChannelAudienceAdmission(
         // it would have at the first claim. A row whose decision does not hold is rewritten by the shadow worker.
         if (candidate.ScoredReason is { } scored)
             return new(this, receipt, bindingId, binding, candidate,
-                scored == LiveReason || Admits(candidate.StoredTopProbability, true, candidate.Threshold),
+                scored == LiveReason || await StoredAdmitsAsync(receipt, bindingId, binding, candidate, cancellationToken),
                 null, null, null, null, null, Registered: false);
 
         // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
@@ -195,9 +196,8 @@ internal sealed class ChannelAudienceAdmission(
         try
         {
             var (scene, request, answer, latency, error) = await AnswerAsync(receipt, bindingId, binding, candidate, cancellationToken);
-            // A crowded room is scored (its row says so) but never admits: the model was evaluated with at most 8 people.
-            var admits = answer is not null && scene?.CrowdOrNone.Crowded == false
-                && Admits(answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]), candidate.Threshold);
+            var admits = answer is not null && scene is not null
+                && Admits(scene, answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]), candidate.Threshold);
             if (error is not null && _logger.IsEnabled(LogLevel.Warning))
                 _logger.LogWarning("Audience live scoring of channel event {EventId} failed; the name rule decides: {Error}", receipt.Id, error);
             return new(this, receipt, bindingId, binding, candidate, admits, scene, request, answer, latency, error, Registered: true);
@@ -209,8 +209,62 @@ internal sealed class ChannelAudienceAdmission(
         }
     }
 
-    private static bool Admits(double? agentProbability, bool agentTop, double threshold) =>
-        agentProbability is { } probability && agentTop && probability >= threshold;
+    /// <summary>How soon after the agent's question its answer must come to pass without the threshold (<see cref="Admits"/>).</summary>
+    internal static readonly TimeSpan AnswerWindow = TimeSpan.FromSeconds(10);
+
+    // The agent spoken about in the third person ("she said", "ask her"), and the listener addressed ("you"); contractions
+    // ("she's", "you're") match at the apostrophe's word boundary. The words are fixed: the agent the round 35 evaluation
+    // measured presents as female, the agent card carries no pronouns, and a gender-neutral list measured worse.
+    private static readonly Regex ThirdPerson = new(@"\b(she|her|hers|herself)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SecondPerson = new(@"\b(you|your|yours|yourself|ya)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Whether the threshold addresses a scored message to the agent (docs/channels.md "Audience threshold"; measured in
+    /// review/feature-audit-20261111/audience-r35.md). Never in a crowded room (the model was evaluated with at most 8
+    /// people); in voice (the only mode measured) never for a line that speaks of her in the third person without a "you",
+    /// nor for one that ended while her reply was still playing (reactions to her answer, mostly to the others). Otherwise: the agent is the
+    /// top person (ties go to her) with P(agent) at or above the threshold; or, in voice, the line answers her question:
+    /// her last reply went to this speaker, ended with "?" at most <see cref="AnswerWindow"/> before the line, and no one
+    /// else spoke since it began.
+    /// </summary>
+    internal static bool Admits(ShadowScene scene, double agentProbability, bool agentTop, double threshold)
+    {
+        if (scene.CrowdOrNone.Crowded) return false;
+        var voice = scene.ChannelMode == "voice";
+        if (voice && ThirdPerson.IsMatch(scene.Text) && !SecondPerson.IsMatch(scene.Text)) return false;
+        var reply = voice ? scene.LastReply : null;
+        if (reply is not null && reply.EndedAt >= scene.At) return false;
+        if (agentTop && agentProbability >= threshold) return true;
+        return reply is { AskedQuestion: true } && reply.TriggeredBy == scene.SpeakerNativeUserId && scene.At - reply.EndedAt <= AnswerWindow
+            && !scene.Earlier.Any(line => line.NativeUserId is { } other && other != scene.SpeakerNativeUserId
+                && line.At > (reply.StartedAt ?? reply.EndedAt) && line.At < scene.At);
+    }
+
+    // A message scored on an earlier claim for a reason that may no longer hold (a pending question since answered): the
+    // threshold decides from the stored score, with the scene read again (bounded like a live score; unreadable: the name
+    // rule decides).
+    private async Task<bool> StoredAdmitsAsync(ChannelInboundReceipt receipt, Guid bindingId, ChannelAddresseeShadowWorker.Binding binding,
+        Candidate candidate, CancellationToken cancellationToken)
+    {
+        if (candidate.StoredAgentProbability is not { } probability) return false;
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bounded.CancelAfter(Timeout);
+        try
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, bounded.Token);
+            var scene = await ChannelAddresseeShadowWorker.ReadSceneAsync(ownerDb.Connection, roster, receipt.OwnerUserId, bindingId, binding,
+                receipt.Id, receipt.NativeUserId, candidate.Content, candidate.At, bounded.Token);
+            return Admits(scene with { Crowd = scene.CrowdOrNone with { Crowded = candidate.StoredCrowded } }, probability,
+                candidate.StoredAgentTop, candidate.Threshold);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException
+            || exception is OperationCanceledException && bounded.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+                _logger.LogWarning(exception, "The scene of channel event {EventId} could not be read again; the name rule decides", receipt.Id);
+            return false;
+        }
+    }
 
     private async Task<(ShadowScene? Scene, AudienceRequest? Request, AudienceAnswer? Answer, double? Latency, string? Error)> AnswerAsync(
         ChannelInboundReceipt receipt, Guid bindingId, ChannelAddresseeShadowWorker.Binding binding, Candidate candidate,
@@ -254,9 +308,11 @@ internal sealed class ChannelAudienceAdmission(
     }
 
     /// <param name="ScoredReason">The live reason of the message's score row when it has one (scored by an earlier claim).</param>
-    /// <param name="StoredTopProbability">That row's P(agent) when the agent was its top person in a room that was not crowded, else null.</param>
+    /// <param name="StoredAgentProbability">That row's P(agent), null when it has none (an error row) or no row.</param>
+    /// <param name="StoredAgentTop">Whether no other person of that row was more likely than the agent.</param>
+    /// <param name="StoredCrowded">Whether that row's room was crowded (as scored then).</param>
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
-        double? StoredTopProbability, ChannelVoiceRoom? Room);
+        double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room);
 
     // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
@@ -267,10 +323,11 @@ internal sealed class ChannelAudienceAdmission(
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id, b.audience_threshold, e.content, COALESCE(e.occurred_at, e.created_at),
                    s.live_reason, a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id,
-                   CASE WHEN s.crowded IS FALSE AND s.people IS NOT NULL AND NOT EXISTS (
+                   s.agent_probability,
+                   s.people IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM jsonb_array_elements(s.people) person
-                       WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability)
-                   THEN s.agent_probability END
+                       WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability),
+                   COALESCE(s.crowded, true)
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -288,6 +345,7 @@ internal sealed class ChannelAudienceAdmission(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetDouble(2), reader.GetString(3),
             reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(10) ? null : reader.GetDouble(10),
+            !reader.IsDBNull(11) && reader.GetBoolean(11), reader.GetBoolean(12),
             AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 reader.GetString(9)));
     }

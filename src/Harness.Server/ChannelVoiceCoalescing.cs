@@ -199,7 +199,7 @@ internal static class ChannelVoiceCoalescing
                 ignored.Add((id, "not_authorized", null));
                 continue;
             }
-            if (route.RequiredAgentName is { } name && ChannelAgentNameMatcher.Classify(content, name) != ChannelNameUse.Called)
+            if (route.RequiredAgentName is { } name && ChannelAgentNameMatcher.Classify(content, name, speech: true) != ChannelNameUse.Called)
             {
                 // Scored outside this transaction when it is claimed itself: the scan stops here, as at any message
                 // that cannot be taken now, and the turn carries what came before it.

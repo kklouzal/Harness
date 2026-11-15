@@ -97,6 +97,54 @@ public sealed class AudiencePrivateParityTests
     }
 
     /// <summary>
+    /// Round 35 (review/feature-audit-20261111/audience-r35.md): the threshold rule (ChannelAudienceAdmission.Admits) and the
+    /// speech-variant name call reproduce the evaluation's decisions. HARNESS_AUDIENCE_PRIVATE_R35 names its JSON-lines dump
+    /// (per line: text, P(agent), whether the agent was top, crowded, the last reply relative to the line, the lines since it
+    /// began, the name rule's call with and without speech variants, and the evaluation's admission at thresholds .95 and .99).
+    /// </summary>
+    [Fact]
+    public void ThresholdRuleReproducesTheEvaluation()
+    {
+        var path = Environment.GetEnvironmentVariable("HARNESS_AUDIENCE_PRIVATE_R35");
+        Assert.SkipWhen(string.IsNullOrEmpty(path), "Set HARNESS_AUDIENCE_PRIVATE_R35 to run it.");
+        var at = new DateTime(2026, 11, 14, 0, 0, 0, DateTimeKind.Utc);
+        int compared = 0, admitted95 = 0, admitted99 = 0;
+        var mismatched = new List<string>();
+        foreach (var text in File.ReadLines(path!))
+        {
+            using var document = JsonDocument.Parse(text);
+            var row = document.RootElement;
+            var line = row.GetProperty("text").GetString()!;
+            ShadowReply? reply = null;
+            if (row.GetProperty("reply") is { ValueKind: JsonValueKind.Object } replied)
+                reply = new(replied.GetProperty("toMe").GetBoolean() ? "me" : "someone else",
+                    at.AddSeconds(replied.GetProperty("endSeconds").GetDouble()),
+                    at.AddSeconds(replied.GetProperty("startSeconds").GetDouble()), replied.GetProperty("asked").GetBoolean());
+            var earlier = row.GetProperty("earlier").EnumerateArray()
+                .Select(other => new ShadowLine(at.AddSeconds(other.GetProperty("seconds").GetDouble()), other.GetProperty("me").GetBoolean() ? "me" : "other", "."))
+                .ToList();
+            var scene = new ShadowScene("voice", "Claudia", "me", line, at, [], earlier, reply,
+                Crowd: new(null, 0, row.GetProperty("crowded").GetBoolean()));
+            var p = row.GetProperty("p").GetDouble();
+            var top = row.GetProperty("top").GetBoolean();
+            var got95 = ChannelAudienceAdmission.Admits(scene, p, top, 0.95);
+            var got99 = ChannelAudienceAdmission.Admits(scene, p, top, 0.99);
+            var called = ChannelAgentNameMatcher.Classify(line, "Claudia") == ChannelNameUse.Called;
+            var spoken = ChannelAgentNameMatcher.Classify(line, "Claudia", speech: true) == ChannelNameUse.Called;
+            compared++;
+            if (got95) admitted95++;
+            if (got99) admitted99++;
+            if (got95 != row.GetProperty("admit95").GetBoolean() || got99 != row.GetProperty("admit99").GetBoolean()
+                || called != row.GetProperty("called").GetBoolean() || spoken != (called || row.GetProperty("vcalled").GetBoolean()))
+                mismatched.Add($"{compared}: {got95}/{got99}/{called}/{spoken}");
+        }
+        File.WriteAllText(path + ".summary.txt", $"compared {compared}\nadmitted at .95 {admitted95}\nadmitted at .99 {admitted99}\n"
+            + $"mismatched {mismatched.Count}\n" + string.Join('\n', mismatched.Take(200)) + "\n");
+        Assert.NotEqual(0, compared);
+        Assert.Empty(mismatched);
+    }
+
+    /// <summary>
     /// Latency and memory, by hand: HARNESS_AUDIENCE_BENCHMARK names an output file; the requests are the parity dump's
     /// first 1,400 lines, each scored with cards cached, at 1 and 4 intra-op threads in this process.
     /// </summary>

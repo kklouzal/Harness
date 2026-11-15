@@ -19,7 +19,98 @@ internal static class ChannelAgentNameMatcher
     /// ("Élise") is read with every script's letters; a name it cannot read at all (punctuation only) counts as called
     /// whenever present, as before.
     /// </summary>
-    internal static ChannelNameUse Classify(string transcript, string agentName)
+    /// <param name="speech">The text is a speech-to-text transcript. A word the transcript misheard for a one-word
+    /// name (<see cref="IsSpeechVariant"/>: "Gladia", "Laudia" or "Baudia" for "Claudia") also calls the agent when it is
+    /// used as a call; it never counts as a mention. Round 35 (review/feature-audit-20261111/audience-r35.md) measured it on
+    /// the voice corpus: every such word found in about 39,000 lines was the agent's name.</param>
+    internal static ChannelNameUse Classify(string transcript, string agentName, bool speech = false)
+    {
+        var use = ClassifyName(transcript, agentName);
+        return use != ChannelNameUse.Called && speech && CallsBySpeechVariant(transcript, agentName) ? ChannelNameUse.Called : use;
+    }
+
+    /// <summary>
+    /// The minimum length (letters) of a name whose speech-to-text variants are recognised: the measured name's (7). Shorter
+    /// names were not measured and sit closer to common words ("organ" for "Morgan", "hunger" for "Hunter").
+    /// </summary>
+    internal const int MinVariantNameLength = 7;
+
+    /// <summary>The most edits a speech-to-text variant may be from the name.</summary>
+    private const int VariantEdits = 2;
+
+    /// <summary>
+    /// Whether <paramref name="word"/> is a speech-to-text variant of a one-word name of at least
+    /// <see cref="MinVariantNameLength"/> letters: another word (case ignored) at most <see cref="VariantEdits"/> edits away, no
+    /// more than that shorter, ending in the name's last two letters ("Claude" is not "Claudia").
+    /// </summary>
+    internal static bool IsSpeechVariant(string word, string agentName)
+    {
+        var name = Letters(agentName);
+        var candidate = Letters(word);
+        if (name is null || candidate is null || name.Length < MinVariantNameLength) return false;
+        return candidate.Length >= name.Length - VariantEdits && !candidate.SequenceEqual(name)
+            && candidate[^2..].SequenceEqual(name[^2..]) && EditDistance(candidate, name, VariantEdits) <= VariantEdits;
+    }
+
+    private static bool CallsBySpeechVariant(string transcript, string agentName)
+    {
+        if (Letters(agentName) is not { Length: >= MinVariantNameLength }) return false;
+        // Each word of letters (whole runes, so a letter outside the basic plane stays in its word) is a candidate.
+        var start = -1;
+        for (var index = 0; index <= transcript.Length;)
+        {
+            var (letter, width) = (false, 1);
+            if (index < transcript.Length && Rune.TryGetRuneAt(transcript, index, out var rune))
+                (letter, width) = (Rune.IsLetter(rune), rune.Utf16SequenceLength);
+            if (letter && start < 0) start = index;
+            if (!letter && start >= 0)
+            {
+                var word = transcript[start..index];
+                start = -1;
+                if (IsSpeechVariant(word, agentName)
+                    && AudienceRules.NameUse(word, transcript, word.Any(character => character > 0x7F)) == AudienceRules.Call)
+                    return true;
+            }
+            index += width;
+        }
+        return false;
+    }
+
+    // The name's letters, lower-cased, when it is one word of letters only; else null.
+    private static int[]? Letters(string text)
+    {
+        var runes = new List<int>();
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (!Rune.IsLetter(rune)) return null;
+            runes.Add(Rune.ToLowerInvariant(rune).Value);
+        }
+        return runes.Count == 0 ? null : [.. runes];
+    }
+
+    // Levenshtein distance, stopping early once every path exceeds the bound.
+    private static int EditDistance(int[] a, int[] b, int bound)
+    {
+        if (Math.Abs(a.Length - b.Length) > bound) return bound + 1;
+        var previous = new int[b.Length + 1];
+        var current = new int[b.Length + 1];
+        for (var j = 0; j <= b.Length; j++) previous[j] = j;
+        for (var i = 1; i <= a.Length; i++)
+        {
+            current[0] = i;
+            var best = current[0];
+            for (var j = 1; j <= b.Length; j++)
+            {
+                current[j] = Math.Min(Math.Min(previous[j] + 1, current[j - 1] + 1), previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                best = Math.Min(best, current[j]);
+            }
+            if (best > bound) return bound + 1;
+            (previous, current) = (current, previous);
+        }
+        return previous[b.Length];
+    }
+
+    private static ChannelNameUse ClassifyName(string transcript, string agentName)
     {
         if (!IsPresent(transcript, agentName)) return ChannelNameUse.Absent;
         var plain = WithoutPunctuation(agentName);
