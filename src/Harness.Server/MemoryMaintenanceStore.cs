@@ -2306,7 +2306,10 @@ internal sealed partial class MemoryMaintenanceStore
                 Content = AttachmentIndexProjection.Build(
                     current[index].Content, attachments[current[index].Id])
             };
-            if (projected != supplied[index]) return false;
+            // A message's tool outline is attached by the coordinator for sizing and both stages' source; it is not
+            // stored transcript, so it is not part of the comparison (comparing it refused every page holding an
+            // assistant reply that used tools, and the run was released and reclaimed in a loop).
+            if (projected != supplied[index] with { Tools = null }) return false;
         }
         return true;
     }

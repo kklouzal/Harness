@@ -143,6 +143,28 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }
 
+        // Production 2026-11-15: after the one-time re-dream, every page holding an assistant reply whose run used tools
+        // was refused as a projection change (the supplied messages carry their tool outline), and the runs looped.
+        [PostgreSqlFact]
+        public async Task APageWhoseMessagesCarryToolOutlinesIsCreated()
+        {
+            var source = await CreateAgedDreamConversationAsync(
+                Enumerable.Range(1, 4).Select(index => $"A source message with tool work {index}.").ToArray());
+            try
+            {
+                var (run, _, store) = await ClaimConversationDreamAsync(InstanceScope.ConnectionString!, source.Conversation);
+                var messages = (await store.LoadDreamMessageBatchAsync(run, MemoryMaintenanceCoordinator.MaxDreamPageMessages,
+                    cancellationToken: TestContext.Current.CancellationToken)).Messages;
+                Assert.NotEmpty(messages);
+                var outlined = messages.Select(message => message with { Tools = "exec: ls (succeeded)" }).ToArray();
+                Assert.True(await store.CreateDreamPageAsync(run, outlined, TestContext.Current.CancellationToken));
+                var page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run,
+                    TestContext.Current.CancellationToken));
+                Assert.Equal(messages.Select(message => message.Id), page.Messages.Select(message => message.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
+        }
+
         [PostgreSqlFact]
         public async Task NestedFailuresRetainTheOriginalWindowAndPartialCharacterProgressCannotClearIt()
         {

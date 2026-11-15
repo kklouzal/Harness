@@ -388,6 +388,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.True(result.Claimed);
                 Assert.False(result.GeneratedCandidates);
                 Assert.Equal(1, completionCalls); // a benign race yields, not an internal drain
+                // It is rechecked shortly (MemoryMaintenanceCoordinator.ProjectionChangeRecheck), not reclaimed at once.
+                Assert.False((await coordinator.ProcessOneAsync()).Claimed);
+                await using (var due = new NpgsqlConnection(connectionString))
+                {
+                    await due.OpenAsync();
+                    await using var elapse = new NpgsqlCommand(
+                        "UPDATE memory_maintenance_runs SET available_at=clock_timestamp() " +
+                        "WHERE owner_user_id=@owner AND conversation_id=@conversation AND kind='dream' " +
+                        "AND status='pending' AND available_at > clock_timestamp();", due);
+                    elapse.Parameters.AddWithValue("owner", owner.Id);
+                    elapse.Parameters.AddWithValue("conversation", conversation.Id);
+                    Assert.Equal(1, await elapse.ExecuteNonQueryAsync());
+                }
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);
                 Assert.Equal(3, completionCalls);
                 await using var verify = new NpgsqlConnection(connectionString);

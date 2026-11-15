@@ -215,10 +215,15 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
         catch (DreamProjectionChangedException)
         {
-            await RequireTransitionAsync(store.ReleaseAsync(run, cancellationToken), run.Id);
+            // A benign race settles within moments; a short recheck delay keeps a change that does not settle from
+            // reclaiming the run in a tight loop (production 2026-11-15: a persistent mismatch made 49 runs spin on
+            // prompt counting against the provider for hours).
+            await RequireTransitionAsync(store.DeferAsync(run, ProjectionChangeRecheck, cancellationToken), run.Id);
             return false;
         }
     }
+
+    internal static readonly TimeSpan ProjectionChangeRecheck = TimeSpan.FromSeconds(10);
 
     private async Task<DreamChunkResult> ProcessDreamPageChunkAsync(
         MemoryMaintenanceStore.MaintenanceRun run,
