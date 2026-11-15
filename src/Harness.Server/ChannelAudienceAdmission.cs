@@ -88,7 +88,8 @@ internal sealed class ChannelAudienceAdmission(
     IAudienceLiveModel model,
     UserNotificationBroadcaster notifications,
     TimeProvider clock,
-    ILogger<ChannelAudienceAdmission> logger)
+    ILogger<ChannelAudienceAdmission> logger,
+    AudienceRoster roster)
 {
     internal const string LiveReason = "audience";
     internal const string RangeError = "The Audience threshold must be greater than 0 and at most 1 (a share: 0.98 is 98%), or null to turn it off.";
@@ -162,13 +163,15 @@ internal sealed class ChannelAudienceAdmission(
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, cancellationToken))
             candidate = await ReadCandidateAsync(ownerDb.Connection, receipt, bindingId, cancellationToken);
         if (candidate is null) return null;
-        var binding = new ChannelAddresseeShadowWorker.Binding(receipt.ChannelMode, candidate.AgentName, conversationId, candidate.BotId);
+        var binding = new ChannelAddresseeShadowWorker.Binding(receipt.ChannelMode, candidate.AgentName, conversationId, candidate.BotId,
+            candidate.Room);
         var addressed = receipt.ChannelMode == "text"
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName) == ChannelNameUse.Called;
         if (addressed) return null;
         if (candidate.Scored is { } scored)
-            return new(this, receipt, bindingId, binding, candidate, Admits(scored.AgentProbability, scored.AgentTop, candidate.Threshold),
+            return new(this, receipt, bindingId, binding, candidate,
+                !scored.Crowded && Admits(scored.AgentProbability, scored.AgentTop, candidate.Threshold),
                 null, null, null, null, null, Registered: false);
 
         // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
@@ -178,8 +181,9 @@ internal sealed class ChannelAudienceAdmission(
         try
         {
             var (scene, request, answer, latency, error) = await AnswerAsync(receipt, bindingId, binding, candidate, cancellationToken);
-            var admits = answer is not null && Admits(answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]),
-                candidate.Threshold);
+            // A crowded room is scored (its row says so) but never admits: the model was evaluated with at most 8 people.
+            var admits = answer is not null && scene?.CrowdOrNone.Crowded == false
+                && Admits(answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]), candidate.Threshold);
             if (error is not null && _logger.IsEnabled(LogLevel.Warning))
                 _logger.LogWarning("Audience live scoring of channel event {EventId} failed; the name rule decides: {Error}", receipt.Id, error);
             return new(this, receipt, bindingId, binding, candidate, admits, scene, request, answer, latency, error, Registered: true);
@@ -205,7 +209,7 @@ internal sealed class ChannelAudienceAdmission(
         try
         {
             await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, bounded.Token))
-                scene = await ChannelAddresseeShadowWorker.ReadSceneAsync(ownerDb.Connection, receipt.OwnerUserId, bindingId, binding,
+                scene = await ChannelAddresseeShadowWorker.ReadSceneAsync(ownerDb.Connection, roster, receipt.OwnerUserId, bindingId, binding,
                     receipt.Id, receipt.NativeUserId, candidate.Content, candidate.At, bounded.Token);
             request = ChannelAddresseeRequests.Build(scene);
             if (request.Text.Length == 0) return (scene, request, null, null, "empty_text");
@@ -235,9 +239,10 @@ internal sealed class ChannelAudienceAdmission(
         }
     }
 
-    internal sealed record Scored(double? AgentProbability, bool AgentTop);
+    internal sealed record Scored(double? AgentProbability, bool AgentTop, bool Crowded);
 
-    internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, Scored? Scored);
+    internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, Scored? Scored,
+        ChannelVoiceRoom? Room);
 
     // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
@@ -249,8 +254,10 @@ internal sealed class ChannelAudienceAdmission(
             SELECT agent.name, rt.bot_id, b.audience_threshold, e.content, COALESCE(e.occurred_at, e.created_at),
                    s.event_id IS NOT NULL, s.agent_probability,
                    s.people IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.people) p
-                       WHERE NOT (p->>'isAgent')::boolean AND (p->>'probability')::double precision > s.agent_probability)
+                       WHERE NOT (p->>'isAgent')::boolean AND (p->>'probability')::double precision > s.agent_probability),
+                   COALESCE(s.crowded, FALSE), a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
+            JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
             LEFT JOIN channel_account_runtime rt ON rt.account_id=b.account_id
             JOIN channel_inbound_events e ON e.id=@event AND e.owner_user_id=b.owner_user_id AND e.content IS NOT NULL
@@ -265,7 +272,9 @@ internal sealed class ChannelAudienceAdmission(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetDouble(2), reader.GetString(3),
-            reader.GetDateTime(4), reader.GetBoolean(5) ? new(reader.IsDBNull(6) ? null : reader.GetDouble(6), reader.GetBoolean(7)) : null);
+            reader.GetDateTime(4), reader.GetBoolean(5) ? new(reader.IsDBNull(6) ? null : reader.GetDouble(6), reader.GetBoolean(7), reader.GetBoolean(8)) : null,
+            AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(9), reader.GetGuid(10), reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.GetString(12)));
     }
 
     /// <summary>
@@ -295,7 +304,7 @@ internal sealed class ChannelAudienceAdmission(
             {
                 await using var ownerDb = await OwnerDb.ScopeAsync(Owner._connectionString, Receipt.OwnerUserId, cancellationToken);
                 await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
-                    Binding.ConversationId, Message.At, Request, Answer, Latency, decisions, Error, cancellationToken);
+                    Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, decisions, Error, cancellationToken);
                 await ownerDb.CommitAsync(cancellationToken);
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException)

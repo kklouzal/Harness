@@ -97,4 +97,71 @@ public sealed class ChannelAddresseeRequestsTests
         Assert.Equal("Sam Ortiz", ChannelAddresseeRequests.Label("  Sam\n Ortiz "));
         Assert.Equal(ChannelSenderLabel.UnknownSender, ChannelAddresseeRequests.Label("  "));
     }
+
+    private static ShadowScene Voice(IReadOnlyList<ShadowHuman> humans, IReadOnlyList<ShadowLine>? earlier = null) =>
+        new("voice", "Nova", "me", "hello", At, humans, earlier ?? [], null, AudienceRosterSource.Presence);
+
+    [Fact]
+    public void VoiceRanksByBlendedRecentAndWeeklyActivityWithSilentParticipantsLast()
+    {
+        // Blend 0.7 · recent / max + 0.3 · week / max: Rae (recent 1, week 10) 0.7 + 0.03; Wes (week 100, not recent) 0.3; Ann
+        // (recent 0.3, week 10) 0.21 + 0.03; a silent participant 0, ties then by label and id.
+        var humans = new ShadowHuman[]
+        {
+            new("me", "Me", 5, 500), new("zed", "Zed", 0, 0), new("ann", "Ann", 0.3, 10), new("wes", "Wes", 0, 100),
+            new("rae", "Rae", 1, 10), new("abe", "Abe", 0, 0),
+        };
+        Assert.Equal(["Rae", "Wes", "Ann", "Abe", "Zed"], ChannelAddresseeRequests.Others(Voice(humans)).Select(human => human.Label));
+        // Order-independent and deterministic.
+        Assert.Equal(ChannelAddresseeRequests.Others(Voice(humans)), ChannelAddresseeRequests.Others(Voice([.. humans.Reverse()])));
+        // Nobody active at all: by label, then native id.
+        Assert.Equal(["Abe", "Abe", "Zed"], ChannelAddresseeRequests.Others(Voice(
+            [new("z", "Zed", 0, 0), new("b", "Abe", 0, 0), new("a", "Abe", 0, 0)])).Select(human => human.Label));
+        Assert.Equal(["a", "b"], ChannelAddresseeRequests.Others(Voice([new("b", "Abe", 0, 0), new("a", "Abe", 0, 0)])).Select(human => human.NativeUserId));
+    }
+
+    [Fact]
+    public void AVoiceSpeakerOfTheLastThreeMinutesAlwaysGetsACardEvictingTheLowestBlendedScore()
+    {
+        // Eight regulars with large weekly activity fill the seven slots by blend; Kit spoke once 170 s ago (tiny recent
+        // activity, small week), so the blend alone would leave Kit out. Kit is reserved: the lowest-scored regular goes.
+        var humans = new List<ShadowHuman>();
+        for (var index = 0; index < 8; index++)
+            humans.Add(new($"r{index}", $"Regular {index}", 0.5 - index * 0.01, 1000 - index, At.AddMinutes(-10 - index)));
+        humans.Add(new("kit", "Kit", Math.Exp(-170 / 300.0) * 0.01, 1, At.AddSeconds(-170)));
+        var others = ChannelAddresseeRequests.Others(Voice(humans));
+        Assert.Equal(7, others.Count);
+        Assert.Contains(others, human => human.NativeUserId == "kit");
+        Assert.Equal(["r0", "r1", "r2", "r3", "r4", "r5"], others.Where(human => human.NativeUserId != "kit").Select(human => human.NativeUserId));
+        // Listed in blended order, the reserved included (last here).
+        Assert.Equal("kit", others[^1].NativeUserId);
+        // At 181 s Kit is no longer reserved and the blend decides.
+        humans[^1] = humans[^1] with { LastSpokeAt = At.AddSeconds(-181) };
+        Assert.DoesNotContain(ChannelAddresseeRequests.Others(Voice(humans)), human => human.NativeUserId == "kit");
+        // Someone the agent answered within the history window keeps a card, so its reply's "to" can name them.
+        var earlier = new List<ShadowLine> { new(At.AddSeconds(-30), null, "Sure thing.", "kit") };
+        var request = ChannelAddresseeRequests.Build(Voice(humans, earlier));
+        Assert.Contains(request.Present, card => card.Label == "Kit");
+        Assert.Equal([ChannelAddresseeRequests.PersonId("kit")], request.History.Single().To);
+        // More recent speakers than slots: the most recent seven.
+        var crowd = Enumerable.Range(0, 9).Select(index => new ShadowHuman($"c{index}", $"C {index}", 0.1, 1, At.AddSeconds(-10 * (index + 1)))).ToList();
+        Assert.Equal(Enumerable.Range(0, 7).Select(index => $"c{index}").Order(StringComparer.Ordinal),
+            ChannelAddresseeRequests.Others(Voice(crowd)).Select(human => human.NativeUserId).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void EqualLabelsAreToldApartByUsernameThenByNumber()
+    {
+        var humans = new ShadowHuman[]
+        {
+            new("s2", "Sam", 0.5, 10, null, "sam_two"), new("s1", "Sam", 0.4, 10, null, "sam_one"), new("n1", "nova", 0.3, 10),
+            new("n2", "Nova", 0.2, 10), new("k1", "Kim", 0.1, 10, null, "Kim"), new("k2", "kim", 0.05, 10), new("x", "Xu", 0, 0),
+        };
+        var request = ChannelAddresseeRequests.Build(new("text", "Nova", "me", "hello", At, humans, [], null));
+        Assert.Equal(["Nova", "Sam (sam_two)", "Sam (sam_one)", "nova (2)", "Nova (3)", "Kim", "kim (2)", "Xu"],
+            request.Present.Select(card => card.Label));
+        // The suffix stays whole within forty code points.
+        var label = ChannelAddresseeRequests.DistinctLabels("Nova", [new("a", new string('a', 40), 0, 0), new("b", new string('a', 40), 0, 0)]);
+        Assert.Equal([new string('a', 40), new string('a', 36) + " (2)"], label);
+    }
 }

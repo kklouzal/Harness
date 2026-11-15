@@ -59,8 +59,34 @@ internal static class ChannelAddresseeScores
         """;
 }
 
-/// <summary>A human who wrote or spoke in the binding in the week before the line.</summary>
-internal sealed record ShadowHuman(string NativeUserId, string Label, double RecentActivity, long WeekActivity);
+/// <summary>
+/// A person who could be addressed: one who wrote or spoke in the binding in the week before the line (activity: Σ exp(−age
+/// / 5 min) over the last 30 minutes, and the week's line count), or, in voice, one present in the room (zero activity when
+/// silent). <see cref="LastSpokeAt"/> is their last line before the line; <see cref="UserName"/> tells equal labels apart.
+/// </summary>
+internal sealed record ShadowHuman(string NativeUserId, string Label, double RecentActivity, long WeekActivity,
+    DateTime? LastSpokeAt = null, string? UserName = null);
+
+/// <summary>Where a scene's people came from (channel_addressee_scores.roster_source, docs/channels.md "Audience roster").</summary>
+internal static class AudienceRosterSource
+{
+    /// <summary>Voice: the people in the room at the line's time, from the presence timeline.</summary>
+    internal const string Presence = "presence";
+    /// <summary>Voice, presence not known for the line's time: the people who spoke in the 10 minutes before it.</summary>
+    internal const string RecentSpeakers = "recent_speakers";
+    /// <summary>Text: the people who wrote in the binding in the week before the line.</summary>
+    internal const string Activity = "activity";
+}
+
+/// <summary>
+/// How crowded the line's room was: <see cref="Present"/> people in the room besides the bot and the speaker (null when
+/// presence is not known), <see cref="Speakers"/> people besides the speaker who spoke in the 5 minutes before the line,
+/// and whether either passed its limit (<see cref="AudienceRoster"/>).
+/// </summary>
+internal sealed record ShadowCrowd(int? Present, int Speakers, bool Crowded)
+{
+    internal static readonly ShadowCrowd None = new(null, 0, false);
+}
 
 /// <summary>
 /// An earlier line of the binding: a human's (<see cref="NativeUserId"/>) or the agent's reply (null), with the human
@@ -74,7 +100,11 @@ internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt);
 /// <summary>Everything one score reads, from the database or a test.</summary>
 internal sealed record ShadowScene(
     string ChannelMode, string AgentName, string SpeakerNativeUserId, string Text, DateTime At,
-    IReadOnlyList<ShadowHuman> Humans, IReadOnlyList<ShadowLine> Earlier, ShadowReply? LastReply);
+    IReadOnlyList<ShadowHuman> Humans, IReadOnlyList<ShadowLine> Earlier, ShadowReply? LastReply,
+    string RosterSource = AudienceRosterSource.Activity, ShadowCrowd? Crowd = null)
+{
+    internal ShadowCrowd CrowdOrNone => Crowd ?? ShadowCrowd.None;
+}
 
 /// <summary>What Harness did with the message: its live decision, and which rule decided it.</summary>
 internal sealed record ShadowLive(bool Responded, string Reason);
@@ -89,6 +119,14 @@ internal static class ChannelAddresseeRequests
     internal static readonly TimeSpan RecentWindow = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan RecentHalfLife = TimeSpan.FromMinutes(5); // the e-folding time of exp(-age / 5 min)
     internal static readonly TimeSpan WeekWindow = TimeSpan.FromDays(7);
+    /// <summary>Voice: whoever spoke this recently before the line always gets a card (most recent first).</summary>
+    internal static readonly TimeSpan ReservedWindow = TimeSpan.FromSeconds(180);
+    /// <summary>Voice: the recent speakers that stand in for the room when its presence at the line's time is not known.</summary>
+    internal static readonly TimeSpan RecentSpeakersWindow = TimeSpan.FromMinutes(10);
+    /// <summary>The window of the crowd's speaker count.</summary>
+    internal static readonly TimeSpan CrowdWindow = TimeSpan.FromSeconds(300);
+    /// <summary>Voice: the weight of recent activity in the blended rank, the rest going to the week's (each scaled by its maximum).</summary>
+    internal const double RecentWeight = 0.7;
     internal static readonly TimeSpan VoiceHistoryWindow = TimeSpan.FromSeconds(120);
     internal static readonly TimeSpan TextHistoryWindow = TimeSpan.FromMinutes(10);
     internal static readonly TimeSpan FollowUpWindow = TimeSpan.FromSeconds(20);
@@ -120,14 +158,73 @@ internal static class ChannelAddresseeRequests
         PythonText.TakeCodePoints(PythonText.CollapseSpace(text), AudienceRequest.MaxTextCodePoints);
 
     /// <summary>
-    /// The people besides the speaker, at most seven: by recency-weighted activity (Σ exp(−age / 5 min) over the last 30
-    /// minutes), then by activity over the last week, then by label and native id (a deterministic order).
+    /// The people besides the speaker, at most seven. Text: by recency-weighted activity (Σ exp(−age / 5 min) over the last
+    /// 30 minutes), then by activity over the last week, then by label and native id (a deterministic order). Voice: first
+    /// everyone who spoke in the <see cref="ReservedWindow"/> before the line or whose line the agent answered in the
+    /// history window (most recent first), then the rest by <see cref="Blend"/>; the chosen are listed in blended order.
     /// </summary>
-    internal static IReadOnlyList<ShadowHuman> Others(ShadowScene scene) =>
-        [.. scene.Humans.Where(human => human.NativeUserId != scene.SpeakerNativeUserId)
-            .OrderByDescending(human => human.RecentActivity).ThenByDescending(human => human.WeekActivity)
-            .ThenBy(human => human.Label, StringComparer.Ordinal).ThenBy(human => human.NativeUserId, StringComparer.Ordinal)
-            .Take(MaxOthers)];
+    internal static IReadOnlyList<ShadowHuman> Others(ShadowScene scene)
+    {
+        var others = scene.Humans.Where(human => human.NativeUserId != scene.SpeakerNativeUserId).ToArray();
+        if (scene.ChannelMode != "voice")
+            return [.. others.OrderByDescending(human => human.RecentActivity).ThenByDescending(human => human.WeekActivity)
+                .ThenBy(human => human.Label, StringComparer.Ordinal).ThenBy(human => human.NativeUserId, StringComparer.Ordinal)
+                .Take(MaxOthers)];
+        var blended = Blend(others);
+        var from = scene.At - HistoryWindow(scene.ChannelMode);
+        var answered = scene.Earlier.Where(line => line.NativeUserId is null && line.TriggeredBy is not null && line.At < scene.At && line.At >= from)
+            .Select(line => line.TriggeredBy!).ToHashSet(StringComparer.Ordinal);
+        var reserved = others
+            .Where(human => human.LastSpokeAt is { } spoke && spoke >= scene.At - ReservedWindow || answered.Contains(human.NativeUserId))
+            .OrderByDescending(human => human.LastSpokeAt ?? DateTime.MinValue).ThenBy(human => human.NativeUserId, StringComparer.Ordinal)
+            .Take(MaxOthers).ToHashSet();
+        var chosen = reserved.Concat(blended.Where(human => !reserved.Contains(human)).Take(MaxOthers - reserved.Count)).ToHashSet();
+        return [.. blended.Where(chosen.Contains)];
+    }
+
+    /// <summary>
+    /// Voice ranking: score = 0.7 · recent / max recent + 0.3 · week / max week over the candidates (a term is 0 when its
+    /// maximum is), so both terms share one scale whatever the window lengths; then recent, week, label and native id.
+    /// </summary>
+    internal static IReadOnlyList<ShadowHuman> Blend(IReadOnlyCollection<ShadowHuman> humans)
+    {
+        var maxRecent = humans.Count == 0 ? 0 : humans.Max(human => human.RecentActivity);
+        var maxWeek = humans.Count == 0 ? 0 : humans.Max(human => human.WeekActivity);
+        double Score(ShadowHuman human) => (maxRecent > 0 ? RecentWeight * human.RecentActivity / maxRecent : 0)
+            + (maxWeek > 0 ? (1 - RecentWeight) * human.WeekActivity / maxWeek : 0);
+        return [.. humans.OrderByDescending(Score).ThenByDescending(human => human.RecentActivity).ThenByDescending(human => human.WeekActivity)
+            .ThenBy(human => human.Label, StringComparer.Ordinal).ThenBy(human => human.NativeUserId, StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// The cards' labels, told apart: a person whose label equals the agent's or another chosen person's (ignoring case)
+    /// gets their username in parentheses when that differs; any still equal are numbered by native id ("Sam (2)"). The
+    /// suffix is kept whole within the 40 code points.
+    /// </summary>
+    internal static IReadOnlyList<string> DistinctLabels(string agentLabel, IReadOnlyList<ShadowHuman> others)
+    {
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        static string Suffixed(string label, string suffix) =>
+            PythonText.RightStrip(PythonText.TakeCodePoints(label, Math.Max(1, AudienceRequest.MaxLabelCodePoints - suffix.EnumerateRunes().Count())))
+            + suffix;
+        bool Collides(int index, IReadOnlyList<string> labels) => comparer.Equals(labels[index], agentLabel)
+            || labels.Where((label, other) => other != index && comparer.Equals(label, labels[index])).Any();
+        var labels = others.Select(human => human.Label).ToArray();
+        var first = labels.ToArray();
+        for (var index = 0; index < labels.Length; index++)
+            if (Collides(index, first) && Label(others[index].UserName) is var name && others[index].UserName is not null
+                && !comparer.Equals(name, others[index].Label))
+                labels[index] = Suffixed(others[index].Label, $" ({name})");
+        var second = labels.ToArray();
+        foreach (var group in Enumerable.Range(0, labels.Length).Where(index => Collides(index, second))
+                     .GroupBy(index => second[index], comparer))
+        {
+            var number = comparer.Equals(group.Key, agentLabel) ? 2 : 1;
+            foreach (var index in group.OrderBy(index => others[index].NativeUserId, StringComparer.Ordinal))
+                labels[index] = number++ == 1 ? second[index] : Suffixed(second[index], $" ({number - 1})");
+        }
+        return labels;
+    }
 
     /// <summary>The request: the agent's card first, then the others; the last lines (up to 4) within the window, oldest first.</summary>
     internal static AudienceRequest Build(ShadowScene scene)
@@ -139,7 +236,8 @@ internal static class ChannelAddresseeRequests
         {
             new(AgentId, agentName, [], scene.ChannelMode == "voice" ? VoiceAgentFeatures : TextAgentFeatures),
         };
-        present.AddRange(others.Select(human => new AudienceCard(ids[human.NativeUserId], human.Label, [], [])));
+        var labels = DistinctLabels(agentName, others);
+        present.AddRange(others.Select((human, index) => new AudienceCard(ids[human.NativeUserId], labels[index], [], [])));
         string? As(string? nativeUserId) => nativeUserId is null ? null
             : nativeUserId == scene.SpeakerNativeUserId ? AudienceRequest.Player
             : ids.GetValueOrDefault(nativeUserId);
@@ -269,6 +367,7 @@ internal sealed class ChannelAddresseeShadowWorker(
     DatabaseInitializationReadiness readiness,
     TimeProvider clock,
     ILogger<ChannelAddresseeShadowWorker> logger,
+    AudienceRoster roster,
     ChannelAudienceAdmission? audienceAdmission = null) : BackgroundService
 {
     private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
@@ -354,8 +453,11 @@ internal sealed class ChannelAddresseeShadowWorker(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
-    /// <summary>What scoring reads of the binding: its mode, the agent's name, its own conversation and the bot's native id.</summary>
-    internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId);
+    /// <summary>
+    /// What scoring reads of the binding: its mode, the agent's name, its own conversation, the bot's native id and, for a
+    /// voice binding, its room (whose presence timeline gives the people).
+    /// </summary>
+    internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId, ChannelVoiceRoom? Room = null);
 
     private sealed record Pending(Guid Id, string NativeUserId, string Content, DateTime At, Guid ConversationId, bool Admitted,
         string? Detail, bool Native);
@@ -384,7 +486,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                 if (audienceAdmission?.IsScoring(item.Id) == true) continue;
                 ShadowScene scene;
                 await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
-                    scene = await ReadSceneAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.NativeUserId,
+                    scene = await ReadSceneAsync(ownerDb.Connection, roster, ownerUserId, bindingId, binding, item.Id, item.NativeUserId,
                         item.Content, item.At, cancellationToken);
                 var live = new ShadowLive(item.Admitted,
                     !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
@@ -416,8 +518,8 @@ internal sealed class ChannelAddresseeShadowWorker(
                 try
                 {
                     await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.ConversationId, item.At, request,
-                        answer, latency, decisions, error, cancellationToken);
+                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.ConversationId, item.At, scene,
+                        request, answer, latency, decisions, error, cancellationToken);
                     await ownerDb.CommitAsync(cancellationToken);
                 }
                 catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation)
@@ -456,7 +558,8 @@ internal sealed class ChannelAddresseeShadowWorker(
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT b.channel_mode, agent.name, b.conversation_id, rt.bot_id
+            SELECT b.channel_mode, agent.name, b.conversation_id, rt.bot_id, a.id, a.state_namespace, b.native_scope_id,
+                   b.native_conversation_id
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -467,7 +570,9 @@ internal sealed class ChannelAddresseeShadowWorker(
         command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetString(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3))
+            ? new(reader.GetString(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                AudienceRoster.Room(reader.GetString(0), reader.GetGuid(4), reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.GetString(7)))
             : null;
     }
 
@@ -507,43 +612,15 @@ internal sealed class ChannelAddresseeShadowWorker(
         return pending;
     }
 
-    /// <summary>The scene of one line (<paramref name="eventId"/>): the binding's week of speakers and the lines before it.</summary>
-    internal static async Task<ShadowScene> ReadSceneAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
-        Guid eventId, string nativeUserId, string content, DateTime at, CancellationToken cancellationToken)
+    /// <summary>
+    /// The scene of one line (<paramref name="eventId"/>): its people (<see cref="AudienceRoster.ReadHumansAsync"/>) and the
+    /// lines before it.
+    /// </summary>
+    internal static async Task<ShadowScene> ReadSceneAsync(NpgsqlConnection connection, AudienceRoster roster, Guid ownerUserId,
+        Guid bindingId, Binding binding, Guid eventId, string nativeUserId, string content, DateTime at, CancellationToken cancellationToken)
     {
-        // The week's speakers with their activity and the visible name they last had (else the owner's label for them).
-        var humans = new List<ShadowHuman>();
-        await using (var command = new NpgsqlCommand("""
-            WITH lines AS (
-                SELECT e.native_user_id, COALESCE(e.occurred_at, e.created_at) AS at, e.native_user_display_name, e.native_user_name
-                FROM channel_inbound_events e
-                WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
-                  AND e.created_at >= @week - interval '1 hour' AND e.created_at < @at + interval '1 hour')
-            SELECT l.native_user_id,
-                   COALESCE(sum(exp(-extract(epoch FROM (@at - l.at)) / 300.0)) FILTER (WHERE l.at >= @recent), 0),
-                   count(*),
-                   (array_agg(l.native_user_display_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_display_name IS NOT NULL))[1],
-                   (array_agg(l.native_user_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_name IS NOT NULL))[1],
-                   (SELECT u.display_name FROM channel_allowed_users u
-                    WHERE u.binding_id=@binding AND u.owner_user_id=@owner AND u.native_user_id=l.native_user_id)
-            FROM lines l
-            WHERE l.at >= @week AND l.at < @at
-            GROUP BY l.native_user_id;
-            """, connection))
-        {
-            command.Parameters.AddWithValue("binding", bindingId);
-            command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
-            command.Parameters.AddWithValue("week", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.WeekWindow);
-            command.Parameters.AddWithValue("recent", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.RecentWindow);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var name = reader.IsDBNull(3) ? reader.IsDBNull(4) ? reader.IsDBNull(5) ? null : reader.GetString(5) : reader.GetString(4)
-                    : reader.GetString(3);
-                humans.Add(new(reader.GetString(0), ChannelAddresseeRequests.Label(name), reader.GetDouble(1), reader.GetInt64(2)));
-            }
-        }
+        var (humans, source, crowd) = await roster.ReadHumansAsync(connection, ownerUserId, bindingId, binding, nativeUserId, at,
+            cancellationToken);
         // The window's lines: humans' admitted and unaddressed messages and the agent's replies, each reply with the human
         // whose message started its run.
         var window = ChannelAddresseeRequests.HistoryWindow(binding.ChannelMode);
@@ -604,13 +681,13 @@ internal sealed class ChannelAddresseeShadowWorker(
                 lastReply ??= new(trigger, reader.GetDateTime(1));
             }
         }
-        return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply);
+        return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply, source, crowd);
     }
 
     /// <summary>One line's score row; the first row of an event stays.</summary>
     internal static async Task InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Guid eventId,
-        Guid conversationId, DateTime at, AudienceRequest request, AudienceAnswer? answer, double? latency, ShadowDecisions decisions,
-        string? error, CancellationToken cancellationToken)
+        Guid conversationId, DateTime at, ShadowScene scene, AudienceRequest request, AudienceAnswer? answer, double? latency,
+        ShadowDecisions decisions, string? error, CancellationToken cancellationToken)
     {
         string? people = null;
         if (answer is not null)
@@ -623,9 +700,9 @@ internal sealed class ChannelAddresseeShadowWorker(
         await using var command = new NpgsqlCommand("""
             INSERT INTO channel_addressee_scores (event_id, owner_user_id, binding_id, conversation_id, channel_mode, occurred_at,
                 release, latency_ms, agent_probability, unclear, to_group, people, live_decision, live_reason, legacy_decision,
-                shadow_decision, shadow_reason, history_lines, error)
+                shadow_decision, shadow_reason, history_lines, error, roster_source, present_count, active_speakers, crowded)
             VALUES (@event, @owner, @binding, @conversation, @mode, @at, @release, @latency, @agent, @unclear, @group, @people::jsonb,
-                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error)
+                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error, @roster, @present, @speakers, @crowded)
             ON CONFLICT (event_id) DO NOTHING;
             """, connection);
         command.Parameters.AddWithValue("event", eventId);
@@ -647,6 +724,11 @@ internal sealed class ChannelAddresseeShadowWorker(
         command.Parameters.Add("shadow_reason", NpgsqlDbType.Text).Value = (object?)decisions.ShadowReason ?? DBNull.Value;
         command.Parameters.AddWithValue("history", (short)request.History.Count);
         command.Parameters.Add("error", NpgsqlDbType.Text).Value = (object?)error ?? DBNull.Value;
+        var crowd = scene.CrowdOrNone;
+        command.Parameters.AddWithValue("roster", scene.RosterSource);
+        command.Parameters.Add("present", NpgsqlDbType.Integer).Value = crowd.Present is { } present ? present : DBNull.Value;
+        command.Parameters.AddWithValue("speakers", crowd.Speakers);
+        command.Parameters.AddWithValue("crowded", crowd.Crowded);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 }

@@ -320,10 +320,11 @@ saying the name) can be measured on real use, and shown in the conversation as [
 - **The request.** The speaker is the player (no card). The people, at most 8: the agent's card first, labelled with its
   current name, its features by mode (voice: `role: AI voice assistant`, `presents as: a voice with no body`, `doing:
   listening, answers when spoken to`; text: `role: AI assistant`, `presents as: a bot in the chat`, `doing: reading,
-  answers when addressed`, unmeasured); then up to 7 others who wrote or spoke in the binding in the week before the line,
-  ranked by Σ exp(−age / 5 min) over their messages of the last 30 minutes, then by their messages of the week, then by
-  label. Each is labelled with the visible name they last had (else the owner's label for them), sanitized as sender
-  labels and cut to 40 characters, with no aliases; card ids are opaque hashes of the native user id. History: the last
+  answers when addressed`, unmeasured); then up to 7 others, never the speaker, chosen as the
+  [Audience roster](#audience-roster) says (voice: the people in the room at the line's time; text: who wrote in the
+  week). Each is labelled with the visible name they last had (else the owner's label for them), sanitized as sender
+  labels and cut to 40 characters, with no aliases (equal labels are told apart, below); card ids are opaque hashes of
+  the native user id. History: the last
   4 lines within 120 s (voice) or 10 minutes (text, unmeasured) before the line, oldest first: people's admitted and
   unaddressed messages (a line of someone not among the people is left out), to the agent when they called it by name,
   else to nobody known; the agent's replies (voice: those whose audio started before the line, played or still playing, by playback start; text: sent), each to the person whose message
@@ -340,8 +341,63 @@ saying the name) can be measured on real use, and shown in the conversation as [
   replaces only the name rule, so what Harness answered for another reason passes under it too (`native`, `always`), as
   under `legacy`. With the evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
   release, latency, P(agent), unclear, to-group, each person's label and probability, and how many history lines were
-  read. The people's labels are personal data like the text: retention pruning of the event's payload removes them
-  (`people` becomes null; the numbers stay).
+  read, and (schema 37) where its people came from and how crowded the room was ([below](#audience-roster)). The
+  people's labels are personal data like the text: retention pruning of the event's payload removes them (`people`
+  becomes null; the numbers stay).
+
+### Audience roster
+
+Who, besides the agent, a line's request offers Audience (`AudienceRoster`, round 29). The owner saw Audience target
+people who were not in the voice channel: until then the people were the binding's speakers of the whole week.
+
+- **Voice: present at the line's time** (`roster_source` `presence`). The people in the voice room when the line was
+  said (`occurred_at`: for voice the utterance's end, as the bridge's receiver stamped it), never the bot itself (the bridge's roster includes it; matched to the
+  account's bot id with case and hyphens ignored) and never the speaker. A speaker missing from the roster (a late
+  roster update) is still the speaker. Labels: the name they last had in the binding's lines, else the account's latest
+  known display name or username for them (preferring the same server, as `ChannelKnownNames` reads it), else the
+  owner's allowed-user label. A participant with none of these is left out, never invented: the Cloak SDK 0.7.1
+  roster carries user ids only. Present people who never spoke qualify after the speakers; at most 64 of them per line
+  (by native id) are looked up. Other bots in the room are listed like people: the roster has no bot flag.
+- **Presence timeline** (`ChannelVoicePresenceTimeline`). Built from the roster the bridge already sends on every join,
+  leave and voice-state change (`voice_context` events, accepted by the voice context store; no polling). Per room it
+  keeps who joined and left when, and when the roster was observed at all, for the last **2 hours**, at most 4,096
+  ended stays and 256 observed spans per room and 64 rooms (rooms still observed are kept; there are at most 16
+  accounts). Leaving, losing listening, a bridge stop or a retired context ends the observed span. Times are the
+  server's wall clock at the roster's arrival; the bridge runs on the same host, so they compare with `occurred_at` up to
+  event delivery (milliseconds) and any wall-clock step. It is process-local, so it is empty after a server restart.
+- **Voice, presence not known** (`recent_speakers`): the server started after the line, the bridge was down, the bot was
+  not listening, or the line is older than the timeline (the shadow sweep scores lines up to a day old). Then the
+  people are those who spoke in the binding in the **10 minutes** before the line, never the week's regulars. Only
+  lines before the line count, so live and later scoring see the same people.
+- **Ranking in voice**, when more than 7 qualify. First, everyone who spoke in the **180 s** before the line, or whose
+  line the agent answered within the history window (so a reply's `to` can name them), most recent first: a person who
+  just spoke always makes the roster, evicting the lowest blended score. The remaining slots go by the blend
+  **0.7 · recent / max recent + 0.3 · week / max week** over the candidates, where recent is Σ exp(−age / 5 min) over
+  the last 30 minutes and week is the line count of the last 7 days (the average rate; dividing each term by its
+  maximum among the candidates puts both on one scale, and a term is 0 when its maximum is). Then recent, week, label
+  and native id, so ties are deterministic. The chosen are listed in blended order. With 0.7 on recent, the most
+  active current speaker always outranks someone not heard in 30 minutes, while a week's regular still outranks a
+  one-off speaker of 20 minutes ago. The card cache holds 64 cards by label text, so order changes cost nothing and
+  roster churn costs only a new person's first encoding.
+- **Text** (`activity`): unchanged, the binding's writers of the week, by recent activity, then the week's, then label.
+  A text channel has no presence to read, and a reader does not have to be "in" it to be addressed; the evaluation
+  measured listing the week's regulars as better than recent writers only. Text has no reserved slots: recent activity
+  is a sum, so a burst of earlier messages can outrank a single recent one (five lines 10 minutes ago, 5·e⁻² ≈ 0.68,
+  beat one line 4 minutes ago, e⁻⁰·⁸ ≈ 0.45), and with more than 7 writers a recent one can be left out.
+- **Equal labels** (both modes). A person whose label equals the agent's or another chosen person's (ignoring case)
+  gets their username in parentheses when it differs ("Sam (sam_two)"); any still equal are numbered by native id
+  ("Sam (2)"; a person named like the agent starts at 2), the suffix kept whole within 40 characters.
+- **Crowded.** Audience was evaluated with at most 8 people per request (the evaluation's group had 5), and the private
+  voice corpus (34,024 lines, 5 people in all) never had more than 5 distinct speakers in any 5 minutes (median 2,
+  99th percentile 4). A line is crowded when more than **14** people are in the room besides the bot and the speaker
+  (`Channels:Audience:CrowdedPresent`, 1 to 10000, default 2 × 7), or more than **7** people besides the speaker spoke
+  in the 5 minutes before it (`Channels:Audience:CrowdedSpeakers`, 1 to 1000, default 7: more active speakers than
+  slots, so someone active would be evicted). A crowded line is still scored and recorded (`crowded`), but the
+  [Audience threshold](#audience-threshold) does not admit it: the name rule decides.
+- **Recorded** (schema 37, null on rows scored before): `roster_source` (`presence`, `recent_speakers`, `activity`),
+  `present_count` (presence only: people in the room besides bot and speaker, named or not), `active_speakers` (other
+  speakers in the 5 minutes before the line) and `crowded`. The chatter API returns them as `score.roster` and the web
+  shows them in a score's details ("Roster: live, 3 present, 1 speaking"), with "crowded" on the score line.
 
 ### Audience threshold
 
@@ -354,8 +410,8 @@ message anyway and the threshold does nothing.
 - **The rule.** A message that does not otherwise address the agent (no name call, bot mention or reply to the bot, and
   not a command, an answer or a message while a question is pending, which pass anyway) is scored before admission
   decides, with the [shadow request](#shadow-scoring) (the same scene, people and history). When the agent is the
-  model's top person (no one else more likely; a tie goes to the agent) and P(agent) is at or above the threshold, the
-  message addresses the agent: live reason `audience`, and a text message carries the unaddressed ones before it as
+  model's top person (no one else more likely; a tie goes to the agent), P(agent) is at or above the threshold and
+  the room is not [crowded](#audience-roster), the message addresses the agent: live reason `audience`, and a text message carries the unaddressed ones before it as
   [context](#only-when-addressed), like any addressed message. Otherwise it is unaddressed exactly as before. Calling
   the agent by name, mentions and replies always still work, and bindings without a threshold are not scored live.
 - **Trade-off (measured).** On held-out labelled voice lines of this server (scratchpad evaluation, 2026-11-14), the

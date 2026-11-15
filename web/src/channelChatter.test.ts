@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, LIVE_REASON_TEXT, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
-  formatProbability, mergeChatter, placeChatter, readShowChatter, transcriptRowTime, writeShowChatter,
+  formatProbability, mergeChatter, placeChatter, readShowChatter, rosterText, transcriptRowTime, writeShowChatter,
   type ChannelChatterItem, type ChannelChatterPage, type ChatterQuery, type ChatterState,
 } from './channelChatter.ts'
 
@@ -11,7 +11,8 @@ const score = (overrides: Record<string, unknown> = {}) => ({
   release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.97, unclear: 0.02, toGroup: 0.01,
   top: { label: 'Claudia', isAgent: true, probability: 0.97 },
   people: [{ label: 'Claudia', isAgent: true, probability: 0.97 }, { label: 'Bob', isAgent: false, probability: 0.03 }],
-  decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' }, ...overrides,
+  decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' },
+  roster: { source: 'presence', present: 3, speakers: 1, crowded: false }, ...overrides,
 })
 const wire = (n: number, overrides: Record<string, unknown> = {}) => ({
   eventId: `e${String(n).padStart(4, '0')}`, occurredAt: at(n), channelMode: 'voice', speaker: 'Bob', text: `line ${n}`,
@@ -60,6 +61,12 @@ test('a malformed page is a read failure, never an empty or partial list', () =>
     { items: [wire(1, { score: score({ decisions: { live: 'maybe', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: null, shadowReason: null } }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'guess', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: undefined }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: { source: 'guess', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: { source: 'presence', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: { source: 'recent_speakers', present: 2, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: { source: 'activity', present: null, speakers: -1, crowded: false } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ roster: { source: 'activity', present: null, speakers: 1, crowded: 'yes' } }) })], hasMoreBefore: false },
   ]
   for (const value of malformed) assert.throws(() => decodeChannelChatterPage(value), /invalid response/, JSON.stringify(value))
 })
@@ -339,4 +346,14 @@ test('a message the Audience threshold admitted decodes with its live reason and
     decisions: { live: 'respond', liveReason: 'audience', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' } }) })
   assert.equal(admitted.score!.decisions.liveReason, 'audience')
   assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
+})
+
+test('a score carries where its people came from and whether the room was crowded', () => {
+  assert.deepEqual(item(7).score!.roster, { source: 'presence', present: 3, speakers: 1, crowded: false })
+  assert.equal(rosterText(item(7).score!.roster!), 'live, 3 present, 1 speaking')
+  const crowded = item(8, { score: score({ roster: { source: 'recent_speakers', present: null, speakers: 9, crowded: true } }) }).score!.roster!
+  assert.equal(rosterText(crowded), 'recent speakers, 9 speaking, crowded')
+  assert.equal(rosterText({ source: 'activity', present: null, speakers: 0, crowded: false }), "week's writers, 0 speaking")
+  // Scored before the roster was kept.
+  assert.equal(item(9, { score: score({ roster: null }) }).score!.roster, null)
 })

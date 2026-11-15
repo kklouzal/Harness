@@ -1,6 +1,6 @@
 import { memo, type ReactElement } from 'react'
 import {
-  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, SHADOW_REASON_TEXT, formatProbability,
+  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, SHADOW_REASON_TEXT, formatProbability, rosterText,
   type ChannelChatterItem, type ChatterDecision, type ChatterPlacement, type ChatterScore, type ChatterView,
 } from './channelChatter.ts'
 import { formatDateTime, formatTime } from './dateTime.ts'
@@ -35,6 +35,7 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
         <Decision decision={decisions.legacy} differs={legacyDiffers} name="Legacy" reason={null} />
         <Decision decision={decisions.shadow} differs={shadowDiffers} name="Shadow" reason={null} />
       </span>
+      {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: its threshold does not admit such a message">crowded</span>}
     </summary>
     <div className="chatter-score-details">
       {people.length > 0 && <table>
@@ -49,6 +50,7 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
         <div><dt>Live</dt><dd>{decisions.live} ({LIVE_REASON_TEXT[decisions.liveReason]})</dd></div>
         <div><dt>Legacy</dt><dd>{decisions.legacy} (name anywhere)</dd></div>
         <div><dt>Shadow</dt><dd>{decisions.shadow ?? 'none'}{decisions.shadowReason ? ` (${SHADOW_REASON_TEXT[decisions.shadowReason]})` : ''}</dd></div>
+        {score.roster !== null && <div><dt>Roster</dt><dd>{rosterText(score.roster)}</dd></div>}
         <div><dt>Latency</dt><dd>{score.latencyMs === null ? 'none' : `${score.latencyMs.toFixed(1)} ms`}</dd></div>
         <div><dt>Release</dt><dd>{score.release}</dd></div>
         {score.error !== null && <div><dt>Error</dt><dd>{score.error}</dd></div>}

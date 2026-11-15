@@ -32,15 +32,33 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
+    /// <summary>A voice presence source whose answer the test chooses (null: not known), recording the rooms and times asked.</summary>
+    private sealed class FakeVoicePresence : IChannelVoicePresence
+    {
+        internal Func<ChannelVoiceRoom, DateTime, IReadOnlySet<string>?> Answer { get; set; } = (_, _) => null;
+        internal List<(ChannelVoiceRoom Room, DateTime At)> Asked { get; } = [];
+
+        public IReadOnlySet<string>? PresentAt(ChannelVoiceRoom room, DateTime at)
+        {
+            lock (Asked) Asked.Add((room, at));
+            return Answer(room, at);
+        }
+    }
+
+    private static AudienceRoster Roster(IChannelVoicePresence presence, int? crowdedPresent = null) => new(presence,
+        new ConfigurationBuilder().AddInMemoryCollection(crowdedPresent is { } limit
+            ? [new("Channels:Audience:CrowdedPresent", limit.ToString(System.Globalization.CultureInfo.InvariantCulture))]
+            : Array.Empty<KeyValuePair<string, string?>>()).Build());
+
     private static ChannelAudienceAdmission CreateAudienceAdmission(DatabaseApplicationFactory factory, string connectionString,
-        IAudienceLiveModel model, int timeoutMilliseconds = 2_000) => new(
+        IAudienceLiveModel model, int timeoutMilliseconds = 2_000, AudienceRoster? roster = null) => new(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = connectionString,
             ["Channels:Audience:LiveTimeoutMilliseconds"] = timeoutMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
         }).Build(),
         model, factory.Services.GetRequiredService<UserNotificationBroadcaster>(), TimeProvider.System,
-        NullLogger<ChannelAudienceAdmission>.Instance);
+        NullLogger<ChannelAudienceAdmission>.Instance, roster ?? factory.Services.GetRequiredService<AudienceRoster>());
 
     private static ChannelInboxWorker CreateAudienceInboxWorker(DatabaseApplicationFactory factory, ChannelInboxStore inbox,
         ChannelAudienceAdmission audience) => new(
@@ -223,6 +241,109 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.StartsWith("admitted/", await Disposition(follow.Id), StringComparison.Ordinal);
                 Assert.Equal("respond/audience", await ScalarAsync<string>(connectionString,
                     "SELECT live_decision || '/' || live_reason FROM channel_addressee_scores WHERE event_id=@id", follow.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task AVoiceLineOffersOnlyThePeoplePresentAtItsTimeAndACrowdedRoomNeverAdmits()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-audience-roster-{Guid.NewGuid():N}", "Channel audience roster"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                // A regular who spoke three days ago and is gone; Sam, who spoke half a minute ago; Quiet, named only by a text
+                // message elsewhere on the account; the bot (its id as the runtime spells it).
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("""
+                        UPDATE agents SET name='Nova' WHERE id=@agent;
+                        UPDATE channel_bindings SET audience_threshold=0.9 WHERE id=@binding;
+                        INSERT INTO channel_account_runtime (account_id, status, bot_id) VALUES (@account, 'ready', 'Bot-1');
+                        INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind, native_scope_id,
+                                native_conversation_id, native_user_id, native_user_display_name, native_message_id, content, status,
+                                disposition, channel_mode, binding_id, occurred_at, created_at)
+                            VALUES
+                            (gen_random_uuid(), @owner, @account, 'r1', 'message', 'group', 'server', 'channel', 'regular', 'Regular', 'r1',
+                                'see you all', 'ignored', 'agent_name_not_present', 'voice', @binding, now() - interval '3 days', now() - interval '3 days'),
+                            (gen_random_uuid(), @owner, @account, 's1', 'message', 'group', 'server', 'channel', 'sam', 'Sam', 's1',
+                                'that was fun', 'ignored', 'agent_name_not_present', 'voice', @binding, now() - interval '30 seconds', now() - interval '30 seconds'),
+                            (gen_random_uuid(), @owner, @account, 'q1', 'message', 'group', 'server', 'lobby', 'quiet', 'Quiet', 'q1',
+                                'hi', 'ignored', 'agent_name_not_present', 'text', NULL, now() - interval '1 day', now() - interval '1 day');
+                        """, connection);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("account", accountId);
+                    seed.Parameters.AddWithValue("binding", bindingId);
+                    seed.Parameters.AddWithValue("agent", conversation.AgentId);
+                    await seed.ExecuteNonQueryAsync();
+                }
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var presence = new FakeVoicePresence();
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var room = new ChannelVoiceRoom(accountId, owner.Id, "server", "channel");
+                var asked = new List<string>();
+                var model = new FakeAudienceModel
+                {
+                    Respond = request =>
+                    {
+                        lock (asked) asked.Add(string.Join(",", request.Present.Select(card => card.Label)));
+                        return FakeAudienceModel.Answer(request, 0.97, 0.01);
+                    },
+                };
+                async Task<ChannelInboundReceipt> SendAsync(AudienceRoster roster, string id, string text)
+                {
+                    var worker = CreateAudienceInboxWorker(factory, inbox, CreateAudienceAdmission(factory, connectionString, model, roster: roster));
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text) with { ChannelMode = "voice" }, CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return receipt;
+                }
+                Task<string> Row(Guid id) => ScalarAsync<string>(connectionString, """
+                    SELECT concat_ws('/', live_decision, live_reason, roster_source, COALESCE(present_count::text, '-'), active_speakers, crowded::text)
+                    FROM channel_addressee_scores WHERE event_id=@id
+                    """, id);
+
+                // Present: the speaker, Sam, Quiet, a participant with no name anywhere, and the bot. The regular is not offered.
+                presence.Answer = (asking, _) => asking == room ? new HashSet<string> { "allowed", "sam", "quiet", "ghost", "bot1" } : null;
+                var line = await SendAsync(Roster(presence), "p1", "what time is it");
+                Assert.Equal(["Nova,Sam,Quiet"], asked);
+                Assert.Equal("respond/audience/presence/3/1/false", await Row(line.Id));
+                Assert.Equal(room, presence.Asked[^1].Room);
+                Assert.Equal(await ScalarAsync<DateTime>(connectionString,
+                    "SELECT COALESCE(occurred_at, created_at) FROM channel_inbound_events WHERE id=@id", line.Id), presence.Asked[^1].At);
+                await CompleteRunAsync(connectionString,
+                    await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", line.Id),
+                    owner.Id, conversation.Id, "Noon.");
+
+                // More people in the room than the limit: scored and recorded as crowded, left to the name rule.
+                var crowded = await SendAsync(Roster(presence, crowdedPresent: 2), "p2", "anyone know a good song");
+                Assert.Equal("ignored/agent_name_not_present", await ScalarAsync<string>(connectionString,
+                    "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", crowded.Id));
+                Assert.Equal("ignore/none/presence/3/1/true", await Row(crowded.Id));
+
+                // Presence not known for the line's time: the recent speakers (Sam), never the week's regulars.
+                presence.Answer = (_, _) => null;
+                asked.Clear();
+                var unknown = await SendAsync(Roster(presence), "p3", "so what now");
+                Assert.Equal(["Nova,Sam"], asked);
+                Assert.StartsWith("respond/audience/recent_speakers/-/1/false", await Row(unknown.Id), StringComparison.Ordinal);
+
+                // The chatter view carries the roster of each score.
+                using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/channel-chatter");
+                var items = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("items").EnumerateArray()
+                    .ToDictionary(item => item.GetProperty("eventId").GetGuid(), item => item.GetProperty("score").GetProperty("roster"));
+                Assert.Equal(("presence", 3, 1, true), (items[crowded.Id].GetProperty("source").GetString(), items[crowded.Id].GetProperty("present").GetInt32(),
+                    items[crowded.Id].GetProperty("speakers").GetInt32(), items[crowded.Id].GetProperty("crowded").GetBoolean()));
+                Assert.Equal(JsonValueKind.Null, items[unknown.Id].GetProperty("present").ValueKind);
+                Assert.Equal("recent_speakers", items[unknown.Id].GetProperty("source").GetString());
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
