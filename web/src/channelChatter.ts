@@ -25,7 +25,7 @@ export type ChatterScore = {
   people: ChatterPerson[]
   decisions: {
     live: ChatterDecision
-    liveReason: 'call' | 'mention' | 'native' | 'always' | 'none'
+    liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'none'
     legacy: ChatterDecision
     /** Null only with an `error`: no shadow decision without scores. */
     shadow: ChatterDecision | null
@@ -56,7 +56,7 @@ export const CHATTER_MAX_HELD = 1_000
 
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
 const DECISIONS = ['respond', 'ignore'] as const
-const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'none'] as const
+const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'none'] as const
 const SHADOW_REASONS = ['call', 'score', 'follow_up', 'native', 'always', 'none'] as const
 const MAX_PEOPLE = 8
 
@@ -306,10 +306,14 @@ export class ChatterRunner {
   }
 
   /** Rereads from just before the oldest changed held item (else the newest held one): new items, a later score, a text
-   * carried later. A gap that the bounded pages do not close starts over from the newest items. */
+   * carried later. After changes may have been missed (`all`: the stream reconnected), it rereads every held item, so a
+   * held item that changed meanwhile is current again, as far back as the bounded pages reach: when they stop before the
+   * oldest held item but reach the newest one, only the range they read is replaced and the older held items stay (a
+   * large held window is not cut on every reconnect). A gap that they do not close (they stop after the newest held
+   * item) starts over from the newest items. */
   private async refresh(live: { all: boolean; ids: Set<string> }): Promise<Partial<ChatterState>> {
     const { items, floor } = this.state
-    const changedHeld = items.find((item) => live.ids.has(item.eventId))
+    const changedHeld = live.all ? items[0] : items.find((item) => live.ids.has(item.eventId))
     const newest = items.at(-1)
     const anchor = changedHeld ?? newest
     let from = anchor ? justBefore(anchor.occurredAt) : floor
@@ -323,8 +327,12 @@ export class ChatterRunner {
       more = result.hasMoreBefore && result.items.length > 0
       oldest = result.items[0]
     }
-    if (more) return { items: mergeChatter(this.state.items, read, () => true), complete: false }
-    const merged = mergeChatter(this.state.items, read, (item) => from === null || compareTimestamps(item.occurredAt, from) > 0)
+    const reachesHeld = more && oldest !== undefined && newest !== undefined && compareChatter(oldest, newest) <= 0
+    if (more && !reachesHeld) return { items: mergeChatter(this.state.items, read, () => true), complete: false }
+    const covered = oldest
+    const merged = mergeChatter(this.state.items, read, more && covered
+      ? (item) => compareChatter(item, covered) >= 0
+      : (item) => from === null || compareTimestamps(item.occurredAt, from) > 0)
     return merged.length > CHATTER_MAX_HELD ? { items: merged.slice(-CHATTER_MAX_HELD), complete: false } : { items: merged }
   }
 }
@@ -447,7 +455,7 @@ export function formatProbability(value: number): string {
 }
 
 export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveReason'], string>> = {
-  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', none: 'not addressed',
+  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold', none: 'not addressed',
 }
 export const SHADOW_REASON_TEXT: Readonly<Record<NonNullable<ChatterScore['decisions']['shadowReason']>, string>> = {
   call: 'name called', score: 'high score', follow_up: 'follow-up', native: 'mention or reply', always: 'always passes', none: 'no trigger',

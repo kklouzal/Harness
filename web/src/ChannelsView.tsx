@@ -7,6 +7,9 @@ import { bindingNodeSummary, nodeOptionLabel, nodeWriteField } from './nodes.ts'
 import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
+  audienceThresholdFromPercent,
+  audienceThresholdPercent,
+  DEFAULT_AUDIENCE_THRESHOLD_PERCENT,
   applyChannelAuthentication,
   bindingDisabledTools,
   bindingChannelNameStale,
@@ -119,6 +122,9 @@ type BindingDraft = {
   activeMemory: boolean
   activeMemorySummarize: BindingSummarize
   allowMemoryLookups: boolean
+  /** Respond when Audience predicts the agent (multi-user, named-only bindings); the percentage as typed. */
+  audienceThresholdOn: boolean
+  audienceThresholdPercent: string
 }
 
 const defaultProvider = (
@@ -169,6 +175,8 @@ const emptyBinding = (
     activeMemory: false,
     activeMemorySummarize: 'agent',
     allowMemoryLookups: false,
+    audienceThresholdOn: false,
+    audienceThresholdPercent: DEFAULT_AUDIENCE_THRESHOLD_PERCENT,
   }
 }
 
@@ -944,6 +952,9 @@ export function ChannelSettings({
       activeMemory: binding.activeMemory,
       activeMemorySummarize: binding.activeMemorySummarize,
       allowMemoryLookups: binding.allowMemoryLookups,
+      audienceThresholdOn: binding.audienceThreshold !== null,
+      audienceThresholdPercent: binding.audienceThreshold === null ? DEFAULT_AUDIENCE_THRESHOLD_PERCENT
+        : audienceThresholdPercent(binding.audienceThreshold),
     }, false)
     bindingDraftEditedRef.current = false
     setShowBindingForm(true)
@@ -1041,6 +1052,16 @@ export function ChannelSettings({
       setError(reason instanceof Error ? reason.message : 'Allowed users are invalid.')
       return
     }
+    // Kept while "Only respond when named" is off (it then has no effect); a binding that is not multi-user has none.
+    let audienceThreshold: number | null = null
+    if (bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && bindingDraft.audienceThresholdOn) {
+      const parsed = audienceThresholdFromPercent(bindingDraft.audienceThresholdPercent)
+      if (parsed.error !== null) {
+        setError(parsed.error)
+        return
+      }
+      audienceThreshold = parsed.value
+    }
     let recoveredReceipt = false
     const voiceUnverified = Boolean(bindingPresentation?.discoverTopology) && bindingDraft.channelMode === 'voice'
       && bindingDraft.channelModeSourceId !== null && bindingDraft.channelModeSourceId !== bindingDraft.nativeConversationId.trim()
@@ -1079,6 +1100,7 @@ export function ChannelSettings({
         requireAgentName: bindingDraft.conversationKind === 'group' && bindingDraft.requireAgentName,
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
         allowMemoryLookups: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && bindingDraft.allowMemoryLookups,
+        audienceThreshold,
         ...nodeWriteField(bindingDraft.nodeId, editingBinding?.nodeId ?? null),
         nodeRestricted: bindingDraft.nodeRestricted,
         // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
@@ -1421,8 +1443,9 @@ export function ChannelSettings({
               {bindingDraft.channelMode === 'text' && bindingDraft.conversationKind === 'group' && <label className="checkbox-label"><input aria-describedby="channel-binding-addressed-help" aria-label="Only respond when mentioned or named" checked={bindingDraft.requireAgentName} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, requireAgentName: event.target.checked })} /><span>Only respond when mentioned or named<small id="channel-binding-addressed-help">For a channel where people also talk to each other. The agent answers a message only when it mentions the bot, replies to one of its messages, or calls the agent by name{agents.find((agent) => agent.id === bindingDraft.agentId)?.name ? ` (“${agents.find((agent) => agent.id === bindingDraft.agentId)!.name}”)` : ''} (at the start, after a greeting, or after a comma at the end; “tell Nova…” only talks about it). Other messages from allowed users start nothing; the most recent of them (up to 20) are shown to the agent as context with the next message that does address it. Commands and answers to its questions always work.</small></span></label>}
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-voice-coalescing-help" aria-label="Combine rapid voice messages" checked={bindingDraft.voiceCoalescing} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, voiceCoalescing: event.target.checked })} /><span>Combine rapid voice messages<small id="channel-binding-voice-coalescing-help">When people speak to the agent in quick succession, before it starts answering, it stops and answers everything they said in one reply.</small></span></label>}
               {bindingDraft.channelMode === 'voice' && <BindingStopWordsField agentName={agents.find((agent) => agent.id === bindingDraft.agentId)?.name ?? ''} phrases={bindingDraft.voiceStopPhrases} onChange={(voiceStopPhrases) => setBindingDraft({ ...bindingDraft, voiceStopPhrases })} />}
-              {bindingDraft.conversationKind === 'group' && <label className="checkbox-label"><input aria-describedby="channel-binding-multi-user-help" aria-label="Multi-user channel" checked={bindingDraft.multiUser} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, multiUser: event.target.checked, allowMemoryLookups: false, activeMemory: false })} /><span>Multi-user channel<small id="channel-binding-multi-user-help">Several people share this channel: each message reaches the agent prefixed with its sender’s name, as “[user: NAME]: message”, and the agent is told how to read that prefix.</small></span></label>}
+              {bindingDraft.conversationKind === 'group' && <label className="checkbox-label"><input aria-describedby="channel-binding-multi-user-help" aria-label="Multi-user channel" checked={bindingDraft.multiUser} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, multiUser: event.target.checked, allowMemoryLookups: false, activeMemory: false, audienceThresholdOn: false, audienceThresholdPercent: DEFAULT_AUDIENCE_THRESHOLD_PERCENT })} /><span>Multi-user channel<small id="channel-binding-multi-user-help">Several people share this channel: each message reaches the agent prefixed with its sender’s name, as “[user: NAME]: message”, and the agent is told how to read that prefix.</small></span></label>}
               {bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && <label className="checkbox-label"><input aria-describedby="channel-binding-memory-lookups-help" aria-label="Allow memory lookups" checked={bindingDraft.allowMemoryLookups} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, allowMemoryLookups: event.target.checked, activeMemory: event.target.checked && bindingDraft.activeMemory })} /><span>Allow memory lookups<small id="channel-binding-memory-lookups-help">Off by default: here the agent cannot search or read its memory, so what it remembers from your private conversations, notes and Wiki is not revealed to the other people in this channel. It still remembers this channel for your private conversations. Turn on only if everyone here may see what the agent remembers; it also makes Active memory available below.</small></span></label>}
+              {bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && bindingDraft.requireAgentName && <AudienceThresholdField draft={bindingDraft} onChange={(value) => setBindingDraft({ ...bindingDraft, ...value })} />}
               <NodeSelectField assignment={editingBinding ?? { nodeId: null, node: null }} coding={bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId)} id="channel-binding-node" multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(nodeId) => setBindingDraft({ ...bindingDraft, nodeId })} onRestrictedChange={(nodeRestricted) => setBindingDraft({ ...bindingDraft, nodeRestricted })} request={request} restricted={bindingDraft.nodeRestricted} value={bindingDraft.nodeId} />
               {bindingDraft.channelMode === 'text' && supportsRichResponses && <>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-thinking-embed-help" aria-label="Show thinking in replies" checked={bindingDraft.showThinking} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showThinking: event.target.checked })} /><span>Show thinking in replies<small id="channel-binding-thinking-embed-help">Adds an excerpt of the agent’s thinking to its replies in the channel. The full thinking stays in the Harness transcript either way.</small></span></label>
@@ -1440,7 +1463,7 @@ export function ChannelSettings({
                 const kind = bindingPresentation?.[binding.conversationKind]
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : binding.suspendedReason ? `suspended (${binding.suspendedReason.replaceAll('_', ' ')}); re-enable to resume` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} channel</dt><dd>{bindingPlaceText(binding, channelNameLookupFor(binding, channelName))}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.multiUser && <div><dt>Memory lookups</dt><dd>{binding.allowMemoryLookups ? 'allowed · people here may learn what the agent remembers' : 'off · the agent cannot search or read its memory here'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is called by name` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'text' && binding.conversationKind === 'group' && <div><dt>Responds to</dt><dd>{binding.requireAgentName ? `Only messages that mention the bot or call ${binding.agentName} by name` : 'Every message from allowed users'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Stop words</dt><dd>{binding.voiceStopPhrases.map((phrase) => `“${phrase}”`).join(', ')}</dd></div>}<div><dt>Tools</dt><dd>{bindingToolsSummary(binding.disabledTools, toolCatalog)}</dd></div><div><dt>Active memory</dt><dd>{bindingActiveMemorySummary(binding)}</dd></div><div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Shown in replies</dt><dd>{binding.showThinking ? 'thinking' : 'no thinking'} · {binding.showTokenUsage ? 'token usage' : 'no token usage'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} channel</dt><dd>{bindingPlaceText(binding, channelNameLookupFor(binding, channelName))}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.multiUser && <div><dt>Audience threshold</dt><dd>{bindingAudienceThresholdSummary(binding)}</dd></div>}{binding.multiUser && <div><dt>Memory lookups</dt><dd>{binding.allowMemoryLookups ? 'allowed · people here may learn what the agent remembers' : 'off · the agent cannot search or read its memory here'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is called by name` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'text' && binding.conversationKind === 'group' && <div><dt>Responds to</dt><dd>{binding.requireAgentName ? `Only messages that mention the bot or call ${binding.agentName} by name` : 'Every message from allowed users'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Stop words</dt><dd>{binding.voiceStopPhrases.map((phrase) => `“${phrase}”`).join(', ')}</dd></div>}<div><dt>Tools</dt><dd>{bindingToolsSummary(binding.disabledTools, toolCatalog)}</dd></div><div><dt>Active memory</dt><dd>{bindingActiveMemorySummary(binding)}</dd></div><div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Shown in replies</dt><dd>{binding.showThinking ? 'thinking' : 'no thinking'} · {binding.showTokenUsage ? 'token usage' : 'no token usage'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}
@@ -1491,4 +1514,25 @@ export function ChannelSettings({
     rail,
     title: bindingsActive ? showBindingForm && !editingBindingId ? 'New binding' : selectedBinding?.displayName ?? 'Channel bindings' : selectedAccount?.name ?? 'Channel accounts',
   })}{discardDialog}</>
+}
+
+/** "Respond when Audience predicts the agent" with its percentage (multi-user bindings that respond only when named). */
+function AudienceThresholdField({ draft, onChange }: {
+  draft: Pick<BindingDraft, 'audienceThresholdOn' | 'audienceThresholdPercent'>
+  onChange: (value: Partial<Pick<BindingDraft, 'audienceThresholdOn' | 'audienceThresholdPercent'>>) => void
+}) {
+  const error = draft.audienceThresholdOn ? audienceThresholdFromPercent(draft.audienceThresholdPercent).error : null
+  return <>
+    <label className="checkbox-label"><input aria-describedby="channel-binding-audience-help" aria-label="Respond when Audience predicts the agent" checked={draft.audienceThresholdOn} type="checkbox" onChange={(event) => onChange({ audienceThresholdOn: event.target.checked })} /><span>Respond when Audience predicts the agent<small id="channel-binding-audience-help">Harness asks the Audience model whom each message without the agent’s name is for; when the agent is its top pick at or above this confidence, the agent answers. Calling the agent by name, mentions and replies always still work. Measured on held-out voice data from this server: the model alone at a high threshold, also requiring its group and unclear scores to be low, was right about 98% of the times it woke the agent and caught about 65% of the lines meant for it, against the name rule’s about 85% and 75%. This setting uses only the agent’s score, so its real rate is not yet measured: the channel chatter view records every decision. Lower thresholds catch more lines said without the name, at the cost of more false wakes.</small></span></label>
+    {draft.audienceThresholdOn && <div><label htmlFor="channel-binding-audience-threshold">Audience threshold (%)
+      <input aria-describedby={error ? 'channel-binding-audience-threshold-error' : undefined} aria-invalid={error ? true : undefined} id="channel-binding-audience-threshold" inputMode="decimal" max={100} min={0.1} step={0.1} type="number" value={draft.audienceThresholdPercent} onChange={(event) => onChange({ audienceThresholdPercent: event.target.value })} /></label>
+      {error && <small className="field-error" id="channel-binding-audience-threshold-error" role="alert">{error}</small>}
+    </div>}
+  </>
+}
+
+function bindingAudienceThresholdSummary(binding: Pick<ChannelBinding, 'audienceThreshold' | 'requireAgentName'>): string {
+  if (binding.audienceThreshold === null) return 'off'
+  return `respond at ≥ ${audienceThresholdPercent(binding.audienceThreshold)}% · name calls still work`
+    + (binding.requireAgentName ? '' : ' · has no effect while Only respond when named is off')
 }

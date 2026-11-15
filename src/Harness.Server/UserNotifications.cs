@@ -181,6 +181,13 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         private readonly Guid _id;
         private int _droppedAttention;
         private int _droppedConversations;
+        // Every distinct dropped chatter change, sent again. Not only the first of each conversation: arrival order is not
+        // item order (a score or a dormant-to-carried change names an item older than one recorded before it), and the
+        // client rereads from the oldest held item it is told about. At most MaxDroppedChatter changes wait at once (the
+        // Count check races with concurrent drop callbacks, so a few more can be kept); beyond that the client sees new
+        // items on its next change or reconnect, as before.
+        internal const int MaxDroppedChatter = 256;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ChannelChatterChange, byte> _droppedChatter = new();
 
         internal Subscription(UserNotificationBroadcaster owner, Guid ownerUserId, Guid id)
         {
@@ -199,6 +206,8 @@ internal sealed class UserNotificationBroadcaster : IDisposable
                     Interlocked.Exchange(ref _droppedAttention, 1);
                 if (dropped.Conversation is not null)
                     Interlocked.Exchange(ref _droppedConversations, 1);
+                if (dropped.Chatter is { } chatter && _droppedChatter.Count < MaxDroppedChatter)
+                    _droppedChatter.TryAdd(chatter, 0);
             });
         }
 
@@ -217,6 +226,15 @@ internal sealed class UserNotificationBroadcaster : IDisposable
 
         // A dropped conversation list change is recovered as one resync, like a dropped attention change.
         internal bool ConsumeDroppedConversations() => Interlocked.Exchange(ref _droppedConversations, 0) != 0;
+
+        // A change dropped while this runs stays for the next read or heartbeat.
+        internal IReadOnlyList<ChannelChatterChange> ConsumeDroppedChatter()
+        {
+            var taken = new List<ChannelChatterChange>();
+            foreach (var change in _droppedChatter.Keys)
+                if (_droppedChatter.TryRemove(change, out _)) taken.Add(change);
+            return taken;
+        }
 
         public void Dispose() => _owner.Unsubscribe(_ownerUserId, _id);
     }
@@ -485,6 +503,8 @@ internal static class UserNotificationEndpoints
                         await WriteEventAsync(response, "channel-chatter", item.Chatter, cancellationToken);
                     if (subscription.ConsumeDroppedConversations())
                         await WriteEventAsync(response, "conversations-changed", ConversationDirectoryChange.Resync, cancellationToken);
+                    foreach (var chatter in subscription.ConsumeDroppedChatter())
+                        await WriteEventAsync(response, "channel-chatter", chatter, cancellationToken);
                     read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
                 }
                 if (heartbeat.IsCompleted)
@@ -496,6 +516,8 @@ internal static class UserNotificationEndpoints
                         await publishAttention(cancellationToken);
                     if (subscription.ConsumeDroppedConversations())
                         await WriteEventAsync(response, "conversations-changed", ConversationDirectoryChange.Resync, cancellationToken);
+                    foreach (var chatter in subscription.ConsumeDroppedChatter())
+                        await WriteEventAsync(response, "channel-chatter", chatter, cancellationToken);
                     await response.WriteAsync(": keepalive\n\n", cancellationToken);
                     var flush = await response.BodyWriter.FlushAsync(cancellationToken);
                     if (flush.IsCanceled || flush.IsCompleted)

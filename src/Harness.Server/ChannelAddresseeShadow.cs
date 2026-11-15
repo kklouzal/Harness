@@ -182,7 +182,8 @@ internal static class ChannelAddresseeRequests
     {
         var present = ChannelAgentNameMatcher.IsPresent(scene.Text, scene.AgentName);
         var called = present && ChannelAgentNameMatcher.Classify(scene.Text, scene.AgentName) == ChannelNameUse.Called;
-        var legacy = live.Responded || present;
+        // Legacy did not know Audience: a message admitted only by the binding's Audience threshold stays as legacy read it.
+        var legacy = present || live.Responded && live.Reason != ChannelAudienceAdmission.LiveReason;
         string? shadow = null, reason = null;
         if (answer is not null)
         {
@@ -210,6 +211,7 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
     private static readonly object Gate = new();
     private static readonly Dictionary<(string, int), AudienceModel> Loaded = [];
     private (DateTimeOffset At, string Error)? _failure;
+    private volatile AudienceModel? _loaded;
 
     internal static AudienceModelHost FromConfiguration(IConfiguration configuration, TimeProvider clock)
     {
@@ -222,12 +224,15 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
         return new(Path.GetFullPath(directory), threads, clock);
     }
 
+    /// <summary>The model once <see cref="Get"/> has returned it, without waiting for a load in progress.</summary>
+    internal AudienceModel? Current => _loaded;
+
     /// <summary>The model, or the reason there is none.</summary>
     internal (AudienceModel? Model, string? Error) Get()
     {
         lock (Gate)
         {
-            if (Loaded.TryGetValue((directory, threads), out var model)) return (model, null);
+            if (Loaded.TryGetValue((directory, threads), out var model)) return (_loaded = model, null);
             if (_failure is { } failure && clock.GetUtcNow() - failure.At < RetryAfter) return (null, failure.Error);
             try
             {
@@ -235,6 +240,7 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
                     throw new FileNotFoundException($"The Audience model files are missing from {directory}.");
                 model = AudienceModel.Load(directory, threads);
                 Loaded.Add((directory, threads), model);
+                _loaded = model;
                 _failure = null;
                 return (model, null);
             }
@@ -262,7 +268,8 @@ internal sealed class ChannelAddresseeShadowWorker(
     UserNotificationBroadcaster notifications,
     DatabaseInitializationReadiness readiness,
     TimeProvider clock,
-    ILogger<ChannelAddresseeShadowWorker> logger) : BackgroundService
+    ILogger<ChannelAddresseeShadowWorker> logger,
+    ChannelAudienceAdmission? audienceAdmission = null) : BackgroundService
 {
     private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
         || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
@@ -347,7 +354,8 @@ internal sealed class ChannelAddresseeShadowWorker(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
-    private sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId);
+    /// <summary>What scoring reads of the binding: its mode, the agent's name, its own conversation and the bot's native id.</summary>
+    internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId);
 
     private sealed record Pending(Guid Id, string NativeUserId, string Content, DateTime At, Guid ConversationId, bool Admitted,
         string? Detail, bool Native);
@@ -371,9 +379,13 @@ internal sealed class ChannelAddresseeShadowWorker(
             var written = new List<Pending>();
             foreach (var item in pending)
             {
+                // Scored live right now, before its admission decision (ChannelAudienceAdmission), which writes its row: the
+                // signal sent when that message is finished brings the worker back to anything left.
+                if (audienceAdmission?.IsScoring(item.Id) == true) continue;
                 ShadowScene scene;
                 await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
-                    scene = await ReadSceneAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item, cancellationToken);
+                    scene = await ReadSceneAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.NativeUserId,
+                        item.Content, item.At, cancellationToken);
                 var live = new ShadowLive(item.Admitted,
                     !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
                     : item.Native ? "native"
@@ -404,8 +416,8 @@ internal sealed class ChannelAddresseeShadowWorker(
                 try
                 {
                     await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item, request, answer, latency, decisions, error,
-                        cancellationToken);
+                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.ConversationId, item.At, request,
+                        answer, latency, decisions, error, cancellationToken);
                     await ownerDb.CommitAsync(cancellationToken);
                 }
                 catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation)
@@ -495,8 +507,9 @@ internal sealed class ChannelAddresseeShadowWorker(
         return pending;
     }
 
-    private static async Task<ShadowScene> ReadSceneAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
-        Pending item, CancellationToken cancellationToken)
+    /// <summary>The scene of one line (<paramref name="eventId"/>): the binding's week of speakers and the lines before it.</summary>
+    internal static async Task<ShadowScene> ReadSceneAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
+        Guid eventId, string nativeUserId, string content, DateTime at, CancellationToken cancellationToken)
     {
         // The week's speakers with their activity and the visible name they last had (else the owner's label for them).
         var humans = new List<ShadowHuman>();
@@ -520,9 +533,9 @@ internal sealed class ChannelAddresseeShadowWorker(
         {
             command.Parameters.AddWithValue("binding", bindingId);
             command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
-            command.Parameters.AddWithValue("week", NpgsqlDbType.TimestampTz, item.At - ChannelAddresseeRequests.WeekWindow);
-            command.Parameters.AddWithValue("recent", NpgsqlDbType.TimestampTz, item.At - ChannelAddresseeRequests.RecentWindow);
+            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
+            command.Parameters.AddWithValue("week", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.WeekWindow);
+            command.Parameters.AddWithValue("recent", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.RecentWindow);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -577,9 +590,9 @@ internal sealed class ChannelAddresseeShadowWorker(
         {
             command.Parameters.AddWithValue("binding", bindingId);
             command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("event", item.Id);
-            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
-            command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, item.At - window);
+            command.Parameters.AddWithValue("event", eventId);
+            command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
+            command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, at - window);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
                 earlier.Add(new(reader.GetDateTime(0), reader.GetString(1), reader.GetString(2)));
@@ -591,12 +604,13 @@ internal sealed class ChannelAddresseeShadowWorker(
                 lastReply ??= new(trigger, reader.GetDateTime(1));
             }
         }
-        return new(binding.ChannelMode, binding.AgentName, item.NativeUserId, item.Content, item.At, humans, earlier, lastReply);
+        return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply);
     }
 
-    private static async Task InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Pending item,
-        AudienceRequest request, AudienceAnswer? answer, double? latency, ShadowDecisions decisions, string? error,
-        CancellationToken cancellationToken)
+    /// <summary>One line's score row; the first row of an event stays.</summary>
+    internal static async Task InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Guid eventId,
+        Guid conversationId, DateTime at, AudienceRequest request, AudienceAnswer? answer, double? latency, ShadowDecisions decisions,
+        string? error, CancellationToken cancellationToken)
     {
         string? people = null;
         if (answer is not null)
@@ -614,12 +628,12 @@ internal sealed class ChannelAddresseeShadowWorker(
                 @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error)
             ON CONFLICT (event_id) DO NOTHING;
             """, connection);
-        command.Parameters.AddWithValue("event", item.Id);
+        command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("binding", bindingId);
-        command.Parameters.AddWithValue("conversation", item.ConversationId);
+        command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("mode", binding.ChannelMode);
-        command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, item.At);
+        command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
         command.Parameters.AddWithValue("release", AudienceModel.Release);
         command.Parameters.Add("latency", NpgsqlDbType.Real).Value = latency is { } ms ? (float)ms : DBNull.Value;
         command.Parameters.Add("agent", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.Probabilities[0];

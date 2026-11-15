@@ -38,7 +38,8 @@ internal sealed record ChannelInboundReceipt(
     Guid? BindingId = null,
     long? RouteGeneration = null,
     long? ConnectionGeneration = null,
-    bool LineageCurrent = false);
+    bool LineageCurrent = false,
+    bool AudienceThreshold = false);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -187,7 +188,8 @@ internal sealed class ChannelInboxStore(
             e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
             e.command_name, e.native_reply_user_display_name, e.native_user_name,
             e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
-            harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
+            harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation),
+            EXISTS (SELECT 1 FROM channel_bindings ab WHERE ab.id=e.binding_id AND ab.audience_threshold IS NOT NULL)
             """;
 
     private const string ClaimSql = $"""
@@ -284,7 +286,7 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(31) ? null : reader.GetGuid(31),
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
             reader.IsDBNull(33) ? null : reader.GetInt64(33),
-            reader.GetBoolean(34));
+            reader.GetBoolean(34), reader.GetBoolean(35));
     }
 
     internal async Task<bool> FinishAsync(
@@ -528,7 +530,8 @@ internal sealed class ChannelInboxWorker(
     ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null,
     ChannelVoiceActivityLog? voiceActivity = null,
     DeviceConfirmationService? deviceConfirmations = null,
-    ChannelAddresseeShadowWorker? addresseeShadow = null) : BackgroundService
+    ChannelAddresseeShadowWorker? addresseeShadow = null,
+    ChannelAudienceAdmission? audienceAdmission = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -784,13 +787,20 @@ internal sealed class ChannelInboxWorker(
             }
         }
 
+        // A binding's Audience threshold scores a message that does not otherwise address the agent before anything is
+        // decided (ChannelAudienceAdmission), outside every lock; its row records the decision taken below.
+        using var audience = audienceAdmission is null ? null
+            : await audienceAdmission.ScoreAsync(receipt, prepared.ConversationId!.Value, cancellationToken);
         // A message nobody addressed to the agent is recorded without fetching its files (ChannelAddressedTurns).
-        if (receipt.Attachments.Count > 0
+        if (receipt.Attachments.Count > 0 && audience is not { Admits: true }
             && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken)
                 is { Skip: true } skip)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail);
+            // Recorded only when the event is ignored as read: an edit since then returns it to the inbox with new text,
+            // which is scored again (ChannelAudienceAdmission.SchemaSql retires the score of an edited message).
+            if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail) && audience is not null)
+                await audience.RecordAsync(false, skip.Detail, cancellationToken);
             return;
         }
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
@@ -829,7 +839,13 @@ internal sealed class ChannelInboxWorker(
         // A command turn is never delivered as steering: it is its own turn.
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
-            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, cancellationToken);
+            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, audience is { Admits: true }, cancellationToken);
+        // The score row records the addressing decision: answered (admitted, or waiting to be) or left unaddressed.
+        if (audience is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
+                or ConversationTurnAdmissionStatus.Busy or ConversationTurnAdmissionStatus.CompactionPending
+                or ConversationTurnAdmissionStatus.WakePending or ConversationTurnAdmissionStatus.AgentNameNotPresent)
+            await audience.RecordAsync(admission.Status != ConversationTurnAdmissionStatus.AgentNameNotPresent, admission.DispositionDetail,
+                cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -913,10 +929,11 @@ internal sealed class ChannelInboxWorker(
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
         string? attachmentNote,
+        bool audienceAdmits,
         CancellationToken cancellationToken)
     {
         var steering = (ChannelSteeringTarget?)null;
-        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn, attachmentNote,
+        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn, attachmentNote, audienceAdmits,
             target => steering = target, cancellationToken);
         return (outcome, steering);
     }
@@ -926,13 +943,14 @@ internal sealed class ChannelInboxWorker(
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
         string? attachmentNote,
+        bool audienceAdmits,
         Action<ChannelSteeringTarget> steerable,
         CancellationToken cancellationToken)
     {
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
                    b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name,
-                   b.voice_coalescing, rt.bot_id
+                   b.voice_coalescing, rt.bot_id, b.audience_threshold IS NOT NULL
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id
@@ -1025,6 +1043,7 @@ internal sealed class ChannelInboxWorker(
         bool multiUser;
         bool voiceCoalescing;
         string? botId;
+        bool audienceThreshold;
         await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -1049,6 +1068,7 @@ internal sealed class ChannelInboxWorker(
             multiUser = reader.GetBoolean(4);
             voiceCoalescing = reader.GetBoolean(7);
             botId = reader.IsDBNull(8) ? null : reader.GetString(8);
+            audienceThreshold = reader.GetBoolean(9);
             // Decided on first projection and stored with the admitted turn below, so a
             // replay, a later steering or edit, and a binding toggle all keep these labels.
             senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName, receipt.NativeUserName,
@@ -1076,12 +1096,14 @@ internal sealed class ChannelInboxWorker(
             if (agentName is null)
                 return new(ConversationTurnAdmissionStatus.NotFound);
             // A turn command and an answer (a question's control, or any message while a question is pending in the
-            // conversation, which admission takes as its answer) always pass.
-            if (addressedOnly
+            // conversation, which admission takes as its answer) always pass, and so does a message the binding's
+            // Audience threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission) while
+            // the locked binding still has a threshold.
+            if (!(audienceAdmits && audienceThreshold) && (addressedOnly
                     ? commandTurn is null && receipt.QuestionId is null
                         && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
                         && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
-                    : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) != ChannelNameUse.Called)
+                    : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) != ChannelNameUse.Called))
             {
                 // The skipped text message belongs to this conversation only (ChannelAddressedTurns.StampAsync).
                 if (addressedOnly)
@@ -1098,7 +1120,8 @@ internal sealed class ChannelInboxWorker(
         if (receipt.ChannelMode == "voice" && voiceCoalescing && commandTurn is null && attachmentIds.Count == 0
             && receipt.Attachments.Count == 0 && receipt.QuestionId is null && receipt.RepliedTo is null)
             return await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
-                new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName),
+                new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName,
+                    AudienceScored: agentName is not null && audienceThreshold),
                 senderLabel, cancellationToken);
         var projected = ProjectContent(receipt with
         {

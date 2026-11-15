@@ -677,6 +677,8 @@ internal static partial class ChannelManagementEndpoints
     {
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
+        if (input!.AudienceThreshold.Value is not null && input.MultiUser is not true)
+            return Invalid(ChannelAudienceAdmission.MultiUserOnlyError);
         if (request.NodeId.Set && await nodes.ValidateSelectionAsync(identity.User.Id, request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
             return NodeRefused(nodeRefused);
         var providerValidation = await ValidateProviderSelectionAsync(
@@ -1111,6 +1113,9 @@ internal static partial class ChannelManagementEndpoints
                 -- Only a multi-user binding has it; one that stops being multi-user loses it.
                 allow_memory_lookups = (CASE WHEN @conversation_kind = 'group' THEN COALESCE(@multi_user, multi_user) ELSE FALSE END)
                     AND COALESCE(@allow_memory_lookups, allow_memory_lookups),
+                -- Likewise the Audience threshold; omitted keeps it.
+                audience_threshold = CASE WHEN (CASE WHEN @conversation_kind = 'group' THEN COALESCE(@multi_user, multi_user) ELSE FALSE END)
+                    THEN CASE WHEN @audience_threshold_set THEN @audience_threshold ELSE audience_threshold END END,
                 -- Omitted: kept on a voice binding, on for a binding that becomes voice.
                 voice_coalescing = CASE WHEN @channel_mode = 'voice'
                     THEN COALESCE(@voice_coalescing,
@@ -1573,13 +1578,21 @@ internal static partial class ChannelManagementEndpoints
                     "Memory lookups can be allowed only on a multi-user binding.");
             var stopPhrases = request.VoiceStopPhrases is null ? null
                 : new StoredStopPhrases(ChannelVoiceStopWord.NormalizePhrases(request.VoiceStopPhrases));
+            // An Audience threshold (ChannelAudienceAdmission): greater than 0 and at most 1, on a multi-user binding only.
+            if (request.AudienceThreshold.Value is { } threshold)
+            {
+                if (!(threshold > 0 && threshold <= 1))
+                    throw new ChannelManagementValidationException(ChannelAudienceAdmission.RangeError);
+                if (kind != "group" || request.MultiUser is false)
+                    throw new ChannelManagementValidationException(ChannelAudienceAdmission.MultiUserOnlyError);
+            }
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
                 request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
                 request.VoiceCoalescing, request.NodeId, request.NodeRestricted, disabledTools,
                 request.ActiveMemory, request.ActiveMemorySummarize is null ? null : new(activeMemorySummarize),
-                request.AllowMemoryLookups, stopPhrases);
+                request.AllowMemoryLookups, stopPhrases, AudienceThreshold: request.AudienceThreshold);
             error = null;
             return true;
         }
@@ -2131,7 +2144,7 @@ internal static partial class ChannelManagementEndpoints
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
                 project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted, disabled_tools,
-                active_memory, active_memory_summarize, allow_memory_lookups, voice_stop_phrases,
+                active_memory, active_memory_summarize, allow_memory_lookups, voice_stop_phrases, audience_threshold,
                 native_conversation_name, native_conversation_name_observed_at)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
@@ -2148,6 +2161,7 @@ internal static partial class ChannelManagementEndpoints
                 CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize END,
                 COALESCE(@allow_memory_lookups, FALSE) AND COALESCE(@multi_user, FALSE),
                 CASE WHEN @channel_mode = 'voice' THEN @voice_stop_phrases END,
+                CASE WHEN COALESCE(@multi_user, FALSE) THEN @audience_threshold END,
                 @native_conversation_name, CASE WHEN @native_conversation_name IS NOT NULL THEN clock_timestamp() END);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
@@ -2204,6 +2218,8 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("voice_stop_phrases_set", input.VoiceStopPhrases is not null);
         command.Parameters.Add("voice_stop_phrases", NpgsqlDbType.Array | NpgsqlDbType.Text).Value =
             (object?)input.VoiceStopPhrases?.Stored ?? DBNull.Value;
+        command.Parameters.AddWithValue("audience_threshold_set", input.AudienceThreshold.Set);
+        command.Parameters.Add("audience_threshold", NpgsqlDbType.Double).Value = (object?)input.AudienceThreshold.Value ?? DBNull.Value;
         command.Parameters.Add("native_conversation_name", NpgsqlDbType.Text).Value =
             (object?)input.ConversationName ?? DBNull.Value;
     }
@@ -2265,7 +2281,7 @@ internal static partial class ChannelManagementEndpoints
                    b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted,
                    b.suspended_reason, b.disabled_tools, b.active_memory, b.active_memory_summarize,
                    b.allow_memory_lookups, b.voice_stop_phrases,
-                   b.native_conversation_name, b.native_conversation_name_observed_at
+                   b.native_conversation_name, b.native_conversation_name_observed_at, b.audience_threshold
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id
@@ -2324,7 +2340,8 @@ internal static partial class ChannelManagementEndpoints
                     ? reader.IsDBNull(40) ? ChannelVoiceStopWord.DefaultPhrases : reader.GetFieldValue<string[]>(40)
                     : [],
                 reader.IsDBNull(41) ? null : reader.GetString(41),
-                reader.IsDBNull(42) ? null : reader.GetDateTime(42)));
+                reader.IsDBNull(42) ? null : reader.GetDateTime(42),
+                reader.IsDBNull(43) ? null : reader.GetDouble(43)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2354,7 +2371,8 @@ internal static partial class ChannelManagementEndpoints
             DisabledTools: row.DisabledTools, ActiveMemory: row.ActiveMemory, ActiveMemorySummarize: row.ActiveMemorySummarize,
             AllowMemoryLookups: row.AllowMemoryLookups, VoiceStopPhrases: row.VoiceStopPhrases,
             NativeConversationName: row.NativeConversationName,
-            NativeConversationNameObservedAt: row.NativeConversationNameObservedAt)).ToArray();
+            NativeConversationNameObservedAt: row.NativeConversationNameObservedAt,
+            AudienceThreshold: row.AudienceThreshold)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2613,7 +2631,9 @@ internal static partial class ChannelManagementEndpoints
         // Memory lookups in a multi-user binding (MultiUserMemoryLookups); omitted keeps the current value.
         bool? AllowMemoryLookups = null,
         // A voice binding's stop words (ChannelVoiceStopWord); omitted or null keeps the current list.
-        IReadOnlyList<string?>? VoiceStopPhrases = null);
+        IReadOnlyList<string?>? VoiceStopPhrases = null,
+        // A multi-user binding's Audience threshold (ChannelAudienceAdmission); omitted keeps it, null turns it off.
+        AudienceThresholdField AudienceThreshold = default);
 
     internal sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2645,7 +2665,9 @@ internal static partial class ChannelManagementEndpoints
         // Null: keep; otherwise the stored list (null is the default list).
         StoredStopPhrases? VoiceStopPhrases,
         // The channel's visible name from the save's own channel lookup; null when the adapter gave none.
-        string? ConversationName = null);
+        string? ConversationName = null,
+        // Not set: keep; otherwise the stored value (null is off).
+        AudienceThresholdField AudienceThreshold = default);
 
     private sealed record StoredSummarize(string? Stored);
 
@@ -2731,7 +2753,9 @@ internal static partial class ChannelManagementEndpoints
         IReadOnlyList<string>? VoiceStopPhrases = null,
         // The channel's visible name as the channel last listed it (ChannelBindingNames), and when; both null when unknown.
         string? NativeConversationName = null,
-        DateTime? NativeConversationNameObservedAt = null);
+        DateTime? NativeConversationNameObservedAt = null,
+        // A multi-user binding's Audience threshold (0 < value <= 1); null when off, always null on other bindings.
+        double? AudienceThreshold = null);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2797,7 +2821,8 @@ internal static partial class ChannelManagementEndpoints
         bool AllowMemoryLookups,
         string[] VoiceStopPhrases,
         string? NativeConversationName,
-        DateTime? NativeConversationNameObservedAt);
+        DateTime? NativeConversationNameObservedAt,
+        double? AudienceThreshold);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

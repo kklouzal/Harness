@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
+  CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, LIVE_REASON_TEXT, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
   formatProbability, mergeChatter, placeChatter, readShowChatter, transcriptRowTime, writeShowChatter,
   type ChannelChatterItem, type ChannelChatterPage, type ChatterQuery, type ChatterState,
 } from './channelChatter.ts'
@@ -218,6 +218,37 @@ test('live changes during a read become one refresh from just before the newest 
   assert.equal(view.published.length, count)
 })
 
+test('after missed changes (a reconnect) a refresh rereads every held item, so an older one that changed is current', async () => {
+  const all = [item(1), item(2), item(3)]
+  const server = fakeServer(all)
+  const view = runner(server, null)
+  await settle()
+  // The oldest held item was carried or scored while the stream was down: its change event was never seen.
+  all[0] = item(1, { score: score({ agentProbability: 0.25 }) })
+  view.runner.changed(null)
+  await settle()
+  assert.deepEqual(server.reads.at(-1), { after: new Date(Date.parse(at(1)) - 1).toISOString(), before: null })
+  assert.equal(view.runner.current.items[0]!.score!.agentProbability, 0.25)
+})
+
+test('a reconnect with more held items than the bounded pages read keeps the older ones and refreshes the newer', async () => {
+  const all = Array.from({ length: 2 * CHATTER_LIVE_PAGES + 4 }, (_, n) => item(n))
+  const server = fakeServer(all, 2)
+  const view = runner(server, null)
+  await settle()
+  while (!view.runner.current.complete) { view.runner.loadEarlier(); await settle() }
+  assert.equal(view.ids().length, all.length)
+  const newestHeld = all.length - 1
+  all[newestHeld] = item(newestHeld, { score: score({ agentProbability: 0.25 }) })
+  all.push(item(all.length))
+  view.runner.changed(null)
+  await settle()
+  assert.equal(view.ids().length, all.length, 'nothing held is let go: the pages reached the newest held item')
+  assert.equal(view.ids()[0], 'e0000')
+  assert.equal(view.runner.current.complete, true)
+  assert.equal(view.runner.current.items.at(-2)!.score!.agentProbability, 0.25)
+})
+
 test('a live gap the bounded pages do not close starts over from the newest items', async () => {
   const all = [item(0)]
   const server = fakeServer(all, 2)
@@ -301,4 +332,11 @@ test('a disposed runner publishes nothing more', async () => {
   release()
   await settle()
   assert.equal(view.published.filter((state) => state.items.length > 0).length, 0)
+})
+
+test('a message the Audience threshold admitted decodes with its live reason and label', () => {
+  const admitted = item(6, { state: 'admitted', messageId: 'm6', score: score({
+    decisions: { live: 'respond', liveReason: 'audience', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' } }) })
+  assert.equal(admitted.score!.decisions.liveReason, 'audience')
+  assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
 })
