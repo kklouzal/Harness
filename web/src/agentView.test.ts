@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentPronouns, parseAgentStepLimit } from './agentView.ts'
+import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
 
 test('agent prompt previews make empty and multiline prompts quick to scan', () => {
   assert.equal(agentPromptPreview('   \n  '), 'No system prompt')
@@ -14,24 +14,14 @@ test('agent prompt previews stay bounded without splitting the ellipsis budget',
 })
 
 test('agent draft dirtiness compares every persisted editable field exactly', () => {
-  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, pronouns: ['she', 'her'] }
+  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, gender: 'female' as 'female' | 'male' | null }
   assert.equal(agentDraftIsDirty(saved, { ...saved }), false)
   assert.equal(agentDraftIsDirty(saved, { ...saved, name: 'Research lead' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, systemPrompt: 'Verify every claim.\n' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, stepLimit: 40 }), true)
   assert.equal(agentDraftIsDirty({ ...saved, stepLimit: 40 }, { ...saved, stepLimit: 40 }), false)
-  assert.equal(agentDraftIsDirty(saved, { ...saved, pronouns: ['she', 'her'] }), false)
-  assert.equal(agentDraftIsDirty(saved, { ...saved, pronouns: ['her', 'she'] }), true)
-  assert.equal(agentDraftIsDirty(saved, { ...saved, pronouns: ['she'] }), true)
-})
-
-test('agent pronouns drop blank entries, trim the rest and keep at most three distinct words', () => {
-  assert.deepEqual(parseAgentPronouns(['', '  ', '']), { value: [] })
-  assert.deepEqual(parseAgentPronouns([' she', '', 'her ']), { value: ['she', 'her'] })
-  assert.deepEqual(parseAgentPronouns(['e\u0301l', 'xem’s', 'fae-r']), { value: ['\u00e9l', 'xem’s', 'fae-r'] })
-  assert.deepEqual(parseAgentPronouns(['a'.repeat(20)]), { value: ['a'.repeat(20)] })
-  for (const invalid of [['a', 'b', 'c', 'd'], ['a'.repeat(21)], ['he2'], ['s he'], ['-'], ['he!'], ['he', 'HE']])
-    assert.ok('error' in parseAgentPronouns(invalid), invalid.join('/'))
+  assert.equal(agentDraftIsDirty(saved, { ...saved, gender: 'male' }), true)
+  assert.equal(agentDraftIsDirty(saved, { ...saved, gender: null }), true)
 })
 
 test('agent step limits are blank for unlimited or a whole number from 1 to 10000', () => {

@@ -3885,9 +3885,9 @@ internal sealed class DatabaseInitializer(
         // after schema 38's step.
         await using (var audienceDetail = new NpgsqlCommand(ChannelAudienceAdmission.AdmittedDetailSql, connection, transaction))
             await audienceDetail.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 40: an agent's pronouns (AgentPronouns.SchemaSql), after schema 39's step.
-        await using (var agentPronouns = new NpgsqlCommand(AgentPronouns.SchemaSql, connection, transaction))
-            await agentPronouns.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 40: an agent's gender (AgentGender.SchemaSql), after schema 39's step.
+        await using (var agentGender = new NpgsqlCommand(AgentGender.SchemaSql, connection, transaction))
+            await agentGender.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -98,7 +98,7 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
       case '/api/provider/status': return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 8192,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       case '/api/provider-outages': return json([])
-      case '/api/agents': return json([{ id: agentId, ownerUserId: fixtureUserId, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null, pronouns: [] }])
+      case '/api/agents': return json([{ id: agentId, ownerUserId: fixtureUserId, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null, gender: null }])
       case '/api/provider-plugins': return json([plugin])
       case '/api/providers': return json([{ ...provider, scope: 'instance' }])
       case '/api/admin/providers': return json({ providers: [provider], unavailableDefaultRoles: [] })
