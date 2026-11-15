@@ -162,8 +162,8 @@ export type Agent = {
   systemPrompt: string
   /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
   stepLimit: number | null
-  /** At most three; the Audience threshold's third-person check in voice channels (none: no check). */
-  pronouns: string[]
+  /** The Audience threshold's third-person check in voice channels ("she"/"her" or "he"/"him"); null: not set, no check. */
+  gender: 'female' | 'male' | null
 }
 
 export type MemoryWikiPageSummary = {

@@ -19,8 +19,8 @@ const agentA = '11111111-1111-4111-8111-111111111111'
 const agentB = '22222222-2222-4222-8222-222222222222'
 // As decodeAgent publishes them: an agent without a step limit has stepLimit null.
 const initialAgents = [
-  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, pronouns: [] },
-  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, pronouns: [] },
+  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, gender: null },
+  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, gender: null },
 ]
 const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files)$/.test(pathname)
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
@@ -184,8 +184,8 @@ try {
     await page.locator('#edit-agent-name').fill('Next alpha draft')
     await page.locator('#edit-agent-prompt').fill('Next instructions draft.')
     await releaseAndSettle(pending)
-    // PUT replaces every editable field, so the (unchanged, unlimited) step limit and the (no) pronouns are sent too.
-    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, pronouns: [] })
+    // PUT replaces every editable field, so the (unchanged, unlimited) step limit and the (unset) gender are sent too.
+    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
     assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next alpha draft')
     assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Next instructions draft.')
@@ -208,7 +208,7 @@ try {
     assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, pronouns: [] })
+    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).stepLimit, 25)
     assert.equal(await limit.inputValue(), '25')
     // Clearing it saves an explicit null: unlimited again.
@@ -219,38 +219,30 @@ try {
     assert.equal(writes.length, 2)
   })
 
-  await scenario('pronouns take a preset or typed words, are validated before saving, and save trimmed without blanks', async ({ page, writes, cache, select }) => {
+  await scenario('gender is one labelled choice, saved with the agent and cleared by Not set', async ({ page, writes, cache, select }) => {
     const save = page.getByRole('button', { name: 'Save changes', exact: true })
-    const pronoun = n => page.getByRole('textbox', { name: `Pronoun ${n} of 3` })
-    assert.deepEqual(await Promise.all([1, 2, 3].map(n => pronoun(n).inputValue())), ['', '', ''])
-    assert.equal(await page.getByRole('button', { name: 'Clear', exact: true }).isDisabled(), true)
-    await page.getByRole('button', { name: 'she/her/hers', exact: true }).click()
-    assert.deepEqual(await Promise.all([1, 2, 3].map(n => pronoun(n).inputValue())), ['she', 'her', 'hers'])
+    const gender = page.getByRole('combobox', { name: 'Gender', exact: true })
+    assert.equal(await gender.inputValue(), '')
+    assert.deepEqual(await gender.locator('option').allTextContents(), ['Not set', 'Female (she/her)', 'Male (he/him)'])
+    await gender.selectOption({ label: 'Female (she/her)' })
     assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
-    await pronoun(3).fill('SHE')
-    await page.getByRole('alert').filter({ hasText: 'Each pronoun may appear only once.' }).waitFor()
-    assert.equal(await save.isDisabled(), true)
-    await pronoun(3).fill('he2')
-    await page.getByRole('alert').filter({ hasText: '“he2” is not a pronoun' }).waitFor()
-    assert.equal(await pronoun(3).getAttribute('aria-invalid'), 'true')
-    await pronoun(1).fill(' they ')
-    await pronoun(2).fill('')
-    await pronoun(3).fill('them')
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes[0].body.pronouns, ['they', 'them'])
-    assert.deepEqual((await cache()).find(agent => agent.id === agentA).pronouns, ['they', 'them'])
-    assert.deepEqual(await Promise.all([1, 2, 3].map(n => pronoun(n).inputValue())), ['they', 'them', ''])
-    assert.equal(await page.getByText('Up to date', { exact: true }).count() + await page.getByText('Saved.', { exact: true }).count(), 1)
-    // Another agent shows its own (none); Clear empties them, saved as an empty list.
+    assert.equal(writes[0].body.gender, 'female')
+    assert.equal((await cache()).find(agent => agent.id === agentA).gender, 'female')
+    assert.equal(await gender.inputValue(), 'female')
+    // Choosing the saved value again is not a change; another agent shows its own (not set).
+    await gender.selectOption({ label: 'Male (he/him)' })
+    await gender.selectOption({ label: 'Female (she/her)' })
+    assert.equal(await page.getByText('Up to date', { exact: true }).count(), 1)
     await select('Beta agent')
-    assert.equal(await pronoun(1).inputValue(), '')
+    assert.equal(await gender.inputValue(), '')
     await select('Alpha agent')
-    assert.equal(await pronoun(1).inputValue(), 'they')
-    await page.getByRole('button', { name: 'Clear', exact: true }).click()
+    assert.equal(await gender.inputValue(), 'female')
+    await gender.selectOption({ label: 'Not set' })
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes[1].body.pronouns, [])
+    assert.equal(writes[1].body.gender, null)
     assert.equal(writes.length, 2)
   })
 
@@ -470,16 +462,12 @@ try {
     const surface = await box('.agent-prompt-surface'), prompt = await box('#edit-agent-prompt'), next = await box('.agent-limits-surface')
     assert.ok(prompt.bottom <= surface.bottom, JSON.stringify({ surface, prompt }))
     assert.ok(surface.bottom <= next.top, JSON.stringify({ surface, next }))
-    // The pronoun inputs and presets wrap inside their section, without a horizontal page scroll.
-    const pronouns = await page.locator('.agent-pronouns-surface').evaluate(element => {
-      const r = element.getBoundingClientRect()
-      const inside = [...element.querySelectorAll('input, button')].every(child => {
-        const c = child.getBoundingClientRect()
-        return c.left >= r.left && c.right <= r.right && c.width > 0
-      })
-      return { inside, scroll: document.documentElement.scrollWidth <= window.innerWidth }
+    // The gender choice fits inside its section, without a horizontal page scroll.
+    const gender = await page.locator('.agent-gender-surface').evaluate(element => {
+      const r = element.getBoundingClientRect(), c = element.querySelector('select').getBoundingClientRect()
+      return { inside: c.width > 0 && c.left >= r.left && c.right <= r.right, scroll: document.documentElement.scrollWidth <= window.innerWidth }
     })
-    assert.deepEqual(pronouns, { inside: true, scroll: true })
+    assert.deepEqual(gender, { inside: true, scroll: true })
   })
 
   await scenario('Instruction files lists what runs are given, shows file text as plain text on demand, and says when it cannot read', async ({ page, writes, instructions }) => {

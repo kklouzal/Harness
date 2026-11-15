@@ -69,9 +69,9 @@ with it. If its selected agent is deleted, Chat selects a remaining agent, or
 shows the empty state when none remain. **Memory Wiki** has its own Agent
 dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
 
-The editor holds the agent's name, optional [pronouns](api.md#agent-pronouns) (up to
-three, with she/her/hers, he/him/his and they/them/theirs presets; the
-[Audience threshold](channels.md#audience-threshold) uses them in voice channels to
+The editor holds the agent's name, optional [gender](api.md#agent-gender) (Not set,
+Female (she/her) or Male (he/him); the
+[Audience threshold](channels.md#audience-threshold) uses it in voice channels to
 tell talk about the agent from talk to it), system prompt (up to 48 KiB) and optional
 [step limit](providers.md#run-loop-recovery-and-limits), and its
 [Active memory](memory.md) settings. An `AGENTS.md` in the agent's workspace is

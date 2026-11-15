@@ -4,26 +4,25 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 40 (AgentPronouns.SchemaSql, docs/api.md "agent pronouns"): <c>agents.pronouns</c>, at most three entries with
-/// no NULL, each 1 to 20 characters and no ASCII character but letters, apostrophe and hyphen (the API checks the rest);
-/// existing agents get none. RestoreSchemaThirtyNineSql is the release's down-SQL: it drops the column (and its check)
-/// and stamps version 39. It acts only while the column exists, so it composes with the earlier steps' down-SQL. Run the
-/// schema-39 image's migration job afterwards, as for every rollback.
+/// Schema 40 (AgentGender.SchemaSql, docs/api.md "agent gender"): <c>agents.gender</c>, 'female', 'male' or NULL (not
+/// set); existing agents have none. RestoreSchemaThirtyNineSql is the release's down-SQL: it drops the column (and its
+/// check) and stamps version 39. It acts only while the column exists, so it composes with the earlier steps' down-SQL.
+/// Run the schema-39 image's migration job afterwards, as for every rollback.
 /// </summary>
 public sealed class SchemaVersionFortyPostgreSqlTests
 {
     internal const string RestoreSchemaThirtyNineSql = """
         DO $restore40$ BEGIN
             IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass(format('%I.agents', current_schema()))
-                    AND attname='pronouns' AND NOT attisdropped) THEN
+                    AND attname='gender' AND NOT attisdropped) THEN
                 UPDATE harness_schema_version SET version = 39;
-                ALTER TABLE agents DROP COLUMN pronouns;
+                ALTER TABLE agents DROP COLUMN gender;
             END IF;
         END $restore40$;
         """;
 
     [PostgreSqlFact]
-    public async Task AgentPronounsAreCheckedAndTheDownSqlRestoresSchemaThirtyNine()
+    public async Task AgentGenderIsCheckedAndTheDownSqlRestoresSchemaThirtyNine()
     {
         var token = TestContext.Current.CancellationToken;
         await using var fresh = new PrivatePostgresSchema();
@@ -38,28 +37,26 @@ public sealed class SchemaVersionFortyPostgreSqlTests
         var agent = Guid.NewGuid();
         await ExecuteAsync(cs, "INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Nova','Nova')",
             ("owner", owner), ("agent", agent));
-        Task SetAsync(string[] pronouns) => ExecuteAsync(cs, "UPDATE agents SET pronouns=@pronouns WHERE id=@agent",
-            ("agent", agent), ("pronouns", pronouns));
-        Task<string> Pronouns() => ScalarAsync<string>(cs, "SELECT array_to_string(pronouns, '/') FROM agents WHERE id=@agent", ("agent", agent));
+        Task SetAsync(object gender) => ExecuteAsync(cs, "UPDATE agents SET gender=@gender::text WHERE id=@agent",
+            ("agent", agent), ("gender", gender));
+        Task<string> Gender() => ScalarAsync<string>(cs, "SELECT COALESCE(gender, '-') FROM agents WHERE id=@agent", ("agent", agent));
 
-        // A new agent has none; valid lists are kept as given.
-        Assert.Equal("", await Pronouns());
-        foreach (var valid in new[] { new[] { "she", "her", "hers" }, ["they"], ["xe", "xem's", "fae-r"], ["él", "ella"], [new string('a', 20)], [] })
+        // A new agent has none; female, male and NULL are kept, anything else is refused.
+        Assert.Equal("-", await Gender());
+        foreach (var valid in new object[] { "female", "male", DBNull.Value })
         {
             await SetAsync(valid);
-            Assert.Equal(string.Join('/', valid), await Pronouns());
+            Assert.Equal(valid as string ?? "-", await Gender());
         }
-        // Too many, empty, too long, spaced, digits, a comma, ASCII punctuation, NULL: refused.
-        foreach (var invalid in new[] { new[] { "a", "b", "c", "d" }, [""], [new string('a', 21)], [" she"], ["she "], ["s he"], ["he2"],
-                     ["he,him"], ["he", ""], ["he!"], ["he_r"], ["he\tr"], [null!] })
+        foreach (var invalid in new[] { "", "Female", "she", "other", " male" })
             Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => SetAsync(invalid))).SqlState);
 
         // Down, twice (idempotent): version 39, no column, and this build refuses the database.
-        await SetAsync(["she", "her"]);
+        await SetAsync("female");
         await ExecuteAsync(cs, RestoreSchemaThirtyNineSql);
         await ExecuteAsync(cs, RestoreSchemaThirtyNineSql);
         Assert.Equal(39, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.False(await ScalarAsync<bool>(cs, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='agents' AND column_name='pronouns')"));
+        Assert.False(await ScalarAsync<bool>(cs, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='agents' AND column_name='gender')"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {
             await connection.OpenAsync(token);
@@ -71,7 +68,7 @@ public sealed class SchemaVersionFortyPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("", await Pronouns());
+        Assert.Equal("-", await Gender());
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 }

@@ -21,7 +21,7 @@ const agentId = '11111111-1111-4111-8111-111111111111'
 const providerId = '22222222-2222-4222-8222-222222222222'
 const accountId = '33333333-3333-4333-8333-333333333333'
 const bindingId = '66666666-6666-4666-8666-666666666666'
-const agents = [{ id: agentId, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Alpha instructions.', stepLimit: null, pronouns: [] }]
+const agents = [{ id: agentId, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Alpha instructions.', stepLimit: null, gender: null }]
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <main id="root"></main><script type="module">

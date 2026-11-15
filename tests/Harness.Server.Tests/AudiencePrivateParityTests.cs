@@ -101,7 +101,7 @@ public sealed class AudiencePrivateParityTests
     /// speech-variant name call reproduce the evaluation's decisions. HARNESS_AUDIENCE_PRIVATE_R35 names its JSON-lines dump
     /// (per line: text, P(agent), whether the agent was top, crowded, the last reply relative to the line, the lines since it
     /// began, the name rule's call with and without speech variants, and the evaluation's admission at thresholds .95 and .99).
-    /// The agent's pronouns are she/her/hers, the words round 35 measured (round 36 made them the agent's).
+    /// The agent is female (she, her, hers, herself: the words round 35 measured; round 36 made them the agent's setting).
     /// </summary>
     [Fact]
     public void ThresholdRuleReproducesTheEvaluation()
@@ -125,7 +125,7 @@ public sealed class AudiencePrivateParityTests
                 .Select(other => new ShadowLine(at.AddSeconds(other.GetProperty("seconds").GetDouble()), other.GetProperty("me").GetBoolean() ? "me" : "other", "."))
                 .ToList();
             var scene = new ShadowScene("voice", "Claudia", "me", line, at, [], earlier, reply,
-                Crowd: new(null, 0, row.GetProperty("crowded").GetBoolean()), AgentPronouns: ["she", "her", "hers"]);
+                Crowd: new(null, 0, row.GetProperty("crowded").GetBoolean()), AgentGender: AgentGender.Female);
             var p = row.GetProperty("p").GetDouble();
             var top = row.GetProperty("top").GetBoolean();
             var got95 = ChannelAudienceAdmission.Admits(scene, p, top, 0.95);
