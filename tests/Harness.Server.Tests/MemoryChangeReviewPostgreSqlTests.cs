@@ -154,16 +154,16 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         await using var f = await Fixture.Create();
         var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/build", "Build", "The build uses .NET 9.\n\nThe build runs nightly.", f.Token);
-        var request = await NominateAsync(f, "The build now uses .NET 10, replacing .NET 9.", [n.ToolReport], change: true, conflicts: [page.Path]);
+        var said = await n.MessageAsync(n.WebConversation, "user", "We moved the build to .NET 10.", false, f.Token);
+        var request = await NominateAsync(f, "The build now uses .NET 10, replacing .NET 9.", [said], change: true, conflicts: [page.Path]);
         var proposals = 0;
         var handler = new SemanticNativeHandler((review, messages, source) =>
         {
             if (review) return Task.FromResult(SemanticApproval());
             proposals++;
             var edit = source.GetProperty("editRequests")[0];
-            Assert.Equal("observed", edit.GetProperty("authority").GetString());
-            // An observed nomination's excerpt carries the run's tool outline.
-            Assert.Contains("dotnet build", Assert.Single(edit.GetProperty("excerpts").EnumerateArray()).GetProperty("text").GetString(), StringComparison.Ordinal);
+            Assert.Equal("direct", edit.GetProperty("authority").GetString());
+            Assert.Contains(".NET 10", Assert.Single(edit.GetProperty("excerpts").EnumerateArray()).GetProperty("text").GetString(), StringComparison.Ordinal);
             if (proposals == 1)
                 return Task.FromResult(ChangeDecision(source, [new { action = "replace", path = page.Path, find = "The build", with = "x" }], "updated", [page.Path]));
             using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
@@ -173,7 +173,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(1, await SemanticWorker(f, handler).ProcessAvailableAsync(f.Token));
         Assert.Equal(2, proposals);
         Assert.Equal("The build uses .NET 10 (until 2026-11-15: .NET 9).\n\nThe build runs nightly.", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
-        Assert.Equal("updated/observed", await f.Value("SELECT (curation_outcome->>'status') || '/' || authority FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal("updated/direct", await f.Value("SELECT (curation_outcome->>'status') || '/' || authority FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }
 
     [PostgreSqlFact]

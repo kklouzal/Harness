@@ -398,10 +398,10 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                         var outcome = scripted.GetProperty("outcome");
                         var answer = JsonSerializer.Serialize(new
                         {
-                            // A fixture may label each operation's kind in an extra "op" field; the model contract has none.
+                            // A fixture names each operation's kind in "op"; the model contract calls it "action".
                             operations = scripted.GetProperty("operations").EnumerateArray().Select(operation =>
-                                operation.EnumerateObject().Where(property => property.Name != "op")
-                                    .ToDictionary(property => property.Name, property => property.Value)).ToArray(),
+                                operation.EnumerateObject().ToDictionary(property => property.Name == "op" ? "action" : property.Name,
+                                    property => property.Value)).ToArray(),
                             suppressMemoryIds = Array.Empty<string>(),
                             loadPageIds = Array.Empty<string>(),
                             outcomes = new[] { new { requestId = source.RootElement.GetProperty("editRequests")[0].GetProperty("id").GetString(),

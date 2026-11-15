@@ -99,7 +99,8 @@ public sealed class MemoryCuratorChangeReviewTests
             .Issues, issue => issue.Path == page.Path).Code);
         MemoryCuratorChangeReview.ValidateGates(direct, Decision(deleteOperations, direct, "removed", [page.Path]), deleteDiffs,
             new Dictionary<string, bool> { [page.Path] = true });
-        // observed never deletes, removes or suppresses; it may update by replace.
+        // The gates hold for observed too (defence in depth; observed is add-only and reaches no change review): it never
+        // deletes, removes or suppresses.
         var observed = Nomination(MemoryAuthority.Observed);
         var observedError = Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(observed,
             Decision(deleteOperations, observed, "removed", [page.Path], Guid.NewGuid()), deleteDiffs, new Dictionary<string, bool> { [page.Path] = true }));
@@ -142,6 +143,9 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Reported)]));
         Assert.False(MemoryCuratorChangeReview.MayNeedChange(reported));
         Assert.True(MemoryCuratorChangeReview.MayNeedChange(direct));
+        // Observed is add-only (GB10 round 34 fallback): never offered needs_change, a change-stage row is curated additively.
+        Assert.False(MemoryCuratorChangeReview.MayNeedChange(Nomination(MemoryAuthority.Observed, change: false)));
+        Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Observed)]));
         Assert.False(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Observed)));
         Assert.True(MemoryCuratorChangeReview.MaySuppress(Nomination(MemoryAuthority.Speaker)));
 

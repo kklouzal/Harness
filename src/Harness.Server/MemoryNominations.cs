@@ -45,8 +45,10 @@ internal static class MemoryAuthority
     internal const string Observed = "observed";
     internal const string Reported = "reported";
 
-    // May return needs_change in the additive pass.
-    internal static bool MayChange(string? authority) => authority is Direct or Speaker or Observed;
+    // May return needs_change in the additive pass. Observed is add-only, like reported: on GB10 (round 34,
+    // review/feature-audit-20261111/stage1-r34-tuning.md) an observed tool report changed a person's preference and
+    // profession with both reviews approving, so the predeclared fallback ships it without change authority.
+    internal static bool MayChange(string? authority) => authority is Direct or Speaker;
     // May remove knowledge, delete a page or suppress recall.
     internal static bool MayWithdraw(string? authority) => authority is Direct or Speaker;
 
@@ -224,32 +226,25 @@ internal sealed partial class MemoryEditQueue
     {
         if (request.Evidence.Count == 0) return [];
         var ids = request.Evidence.Select(item => item.MessageId).ToArray();
-        var texts = new Dictionary<Guid, (string Content, Guid? Run)>();
+        var texts = new Dictionary<Guid, string>();
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token))
         await using (var command = new NpgsqlCommand($"""
-            SELECT message.id, message.content, message.run_id FROM messages message
+            SELECT message.id, message.content FROM messages message
             WHERE message.id=ANY(@ids) AND message.owner_user_id=@owner AND {TranscriptVisibility.MessageSql("message")};
             """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("ids", ids); command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
-                texts[reader.GetGuid(0)] = (reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2));
+                texts[reader.GetGuid(0)] = reader.GetString(1);
         }
-        var outlines = request.Authority == MemoryAuthority.Observed
-            ? await SkillLearningStore.ToolOutlinesAsync(_connectionString, owner, request.Evidence
-                .Where(item => !item.Human && item.ToolsSucceeded == true && texts.TryGetValue(item.MessageId, out var text) && text.Run is not null)
-                .Select(item => texts[item.MessageId].Run!.Value).Distinct().ToArray(), token)
-            : new Dictionary<Guid, string>();
         var excerpts = new List<EvidenceExcerpt>();
         var used = 0;
         // Human evidence first, then reports; each kind oldest first.
         foreach (var item in request.Evidence.OrderByDescending(item => item.Human).ThenBy(item => item.At))
         {
             if (!texts.TryGetValue(item.MessageId, out var message)) continue;
-            var text = Excerpt(message.Content, request.Content, item.Human ? HumanExcerptChars : AssistantExcerptChars);
-            if (!item.Human && message.Run is { } run && outlines.TryGetValue(run, out var outline))
-                text += "\n[tools]\n" + outline;
+            var text = Excerpt(message, request.Content, item.Human ? HumanExcerptChars : AssistantExcerptChars);
             var bytes = Encoding.UTF8.GetByteCount(text);
             if (used + bytes > MaxExcerptBytes) continue;
             used += bytes;
