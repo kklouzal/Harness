@@ -137,9 +137,9 @@ internal static class ChannelAgentNameMatcher
     /// </summary>
     internal static bool IsPresent(string transcript, string agentName)
     {
-        if (IsLiterallyPresent(transcript, agentName)) return true;
+        if (ContainsWord(transcript, agentName)) return true;
         var plain = WithoutPunctuation(agentName);
-        return plain.Length > 0 && plain != agentName && IsLiterallyPresent(transcript, plain);
+        return plain.Length > 0 && plain != agentName && ContainsWord(transcript, plain);
     }
 
     // The name's letters, digits, marks and connectors with single spaces between its words; its punctuation and
@@ -155,15 +155,17 @@ internal static class ChannelAgentNameMatcher
         return builder.ToString().TrimEnd();
     }
 
-    private static bool IsLiterallyPresent(string transcript, string agentName)
+    /// <summary>Whether <paramref name="word"/> occurs in the transcript, ignoring case, with no word character (letter, digit,
+    /// mark or connector, whole runes) just before or after it.</summary>
+    internal static bool ContainsWord(string transcript, string word)
     {
-        if (agentName.Length == 0) return false;
+        if (word.Length == 0) return false;
         var start = 0;
-        while (start <= transcript.Length - agentName.Length)
+        while (start <= transcript.Length - word.Length)
         {
-            var at = transcript.IndexOf(agentName, start, StringComparison.OrdinalIgnoreCase);
+            var at = transcript.IndexOf(word, start, StringComparison.OrdinalIgnoreCase);
             if (at < 0) return false;
-            var end = at + agentName.Length;
+            var end = at + word.Length;
             if (!IsWordCharacter(transcript.AsSpan(0, at), fromEnd: true)
                 && !IsWordCharacter(transcript.AsSpan(end), fromEnd: false))
                 return true;

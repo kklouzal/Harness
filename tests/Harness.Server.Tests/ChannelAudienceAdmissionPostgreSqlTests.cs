@@ -644,6 +644,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", crowded.Id));
                 Assert.Equal("ignore/none/presence/3/1/true", await Row(crowded.Id));
 
+                // The agent's pronouns, read with its name: a line about her without a "you" is left to the name rule, however
+                // sure the model is (without pronouns, every line above had no such check).
+                await ExecuteAsync(connectionString, "UPDATE agents SET pronouns='{she,her,hers}' WHERE id=@id", conversation.AgentId);
+                var about = await SendAsync(Roster(presence), "p4", "she is so good at this");
+                Assert.StartsWith("ignore/none/presence/3/", await Row(about.Id), StringComparison.Ordinal);
+
                 // Presence not known for the line's time: the recent speakers (Sam), never the week's regulars.
                 presence.Answer = (_, _) => null;
                 asked.Clear();

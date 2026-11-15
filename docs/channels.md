@@ -419,9 +419,12 @@ message anyway and the threshold does nothing.
   not a command, an answer or a message while a question is pending, which pass anyway) is scored before admission
   decides, with the [shadow request](#shadow-scoring) (the same scene, people and history). It never addresses the
   agent when the room is [crowded](#audience-roster), or, in voice (the only mode measured), when the line speaks of
-  her in the third person without a "you" ("she", "her", "hers", "herself" without "you", "your", "yours", "yourself",
-  "ya": talk about her to the others; the words are fixed, whatever the agent's name, since the agent card has no
-  pronouns and a gender-neutral list measured worse), or when the line ended while her reply was still playing
+  the agent in the third person without a "you" (one of the agent's [pronouns](api.md#agent-pronouns), set under
+  Agents, or the reflexive of one (her: herself, him: himself, it: itself, them: themselves and themself, one:
+  oneself), as a whole word ignoring case, without "you", "your", "yours", "yourself", "ya": talk about the agent to
+  the others; for an agent with she/her/hers that is "she", "her", "hers", "herself", the words round 35 measured, and
+  since round 36 they are the agent's own, as a gender-neutral list measured worse; an agent without pronouns, the
+  default, has no such check), or when the line ended while her reply was still playing
   (reactions to her answer, mostly to the others; a reply whose playback recovery lost ended when recovery settled
   it). Otherwise it addresses the agent when the
   agent is the model's top person (no one else more likely; a tie goes to the agent) and P(agent) is at or above the

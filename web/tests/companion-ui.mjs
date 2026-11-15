@@ -208,7 +208,7 @@ async function open(browser, origin, width, height, s) {
       }
       return json(s.https)
     }
-    if (pathname === '/api/agents') return json([{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null }])
+    if (pathname === '/api/agents') return json([{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null, pronouns: [] }])
     if (pathname === `/api/agents/${agentId}/conversations`) return json([{ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null }])
     if (pathname === `/api/conversations/${conversationId}/provider-selection`) {
       s.selectedModel = request.postDataJSON().model
