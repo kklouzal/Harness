@@ -307,8 +307,10 @@ export class ChatterRunner {
 
   /** Rereads from just before the oldest changed held item (else the newest held one): new items, a later score, a text
    * carried later. After changes may have been missed (`all`: the stream reconnected), it rereads every held item, so a
-   * held item that changed meanwhile is current again. A gap that the bounded pages do not close starts over from the
-   * newest items. */
+   * held item that changed meanwhile is current again, as far back as the bounded pages reach: when they stop before the
+   * oldest held item but reach the newest one, only the range they read is replaced and the older held items stay (a
+   * large held window is not cut on every reconnect). A gap that they do not close (they stop after the newest held
+   * item) starts over from the newest items. */
   private async refresh(live: { all: boolean; ids: Set<string> }): Promise<Partial<ChatterState>> {
     const { items, floor } = this.state
     const changedHeld = live.all ? items[0] : items.find((item) => live.ids.has(item.eventId))
@@ -325,8 +327,12 @@ export class ChatterRunner {
       more = result.hasMoreBefore && result.items.length > 0
       oldest = result.items[0]
     }
-    if (more) return { items: mergeChatter(this.state.items, read, () => true), complete: false }
-    const merged = mergeChatter(this.state.items, read, (item) => from === null || compareTimestamps(item.occurredAt, from) > 0)
+    const reachesHeld = more && oldest !== undefined && newest !== undefined && compareChatter(oldest, newest) <= 0
+    if (more && !reachesHeld) return { items: mergeChatter(this.state.items, read, () => true), complete: false }
+    const covered = oldest
+    const merged = mergeChatter(this.state.items, read, more && covered
+      ? (item) => compareChatter(item, covered) >= 0
+      : (item) => from === null || compareTimestamps(item.occurredAt, from) > 0)
     return merged.length > CHATTER_MAX_HELD ? { items: merged.slice(-CHATTER_MAX_HELD), complete: false } : { items: merged }
   }
 }

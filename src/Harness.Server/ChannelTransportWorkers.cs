@@ -38,7 +38,8 @@ internal sealed record ChannelInboundReceipt(
     Guid? BindingId = null,
     long? RouteGeneration = null,
     long? ConnectionGeneration = null,
-    bool LineageCurrent = false);
+    bool LineageCurrent = false,
+    bool AudienceThreshold = false);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -187,7 +188,8 @@ internal sealed class ChannelInboxStore(
             e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
             e.command_name, e.native_reply_user_display_name, e.native_user_name,
             e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
-            harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
+            harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation),
+            EXISTS (SELECT 1 FROM channel_bindings ab WHERE ab.id=e.binding_id AND ab.audience_threshold IS NOT NULL)
             """;
 
     private const string ClaimSql = $"""
@@ -284,7 +286,7 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(31) ? null : reader.GetGuid(31),
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
             reader.IsDBNull(33) ? null : reader.GetInt64(33),
-            reader.GetBoolean(34));
+            reader.GetBoolean(34), reader.GetBoolean(35));
     }
 
     internal async Task<bool> FinishAsync(
@@ -795,8 +797,10 @@ internal sealed class ChannelInboxWorker(
                 is { Skip: true } skip)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail);
-            if (audience is not null) await audience.RecordAsync(false, skip.Detail, cancellationToken);
+            // Recorded only when the event is ignored as read: an edit since then returns it to the inbox with new text,
+            // which is scored again (ChannelAudienceAdmission.SchemaSql retires the score of an edited message).
+            if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail) && audience is not null)
+                await audience.RecordAsync(false, skip.Detail, cancellationToken);
             return;
         }
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
@@ -1093,8 +1097,9 @@ internal sealed class ChannelInboxWorker(
                 return new(ConversationTurnAdmissionStatus.NotFound);
             // A turn command and an answer (a question's control, or any message while a question is pending in the
             // conversation, which admission takes as its answer) always pass, and so does a message the binding's
-            // Audience threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission).
-            if (!audienceAdmits && (addressedOnly
+            // Audience threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission) while
+            // the locked binding still has a threshold.
+            if (!(audienceAdmits && audienceThreshold) && (addressedOnly
                     ? commandTurn is null && receipt.QuestionId is null
                         && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
                         && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)

@@ -112,6 +112,18 @@ internal sealed class ChannelAudienceAdmission(
                     CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'audience', 'none'));
             END IF;
         END $audience_live_reason$;
+        -- An edited message is decided again with its new text (every edit bumps turn_revision: ChannelMessageMutations,
+        -- ChannelAddressedTurns.MutateUnaddressedAsync). Its score was of the old text, so it goes, and the new text is
+        -- scored again, live or by the shadow worker; a live claim never reuses a stale score.
+        CREATE OR REPLACE FUNCTION harness_retire_edited_addressee_score() RETURNS trigger LANGUAGE plpgsql AS $function$
+        BEGIN
+            DELETE FROM channel_addressee_scores WHERE event_id = NEW.id;
+            RETURN NULL;
+        END $function$;
+        DROP TRIGGER IF EXISTS channel_inbound_events_retire_addressee_score ON channel_inbound_events;
+        CREATE TRIGGER channel_inbound_events_retire_addressee_score AFTER UPDATE OF turn_revision ON channel_inbound_events
+            FOR EACH ROW WHEN (NEW.turn_revision IS DISTINCT FROM OLD.turn_revision)
+            EXECUTE FUNCTION harness_retire_edited_addressee_score();
         """;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -135,12 +147,14 @@ internal sealed class ChannelAudienceAdmission(
     /// <summary>
     /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
     /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
-    /// message already scored live (a requeued one) keeps its first score and is not scored again. Dispose the verdict
+    /// message already scored live (a requeued one) keeps its first score and is not scored again; an edit retires the
+    /// score (<see cref="SchemaSql"/>), so an edited message is scored again with its new text. Dispose the verdict
     /// once the message is finished.
     /// </summary>
     internal async Task<Verdict?> ScoreAsync(ChannelInboundReceipt receipt, Guid conversationId, CancellationToken cancellationToken)
     {
-        if (!_enabled || receipt.Kind != "message" || receipt.ConversationKind != "group" || receipt.BindingId is not { } bindingId
+        // The claim tells whether the binding has a threshold, so a binding without one costs no read here.
+        if (!_enabled || !receipt.AudienceThreshold || receipt.Kind != "message" || receipt.ConversationKind != "group" || receipt.BindingId is not { } bindingId
             || receipt.QuestionId is not null || receipt.Content is null
             || receipt.ChannelMode == "text" && CommandNames.TryParseInvocation(receipt.Content, out _, out _))
             return null;
@@ -226,7 +240,8 @@ internal sealed class ChannelAudienceAdmission(
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, Scored? Scored);
 
     // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
-    // when it has one. A plain read: admission decides again under its locks.
+    // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
+    // refuses a source edited since the claim (its turn revision).
     private static async Task<Candidate?> ReadCandidateAsync(NpgsqlConnection connection, ChannelInboundReceipt receipt, Guid bindingId,
         CancellationToken cancellationToken)
     {

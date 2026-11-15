@@ -6,7 +6,8 @@ namespace Harness.Server.Tests;
 /// <summary>
 /// Schema 36 (ChannelAudienceAdmission.SchemaSql, docs/channels.md "Audience threshold"): channel_bindings.audience_threshold,
 /// greater than 0 and at most 1 on a multi-user binding only, and the "audience" live reason of a score row.
-/// RestoreSchemaThirtyFiveSql is the release's down-SQL: it drops the column, gives rows admitted by a threshold the reason
+/// An edit (a new turn revision) retires the event's score. RestoreSchemaThirtyFiveSql is the release's down-SQL: it drops
+/// the trigger, its function and the column, gives rows admitted by a threshold the reason
 /// schema 35 would have recorded for them ("always": admitted, neither called nor native), restores the reason check and
 /// stamps version 35. It acts only while the column exists, so it composes with the earlier steps' down-SQL. Run the
 /// schema-35 image's migration job afterwards, as for every rollback.
@@ -18,6 +19,8 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
             IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=format('%I.channel_bindings', current_schema())::regclass
                     AND attname='audience_threshold' AND NOT attisdropped) THEN
                 UPDATE harness_schema_version SET version = 35;
+                DROP TRIGGER IF EXISTS channel_inbound_events_retire_addressee_score ON channel_inbound_events;
+                DROP FUNCTION IF EXISTS harness_retire_edited_addressee_score();
                 ALTER TABLE channel_bindings DROP COLUMN audience_threshold;
                 ALTER TABLE channel_addressee_scores DROP CONSTRAINT channel_addressee_scores_live_reason_check;
                 UPDATE channel_addressee_scores SET live_reason='always' WHERE live_reason='audience';
@@ -69,6 +72,24 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
                  })
             Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ExecuteAsync(cs, update, ("binding", binding)))).SqlState);
         await ExecuteAsync(cs, "UPDATE channel_bindings SET audience_threshold=1 WHERE id=@binding", ("binding", binding));
+        // Any other change keeps the score; an edit (a new turn revision) retires it, so the new text is scored again.
+        var edited = Guid.NewGuid();
+        await ExecuteAsync(cs, """
+            INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
+                    native_user_id,native_message_id,content,channel_mode,status,disposition,binding_id)
+                VALUES(@event,@owner,@account,'k2','message','group','room','u1','m2','anyone around','voice','ignored',
+                    'agent_name_not_present',@binding);
+            INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
+                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
+                    shadow_reason,history_lines)
+                VALUES(@event,@owner,@binding,@conversation,'voice',now(),'rc2.1',12.5,0.2,0.01,0.01,
+                    '[{"label":"Nova","isAgent":true,"probability":0.2}]','ignore','none','ignore','ignore','none',0);
+            UPDATE channel_inbound_events SET updated_at=clock_timestamp(), turn_revision=turn_revision WHERE id=@event;
+            """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", edited));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@event", ("event", edited)));
+        await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='Nova, anyone around', turn_revision=turn_revision + 1 WHERE id=@event",
+            ("event", edited));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@event", ("event", edited)));
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ExecuteAsync(cs,
             "UPDATE channel_addressee_scores SET live_reason='other' WHERE event_id=@event", ("event", inbound)))).SqlState);
 

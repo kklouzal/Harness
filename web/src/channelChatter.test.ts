@@ -231,6 +231,24 @@ test('after missed changes (a reconnect) a refresh rereads every held item, so a
   assert.equal(view.runner.current.items[0]!.score!.agentProbability, 0.25)
 })
 
+test('a reconnect with more held items than the bounded pages read keeps the older ones and refreshes the newer', async () => {
+  const all = Array.from({ length: 2 * CHATTER_LIVE_PAGES + 4 }, (_, n) => item(n))
+  const server = fakeServer(all, 2)
+  const view = runner(server, null)
+  await settle()
+  while (!view.runner.current.complete) { view.runner.loadEarlier(); await settle() }
+  assert.equal(view.ids().length, all.length)
+  const newestHeld = all.length - 1
+  all[newestHeld] = item(newestHeld, { score: score({ agentProbability: 0.25 }) })
+  all.push(item(all.length))
+  view.runner.changed(null)
+  await settle()
+  assert.equal(view.ids().length, all.length, 'nothing held is let go: the pages reached the newest held item')
+  assert.equal(view.ids()[0], 'e0000')
+  assert.equal(view.runner.current.complete, true)
+  assert.equal(view.runner.current.items.at(-2)!.score!.agentProbability, 0.25)
+})
+
 test('a live gap the bounded pages do not close starts over from the newest items', async () => {
   const all = [item(0)]
   const server = fakeServer(all, 2)

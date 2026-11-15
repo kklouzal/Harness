@@ -379,8 +379,10 @@ message anyway and the threshold does nothing.
 - **One score per message.** Admission writes the row with its decision (`respond` / `audience` or `always`, or
   `ignore` with `mention` or `none`), with the legacy and shadow decisions as for every row. The shadow worker skips a
   message while it is being scored live and finds it scored afterwards. A message that waits (a busy conversation)
-  keeps its first score and is not scored again. Neither is a message edited after it was scored. Two server processes
-  could still both score one message: the first row stays.
+  keeps its first score and is not scored again. An edit (any binding) removes the message's score, because the
+  message is decided again with its new text: that text is scored again, live or by the shadow worker. Admission takes a
+  live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
+  message: the first row stays.
 
 ### Channel chatter
 
