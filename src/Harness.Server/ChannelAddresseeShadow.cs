@@ -14,8 +14,6 @@ using NpgsqlTypes;
 /// </summary>
 internal static class ChannelAddresseeScores
 {
-    internal const int MaxPeople = AudienceRequest.MaxPresent;
-
     // Schema 35: the scores, and the disposition detail of an unaddressed message ("name mentioned, not called").
     internal const string SchemaSql = """
         ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS disposition_detail text;
@@ -56,6 +54,33 @@ internal static class ChannelAddresseeScores
         );
         CREATE INDEX IF NOT EXISTS channel_addressee_scores_conversation_idx
             ON channel_addressee_scores (conversation_id, occurred_at, event_id);
+        """;
+
+    // Schema 38: a score describes the event's stored text, so it follows that text (docs/channels.md "Shadow scoring").
+    // Every change of the text or of the turn revision fires it. The text replaced (an edit: the message is decided again,
+    // ChannelMessageMutations, ChannelAddressedTurns.MutateUnaddressedAsync) or a new turn revision: the score was of the
+    // old text and decision, so the row goes, and a new text is scored again, live or by the shadow worker. The text gone
+    // (a delete, whether it erases the text or, for an admitted message whose run it cancels, replaces it with the deletion
+    // marker; or retention pruning of the payload): the people's labels, personal data like the text, go with it and the
+    // numbers stay, and the shadow worker never scores the marker. Before schema 38 only a new turn revision fired, so a
+    // deleted message, and an edit of an admitted message whose run had not finished, kept the labels.
+    internal const string RetireSql = """
+        CREATE OR REPLACE FUNCTION harness_retire_edited_addressee_score() RETURNS trigger LANGUAGE plpgsql AS $function$
+        BEGIN
+            IF NEW.content IS NULL OR NEW.disposition = 'message_deleted' THEN
+                UPDATE channel_addressee_scores SET people = NULL WHERE event_id = NEW.id AND people IS NOT NULL;
+            ELSE
+                DELETE FROM channel_addressee_scores WHERE event_id = NEW.id;
+            END IF;
+            RETURN NULL;
+        END $function$;
+        DROP TRIGGER IF EXISTS channel_inbound_events_retire_addressee_score ON channel_inbound_events;
+        CREATE TRIGGER channel_inbound_events_retire_addressee_score AFTER UPDATE OF content, turn_revision ON channel_inbound_events
+            FOR EACH ROW WHEN (NEW.turn_revision IS DISTINCT FROM OLD.turn_revision OR NEW.content IS DISTINCT FROM OLD.content)
+            EXECUTE FUNCTION harness_retire_edited_addressee_score();
+        -- Rows of messages deleted before schema 38 kept their labels.
+        UPDATE channel_addressee_scores s SET people = NULL FROM channel_inbound_events e
+            WHERE e.id = s.event_id AND (e.content IS NULL OR e.disposition = 'message_deleted') AND s.people IS NOT NULL;
         """;
 }
 
@@ -310,6 +335,7 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
     private static readonly Dictionary<(string, int), AudienceModel> Loaded = [];
     private (DateTimeOffset At, string Error)? _failure;
     private volatile AudienceModel? _loaded;
+    private volatile string? _lastError;
 
     internal static AudienceModelHost FromConfiguration(IConfiguration configuration, TimeProvider clock)
     {
@@ -324,6 +350,12 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
 
     /// <summary>The model once <see cref="Get"/> has returned it, without waiting for a load in progress.</summary>
     internal AudienceModel? Current => _loaded;
+
+    /// <summary>
+    /// The error of the latest failed load (<c>model_unavailable: …</c>, bounded), without waiting for a load in progress;
+    /// null before any failure and after a load succeeds.
+    /// </summary>
+    internal string? LastError => _lastError;
 
     /// <summary>The model, or the reason there is none.</summary>
     internal (AudienceModel? Model, string? Error) Get()
@@ -340,6 +372,7 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
                 Loaded.Add((directory, threads), model);
                 _loaded = model;
                 _failure = null;
+                _lastError = null;
                 return (model, null);
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException
@@ -347,6 +380,7 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
             {
                 var error = TextBounds.BoundDiagnostic($"model_unavailable: {exception.Message}", 1_000);
                 _failure = (clock.GetUtcNow(), error);
+                _lastError = error;
                 return (null, error);
             }
         }
@@ -460,11 +494,12 @@ internal sealed class ChannelAddresseeShadowWorker(
     internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId, ChannelVoiceRoom? Room = null);
 
     private sealed record Pending(Guid Id, string NativeUserId, string Content, DateTime At, Guid ConversationId, bool Admitted,
-        string? Detail, bool Native);
+        string? Detail, bool Native, int TurnRevision);
 
     // Each read and each write is its own short transaction: nothing is held while the model runs, and the events are
-    // never locked, so admission (which updates them, for example to mark carried context) never waits on scoring. Two
-    // scorers of one event (another server process) both compute it; the first row stays.
+    // locked only by the row's insert (InsertAsync), never while the model runs, so admission (which updates them, for example
+    // to mark carried context) waits on scoring at most for that insert. Two scorers of one event (another server process)
+    // both compute it; the first row stays.
     internal async Task<int> ScoreBindingAsync(Guid ownerUserId, Guid bindingId, CancellationToken cancellationToken)
     {
         var scored = 0;
@@ -518,8 +553,10 @@ internal sealed class ChannelAddresseeShadowWorker(
                 try
                 {
                     await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-                    await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.ConversationId, item.At, scene,
-                        request, answer, latency, decisions, error, cancellationToken);
+                    // A message deleted or edited since it was read is not written (an edited one is read again next time).
+                    if (!await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.TurnRevision, item.ConversationId,
+                            item.At, scene, request, answer, latency, decisions, error, cancellationToken))
+                        continue;
                     await ownerDb.CommitAsync(cancellationToken);
                 }
                 catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation)
@@ -531,17 +568,22 @@ internal sealed class ChannelAddresseeShadowWorker(
                 scored++;
                 notifications.NotifyChannelChatter(ownerUserId, item.ConversationId, item.Id);
             }
-            await NotifyCarriedAsync(ownerUserId, written, cancellationToken);
+            await NotifyCarriedAsync(_connectionString, notifications, ownerUserId,
+                written.Where(item => item.Admitted).Select(item => item.Id).ToArray(), cancellationToken);
             if (pending.Count < BatchSize || written.Count == 0) return scored;
         }
     }
 
-    // Text messages an addressed message just carried as context change state (dormant to carried): tell the page.
-    private async Task NotifyCarriedAsync(Guid ownerUserId, IReadOnlyList<Pending> pending, CancellationToken cancellationToken)
+    /// <summary>
+    /// Scored text messages that the newly scored addressed messages (<paramref name="admitted"/>) carried as context
+    /// change state in the chatter view (dormant to carried): tell the page. The shadow worker calls it for the rows it
+    /// wrote, live admission (<see cref="ChannelAudienceAdmission.Verdict.AnnounceCarriedAsync"/>) once its message was admitted.
+    /// </summary>
+    internal static async Task NotifyCarriedAsync(string connectionString, UserNotificationBroadcaster notifications, Guid ownerUserId,
+        Guid[] admitted, CancellationToken cancellationToken)
     {
-        var admitted = pending.Where(item => item.Admitted).Select(item => item.Id).ToArray();
         if (admitted.Length == 0) return;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT s.event_id, s.conversation_id FROM channel_inbound_events e
             JOIN channel_addressee_scores s ON s.event_id=e.id
@@ -576,7 +618,8 @@ internal sealed class ChannelAddresseeShadowWorker(
             : null;
     }
 
-    // The binding's decided, unscored human messages of the last day, oldest first, with the conversation each belongs to
+    // The binding's decided, unscored, undeleted human messages of the last day (a deleted admitted message keeps only the
+    // deletion marker, never scored), oldest first, with the conversation each belongs to
     // (its own when it still exists, else the binding's).
     private async Task<List<Pending>> ReadPendingAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
         CancellationToken cancellationToken)
@@ -584,14 +627,14 @@ internal sealed class ChannelAddresseeShadowWorker(
         await using var command = new NpgsqlCommand("""
             SELECT e.id, e.native_user_id, e.content, COALESCE(e.occurred_at, e.created_at),
                    COALESCE((SELECT c.id FROM conversations c WHERE c.id=e.conversation_id AND c.owner_user_id=e.owner_user_id), @conversation),
-                   e.status='admitted', e.disposition_detail,
+                   e.status='admitted', e.disposition_detail, e.turn_revision,
                    @bot IS NOT NULL AND e.channel_mode='text' AND (
                        replace(lower(e.native_reply_user_id), '-', '') = replace(lower(@bot), '-', '')
                        OR EXISTS (SELECT 1 FROM jsonb_array_elements(e.native_mentions) m
                                   WHERE m->>'Kind'='user' AND replace(lower(m->>'NativeId'), '-', '') = replace(lower(@bot), '-', '')))
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.created_at >= @since
-              AND e.content IS NOT NULL
+              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id)
             ORDER BY e.created_at, e.id
@@ -608,7 +651,7 @@ internal sealed class ChannelAddresseeShadowWorker(
         while (await reader.ReadAsync(cancellationToken))
             pending.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetDateTime(3),
                 reader.GetGuid(4), reader.GetBoolean(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-                reader.GetBoolean(7)));
+                reader.GetBoolean(8), reader.GetInt32(7)));
         return pending;
     }
 
@@ -657,7 +700,7 @@ internal sealed class ChannelAddresseeShadowWorker(
             SELECT COALESCE(e.occurred_at, e.created_at), e.native_user_id, e.content
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.id<>@event
-              AND e.content IS NOT NULL
+              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND e.created_at >= @from - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
               AND COALESCE(e.occurred_at, e.created_at) >= @from AND COALESCE(e.occurred_at, e.created_at) < @at
@@ -684,9 +727,14 @@ internal sealed class ChannelAddresseeShadowWorker(
         return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply, source, crowd);
     }
 
-    /// <summary>One line's score row; the first row of an event stays.</summary>
-    internal static async Task InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Guid eventId,
-        Guid conversationId, DateTime at, ShadowScene scene, AudienceRequest request, AudienceAnswer? answer, double? latency,
+    /// <summary>
+    /// One line's score row; the first row of an event stays. Written only while the event still holds the scored text at
+    /// the scored turn revision (<paramref name="turnRevision"/>), its row locked until the commit: a message deleted, edited
+    /// or pruned while it was scored gets no row, and one changed after the insert retires it (<see
+    /// cref="ChannelAddresseeScores.RetireSql"/>). False when nothing was written.
+    /// </summary>
+    internal static async Task<bool> InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Guid eventId,
+        int turnRevision, Guid conversationId, DateTime at, ShadowScene scene, AudienceRequest request, AudienceAnswer? answer, double? latency,
         ShadowDecisions decisions, string? error, CancellationToken cancellationToken)
     {
         string? people = null;
@@ -701,11 +749,16 @@ internal sealed class ChannelAddresseeShadowWorker(
             INSERT INTO channel_addressee_scores (event_id, owner_user_id, binding_id, conversation_id, channel_mode, occurred_at,
                 release, latency_ms, agent_probability, unclear, to_group, people, live_decision, live_reason, legacy_decision,
                 shadow_decision, shadow_reason, history_lines, error, roster_source, present_count, active_speakers, crowded)
-            VALUES (@event, @owner, @binding, @conversation, @mode, @at, @release, @latency, @agent, @unclear, @group, @people::jsonb,
-                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error, @roster, @present, @speakers, @crowded)
+            SELECT @event, @owner, @binding, @conversation, @mode, @at, @release, @latency, @agent, @unclear, @group, @people::jsonb,
+                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error, @roster, @present, @speakers, @crowded
+            FROM channel_inbound_events e
+            WHERE e.id=@event AND e.owner_user_id=@owner AND e.content=@text AND e.turn_revision=@revision
+            FOR SHARE OF e
             ON CONFLICT (event_id) DO NOTHING;
             """, connection);
         command.Parameters.AddWithValue("event", eventId);
+        command.Parameters.AddWithValue("text", scene.Text);
+        command.Parameters.AddWithValue("revision", turnRevision);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -729,6 +782,6 @@ internal sealed class ChannelAddresseeShadowWorker(
         command.Parameters.Add("present", NpgsqlDbType.Integer).Value = crowd.Present is { } present ? present : DBNull.Value;
         command.Parameters.AddWithValue("speakers", crowd.Speakers);
         command.Parameters.AddWithValue("crowded", crowd.Crowded);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 }

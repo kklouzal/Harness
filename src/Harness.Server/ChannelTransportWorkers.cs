@@ -798,7 +798,7 @@ internal sealed class ChannelInboxWorker(
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
             // Recorded only when the event is ignored as read: an edit since then returns it to the inbox with new text,
-            // which is scored again (ChannelAudienceAdmission.SchemaSql retires the score of an edited message).
+            // which is scored again (ChannelAddresseeScores.RetireSql retires the score of an edited message).
             if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail) && audience is not null)
                 await audience.RecordAsync(false, skip.Detail, cancellationToken);
             return;
@@ -840,12 +840,12 @@ internal sealed class ChannelInboxWorker(
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
             : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, audience is { Admits: true }, cancellationToken);
-        // The score row records the addressing decision: answered (admitted, or waiting to be) or left unaddressed.
+        // The score row records the addressing decision: answered (admitted, or waiting to be) or, once the event is ignored
+        // as read (below), left unaddressed.
         if (audience is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
                 or ConversationTurnAdmissionStatus.Busy or ConversationTurnAdmissionStatus.CompactionPending
-                or ConversationTurnAdmissionStatus.WakePending or ConversationTurnAdmissionStatus.AgentNameNotPresent)
-            await audience.RecordAsync(admission.Status != ConversationTurnAdmissionStatus.AgentNameNotPresent, admission.DispositionDetail,
-                cancellationToken);
+                or ConversationTurnAdmissionStatus.WakePending)
+            await audience.RecordAsync(true, admission.DispositionDetail, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -856,6 +856,7 @@ internal sealed class ChannelInboxWorker(
                 if (receipt.ChannelMode == "voice") voiceActivityWakeSignal?.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
+                if (audience is not null) await audience.AnnounceCarriedAsync(cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
                 // A steerable message stays first in its inbox: the active run takes it
@@ -892,7 +893,9 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.AgentNameNotPresent:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, admission.DispositionDetail);
+                if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, admission.DispositionDetail)
+                    && audience is not null)
+                    await audience.RecordAsync(false, admission.DispositionDetail, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:

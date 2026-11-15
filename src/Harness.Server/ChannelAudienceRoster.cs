@@ -85,7 +85,7 @@ internal sealed class AudienceRoster
                 WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
                   AND e.created_at >= @week - interval '1 hour' AND e.created_at < @at + interval '1 hour')
             SELECT l.native_user_id,
-                   COALESCE(sum(exp(-extract(epoch FROM (@at - l.at)) / 300.0)) FILTER (WHERE l.at >= @recent), 0),
+                   COALESCE(sum(exp(-extract(epoch FROM (@at - l.at)) / @half_life)) FILTER (WHERE l.at >= @recent), 0),
                    count(*), max(l.at),
                    (array_agg(l.native_user_display_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_display_name IS NOT NULL))[1],
                    (array_agg(l.native_user_name ORDER BY l.at DESC) FILTER (WHERE l.native_user_name IS NOT NULL))[1],
@@ -101,6 +101,7 @@ internal sealed class AudienceRoster
             command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
             command.Parameters.AddWithValue("week", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.WeekWindow);
             command.Parameters.AddWithValue("recent", NpgsqlDbType.TimestampTz, at - ChannelAddresseeRequests.RecentWindow);
+            command.Parameters.AddWithValue("half_life", NpgsqlDbType.Double, ChannelAddresseeRequests.RecentHalfLife.TotalSeconds);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
             while (await reader.ReadAsync(cancellationToken))

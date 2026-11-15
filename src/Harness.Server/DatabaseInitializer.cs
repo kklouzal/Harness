@@ -3547,7 +3547,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 37;
+    internal const int SchemaVersion = 38;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3877,6 +3877,10 @@ internal sealed class DatabaseInitializer(
         // Schema 37: a score's roster source and crowd (AudienceRoster.SchemaSql), after schema 36's step.
         await using (var audienceRoster = new NpgsqlCommand(AudienceRoster.SchemaSql, connection, transaction))
             await audienceRoster.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 38: a score follows its event's text, retired with an edit and stripped of its labels with a delete
+        // (ChannelAddresseeScores.RetireSql), after schema 37's step.
+        await using (var retireScores = new NpgsqlCommand(ChannelAddresseeScores.RetireSql, connection, transaction))
+            await retireScores.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

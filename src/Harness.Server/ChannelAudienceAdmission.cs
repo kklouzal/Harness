@@ -62,7 +62,8 @@ internal sealed class AudienceLiveModel(AudienceModelHost models, ILogger<Audien
                 }
                 finally { Volatile.Write(ref _loading, 0); }
             });
-        return "model_unavailable: the model is not loaded yet";
+        // A failed load names its failure (retried in the background after RetryAfter); otherwise it is still loading.
+        return models.LastError ?? "model_unavailable: the model is not loaded yet";
     }
 
     public AudienceAnswer Answer(AudienceRequest request) =>
@@ -97,7 +98,8 @@ internal sealed class ChannelAudienceAdmission(
     internal const int MaxInferences = 2;
     internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(500);
 
-    // Schema 36: the binding's threshold (multi-user bindings only) and the live reason it gives a score row.
+    // Schema 36: the binding's threshold (multi-user bindings only) and the live reason it gives a score row. (Its trigger
+    // retiring an edited message's score is schema 38's ChannelAddresseeScores.RetireSql.)
     internal const string SchemaSql = """
         ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS audience_threshold double precision;
         DO $audience_threshold$ BEGIN
@@ -113,18 +115,6 @@ internal sealed class ChannelAudienceAdmission(
                     CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'audience', 'none'));
             END IF;
         END $audience_live_reason$;
-        -- An edited message is decided again with its new text (every edit bumps turn_revision: ChannelMessageMutations,
-        -- ChannelAddressedTurns.MutateUnaddressedAsync). Its score was of the old text, so it goes, and the new text is
-        -- scored again, live or by the shadow worker; a live claim never reuses a stale score.
-        CREATE OR REPLACE FUNCTION harness_retire_edited_addressee_score() RETURNS trigger LANGUAGE plpgsql AS $function$
-        BEGIN
-            DELETE FROM channel_addressee_scores WHERE event_id = NEW.id;
-            RETURN NULL;
-        END $function$;
-        DROP TRIGGER IF EXISTS channel_inbound_events_retire_addressee_score ON channel_inbound_events;
-        CREATE TRIGGER channel_inbound_events_retire_addressee_score AFTER UPDATE OF turn_revision ON channel_inbound_events
-            FOR EACH ROW WHEN (NEW.turn_revision IS DISTINCT FROM OLD.turn_revision)
-            EXECUTE FUNCTION harness_retire_edited_addressee_score();
         """;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -148,9 +138,9 @@ internal sealed class ChannelAudienceAdmission(
     /// <summary>
     /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
     /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
-    /// message already scored live (a requeued one) keeps its first score and is not scored again; an edit retires the
-    /// score (<see cref="SchemaSql"/>), so an edited message is scored again with its new text. Dispose the verdict
-    /// once the message is finished.
+    /// message already scored live (a requeued one) keeps its first score and the decision it recorded, and is not scored
+    /// again; an edit retires the score (<see cref="ChannelAddresseeScores.RetireSql"/>), so an edited message is scored
+    /// again with its new text. Dispose the verdict once the message is finished.
     /// </summary>
     internal async Task<Verdict?> ScoreAsync(ChannelInboundReceipt receipt, Guid conversationId, CancellationToken cancellationToken)
     {
@@ -169,9 +159,10 @@ internal sealed class ChannelAudienceAdmission(
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName) == ChannelNameUse.Called;
         if (addressed) return null;
-        if (candidate.Scored is { } scored)
-            return new(this, receipt, bindingId, binding, candidate,
-                !scored.Crowded && Admits(scored.AgentProbability, scored.AgentTop, candidate.Threshold),
+        // A requeued message (it waited for a busy conversation) keeps the decision its row records, so the row and the
+        // outcome agree even when the threshold changed meanwhile.
+        if (candidate.ScoredReason is { } scored)
+            return new(this, receipt, bindingId, binding, candidate, scored == LiveReason,
                 null, null, null, null, null, Registered: false);
 
         // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
@@ -239,9 +230,8 @@ internal sealed class ChannelAudienceAdmission(
         }
     }
 
-    internal sealed record Scored(double? AgentProbability, bool AgentTop, bool Crowded);
-
-    internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, Scored? Scored,
+    /// <param name="ScoredReason">The live reason of the message's score row when it has one (scored by an earlier claim).</param>
+    internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
         ChannelVoiceRoom? Room);
 
     // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
@@ -252,10 +242,7 @@ internal sealed class ChannelAudienceAdmission(
     {
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id, b.audience_threshold, e.content, COALESCE(e.occurred_at, e.created_at),
-                   s.event_id IS NOT NULL, s.agent_probability,
-                   s.people IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.people) p
-                       WHERE NOT (p->>'isAgent')::boolean AND (p->>'probability')::double precision > s.agent_probability),
-                   COALESCE(s.crowded, FALSE), a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id
+                   s.live_reason, a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -272,9 +259,9 @@ internal sealed class ChannelAudienceAdmission(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetDouble(2), reader.GetString(3),
-            reader.GetDateTime(4), reader.GetBoolean(5) ? new(reader.IsDBNull(6) ? null : reader.GetDouble(6), reader.GetBoolean(7), reader.GetBoolean(8)) : null,
-            AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(9), reader.GetGuid(10), reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.GetString(12)));
+            reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+            AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.GetString(9)));
     }
 
     /// <summary>
@@ -290,9 +277,11 @@ internal sealed class ChannelAudienceAdmission(
 
         /// <summary>
         /// The row for the decision admission took: responded (by the threshold, or for a reason that always passes) or
-        /// left unaddressed (<paramref name="detail"/>: the name was mentioned, not called). A message that already had
-        /// its row, or whose scene could not be read, writes nothing (the shadow worker scores the latter later). A
-        /// failed write leaves the message as decided: logged, and the shadow worker scores it.
+        /// left unaddressed (<paramref name="detail"/>: the name was mentioned, not called). Call it only once that
+        /// decision applied. A message that already had its row, or whose scene could not be read, writes nothing (the
+        /// shadow worker scores the latter later), and neither does one deleted or edited since it was claimed
+        /// (<see cref="ChannelAddresseeShadowWorker.InsertAsync"/>). A failed write leaves the message as decided: logged,
+        /// and the shadow worker scores it.
         /// </summary>
         internal async Task RecordAsync(bool responded, string? detail, CancellationToken cancellationToken)
         {
@@ -303,8 +292,10 @@ internal sealed class ChannelAudienceAdmission(
             try
             {
                 await using var ownerDb = await OwnerDb.ScopeAsync(Owner._connectionString, Receipt.OwnerUserId, cancellationToken);
-                await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
-                    Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, decisions, Error, cancellationToken);
+                if (!await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
+                        Receipt.TurnRevision, Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, decisions, Error,
+                        cancellationToken))
+                    return;
                 await ownerDb.CommitAsync(cancellationToken);
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
@@ -315,6 +306,26 @@ internal sealed class ChannelAudienceAdmission(
                 return;
             }
             Owner._notifications.NotifyChannelChatter(Receipt.OwnerUserId, Binding.ConversationId, Receipt.Id);
+        }
+
+        /// <summary>
+        /// Once the message was admitted (now, or on a later claim after it waited): the scored messages it carried as
+        /// context change state in the chatter view (dormant to carried), so tell the page. Context is carried only at
+        /// admission, so a message that waited announces it on the claim that admits it, whose verdict writes no row.
+        /// </summary>
+        internal async Task AnnounceCarriedAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await ChannelAddresseeShadowWorker.NotifyCarriedAsync(Owner._connectionString, Owner._notifications, Receipt.OwnerUserId,
+                    [Receipt.Id], cancellationToken);
+            }
+            // Only the page's refresh of the carried messages is lost: the next chatter read shows them carried.
+            catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+            {
+                if (Owner._logger.IsEnabled(LogLevel.Warning))
+                    Owner._logger.LogWarning(exception, "The context carried by channel event {EventId} was not announced", Receipt.Id);
+            }
         }
 
         public void Dispose()
