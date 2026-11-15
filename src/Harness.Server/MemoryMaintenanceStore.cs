@@ -29,6 +29,9 @@ internal sealed partial class MemoryMaintenanceStore
     internal const int MaxStatusTranscripts = 50;
     // Model-facing role is not human authorship. These tables are Core-owned
     // admission provenance; the transcript content/hash itself stays unchanged.
+    // A turn Harness started itself writes its opening user message (request id
+    // wake:…, ConversationReadModels.WakeSql): a wake batch, or a scheduled job's
+    // result notice (CronDelivery), which has no wake row of its own.
     internal const string DreamOriginSql = """
         CASE
             WHEN message.role='user' AND EXISTS (
@@ -40,6 +43,10 @@ internal sealed partial class MemoryMaintenanceStore
                   AND wake.delivery_kind='turn') THEN 'internal_continuation'
             WHEN message.role='user' AND EXISTS (
                 SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=message.run_id) THEN 'scheduled_request'
+            WHEN message.role='user' AND EXISTS (
+                SELECT 1 FROM runs harness_turn WHERE harness_turn.id=message.run_id
+                  AND harness_turn.owner_user_id=message.owner_user_id
+                  AND harness_turn.request_id LIKE 'wake:%') THEN 'internal_continuation'
             WHEN message.role='user' THEN 'user_request'
             WHEN EXISTS (SELECT 1 FROM subagent_tasks child
                 WHERE child.owner_user_id=message.owner_user_id

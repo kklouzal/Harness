@@ -4,7 +4,8 @@ using System.Text.Json;
 
 // A nomination's evidence as Core records it (MemoryNominationSchema.ProvenanceFunctionSql): never model output.
 internal sealed record MemoryEvidence(Guid MessageId, DateTime At, string Origin, bool Group, bool Voice,
-    IReadOnlyList<MemorySpeaker> Speakers, bool? ToolsSucceeded)
+    IReadOnlyList<MemorySpeaker> Speakers, bool? ToolsSucceeded, bool HarnessEvents = false,
+    bool UnlistedSpeakers = false)
 {
     // What the curator sees: when, from which kind of source, the visible speaker labels; never ids or hashes.
     internal object ModelFacing() => new
@@ -16,12 +17,15 @@ internal sealed record MemoryEvidence(Guid MessageId, DateTime At, string Origin
         toolsSucceeded = ToolsSucceeded
     };
 
-    internal bool Human => Origin == "user_request";
+    // Only a message every word of which a person wrote: Harness appends events to a running turn's user message
+    // (ConversationWakes steer/boundary), and Core cannot tell which words are whose.
+    internal bool Human => Origin == "user_request" && !HarnessEvents;
 
     internal string Source => Origin switch
     {
+        "user_request" when HarnessEvents => Group ? "group message with Harness events appended" : "user message with Harness events appended",
         "user_request" when !Group => "user",
-        "user_request" when Speakers.Count > 0 && Speakers.All(speaker => speaker.Owner) => "owner in group",
+        "user_request" when !UnlistedSpeakers && Speakers.Count > 0 && Speakers.All(speaker => speaker.Owner) => "owner in group",
         "user_request" => "group participant",
         "delegated_instruction" => "delegated instruction",
         "scheduled_request" => "scheduled request",
@@ -59,7 +63,9 @@ internal static class MemoryAuthority
             evidence.Add(new(entry.GetProperty("message").GetGuid(), entry.GetProperty("at").GetDateTime().ToUniversalTime(),
                 entry.GetProperty("origin").GetString()!, entry.GetProperty("group").GetBoolean(),
                 entry.GetProperty("voice").GetBoolean(), speakers,
-                entry.TryGetProperty("toolsSucceeded", out var tools) ? tools.GetBoolean() : null));
+                entry.TryGetProperty("toolsSucceeded", out var tools) ? tools.GetBoolean() : null,
+                entry.TryGetProperty("harnessEvents", out var events) && events.GetBoolean(),
+                entry.TryGetProperty("unlistedSpeakers", out var unlisted) && unlisted.GetBoolean()));
         }
         return evidence;
     }
@@ -138,12 +144,20 @@ internal sealed partial class MemoryEditQueue
     }
 
     internal sealed record PageSource(string Content, string EffectiveAt, string Origin, string Authority);
-    // Sources: up to MaxPageSources ranked by lexical match; NewestSourceAt: the newest of all of the page's known sources;
-    // KnownSince: set when the page predates outcome receipts, so sources before it are unknown.
-    internal sealed record PageSources(IReadOnlyList<PageSource> Sources, DateTime? NewestSourceAt, DateTime? KnownSince);
+    // Sources: up to MaxPageSources ranked by lexical match; NewestSourceAt: the newest of all of the page's known sources,
+    // null when none is known; KnownSince: set when the page predates outcome receipts, so sources before it are unknown.
+    // NewerThan is the temporal page-delete gate (design K7): evidence newer than every known source, of a page with one.
+    internal sealed record PageSources(IReadOnlyList<PageSource> Sources, DateTime? NewestSourceAt, DateTime? KnownSince)
+    {
+        internal bool NewerThan(DateTime effectiveAt) => NewestSourceAt is { } newest && effectiveAt > newest
+            && (KnownSince is null || effectiveAt > KnownSince);
+    }
 
     // The curated requests whose applied, updated or removed outcome named the page since it was created (design 7.2).
-    internal async Task<PageSources> PageSourcesAsync(Guid owner, Guid agent, string path, DateTime pageCreatedAt,
+    // The newest source also counts what the page history still knows (30 days): the requests of every recorded write of
+    // the page, and the time of each write no request made (consolidation merges, restores, unrecorded writers), whose
+    // content may come from newer evidence than any listed source.
+    internal async Task<PageSources> PageSourcesAsync(Guid owner, Guid agent, Guid pageId, string path, DateTime pageCreatedAt,
         string query, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
@@ -168,9 +182,18 @@ internal sealed partial class MemoryEditQueue
             LIMIT @limit;
             SELECT min(receipt.updated_at) FROM memory_write_candidates receipt
             WHERE receipt.owner_user_id=@owner AND receipt.curation_outcome IS NOT NULL;
+            SELECT GREATEST(
+                (SELECT max(CASE WHEN written.origin='explicit' THEN written.created_at ELSE written.effective_at END)
+                 FROM agent_memory_wiki_page_history version
+                 JOIN memory_write_candidates written ON written.id=ANY(version.request_ids) AND written.owner_user_id=@owner
+                 WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page),
+                (SELECT max(version.changed_at) FROM agent_memory_wiki_page_history version
+                 WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page
+                   AND version.cause NOT IN ('curation', 'change_review', 'tidy')));
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("path", path); command.Parameters.AddWithValue("created_at", pageCreatedAt);
+        command.Parameters.AddWithValue("page", pageId);
         command.Parameters.AddWithValue("query", query);
         command.Parameters.AddWithValue("chars", PageSourceChars); command.Parameters.AddWithValue("limit", MaxPageSources);
         var sources = new List<PageSource>();
@@ -185,6 +208,9 @@ internal sealed partial class MemoryEditQueue
         await reader.NextResultAsync(token);
         await reader.ReadAsync(token);
         var receiptsSince = reader.IsDBNull(0) ? (DateTime?)null : reader.GetDateTime(0);
+        await reader.NextResultAsync(token);
+        await reader.ReadAsync(token);
+        if (!reader.IsDBNull(0) && (newest is null || reader.GetDateTime(0) > newest)) newest = reader.GetDateTime(0);
         // Without any receipt every source is unknown; a page older than the first receipt has unknown older sources.
         DateTime? knownSince = receiptsSince is null ? DateTime.MaxValue : pageCreatedAt < receiptsSince ? receiptsSince : null;
         return new(sources, newest, knownSince);

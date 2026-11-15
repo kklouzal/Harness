@@ -639,6 +639,39 @@ internal sealed partial class MemoryEditQueue
             }
         }
 
+        // A nomination commits under the authority it was curated with (design 6, E25): its evidence messages are
+        // read-locked, so a rewind or deletion waits for this transaction, and the class is computed again. Evidence
+        // that changed while the model ran is a conflict; the retry curates with the class that holds then.
+        var nominations = requests.Where(request => request.Action == MemoryEditAction.Nominate).ToArray();
+        if (nominations.Length > 0)
+        {
+            await using var evidence = new NpgsqlCommand("""
+                SELECT message.id FROM messages message
+                WHERE message.id=ANY(@evidence) AND message.owner_user_id=@owner_user_id
+                ORDER BY message.id
+                FOR SHARE OF message;
+                SELECT candidate.id, harness_memory_evidence_authority(
+                    harness_memory_evidence_provenance(@owner_user_id, candidate.evidence_message_ids))
+                FROM memory_write_candidates candidate
+                WHERE candidate.id=ANY(@nominations) AND candidate.owner_user_id=@owner_user_id AND candidate.action='nominate';
+                """, connection, transaction);
+            evidence.Parameters.AddWithValue("evidence", nominations.SelectMany(request => request.EvidenceMessageIds).Distinct().ToArray());
+            evidence.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            evidence.Parameters.AddWithValue("nominations", nominations.Select(request => request.Id).ToArray());
+            var live = new Dictionary<Guid, string>();
+            await using (var reader = await evidence.ExecuteReaderAsync(cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken)) { }
+                await reader.NextResultAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) live[reader.GetGuid(0)] = reader.GetString(1);
+            }
+            if (nominations.Any(request => !live.TryGetValue(request.Id, out var authority) || authority != request.Authority))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+        }
+
         await using (var lease = new NpgsqlCommand("""
             SELECT id
             FROM memory_write_candidates

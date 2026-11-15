@@ -216,11 +216,30 @@ internal static class MemoryCuratorChangeReview
                 issues.Add(new("wiki_change_temporal", delete.Path,
                     $"operations[{delete.OperationIndex}] deletes {delete.Path}, but this request's evidence is not newer than every source of that page (newerThanSources is false). Change only the withdrawn statements with replace, or keep the page.", true));
         }
+        // Removing a statement is a withdrawal however it is labelled: an empty replacement needs withdrawal authority.
+        foreach (var emptied in diffs.Where(diff => diff.Action == "replace" && string.IsNullOrWhiteSpace(diff.Added)))
+            if (!withdraw)
+                issues.Add(new("wiki_change_authority", emptied.Path,
+                    $"operations[{emptied.OperationIndex}] removes text from {emptied.Path} with an empty with, but this request's authority ({request.Authority}) never removes knowledge; replace it with the corrected statement, or keep it.", true));
         if (!withdraw && decision.SuppressedMemoryIds.Count > 0)
             issues.Add(new("wiki_change_authority", "suppressMemoryIds",
                 $"This request's authority ({request.Authority}) never suppresses recall; return an empty suppressMemoryIds array.", true));
+        // A suppression without any page change (E35) has no diff for the semantic review to judge, so only the owner's
+        // own statement (direct) makes one; a speaker's withdrawal of recall rides a reviewed page change.
+        else if (decision.SuppressedMemoryIds.Count > 0 && diffs.Count == 0 && request.Authority != MemoryAuthority.Direct)
+            issues.Add(new("wiki_change_authority", "suppressMemoryIds",
+                $"A recall suppression without a page change needs direct authority; this request's is {request.Authority}. Return an empty suppressMemoryIds array.", true));
         if (outcome is not null)
         {
+            // What the operations did decides the outcome: a replace or a delete changes existing knowledge (updated or
+            // removed), and a request that ends already represented, not retained or deferred changes nothing.
+            if (outcome.Status is not ("updated" or "removed") && diffs.FirstOrDefault(diff => diff.Action is "replace" or "delete") is { } change)
+                issues.Add(new("wiki_outcome_target", outcome.RequestId.ToString(),
+                    $"operations[{change.OperationIndex}] ({change.Action}) changes existing knowledge, so the outcome is updated or removed, not {outcome.Status}.", true));
+            if (outcome.Status is "already_represented" or "not_retained" or "deferred"
+                && (diffs.Count > 0 || decision.SuppressedMemoryIds.Count > 0))
+                issues.Add(new("wiki_outcome_target", outcome.RequestId.ToString(),
+                    $"{outcome.Status} writes nothing; return empty operations and suppressMemoryIds arrays, or the outcome the operations carry out.", true));
             if (outcome.Status == "removed" && !withdraw)
                 issues.Add(new("wiki_change_authority", outcome.RequestId.ToString(),
                     $"removed needs direct or speaker authority; this request's is {request.Authority}. Use updated for a correction, a qualified append, or not_retained.", true));

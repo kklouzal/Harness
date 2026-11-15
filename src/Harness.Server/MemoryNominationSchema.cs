@@ -16,7 +16,10 @@ internal static class MemoryNominationSchema
     // message, at, origin (MemoryMaintenanceStore.DreamOriginSql), group (the run's multi_user_channel), voice (an inbound
     // voice event of the run), speakers (group user messages: each stored sender label, a salted hash of its native id, never
     // model-facing, whether that id is the owner's configured Cloak user id on a Cloak account, and whether the label maps to
-    // two native ids in the conversation), toolsSucceeded (assistant messages: the run has a succeeded tool execution).
+    // two native ids in the conversation), toolsSucceeded (assistant messages: the run has a succeeded tool execution),
+    // harnessEvents (present and true only for a user message Harness appended events to while its turn ran: a steered or
+    // boundary wake, ConversationWakes; Core cannot tell which words are the person's) and unlistedSpeakers (present and
+    // true only for a group user message with a sender the list leaves out: an unlabelled one, or more than the bound).
     // The owner's configured Cloak user id: users.cloak_user_id, stored as 32 lowercase hex digits; a native Cloak id compares
     // in that form (AudienceRoster.NormalizedId). This is AccountCloakIdentity.ResolveBindingOwnerAsync in SQL: the evidence
     // owner is the binding owner, and only a Cloak account's sender can match.
@@ -32,6 +35,17 @@ internal static class MemoryNominationSchema
                     'group', COALESCE(run.multi_user_channel, FALSE),
                     'voice', EXISTS (SELECT 1 FROM channel_inbound_events voice
                         WHERE voice.owner_user_id=p_owner AND voice.run_id=message.run_id AND voice.channel_mode='voice'),
+                    'harnessEvents', CASE WHEN message.role='user' AND EXISTS (SELECT 1 FROM conversation_wakes wake
+                        WHERE wake.owner_user_id=p_owner AND wake.delivered_run_id=message.run_id
+                          AND wake.delivery_kind IN ('steer', 'boundary')) THEN TRUE END,
+                    'unlistedSpeakers', CASE WHEN message.role='user' AND COALESCE(run.multi_user_channel, FALSE) AND (
+                        EXISTS (SELECT 1 FROM channel_inbound_events unlabelled
+                            WHERE unlabelled.owner_user_id=p_owner AND unlabelled.run_id=message.run_id AND unlabelled.kind='message'
+                              AND COALESCE(unlabelled.sender_label, '')='')
+                        OR (SELECT count(*) FROM (SELECT DISTINCT labelled.sender_label, labelled.account_id, labelled.native_user_id
+                            FROM channel_inbound_events labelled
+                            WHERE labelled.owner_user_id=p_owner AND labelled.run_id=message.run_id AND labelled.kind='message'
+                              AND labelled.sender_label<>'') listed) > {{MaxSpeakersPerMessage}}) THEN TRUE END,
                     'speakers', CASE WHEN message.role='user' AND COALESCE(run.multi_user_channel, FALSE) THEN COALESCE((
                         SELECT jsonb_agg(jsonb_build_object('label', speaker.label, 'hash', speaker.hash,
                                 'owner', speaker.owner, 'ambiguous', speaker.ambiguous) ORDER BY speaker.label, speaker.hash)
@@ -68,19 +82,22 @@ internal static class MemoryNominationSchema
 
         -- The strongest class the evidence supports (design section 6, owner decisions 2026-11-15):
         -- direct   a user_request outside a group run, or one in a group run whose every speaker is the owner's Cloak id;
-        -- speaker  a user_request in a group run whose speakers are all unambiguous;
+        -- speaker  a user_request in a group run whose speakers are all listed and unambiguous;
         -- observed no user_request at all, and an assistant message whose run had a succeeded tool call;
-        -- reported anything else (orchestration input, unsupported assistant reports, ambiguous or unlabelled speakers).
+        -- reported anything else (orchestration input, unsupported assistant reports, ambiguous, unlabelled or unlisted
+        --          speakers, and a user message carrying appended Harness events: human authority needs a message whose
+        --          every word a person wrote, which counts as user_request for the observed rule all the same).
         CREATE OR REPLACE FUNCTION harness_memory_evidence_authority(p_provenance jsonb)
             RETURNS text LANGUAGE sql IMMUTABLE AS $body$
             SELECT CASE
                 WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(p_provenance) e
-                    WHERE e->>'origin'='user_request' AND (NOT (e->>'group')::boolean
-                        OR (jsonb_array_length(COALESCE(e->'speakers', '[]'::jsonb)) > 0
+                    WHERE e->>'origin'='user_request' AND NOT e ? 'harnessEvents' AND (NOT (e->>'group')::boolean
+                        OR (jsonb_array_length(COALESCE(e->'speakers', '[]'::jsonb)) > 0 AND NOT e ? 'unlistedSpeakers'
                             AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e->'speakers') s
                                 WHERE NOT (s->>'owner')::boolean)))) THEN 'direct'
                 WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(p_provenance) e
                     WHERE e->>'origin'='user_request' AND (e->>'group')::boolean
+                      AND NOT e ? 'harnessEvents' AND NOT e ? 'unlistedSpeakers'
                       AND jsonb_array_length(COALESCE(e->'speakers', '[]'::jsonb)) > 0
                       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e->'speakers') s
                           WHERE (s->>'ambiguous')::boolean)) THEN 'speaker'

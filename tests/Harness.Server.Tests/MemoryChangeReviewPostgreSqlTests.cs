@@ -370,6 +370,94 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Empty((await f.Queue.ListWikiChangesAsync(f.Owner, f.Agent, f.Token))!);
     }
 
+    // D13 round 34: text Harness wrote never carries human authority. A typed "continue" with a wake steered into its running
+    // turn, a scheduled job's result notice (a wake:… turn with no wake row), and a group message whose speaker list is
+    // incomplete (an unlabelled sender, or more senders than the list holds) are all reported, while the same message
+    // without the appended event stays direct.
+    [PostgreSqlFact]
+    public async Task HarnessWrittenUserTextAndIncompleteSpeakerListsNeverCarryHumanAuthority()
+    {
+        await using var f = await Fixture.Create();
+        var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
+        async Task<string> Authority(params Guid[] evidence) => (string)(await f.Value(
+            "SELECT harness_memory_evidence_authority(harness_memory_evidence_provenance(@owner,@evidence))", ("evidence", evidence)))!;
+        async Task<Guid> RunOf(Guid message) => (Guid)(await f.Value("SELECT run_id FROM messages WHERE id=@id", ("id", message)))!;
+
+        var typed = await n.MessageAsync(n.WebConversation, "user", "continue", false, f.Token);
+        Assert.Equal("direct", await Authority(typed));
+        var steered = await n.MessageAsync(n.WebConversation, "user",
+            "continue\n\n[Harness event delivered during this turn]\nThe repository moved to git.example/new.", false, f.Token);
+        await f.Sql("""
+            INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, execution_scope_id, kind, source_id, content, wake_at,
+                    created_at, delivered_at, delivery_kind, delivered_run_id)
+                SELECT gen_random_uuid(), @owner, @conversation, scope.id, 'exec_job', gen_random_uuid(), 'The repository moved.',
+                    now(), now(), now(), 'steer', @run
+                FROM execution_scopes scope WHERE scope.conversation_id=@conversation AND scope.kind='ordinary';
+            """, ("conversation", n.WebConversation), ("run", await RunOf(steered)));
+        Assert.Equal("reported", await Authority(steered));
+        // With a tool-backed report it is still not observed: the message is a user message all the same.
+        Assert.Equal("reported", await Authority(steered, n.ToolReport));
+        var provenance = (string)(await f.Value("SELECT harness_memory_evidence_provenance(@owner,@evidence)::text", ("evidence", new[] { steered })))!;
+        var evidence = Assert.Single(MemoryAuthority.ParseProvenance(provenance));
+        Assert.False(evidence.Human);
+        Assert.Equal("user message with Harness events appended", evidence.Source);
+
+        var notice = await n.MessageAsync(n.WebConversation, "user", "[Harness scheduled job result]\nThe owner moved to Berlin.", false, f.Token);
+        await f.Sql("UPDATE runs SET request_id='wake:cron-result:' || replace(gen_random_uuid()::text,'-','') WHERE id=@run",
+            ("run", await RunOf(notice)));
+        Assert.Equal("reported", await Authority(notice));
+        Assert.Equal("observed", await Authority(notice, n.ToolReport));
+
+        // Dana's message gains an unlabelled sender; and a message of five labelled senders, all but the last the owner.
+        await f.Sql("""
+            INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
+                    native_user_id,native_message_id,content,channel_mode,status,conversation_id,run_id,sender_label)
+                SELECT gen_random_uuid(),@owner,account_id,'unlabelled-' || gen_random_uuid(),'message','group','room','someone',
+                    'unlabelled-' || gen_random_uuid(),'hi','text','admitted',conversation_id,run_id,''
+                FROM channel_inbound_events WHERE run_id=@run LIMIT 1;
+            """, ("run", await RunOf(n.GroupDana)));
+        Assert.Equal("reported", await Authority(n.GroupDana));
+        var crowd = await n.MessageAsync(n.GroupConversation, "user", "[user: A]: We moved the repository.", true, f.Token,
+            speaker: ("A", MemoryNominationFixture.OwnerCloakId));
+        Assert.Equal("direct", await Authority(crowd));
+        foreach (var label in new[] { "B", "C", "D" })
+            await f.Sql("""
+                INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
+                        native_user_id,native_message_id,content,channel_mode,status,conversation_id,run_id,sender_label)
+                    SELECT gen_random_uuid(),@owner,account_id,@key,'message','group','room',@native,@key,'hi','text','admitted',
+                        conversation_id,run_id,@label
+                    FROM channel_inbound_events WHERE run_id=@run LIMIT 1;
+                """, ("key", Guid.NewGuid().ToString("N")), ("native", MemoryNominationFixture.OwnerCloakId), ("label", label),
+                ("run", await RunOf(crowd)));
+        Assert.Equal("direct", await Authority(crowd));
+        await f.Sql("""
+            INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
+                    native_user_id,native_message_id,content,channel_mode,status,conversation_id,run_id,sender_label)
+                SELECT gen_random_uuid(),@owner,account_id,@key,'message','group','room','zed-native',@key,'hi','text','admitted',
+                    conversation_id,run_id,'Zed'
+                FROM channel_inbound_events WHERE run_id=@run LIMIT 1;
+            """, ("key", Guid.NewGuid().ToString("N")), ("run", await RunOf(crowd)));
+        Assert.Equal("reported", await Authority(crowd));
+    }
+
+    // Evidence rewound while the model ran: the commit recomputes the class under a read lock and refuses the stale one.
+    [PostgreSqlFact]
+    public async Task ACommitRefusesANominationWhoseEvidenceChangedSinceItWasCurated()
+    {
+        await using var f = await Fixture.Create();
+        var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
+        var said = await n.MessageAsync(n.WebConversation, "user", "I use spaces now.", false, f.Token);
+        var request = await NominateAsync(f, "The owner uses spaces.", [said]);
+        var claimed = Assert.Single(await f.Queue.ClaimBatchAsync(5, f.Token));
+        Assert.Equal("direct", claimed.Authority);
+        await f.Sql("DELETE FROM messages WHERE id=@message", ("message", said));
+        var outcome = new WikiRequestOutcome(request, "not_retained", "Not kept.", []);
+        Assert.False(await f.Queue.ApplyAndCompleteAsync([claimed], [], [], [], [], f.Token, [outcome]));
+        Assert.True(await f.Queue.ApplyAndCompleteAsync([claimed with { Authority = MemoryAuthority.Reported }], [], [], [], [], f.Token, [outcome]));
+        Assert.Equal("not_retained/reported", await f.Value(
+            "SELECT (curation_outcome->>'status') || '/' || authority FROM memory_write_candidates WHERE id=@id", ("id", request)));
+    }
+
     [PostgreSqlFact]
     public async Task PagesContainingFindsNormalizedTextOnOtherPagesOnly()
     {

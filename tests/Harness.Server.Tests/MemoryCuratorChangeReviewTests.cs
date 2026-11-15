@@ -112,6 +112,23 @@ public sealed class MemoryCuratorChangeReviewTests
             new { action = "append", path = page.Path, markdown = "More." }), [page]);
         Assert.Equal("wiki_outcome_target", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(direct,
             Decision(append, direct, "updated", [page.Path]), appendDiffs, new Dictionary<string, bool>())).Issues).Code);
+        // D13 round 34: an empty replacement is a removal whatever the outcome says, so observed cannot make one.
+        var twoFacts = Page("projects/harness", "The repository lives on GitHub. The owner chose GitHub.");
+        var (emptied, emptiedDiffs) = MemoryCuratorChangeReview.ParseOperations(Operations(
+            new { action = "replace", path = twoFacts.Path, find = " The owner chose GitHub.", with = "" }), [twoFacts]);
+        Assert.Equal("wiki_change_authority", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(observed,
+            Decision(emptied, observed, "updated", [twoFacts.Path]), emptiedDiffs, new Dictionary<string, bool>())).Issues).Code);
+        MemoryCuratorChangeReview.ValidateGates(direct, Decision(emptied, direct, "removed", [twoFacts.Path]), emptiedDiffs, new Dictionary<string, bool>());
+        // A replace is updated or removed, never applied; a no-write outcome carries no operation or suppression.
+        Assert.Equal("wiki_outcome_target", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(direct,
+            Decision(replace, direct, "applied", [page.Path]), replaceDiffs, new Dictionary<string, bool>())).Issues).Code);
+        Assert.Contains(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(direct,
+            Decision(append, direct, "not_retained", []), appendDiffs, new Dictionary<string, bool>())).Issues, issue => issue.Code == "wiki_outcome_target");
+        // A suppression without a page change has no diff to review (E35): direct only.
+        var speaker = Nomination(MemoryAuthority.Speaker);
+        Assert.Equal("wiki_change_authority", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateGates(speaker,
+            Decision([], speaker, "removed", [], Guid.NewGuid()), [], new Dictionary<string, bool>())).Issues).Code);
+        MemoryCuratorChangeReview.ValidateGates(direct, Decision([], direct, "removed", [], Guid.NewGuid()), [], new Dictionary<string, bool>());
     }
 
     [Fact]

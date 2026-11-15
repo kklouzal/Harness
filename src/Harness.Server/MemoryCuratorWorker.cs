@@ -424,9 +424,9 @@ internal sealed class MemoryCuratorWorker(
             excerpts = await queue.ExcerptsAsync(first.OwnerUserId, first, token);
             foreach (var page in conflictPages)
             {
-                var sources = await queue.PageSourcesAsync(first.OwnerUserId, first.AgentId, page.Path, page.CreatedAt, first.Content, token);
-                var newer = (sources.KnownSince is null || first.EffectiveAt > sources.KnownSince)
-                    && (sources.NewestSourceAt is null || first.EffectiveAt > sources.NewestSourceAt);
+                var sources = await queue.PageSourcesAsync(first.OwnerUserId, first.AgentId, page.Id, page.Path, page.CreatedAt,
+                    first.Content, token);
+                var newer = sources.NewerThan(first.EffectiveAt);
                 newerThanSources[page.Path] = newer;
                 pageSources.Add(new
                 {
