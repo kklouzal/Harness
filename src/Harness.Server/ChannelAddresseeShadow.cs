@@ -388,8 +388,9 @@ internal sealed class AudienceModelHost(string directory, int threads, TimeProvi
 }
 
 /// <summary>
-/// The background worker that scores. Admission only signals a binding (<see cref="Notify"/>); the worker reads that
-/// binding's finished, unscored messages of the last day and scores them oldest first, one at a time, so scoring never
+/// The background worker that scores. Admission and edits only signal a binding (<see cref="Notify"/>); the worker reads
+/// that binding's finished, unscored messages of the last day (and older ones edited in it) and scores them oldest first,
+/// one at a time, so scoring never
 /// waits on admission and admission never waits on scoring. The signal queue is bounded: when it is full the signal is
 /// dropped (logged), never the message, and the periodic sweep (every <see cref="SweepInterval"/>, and at start) scores
 /// what a dropped signal left. A score that cannot be computed records its error.
@@ -429,6 +430,51 @@ internal sealed class ChannelAddresseeShadowWorker(
         if (Interlocked.Increment(ref _dropped) % 100 == 1 && logger.IsEnabled(LogLevel.Warning))
             logger.LogWarning("The shadow scoring queue is full; binding {BindingId} waits for the next sweep ({Dropped} signals dropped)",
                 bindingId, Interlocked.Read(ref _dropped));
+    }
+
+    /// <summary>Whether a signal of the binding waits for the worker (<see cref="Notify"/>).</summary>
+    internal bool IsSignalled(Guid ownerUserId, Guid bindingId)
+    {
+        lock (_pending) return _pending.Contains((ownerUserId, bindingId));
+    }
+
+    /// <summary>
+    /// A native edit or delete changed message <paramref name="eventId"/> (ChannelMessageMutationService, after its commit). A
+    /// message of a multi-user Cloak binding is chatter: the page showing its conversation (the one its score names, else the
+    /// one a new score would name) hears of it, and an edit (<paramref name="textChanged"/>), whose score the edit retired
+    /// (<see cref="ChannelAddresseeScores.RetireSql"/>), is scored again now, not at the next sweep. A failure is logged,
+    /// never the mutation's: the sweep scores it, and the page reads the item on its next change or reconnect.
+    /// </summary>
+    internal async Task AnnounceMutationAsync(Guid ownerUserId, Guid eventId, bool textChanged, CancellationToken cancellationToken)
+    {
+        try
+        {
+            Guid bindingId, conversationId;
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+            {
+                await using var command = new NpgsqlCommand("""
+                    SELECT b.id, COALESCE(s.conversation_id,
+                        (SELECT c.id FROM conversations c WHERE c.id=e.conversation_id AND c.owner_user_id=e.owner_user_id), b.conversation_id)
+                    FROM channel_inbound_events e
+                    JOIN channel_bindings b ON b.id=e.binding_id AND b.owner_user_id=e.owner_user_id AND b.multi_user
+                    JOIN channel_accounts a ON a.id=b.account_id AND a.type='cloak'
+                    LEFT JOIN channel_addressee_scores s ON s.event_id=e.id
+                    WHERE e.id=@event AND e.owner_user_id=@owner AND e.kind='message';
+                    """, ownerDb.Connection);
+                command.Parameters.AddWithValue("event", eventId);
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) return;
+                (bindingId, conversationId) = (reader.GetGuid(0), reader.GetGuid(1));
+            }
+            notifications.NotifyChannelChatter(ownerUserId, conversationId, eventId);
+            if (textChanged) Notify(ownerUserId, bindingId);
+        }
+        catch (Exception exception)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Announcing the change of channel message {EventId} to its chatter failed", eventId);
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -619,8 +665,10 @@ internal sealed class ChannelAddresseeShadowWorker(
     }
 
     // The binding's decided, unscored, undeleted human messages of the last day (a deleted admitted message keeps only the
-    // deletion marker, never scored), oldest first, with the conversation each belongs to
-    // (its own when it still exists, else the binding's).
+    // deletion marker, never scored), and older ones edited in the last day (the edit retired their score), oldest first,
+    // with the conversation each belongs to (its own when it still exists, else the binding's). The edited ones are found by
+    // their applied edits (the owner's day of mutations, by the retention index), so the read stays bounded by the day's
+    // rows, never the binding's whole history.
     private async Task<List<Pending>> ReadPendingAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
         CancellationToken cancellationToken)
     {
@@ -633,7 +681,14 @@ internal sealed class ChannelAddresseeShadowWorker(
                        OR EXISTS (SELECT 1 FROM jsonb_array_elements(e.native_mentions) m
                                   WHERE m->>'Kind'='user' AND replace(lower(m->>'NativeId'), '-', '') = replace(lower(@bot), '-', '')))
             FROM channel_inbound_events e
-            WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.created_at >= @since
+            WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
+              AND e.id IN (
+                  SELECT recent.id FROM channel_inbound_events recent
+                  WHERE recent.binding_id=@binding AND recent.owner_user_id=@owner AND recent.kind='message' AND recent.created_at >= @since
+                  UNION
+                  SELECT m.source_event_id FROM channel_message_mutations m
+                  WHERE m.owner_user_id=@owner AND m.status='applied' AND m.kind='edit' AND m.created_at >= @since
+                    AND m.source_event_id IS NOT NULL)
               AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id)
