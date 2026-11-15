@@ -342,8 +342,12 @@ saying the name) can be measured on real use, and shown in the conversation as [
   under `legacy`. With the evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
   release, latency, P(agent), unclear, to-group, each person's label and probability, and how many history lines were
   read, and (schema 37) where its people came from and how crowded the room was ([below](#audience-roster)). The
-  people's labels are personal data like the text: retention pruning of the event's payload removes them (`people`
-  becomes null; the numbers stay).
+  people's labels are personal data like the text: whenever the event's text goes (a native delete, or retention pruning
+  of the event's payload) they go with it (`people` becomes null; the numbers stay), and whenever the text is replaced (an
+  edit, or a deleted admitted message's marker) or the message is decided again (a new turn revision) the row goes
+  (schema 38, a trigger on the event's `content` and `turn_revision`, so every path is covered). A row is written only
+  while the event still holds the scored text at the scored turn revision, so a message deleted or edited while it was
+  being scored gets none (an edited one is scored again).
 
 ### Audience roster
 
@@ -424,7 +428,8 @@ message anyway and the threshold does nothing.
   takes 11.5 ms at the median, 16 ms at the 99th percentile and 66 ms on a scene's first line (cards encoded). The model
   itself takes 8.3 ms at the median. The bound is about 30 times the 99th percentile and 7 times a first line. When the
   model is not loaded yet, failing, busy (at most 2 live inferences at once, a late one included until it ends) or
-  late, the name rule decides at once and the row records the error (`model_unavailable: …`, `inference_failed: …`,
+  late, the name rule decides at once and the row records the error (`model_unavailable: …` naming the load's failure
+  once one is known, else `the model is not loaded yet`; `inference_failed: …`,
   `busy: …`, `timeout: …`). A model that is not loaded starts loading in the background (about 0.4 s), so a following
   message can use it. No message is held or lost. With `Channels:Audience:Enabled=false` nothing is scored live.
 - **Never behind the backlog.** Live scoring calls the process's shared, thread-safe model on its own thread pool work
@@ -433,10 +438,12 @@ message anyway and the threshold does nothing.
   after its own score: on such a binding the head's scan stops there, and the utterance is scored when it is claimed
   itself. It then joins or supersedes the turn as coalescing allows.
 - **One score per message.** Admission writes the row with its decision (`respond` / `audience` or `always`, or
-  `ignore` with `mention` or `none`), with the legacy and shadow decisions as for every row. The shadow worker skips a
+  `ignore` with `mention` or `none`), with the legacy and shadow decisions as for every row; an `ignore` row only once
+  the message was actually recorded as unaddressed. The shadow worker skips a
   message while it is being scored live and finds it scored afterwards. A message that waits (a busy conversation)
-  keeps its first score and is not scored again. An edit (any binding) removes the message's score, because the
-  message is decided again with its new text: that text is scored again, live or by the shadow worker. Admission takes a
+  keeps its first score and the decision its row records, and is not scored again: a threshold changed while it waits
+  does not turn a recorded `respond` into an ignored message. An edit (any binding, any state) removes the message's
+  score, because the message is decided again with its new text: that text is scored again, live or by the shadow worker. Admission takes a
   live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
   message: the first row stays.
 
@@ -446,7 +453,8 @@ In the web, a multi-user conversation bound to a Cloak channel can show the bind
 the model (dormant voice utterances and text messages) at their time, beside the transcript, with how Audience scored
 every message, dormant or admitted (`GET /api/conversations/{id}/channel-chatter`, docs/api.md). Conversation lists
 mark such conversations (`channelChatter`), and the per-user event stream announces each new or changed item
-(`channel-chatter`). The owner sees only their own conversations' chatter.
+(`channel-chatter`), including the earlier messages an addressed message carried as context (dormant to carried),
+whether its row was written by the shadow worker or by live admission. The owner sees only their own conversations' chatter.
 
 ## Replies, questions and semantic presentation
 

@@ -200,6 +200,112 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task ALiveRowFollowsWhatAdmissionDidAndAnnouncesTheContextItCarried()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-audience-row-{Guid.NewGuid():N}", "Channel audience row"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, """
+                    UPDATE agents SET name='Nova' WHERE id=@id;
+                    UPDATE channel_bindings SET audience_threshold=0.9 WHERE agent_id=@id;
+                    """, conversation.AgentId);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var model = new FakeAudienceModel();
+                var worker = CreateAudienceInboxWorker(factory, inbox, CreateAudienceAdmission(factory, connectionString, model));
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                async Task<ChannelInboundReceipt> SendAsync(string id, string text)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text), CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return receipt;
+                }
+                Task<string> Disposition(Guid id) => ScalarAsync<string>(connectionString,
+                    "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", id);
+                Task<long> Rows(Guid id) => ScalarAsync<long>(connectionString, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@id", id);
+                Task<string> Row(Guid id) => ScalarAsync<string>(connectionString,
+                    "SELECT live_decision || '/' || live_reason FROM channel_addressee_scores WHERE event_id=@id", id);
+
+                // Deleted while it was scored (the native delete of a queued message): ignored as deleted, and no row.
+                model.Respond = request =>
+                {
+                    ExecuteAsync(connectionString, """
+                        UPDATE channel_inbound_events SET status='ignored', disposition='message_deleted', content=NULL, lease_until=NULL
+                        WHERE content='never mind that' AND owner_user_id=@id
+                        """, owner.Id).GetAwaiter().GetResult();
+                    return FakeAudienceModel.Answer(request, 0.5, 0.1);
+                };
+                var deleted = await SendAsync("deleted", "never mind that");
+                Assert.Equal("ignored/message_deleted", await Disposition(deleted.Id));
+                Assert.Equal(0L, await Rows(deleted.Id));
+                // The insert itself writes only for the event's current text and turn revision (the shadow worker reads,
+                // scores and writes in separate transactions, and the message can change in between).
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
+                var stale = await SendAsync("stale", "hello there");
+                await ExecuteAsync(connectionString, "DELETE FROM channel_addressee_scores WHERE event_id=@id", stale.Id);
+                async Task<bool> InsertAsync(string text, int revision)
+                {
+                    var scene = new ShadowScene("text", "Nova", "allowed", text, DateTime.UtcNow, [], [], null);
+                    await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner.Id, CancellationToken.None);
+                    var written = await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, owner.Id, bindingId,
+                        new("text", "Nova", conversation.Id, null), stale.Id, revision, conversation.Id, scene.At, scene,
+                        ChannelAddresseeRequests.Build(scene), null, null, new("ignore", "none", "ignore", null, null), "empty_text",
+                        CancellationToken.None);
+                    await ownerDb.CommitAsync(CancellationToken.None);
+                    return written;
+                }
+                Assert.False(await InsertAsync("hello again", stale.TurnRevision));
+                Assert.False(await InsertAsync("hello there", stale.TurnRevision + 1));
+                Assert.Equal(0L, await Rows(stale.Id));
+                Assert.True(await InsertAsync("hello there", stale.TurnRevision));
+                Assert.Equal(1L, await Rows(stale.Id));
+
+                // Unaddressed, then answered by the threshold, which carries it: the page hears that the carried one changed.
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
+                var chatter = await SendAsync("chatter", "anyone around?");
+                Assert.Equal("ignore/none", await Row(chatter.Id));
+                using var subscription = factory.Services.GetRequiredService<UserNotificationBroadcaster>().Subscribe(owner.Id)!;
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.95, 0.1);
+                var answered = await SendAsync("answered", "what time is it there?");
+                Assert.Equal("admitted/turn_admitted", await Disposition(answered.Id));
+                Assert.Equal(answered.Id, await ScalarAsync<Guid>(connectionString,
+                    "SELECT context_event_id FROM channel_inbound_events WHERE id=@id", chatter.Id));
+                var changed = new List<Guid>();
+                while (subscription.Reader.TryRead(out var item))
+                    if (item.Chatter is { } change) changed.Add(change.EventId);
+                Assert.Contains(answered.Id, changed);
+                Assert.Contains(chatter.Id, changed);
+
+                // Answered by the threshold while the conversation is busy: it waits with its row saying respond. The owner
+                // raises the threshold meanwhile; its next claim keeps the recorded decision, so the row and the outcome agree.
+                var waiting = await SendAsync("waiting", "and the weather?");
+                Assert.Equal("received", await ScalarAsync<string>(connectionString, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+                Assert.Equal("respond/audience", await Row(waiting.Id));
+                await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", bindingId);
+                await CompleteRunAsync(connectionString,
+                    await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", answered.Id),
+                    owner.Id, conversation.Id, "Noon.");
+                await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waiting.Id);
+                var calls = model.Calls;
+                var again = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(waiting.Id, again.Id);
+                await worker.ProcessAsync(again, CancellationToken.None);
+                Assert.Equal(calls, model.Calls);
+                Assert.Equal("admitted/turn_admitted", await Disposition(waiting.Id));
+                Assert.Equal("respond/audience", await Row(waiting.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
         public async Task AVoiceUtteranceWaitingBehindATurnIsScoredOnItsOwnClaim()
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;

@@ -483,11 +483,8 @@ internal sealed class StorageGovernanceStore
             WHERE event.id=candidates.id
             RETURNING event.id
             )
-            -- A shadow score names the people of the scene (personal data like the text): its names go with the payload.
-            , scores AS (
-                UPDATE channel_addressee_scores score SET people=NULL
-                FROM pruned WHERE score.event_id=pruned.id AND score.people IS NOT NULL
-                RETURNING 1)
+            -- A shadow score names the people of the scene (personal data like the text): its names go with the payload
+            -- (the content trigger, ChannelAddresseeScores.RetireSql).
             SELECT count(*)::integer FROM pruned;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);

@@ -68,10 +68,6 @@ internal sealed class AudienceModel : IDisposable
     /// <summary>The tokenizer, for the parity tests.</summary>
     internal AudienceTokenizer Tokenizer => _tokenizer;
 
-    internal int CardLength => _cardLength;
-
-    internal int LineLength => _lineLength;
-
     /// <summary>The raw logits: one per person in request order, unclear and group.</summary>
     internal (float[] Person, float Unclear, float Group) Logits(AudienceRequest request)
     {

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 
 /// <summary>
@@ -126,9 +125,4 @@ internal static class PythonText
         }
         return builder.ToString();
     }
-
-    internal static bool IsLetterOrNumber(Rune rune) => Rune.GetUnicodeCategory(rune) is
-        UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter
-        or UnicodeCategory.ModifierLetter or UnicodeCategory.OtherLetter or UnicodeCategory.DecimalDigitNumber
-        or UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber;
 }

@@ -48,6 +48,22 @@ public sealed class AudienceParityTests
     private static int CodePoints(string text, int utf16) => PythonText.CodePointLength(text[..utf16]);
 
     [Fact]
+    public async Task LiveAdmissionReportsTheFailedLoadOnceItIsKnown()
+    {
+        var missing = Path.Combine(Path.GetTempPath(), $"audience-missing-{Guid.NewGuid():N}");
+        var host = new AudienceModelHost(missing, 1, TimeProvider.System);
+        var live = new AudienceLiveModel(host, Microsoft.Extensions.Logging.Abstractions.NullLogger<AudienceLiveModel>.Instance);
+        // The first call starts the load in the background and answers at once.
+        Assert.Equal("model_unavailable: the model is not loaded yet", live.Unavailable());
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (host.LastError is null && waited.Elapsed < TimeSpan.FromSeconds(10))
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        // Once it failed, every row names the failure rather than a load in progress.
+        Assert.Equal(host.LastError, live.Unavailable());
+        Assert.StartsWith("model_unavailable: The Audience model files are missing", host.LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TokenIdsAndOffsetsMatchTheReference()
     {
         Assert.SkipWhen(!File.Exists(Path.Combine(ModelDirectory, "tokenizer.json")), "Run scripts/fetch-audience-model for tokenizer.json.");
