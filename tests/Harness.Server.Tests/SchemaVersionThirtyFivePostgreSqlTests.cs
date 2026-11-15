@@ -64,8 +64,8 @@ public sealed class SchemaVersionThirtyFivePostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores"));
 
         // Down, twice (idempotent): version 34, no table or column, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
-        await ExecuteAsync(cs, SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
+        await ExecuteAsync(cs, SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
+        await ExecuteAsync(cs, SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
         Assert.Equal(34, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('channel_addressee_scores') IS NOT NULL"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """

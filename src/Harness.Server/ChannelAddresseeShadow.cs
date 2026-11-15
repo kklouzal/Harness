@@ -569,8 +569,11 @@ internal sealed class ChannelAddresseeShadowWorker(
                 await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
                     scene = await ReadSceneAsync(ownerDb.Connection, roster, ownerUserId, bindingId, binding, item.Id, item.NativeUserId,
                         item.Content, item.At, cancellationToken);
+                // What admission did, as the event records it: an admitted message's text may have been edited since (it is
+                // not decided again while its run is queued or running), so the threshold's admission is its detail.
                 var live = new ShadowLive(item.Admitted,
                     !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
+                    : item.Detail == ChannelAudienceAdmission.LiveReason ? ChannelAudienceAdmission.LiveReason
                     : item.Native ? "native"
                     : ChannelAgentNameMatcher.Classify(item.Content, binding.AgentName) == ChannelNameUse.Called ? "call" : "always");
                 var request = ChannelAddresseeRequests.Build(scene);
@@ -664,7 +667,8 @@ internal sealed class ChannelAddresseeShadowWorker(
             : null;
     }
 
-    // The binding's decided, unscored, undeleted human messages of the last day (a deleted admitted message keeps only the
+    // The binding's decided, unscored (or scored with a live decision that no longer holds: InsertAsync), undeleted human
+    // messages of the last day (a deleted admitted message keeps only the
     // deletion marker, never scored), and older ones edited in the last day (the edit retired their score), oldest first,
     // with the conversation each belongs to (its own when it still exists, else the binding's). The edited ones are found by
     // their applied edits (the owner's day of mutations, by the retention index), so the read stays bounded by the day's
@@ -691,7 +695,9 @@ internal sealed class ChannelAddresseeShadowWorker(
                     AND m.source_event_id IS NOT NULL)
               AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
-              AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id)
+              AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id
+                  AND (s.live_decision='respond') = (e.status='admitted')
+                  AND (s.live_reason='audience') = (e.status='admitted' AND e.disposition_detail IS NOT DISTINCT FROM 'audience'))
             ORDER BY e.created_at, e.id
             LIMIT @limit;
             """, connection);
@@ -783,7 +789,9 @@ internal sealed class ChannelAddresseeShadowWorker(
     }
 
     /// <summary>
-    /// One line's score row; the first row of an event stays. Written only while the event still holds the scored text at
+    /// One line's score row; the first row of an event stays, unless its live decision no longer holds (it was written
+    /// while the message waited, and the message was then decided otherwise: respond against ignore, or admitted by the
+    /// Audience threshold or not), which this row replaces. Written only while the event still holds the scored text at
     /// the scored turn revision (<paramref name="turnRevision"/>), its row locked until the commit: a message deleted, edited
     /// or pruned while it was scored gets no row, and one changed after the insert retires it (<see
     /// cref="ChannelAddresseeScores.RetireSql"/>). False when nothing was written.
@@ -809,7 +817,16 @@ internal sealed class ChannelAddresseeShadowWorker(
             FROM channel_inbound_events e
             WHERE e.id=@event AND e.owner_user_id=@owner AND e.content=@text AND e.turn_revision=@revision
             FOR SHARE OF e
-            ON CONFLICT (event_id) DO NOTHING;
+            ON CONFLICT (event_id) DO UPDATE SET scored_at=clock_timestamp(), binding_id=EXCLUDED.binding_id,
+                conversation_id=EXCLUDED.conversation_id, occurred_at=EXCLUDED.occurred_at, release=EXCLUDED.release,
+                latency_ms=EXCLUDED.latency_ms, agent_probability=EXCLUDED.agent_probability, unclear=EXCLUDED.unclear,
+                to_group=EXCLUDED.to_group, people=EXCLUDED.people, live_decision=EXCLUDED.live_decision,
+                live_reason=EXCLUDED.live_reason, legacy_decision=EXCLUDED.legacy_decision,
+                shadow_decision=EXCLUDED.shadow_decision, shadow_reason=EXCLUDED.shadow_reason,
+                history_lines=EXCLUDED.history_lines, error=EXCLUDED.error, roster_source=EXCLUDED.roster_source,
+                present_count=EXCLUDED.present_count, active_speakers=EXCLUDED.active_speakers, crowded=EXCLUDED.crowded
+            WHERE channel_addressee_scores.live_decision <> EXCLUDED.live_decision
+                OR (channel_addressee_scores.live_reason = 'audience') <> (EXCLUDED.live_reason = 'audience');
             """, connection);
         command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("text", scene.Text);

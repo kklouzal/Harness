@@ -318,6 +318,113 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task AWaitingAnswerIsDecidedAgainAndAnEditedThresholdAdmissionKeepsItsReason()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-audience-question-{Guid.NewGuid():N}", "Channel audience question"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, """
+                    UPDATE agents SET name='Nova' WHERE id=@id;
+                    UPDATE channel_bindings SET audience_threshold=0.9 WHERE agent_id=@id;
+                    """, conversation.AgentId);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var shadow = factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>();
+                var model = new FakeAudienceModel();
+                var worker = CreateAudienceInboxWorker(factory, inbox, CreateAudienceAdmission(factory, connectionString, model));
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                async Task<ChannelInboundReceipt> ClaimAsync()
+                {
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return receipt;
+                }
+                async Task<ChannelInboundReceipt> SendAsync(string id, string text)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text), CancellationToken.None);
+                    return await ClaimAsync();
+                }
+                Task<string> Event(Guid id) => ScalarAsync<string>(connectionString,
+                    "SELECT status || '/' || disposition || '/' || COALESCE(disposition_detail, '-') FROM channel_inbound_events WHERE id=@id", id);
+                Task<string> Row(Guid id) => ScalarAsync<string>(connectionString,
+                    "SELECT concat_ws('/', live_decision, live_reason, legacy_decision) FROM channel_addressee_scores WHERE event_id=@id", id);
+
+                // The agent asks a question, and its conversation is busy (an active run that is not the answer's).
+                var ask = await SendAsync("ask", "Nova, ask me something");
+                var askRun = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", ask.Id);
+                await CompleteRunAsync(connectionString, askRun, owner.Id, conversation.Id, "Which one?");
+                await InsertAskUserExecutionAsync(connectionString, askRun, owner.Id, conversation.AgentId, conversation.Id);
+                async Task AskWhileBusyAsync() => await ExecuteAsync(connectionString, """
+                    INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
+                        SELECT conversation_id, owner_user_id, run_id, id FROM tool_executions WHERE run_id=@id AND provider_tool_name='ask_user'
+                        ON CONFLICT DO NOTHING;
+                    UPDATE runs SET status='running' WHERE id=@id;
+                    """, askRun);
+                // The question goes (the owner dismisses it in the web, or another answer takes it) and the run ends.
+                async Task<ChannelInboundReceipt> AnsweredElsewhereAsync(Guid waiting)
+                {
+                    await ExecuteAsync(connectionString, """
+                        DELETE FROM pending_user_questions WHERE run_id=@id;
+                        UPDATE runs SET status='succeeded' WHERE id=@id;
+                        """, askRun);
+                    await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waiting);
+                    var again = await ClaimAsync();
+                    Assert.Equal(waiting, again.Id);
+                    return again;
+                }
+
+                // A message while the question is pending passes as its answer; busy, it waits with its row saying so.
+                await AskWhileBusyAsync();
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
+                var late = await SendAsync("late", "sure, the blue one");
+                Assert.Equal("received/waiting_for_active_run/-", await Event(late.Id));
+                Assert.Equal("respond/always/respond", await Row(late.Id));
+                var calls = model.Calls;
+                // Its next claim finds no question: decided again (the threshold from its stored score, not scored again),
+                // below the threshold it is unaddressed, and the shadow worker rewrites the row that no longer holds.
+                await AnsweredElsewhereAsync(late.Id);
+                Assert.Equal(calls, model.Calls);
+                Assert.Equal("ignored/agent_name_not_present/-", await Event(late.Id));
+                await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
+                Assert.Equal("ignore/none/ignore", await Row(late.Id));
+
+                // Above the threshold too: the pending question is its reason (legacy would also have answered it). Once the
+                // question is gone, the stored score admits it by the threshold, which its event records and its row then says.
+                await AskWhileBusyAsync();
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.95, 0.1);
+                var second = await SendAsync("second", "or the green one maybe");
+                Assert.Equal("respond/always/respond", await Row(second.Id));
+                await AnsweredElsewhereAsync(second.Id);
+                Assert.Equal(calls + 1, model.Calls);
+                Assert.Equal("admitted/turn_admitted/audience", await Event(second.Id));
+                await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
+                Assert.Equal("respond/audience/ignore", await Row(second.Id));
+
+                // Edited while its run is queued: still admitted (not decided again), so its new score keeps the reason.
+                await mutations.ReceiveAsync(account, new ChannelMessageMutationEnvelope(
+                    "edit:second-1", "edit", "second", "server", "channel", "or the green one, thinking about it"), CancellationToken.None);
+                Assert.Equal("admitted/message_edited/audience", await Event(second.Id));
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@id", second.Id));
+                await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
+                Assert.Equal("respond/audience/ignore", await Row(second.Id));
+
+                // Admitted by the threshold alone while busy: the waiting event says so, so a boundary delivery keeps it.
+                var busy = await SendAsync("busy", "and what about the red one");
+                Assert.Equal("received/waiting_for_active_run/audience", await Event(busy.Id));
+                Assert.Equal("respond/audience/ignore", await Row(busy.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
         public async Task AVoiceUtteranceWaitingBehindATurnIsScoredOnItsOwnClaim()
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
