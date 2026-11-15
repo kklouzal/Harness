@@ -281,7 +281,7 @@ internal sealed class ChannelAudienceAdmission(
         /// decision applied. A message that already had its row, or whose scene could not be read, writes nothing (the
         /// shadow worker scores the latter later), and neither does one deleted or edited since it was claimed
         /// (<see cref="ChannelAddresseeShadowWorker.InsertAsync"/>). A failed write leaves the message as decided: logged,
-        /// and the shadow worker scores it. A responded row also tells the chatter view about the messages it carried.
+        /// and the shadow worker scores it.
         /// </summary>
         internal async Task RecordAsync(bool responded, string? detail, CancellationToken cancellationToken)
         {
@@ -306,7 +306,15 @@ internal sealed class ChannelAudienceAdmission(
                 return;
             }
             Owner._notifications.NotifyChannelChatter(Receipt.OwnerUserId, Binding.ConversationId, Receipt.Id);
-            if (!responded) return;
+        }
+
+        /// <summary>
+        /// Once the message was admitted (now, or on a later claim after it waited): the scored messages it carried as
+        /// context change state in the chatter view (dormant to carried), so tell the page. Context is carried only at
+        /// admission, so a message that waited announces it on the claim that admits it, whose verdict writes no row.
+        /// </summary>
+        internal async Task AnnounceCarriedAsync(CancellationToken cancellationToken)
+        {
             try
             {
                 await ChannelAddresseeShadowWorker.NotifyCarriedAsync(Owner._connectionString, Owner._notifications, Receipt.OwnerUserId,

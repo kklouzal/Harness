@@ -5,7 +5,7 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// Schema 38 (ChannelAddresseeScores.RetireSql, docs/channels.md "Shadow scoring"): a score follows its event's text. A new
-/// text or turn revision removes the row; the text gone (a delete, or payload pruning) nulls the people's labels and keeps
+/// text or turn revision removes the row; the text gone (a delete, its deletion marker, or payload pruning) nulls the people's labels and keeps
 /// the numbers; rows of messages deleted before schema 38 lose their labels in the migration. RestoreSchemaThirtySevenSql is
 /// the release's down-SQL: it restores schema 36's trigger (a new turn revision only) and stamps version 37; labels already
 /// removed stay removed. It acts only while the trigger watches the content, so it composes with the earlier steps'
@@ -87,6 +87,12 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
         var deleted = await ScoredAsync("anyone around");
         await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content=NULL, disposition='message_deleted' WHERE id=@event", ("event", deleted));
         Assert.Equal("numbers/0.2", await State(deleted));
+        // A deleted admitted message whose run the delete cancelled keeps the deletion marker as its text: that is the text
+        // gone too, and the shadow worker never scores the marker (its pending read skips deleted messages).
+        var marked = await ScoredAsync("anyone around");
+        await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='[Deleted channel message.]', disposition='message_deleted' WHERE id=@event",
+            ("event", marked));
+        Assert.Equal("numbers/0.2", await State(marked));
 
         // Down, twice (idempotent): version 37, schema 36's trigger, and this build refuses the database. A delete then
         // keeps the labels, as schema 37 did, and an edit (a new turn revision) still removes the row.
@@ -97,6 +103,11 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
         var deletedBefore = await ScoredAsync("anyone around");
         await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content=NULL WHERE id=@event", ("event", deletedBefore));
         Assert.Equal("labels/0.2", await State(deletedBefore));
+        // Schema 37 deleted an admitted message's row only on a new turn revision, so the marker kept the labels.
+        var markedBefore = await ScoredAsync("anyone around");
+        await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='[Deleted channel message.]', disposition='message_deleted' WHERE id=@event",
+            ("event", markedBefore));
+        Assert.Equal("labels/0.2", await State(markedBefore));
         await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='x', turn_revision=turn_revision + 1 WHERE id=@event", ("event", kept));
         Assert.Equal("none", await State(kept));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
@@ -111,6 +122,7 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("numbers/0.2", await State(deletedBefore));
+        Assert.Equal("numbers/0.2", await State(markedBefore));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 }

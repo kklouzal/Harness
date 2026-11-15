@@ -342,9 +342,10 @@ saying the name) can be measured on real use, and shown in the conversation as [
   under `legacy`. With the evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
   release, latency, P(agent), unclear, to-group, each person's label and probability, and how many history lines were
   read, and (schema 37) where its people came from and how crowded the room was ([below](#audience-roster)). The
-  people's labels are personal data like the text: whenever the event's text goes (a native delete, or retention pruning
-  of the event's payload) they go with it (`people` becomes null; the numbers stay), and whenever the text is replaced (an
-  edit, or a deleted admitted message's marker) or the message is decided again (a new turn revision) the row goes
+  people's labels are personal data like the text: whenever the event's text goes (a native delete, including one of an
+  admitted message whose run it cancels, which leaves only the deletion marker, never scored; or retention pruning of the
+  event's payload) they go with it (`people` becomes null; the numbers stay), and whenever the text is replaced (an edit)
+  or the message is decided again (a new turn revision) the row goes
   (schema 38, a trigger on the event's `content` and `turn_revision`, so every path is covered). A row is written only
   while the event still holds the scored text at the scored turn revision, so a message deleted or edited while it was
   being scored gets none (an edited one is scored again).
@@ -454,7 +455,7 @@ the model (dormant voice utterances and text messages) at their time, beside the
 every message, dormant or admitted (`GET /api/conversations/{id}/channel-chatter`, docs/api.md). Conversation lists
 mark such conversations (`channelChatter`), and the per-user event stream announces each new or changed item
 (`channel-chatter`), including the earlier messages an addressed message carried as context (dormant to carried),
-whether its row was written by the shadow worker or by live admission. The owner sees only their own conversations' chatter.
+whether its row was written by the shadow worker or by live admission, and for a message that waited, once it is admitted. The owner sees only their own conversations' chatter.
 
 ## Replies, questions and semantic presentation
 

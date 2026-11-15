@@ -285,7 +285,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Contains(chatter.Id, changed);
 
                 // Answered by the threshold while the conversation is busy: it waits with its row saying respond. The owner
-                // raises the threshold meanwhile; its next claim keeps the recorded decision, so the row and the outcome agree.
+                // raises the threshold meanwhile; its next claim keeps the recorded decision, so the row and the outcome agree,
+                // and the unaddressed message before it, carried only once it is admitted, is announced then.
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
+                var aside = await SendAsync("aside", "brb");
+                Assert.Equal("ignore/none", await Row(aside.Id));
+                model.Respond = request => FakeAudienceModel.Answer(request, 0.95, 0.1);
                 var waiting = await SendAsync("waiting", "and the weather?");
                 Assert.Equal("received", await ScalarAsync<string>(connectionString, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
                 Assert.Equal("respond/audience", await Row(waiting.Id));
@@ -295,12 +300,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     owner.Id, conversation.Id, "Noon.");
                 await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waiting.Id);
                 var calls = model.Calls;
+                while (subscription.Reader.TryRead(out _)) { }
                 var again = Require(await inbox.ClaimAsync(CancellationToken.None));
                 Assert.Equal(waiting.Id, again.Id);
                 await worker.ProcessAsync(again, CancellationToken.None);
                 Assert.Equal(calls, model.Calls);
                 Assert.Equal("admitted/turn_admitted", await Disposition(waiting.Id));
                 Assert.Equal("respond/audience", await Row(waiting.Id));
+                Assert.Equal(waiting.Id, await ScalarAsync<Guid>(connectionString,
+                    "SELECT context_event_id FROM channel_inbound_events WHERE id=@id", aside.Id));
+                changed.Clear();
+                while (subscription.Reader.TryRead(out var item))
+                    if (item.Chatter is { } change) changed.Add(change.EventId);
+                Assert.Contains(aside.Id, changed);
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }

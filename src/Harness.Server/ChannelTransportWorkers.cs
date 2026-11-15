@@ -856,6 +856,7 @@ internal sealed class ChannelInboxWorker(
                 if (receipt.ChannelMode == "voice") voiceActivityWakeSignal?.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
+                if (audience is not null) await audience.AnnounceCarriedAsync(cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
                 // A steerable message stays first in its inbox: the active run takes it

@@ -58,15 +58,16 @@ internal static class ChannelAddresseeScores
 
     // Schema 38: a score describes the event's stored text, so it follows that text (docs/channels.md "Shadow scoring").
     // Every change of the text or of the turn revision fires it. The text replaced (an edit: the message is decided again,
-    // ChannelMessageMutations, ChannelAddressedTurns.MutateUnaddressedAsync; or a deleted admitted message's marker) or a new
-    // turn revision: the score was of the old text and decision, so the row goes, and a new text is scored again, live or
-    // by the shadow worker. The text gone (a delete, or retention pruning of the payload): the people's labels, personal
-    // data like the text, go with it and the numbers stay. Before schema 38 only a new turn revision fired, so a deleted
-    // message, and an edit of an admitted message whose run had not finished, kept the labels.
+    // ChannelMessageMutations, ChannelAddressedTurns.MutateUnaddressedAsync) or a new turn revision: the score was of the
+    // old text and decision, so the row goes, and a new text is scored again, live or by the shadow worker. The text gone
+    // (a delete, whether it erases the text or, for an admitted message whose run it cancels, replaces it with the deletion
+    // marker; or retention pruning of the payload): the people's labels, personal data like the text, go with it and the
+    // numbers stay, and the shadow worker never scores the marker. Before schema 38 only a new turn revision fired, so a
+    // deleted message, and an edit of an admitted message whose run had not finished, kept the labels.
     internal const string RetireSql = """
         CREATE OR REPLACE FUNCTION harness_retire_edited_addressee_score() RETURNS trigger LANGUAGE plpgsql AS $function$
         BEGIN
-            IF NEW.content IS NULL THEN
+            IF NEW.content IS NULL OR NEW.disposition = 'message_deleted' THEN
                 UPDATE channel_addressee_scores SET people = NULL WHERE event_id = NEW.id AND people IS NOT NULL;
             ELSE
                 DELETE FROM channel_addressee_scores WHERE event_id = NEW.id;
@@ -79,7 +80,7 @@ internal static class ChannelAddresseeScores
             EXECUTE FUNCTION harness_retire_edited_addressee_score();
         -- Rows of messages deleted before schema 38 kept their labels.
         UPDATE channel_addressee_scores s SET people = NULL FROM channel_inbound_events e
-            WHERE e.id = s.event_id AND e.content IS NULL AND s.people IS NOT NULL;
+            WHERE e.id = s.event_id AND (e.content IS NULL OR e.disposition = 'message_deleted') AND s.people IS NOT NULL;
         """;
 }
 
@@ -576,7 +577,7 @@ internal sealed class ChannelAddresseeShadowWorker(
     /// <summary>
     /// Scored text messages that the newly scored addressed messages (<paramref name="admitted"/>) carried as context
     /// change state in the chatter view (dormant to carried): tell the page. The shadow worker calls it for the rows it
-    /// wrote, live admission (<see cref="ChannelAudienceAdmission.Verdict"/>) for its responded row.
+    /// wrote, live admission (<see cref="ChannelAudienceAdmission.Verdict.AnnounceCarriedAsync"/>) once its message was admitted.
     /// </summary>
     internal static async Task NotifyCarriedAsync(string connectionString, UserNotificationBroadcaster notifications, Guid ownerUserId,
         Guid[] admitted, CancellationToken cancellationToken)
@@ -617,7 +618,8 @@ internal sealed class ChannelAddresseeShadowWorker(
             : null;
     }
 
-    // The binding's decided, unscored human messages of the last day, oldest first, with the conversation each belongs to
+    // The binding's decided, unscored, undeleted human messages of the last day (a deleted admitted message keeps only the
+    // deletion marker, never scored), oldest first, with the conversation each belongs to
     // (its own when it still exists, else the binding's).
     private async Task<List<Pending>> ReadPendingAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding,
         CancellationToken cancellationToken)
@@ -632,7 +634,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                                   WHERE m->>'Kind'='user' AND replace(lower(m->>'NativeId'), '-', '') = replace(lower(@bot), '-', '')))
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.created_at >= @since
-              AND e.content IS NOT NULL
+              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id)
             ORDER BY e.created_at, e.id
@@ -698,7 +700,7 @@ internal sealed class ChannelAddresseeShadowWorker(
             SELECT COALESCE(e.occurred_at, e.created_at), e.native_user_id, e.content
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.id<>@event
-              AND e.content IS NOT NULL
+              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND e.created_at >= @from - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
               AND COALESCE(e.occurred_at, e.created_at) >= @from AND COALESCE(e.occurred_at, e.created_at) < @at
