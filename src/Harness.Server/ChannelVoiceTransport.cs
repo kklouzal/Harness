@@ -1597,7 +1597,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     try
                     {
                         await WriteOwnedAudioAsync(spool, async (destination, token) =>
-                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), preparation.Token);
+                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk, ContextId: item.Id.ToString("N")), destination, token), preparation.Token);
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException && !preparation.IsCancellationRequested)
                     {

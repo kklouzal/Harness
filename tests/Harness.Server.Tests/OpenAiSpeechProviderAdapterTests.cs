@@ -109,6 +109,8 @@ public sealed class OpenAiSpeechProviderAdapterTests
             Assert.Equal("Speak clearly.", payload.RootElement.GetProperty("input").GetString());
             Assert.Equal("claudia", payload.RootElement.GetProperty("voice").GetString());
             Assert.Equal("wav", payload.RootElement.GetProperty("response_format").GetString());
+            // A standalone request sends no context_id at all.
+            Assert.False(payload.RootElement.TryGetProperty("context_id", out _));
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent(expected)
@@ -125,6 +127,30 @@ public sealed class OpenAiSpeechProviderAdapterTests
 
         Assert.Equal("audio/wav", result.MediaType);
         Assert.Equal(expected, output.ToArray());
+    }
+
+    [Fact]
+    public async Task SynthesisSendsTheReplyContextId()
+    {
+        var handler = new StubHandler(async request =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal("reply-1", payload.RootElement.GetProperty("context_id").GetString());
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(WaveAudioValidationTests.Wave())
+            };
+            response.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+            return response;
+        });
+        await using var output = new MemoryStream();
+
+        await TextToSpeech(handler).SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, defaultVoice: "claudia"),
+            new("Speak clearly.", ContextId: "reply-1"), output, CancellationToken.None);
+
+        Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(
+            new ProviderTextToSpeechRequest("Speak.", ContextId: new string('x', ProviderSpeechContract.MaxContextIdLength + 1))));
     }
 
     [Theory]

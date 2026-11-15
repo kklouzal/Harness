@@ -213,9 +213,14 @@ internal interface IProviderSpeechToTextCapability
         CancellationToken cancellationToken);
 }
 
+/// <param name="ContextId">
+/// Sent as <c>context_id</c>: every chunk of one spoken reply carries the same id, so the speech server can keep
+/// voice and prosody continuous across the chunks. Null for a standalone request.
+/// </param>
 internal sealed record ProviderTextToSpeechRequest(
     string Text,
-    string? Voice = null);
+    string? Voice = null,
+    string? ContextId = null);
 
 internal sealed record ProviderSpeechAudio(
     string MediaType,
@@ -229,6 +234,8 @@ internal static class ProviderSpeechContract
     internal const int MaxTextCharacters = 4_096;
     internal const int MaxLanguageLength = 100;
     internal const int MaxVoiceLength = 500;
+    /// <summary>The speech server's <c>context_id</c> limit.</summary>
+    internal const int MaxContextIdLength = 200;
     internal const int MaxFileNameLength = 255;
 
     internal static ProviderSpeechToTextRequest Validate(ProviderSpeechToTextRequest? request)
@@ -247,7 +254,8 @@ internal static class ProviderSpeechContract
             || !TextBounds.IsPersistable(request.Text)
             || request.Text.Length > MaxTextCharacters
             || request.Text != request.Text.Trim()
-            || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength))
+            || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength)
+            || !ProviderResultContract.ValidOptionalText(request.ContextId, MaxContextIdLength))
             throw new ArgumentException("Text-to-speech input is invalid.", nameof(request));
         return request;
     }
