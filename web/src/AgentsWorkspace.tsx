@@ -31,12 +31,12 @@ import {
 import type { WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
-// Names need not be unique (the server allows duplicates), but every agent selector lists names only.
 // The editor always shows one input per allowed pronoun; blank ones are not saved.
 function pronounEntries(pronouns: readonly string[]): string[] {
   return Array.from({ length: AGENT_PRONOUNS_MAX }, (_, index) => pronouns[index] ?? '')
 }
 
+// Names need not be unique (the server allows duplicates), but every agent selector lists names only.
 const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
 
 type AgentsWorkspaceProps = {
