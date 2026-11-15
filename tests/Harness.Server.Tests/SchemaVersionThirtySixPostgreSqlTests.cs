@@ -94,8 +94,8 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
             "UPDATE channel_addressee_scores SET live_reason='other' WHERE event_id=@event", ("event", inbound)))).SqlState);
 
         // Down, twice (idempotent): version 35, no column, the row keeps schema 35's reason, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
         Assert.Equal(35, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """
             SELECT count(*) FROM pg_attribute WHERE attrelid='channel_bindings'::regclass AND attname='audience_threshold' AND NOT attisdropped

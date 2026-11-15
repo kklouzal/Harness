@@ -1443,6 +1443,8 @@ internal sealed partial class MemoryMaintenanceStore
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction, WikiWriteCause.Consolidation, cancellationToken,
+            maintenanceRunId: run.Id);
         await ValidateConsolidationPagesAsync(
             connection, transaction, run, supplied, cancellationToken);
         updates ??= [];
@@ -1537,6 +1539,8 @@ internal sealed partial class MemoryMaintenanceStore
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction, WikiWriteCause.Consolidation, cancellationToken,
+            maintenanceRunId: run.Id);
         await ValidateConsolidationPagesAsync(connection, transaction, run,
             new[] { target.Page, keep.Page }.ToDictionary(page => page.Id), cancellationToken);
 

@@ -684,6 +684,9 @@ internal sealed partial class MemoryEditQueue
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, first.OwnerUserId, first.AgentId, cancellationToken);
         await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, first.OwnerUserId, first.AgentId,
             operations, requests.Any(request => request.Action == MemoryEditAction.Forget), cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction,
+            MemoryCuratorChangeReview.ModeOf(requests) == CuratorMode.Change ? WikiWriteCause.ChangeReview : WikiWriteCause.Curation,
+            cancellationToken, ids);
 
         // A new page or a no-op can depend on any supplied existing page, not
         // just the path being mutated. Keep that bounded evidence current until
@@ -787,6 +790,14 @@ internal sealed partial class MemoryEditQueue
                 return false;
             }
         }
+
+        // A forget or a removal withdraws knowledge from the pages it changed or deleted: their stored versions are purged a
+        // week later (owner decision 2026-11-15).
+        if (requests.Any(request => request.Action == MemoryEditAction.Forget)
+            || (outcomes ?? []).Any(outcome => outcome.Status == "removed"))
+            await MemoryWikiHistory.MarkWithdrawnAsync(connection, transaction, first.OwnerUserId, first.AgentId,
+                operations.Where(operation => operation.ExistingPageId.HasValue).Select(operation => operation.ExistingPageId!.Value).ToArray(),
+                cancellationToken);
 
         if (suppressedMemoryIds.Count > 0)
         {

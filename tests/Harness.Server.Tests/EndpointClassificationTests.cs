@@ -96,9 +96,12 @@ public sealed class EndpointClassificationTests
         "GET /api/agents/{agentId}/memory-wiki/changes",
         "GET /api/agents/{agentId}/memory-wiki/directory",
         "GET /api/agents/{agentId}/memory-wiki/edits",
+        "GET /api/agents/{agentId}/memory-wiki/history",
+        "GET /api/agents/{agentId}/memory-wiki/history/{historyId}",
         "GET /api/agents/{agentId}/memory-wiki/maintenance",
         "GET /api/agents/{agentId}/memory-wiki/page",
         "GET /api/agents/{agentId}/memory-wiki/pages/{pageId}",
+        "GET /api/agents/{agentId}/memory-wiki/pages/{pageId}/history",
         "GET /api/agents/{agentId}/memory-wiki/pages/{pageId}/links",
         "GET /api/agents/{agentId}/skills",
         "GET /api/agents/{agentId}/skills/mining",
@@ -202,6 +205,7 @@ public sealed class EndpointClassificationTests
         "POST /api/agents/{agentId}/memory-index/retry",
         "POST /api/agents/{agentId}/memory-wiki/curation/retry",
         "POST /api/agents/{agentId}/memory-wiki/edits",
+        "POST /api/agents/{agentId}/memory-wiki/history/{historyId}/restore",
         "POST /api/agents/{agentId}/skills/mine",
         "POST /api/agents/{agentId}/skills/mining/retry",
         "POST /api/agents/{agentId}/skills/{skillId}/activate",
@@ -284,6 +288,8 @@ public sealed class EndpointClassificationTests
     // The account owner's own, with a fresh password check: a recovery address is a way back into the account (spec 5.3).
     private static readonly string[] UserFresh =
     [
+        // The Cloak user id gives that Cloak user the account's memory authority in group channels.
+        "PUT /api/account/cloak-user-id",
         "PUT /api/account/recovery-email",
     ];
 

@@ -12,7 +12,7 @@ internal static class RowLevelSecurity
 
     internal static readonly string[] OwnerColumnTables =
     [
-        "agent_memories", "agent_memory_embedding_chunks", "agent_memory_recall_suppressions", "agent_memory_wiki_pages",
+        "agent_memories", "agent_memory_embedding_chunks", "agent_memory_recall_suppressions", "agent_memory_wiki_page_history", "agent_memory_wiki_pages",
         "agent_memory_wiki_state", "agents", "channel_allowed_users", "channel_binding_subconversations", "channel_bindings",
         "channel_conversation_rotations", "channel_native_child_facts", "channel_outbox", "channel_voice_activity",
         "channel_voice_outbox", "channel_voice_supersedes", "coding_conversations", "coding_diagnostics", "coding_terminals",

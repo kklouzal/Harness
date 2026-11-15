@@ -96,8 +96,8 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
 
         // Down, twice (idempotent): version 37, schema 36's trigger, and this build refuses the database. A delete then
         // keeps the labels, as schema 37 did, and an edit (a new turn revision) still removes the row.
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
+        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
+        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
         Assert.Equal(37, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("numbers/0.2", await State(deleted));
         var deletedBefore = await ScoredAsync("anyone around");

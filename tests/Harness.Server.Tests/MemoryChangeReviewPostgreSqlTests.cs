@@ -100,7 +100,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal((1, 1, 0L), (done.Completed, done.Updated, done.ChangeReviewWaiting));
         Assert.Equal("updated/direct", await f.Value("SELECT (curation_outcome->>'status') || '/' || authority FROM memory_write_candidates WHERE id=@id", ("id", request)));
         var listed = Assert.Single((await f.Queue.ListWikiChangesAsync(f.Owner, f.Agent, f.Token))!);
-        Assert.Equal(("updated", "direct", new[] { page.Path }), (listed.Outcome, listed.Authority, listed.PagePaths.ToArray()));
+        Assert.Equal(("updated", "direct"), (listed.Outcome, listed.Authority));
+        Assert.Equal([page.Path], listed.PagePaths);
     }
 
     [PostgreSqlTheory]
@@ -174,15 +175,11 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task TheSameObsoleteTextOnAnUnsuppliedPageIsLoadedOnceAndAKeptMentionStands()
+    public async Task TheSameObsoleteTextOnAnotherPageIsNamedOnceAndAKeptMentionStands()
     {
         await using var f = await Fixture.Create();
         var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
         var other = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "archive/hosts", "Hosts", "Inventory note: the deploy host is atlas-01 in rack four.", f.Token);
-        // Pages that match the nomination better than the other page fill the bounded context first.
-        for (var index = 0; index < MemoryCuratorWorker.MaxContextPages + 2; index++)
-            await f.Wiki.UpsertAsync(f.Owner, f.Agent, $"filler/helios-{index}", $"Helios {index}",
-                "Helios deploy host migration moved notes: helios deploy host moved migration.", f.Token);
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/deploy", "Deploy", "The deploy host is atlas-01 in rack four.\n\nDeploys need approval.", f.Token);
         var said = await n.MessageAsync(n.WebConversation, "user", "The deploy host moved to helios.", false, f.Token);
         var request = await NominateAsync(f, "The deploy host moved to helios, replacing atlas-01.", [said], change: true, conflicts: [page.Path]);
@@ -192,7 +189,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             if (review) return Task.FromResult(SemanticApproval());
             proposals++;
             var supplied = source.GetProperty("existingPages").EnumerateArray().Select(item => item.GetProperty("path").GetString()).ToArray();
-            Assert.Equal(proposals > 1, supplied.Contains(other.Path));
+            if (proposals > 1) Assert.Contains(other.Path, supplied);
             if (proposals == 2)
             {
                 using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);

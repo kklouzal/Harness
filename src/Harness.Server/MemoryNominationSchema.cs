@@ -17,8 +17,9 @@ internal static class MemoryNominationSchema
     // voice event of the run), speakers (group user messages: each stored sender label, a salted hash of its native id, never
     // model-facing, whether that id is the owner's configured Cloak user id on a Cloak account, and whether the label maps to
     // two native ids in the conversation), toolsSucceeded (assistant messages: the run has a succeeded tool execution).
-    // The owner's configured Cloak user id: users.cloak_user_id, stored as 32 lowercase hex digits (AccountCloakIdentity, round
-    // 34 track 1); a native Cloak id compares in that form (AudienceRoster.NormalizedId).
+    // The owner's configured Cloak user id: users.cloak_user_id, stored as 32 lowercase hex digits; a native Cloak id compares
+    // in that form (AudienceRoster.NormalizedId). This is AccountCloakIdentity.ResolveBindingOwnerAsync in SQL: the evidence
+    // owner is the binding owner, and only a Cloak account's sender can match.
     internal static readonly string ProvenanceFunctionSql = $$"""
         CREATE OR REPLACE FUNCTION harness_memory_evidence_provenance(p_owner uuid, p_messages uuid[])
             RETURNS jsonb LANGUAGE sql STABLE AS $body$
@@ -93,10 +94,6 @@ internal static class MemoryNominationSchema
         """;
 
     internal static readonly string SchemaSql = $$"""
-        -- INTEGRATION (round 34 track 1, schema 40): track 1 owns users.cloak_user_id (the Account page's Cloak user id).
-        -- This line lets this branch build and test alone; drop it when track 1's schema 40 is merged.
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS cloak_user_id text;
-
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS authority text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS evidence_provenance jsonb;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS curation_stage text NOT NULL DEFAULT 'additive';

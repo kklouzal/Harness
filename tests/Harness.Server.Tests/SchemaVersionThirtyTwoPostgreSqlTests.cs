@@ -107,7 +107,7 @@ public sealed class SchemaVersionThirtyTwoPostgreSqlTests
 
         // Down: the column, its key and its check are gone, no stored function names it, the job stays, and this build
         // refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql + SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
+        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql + SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
             + SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql + RestoreSchemaThirtyOneSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_attribute WHERE attrelid='cron_jobs'::regclass AND attname='delivery_binding_id' AND NOT attisdropped"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace=current_schema()::regnamespace AND prosrc LIKE '%delivery_binding_id%'"));

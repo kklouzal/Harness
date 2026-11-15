@@ -54,11 +54,14 @@ test('a saved Chat preference that can no longer be used is reported, and absent
 
 test('own profile carries the confirmed recovery address, and an older server without the field reads as none', async () => {
   const { decodeOwnProfile } = await import('./accountApi.ts')
-  const base = { id: 'a', username: 'alice', displayName: 'Alice', role: 'User', recoveryEmailConfirmed: true }
+  const base = { id: 'a', username: 'alice', displayName: 'Alice', role: 'User', recoveryEmailConfirmed: true, cloakUserId: null }
   assert.equal(decodeOwnProfile({ ...base, recoveryEmail: 'alice@example.com' }).recoveryEmail, 'alice@example.com')
   assert.equal(decodeOwnProfile({ ...base, recoveryEmailConfirmed: false, recoveryEmail: null }).recoveryEmail, null)
   assert.equal(decodeOwnProfile(base).recoveryEmail, null)
   assert.throws(() => decodeOwnProfile({ ...base, recoveryEmail: 7 }), /invalid response/)
+  assert.equal(decodeOwnProfile({ ...base, cloakUserId: '0f8fad5bd9cb469fa16570867728950e' }).cloakUserId, '0f8fad5bd9cb469fa16570867728950e')
+  assert.throws(() => decodeOwnProfile({ ...base, cloakUserId: '0F8FAD5B-D9CB-469F-A165-70867728950E' }), /invalid response/)
+  assert.throws(() => decodeOwnProfile({ ...base, cloakUserId: undefined }), /invalid response/)
 })
 
 test('a session is named by its browser and operating system, not by the raw user agent', async () => {
@@ -95,4 +98,13 @@ test('the audit query carries its filters only when set, and an account row carr
   assert.equal('removed' in signedIn! ? null : signedIn!.lastSignInAt, '2026-11-09T08:00:00Z')
   assert.equal('removed' in older! ? 'x' : older!.lastSignInAt, null, 'a server without the field reads as no sign-in recorded')
   assert.throws(() => decodeManagedAccounts([{ ...row, lastSignInAt: 'yesterday' }]), /invalid response/)
+})
+
+test('a Cloak user id is normalized the way the server stores it', async () => {
+  const { normalizeCloakUserId } = await import('./accountApi.ts')
+  assert.equal(normalizeCloakUserId(' 0F8FAD5B-D9CB-469F-A165-70867728950E '), '0f8fad5bd9cb469fa16570867728950e')
+  assert.equal(normalizeCloakUserId('0f8fad5bd9cb469fa16570867728950e'), '0f8fad5bd9cb469fa16570867728950e')
+  assert.equal(normalizeCloakUserId('   '), '')
+  for (const invalid of ['alice', '0f8fad5bd9cb469fa16570867728950', '0f8fad5b-d9cb469f-a165-70867728950e', '0f8fad5bd9cb469fa16570867728950g'])
+    assert.equal(normalizeCloakUserId(invalid), null, invalid)
 })

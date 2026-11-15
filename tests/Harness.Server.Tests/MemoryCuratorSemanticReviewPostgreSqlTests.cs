@@ -510,7 +510,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         }
     }
 
-    internal static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true) =>
+    private static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true) =>
         MemoryWikiStorePostgreSqlTests.CreateWorker(fixture.Queue, fixture.Wiki, fixture.Owner, handler,
             fixtureAnswersMeasurement: !tensorFold, providerType: tensorFold ? ProviderTypes.TensorFold : ProviderTypes.Vllm);
 
@@ -531,9 +531,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         return request.Id;
     }
 
-    internal static object SemanticApproval() => new { assessment = new { approved = true, issues = Array.Empty<object>() } };
+    private static object SemanticApproval() => new { assessment = new { approved = true, issues = Array.Empty<object>() } };
 
-    internal sealed class SemanticNativeHandler(Func<bool, JsonElement, JsonElement, Task<object>> response, bool requireNativeCounts = true) : HttpMessageHandler
+    private sealed class SemanticNativeHandler(Func<bool, JsonElement, JsonElement, Task<object>> response, bool requireNativeCounts = true) : HttpMessageHandler
     {
         private readonly Dictionary<bool, (string Schema, int? Budget)> counted = [];
         internal int Generations { get; private set; }

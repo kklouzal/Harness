@@ -14,8 +14,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionThirtyOnePostgreSqlTests
 {
-    // Schema 38's, 37's, 36's, 35's, 34's, 33's then 32's down-SQL run first, so this is the whole way down from the current schema.
-    internal const string RestoreSchemaThirtySql = SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql
+    // Schema 40's, 39's, 38's, 37's, 36's, 35's, 34's, 33's then 32's down-SQL run first, so this is the whole way down from the current schema.
+    internal const string RestoreSchemaThirtySql = SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql
         + SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
         + SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql
         + SchemaVersionThirtyTwoPostgreSqlTests.RestoreSchemaThirtyOneSql + """

@@ -3885,7 +3885,10 @@ internal sealed class DatabaseInitializer(
         // after schema 38's step.
         await using (var audienceDetail = new NpgsqlCommand(ChannelAudienceAdmission.AdmittedDetailSql, connection, transaction))
             await audienceDetail.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 40 is round 34 track 1 (Wiki page history, Account Cloak user id); it lands before this step at integration.
+        // Schema 40: Wiki page history (MemoryWikiHistory.SchemaSql) and an account's Cloak user id
+        // (AccountCloakIdentity.SchemaSql), after schema 39's step.
+        await using (var wikiHistory = new NpgsqlCommand(MemoryWikiHistory.SchemaSql + AccountCloakIdentity.SchemaSql, connection, transaction))
+            await wikiHistory.ExecuteNonQueryAsync(cancellationToken);
         // Schema 41: Dream nominations with evidence provenance and authority, and the curator's change stage
         // (MemoryNominationSchema.SchemaSql), after schema 40's step.
         await using (var nominations = new NpgsqlCommand(MemoryNominationSchema.SchemaSql, connection, transaction))

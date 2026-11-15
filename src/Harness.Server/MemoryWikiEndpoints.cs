@@ -20,6 +20,7 @@ internal static class MemoryWikiEndpoints
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/edits", ListEditsAsync);
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/edits", QueueEditAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/changes", ListChangesAsync);
+        app.MapMemoryWikiHistory();
     }
 
     // The newest Dream nominations whose change review updated or removed Wiki knowledge (Memory status, Recent Wiki
