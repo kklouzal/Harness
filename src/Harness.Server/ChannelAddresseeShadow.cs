@@ -129,11 +129,11 @@ internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt, DateTi
     internal static bool AsksQuestion(string text) => text.TrimEnd().TrimEnd('"', '\'', '*').EndsWith('?');
 }
 
-/// <summary>Everything one score reads, from the database or a test.</summary>
+/// <summary>Everything one score reads, from the database or a test (<c>AgentPronouns</c>: the agent's, none when null).</summary>
 internal sealed record ShadowScene(
     string ChannelMode, string AgentName, string SpeakerNativeUserId, string Text, DateTime At,
     IReadOnlyList<ShadowHuman> Humans, IReadOnlyList<ShadowLine> Earlier, ShadowReply? LastReply,
-    string RosterSource = AudienceRosterSource.Activity, ShadowCrowd? Crowd = null)
+    string RosterSource = AudienceRosterSource.Activity, ShadowCrowd? Crowd = null, IReadOnlyList<string>? AgentPronouns = null)
 {
     internal ShadowCrowd CrowdOrNone => Crowd ?? ShadowCrowd.None;
 }
@@ -541,10 +541,11 @@ internal sealed class ChannelAddresseeShadowWorker(
     }
 
     /// <summary>
-    /// What scoring reads of the binding: its mode, the agent's name, its own conversation, the bot's native id and, for a
-    /// voice binding, its room (whose presence timeline gives the people).
+    /// What scoring reads of the binding: its mode, the agent's name, its own conversation, the bot's native id, for a
+    /// voice binding its room (whose presence timeline gives the people), and the agent's pronouns (none when null).
     /// </summary>
-    internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId, ChannelVoiceRoom? Room = null);
+    internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId, ChannelVoiceRoom? Room = null,
+        IReadOnlyList<string>? AgentPronouns = null);
 
     private sealed record Pending(Guid Id, string NativeUserId, string Content, DateTime At, Guid ConversationId, bool Admitted,
         string? Detail, bool Native, int TurnRevision);
@@ -657,7 +658,7 @@ internal sealed class ChannelAddresseeShadowWorker(
     {
         await using var command = new NpgsqlCommand("""
             SELECT b.channel_mode, agent.name, b.conversation_id, rt.bot_id, a.id, a.state_namespace, b.native_scope_id,
-                   b.native_conversation_id
+                   b.native_conversation_id, agent.pronouns
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -670,7 +671,7 @@ internal sealed class ChannelAddresseeShadowWorker(
         return await reader.ReadAsync(cancellationToken)
             ? new(reader.GetString(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3),
                 AudienceRoster.Room(reader.GetString(0), reader.GetGuid(4), reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.GetString(7)))
+                    reader.GetString(7)), reader.GetFieldValue<string[]>(8))
             : null;
     }
 
@@ -795,7 +796,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                 lastReply ??= new(trigger, reader.GetDateTime(1), reader.GetDateTime(0), ShadowReply.AsksQuestion(reader.GetString(2)));
             }
         }
-        return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply, source, crowd);
+        return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply, source, crowd, binding.AgentPronouns);
     }
 
     /// <summary>

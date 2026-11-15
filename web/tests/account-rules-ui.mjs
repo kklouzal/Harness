@@ -40,7 +40,7 @@ try {
     page.setDefaultTimeout(15000)
     const state = {
       errors: [], writes: [], failRules: false, holdRules: null,
-      agents: [{ id: agentId, ownerUserId: fixtureUserId, name: 'Coder', systemPrompt: 'Code.', stepLimit: null }],
+      agents: [{ id: agentId, ownerUserId: fixtureUserId, name: 'Coder', systemPrompt: 'Code.', stepLimit: null, pronouns: [] }],
       rules: [
         rule(11, 'global', { pattern: 'git * push * {--force*,-f*} *', note: 'Force-pushing rewrites published history.', defaultKey: 'force-push' }),
         rule(12, 'global', { kind: 'path', access: 'write', pattern: '.git', note: 'Change repository internals only through git commands.', defaultKey: 'git-internals-write', position: 2 }),

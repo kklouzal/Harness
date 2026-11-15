@@ -175,7 +175,7 @@ internal sealed class ChannelAudienceAdmission(
             candidate = await ReadCandidateAsync(ownerDb.Connection, receipt, bindingId, cancellationToken);
         if (candidate is null) return null;
         var binding = new ChannelAddresseeShadowWorker.Binding(receipt.ChannelMode, candidate.AgentName, conversationId, candidate.BotId,
-            candidate.Room);
+            candidate.Room, candidate.AgentPronouns);
         var addressed = receipt.ChannelMode == "text"
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName, speech: true) == ChannelNameUse.Called;
@@ -212,16 +212,16 @@ internal sealed class ChannelAudienceAdmission(
     /// <summary>How soon after the agent's question its answer must come to pass without the threshold (<see cref="Admits"/>).</summary>
     internal static readonly TimeSpan AnswerWindow = TimeSpan.FromSeconds(10);
 
-    // The agent spoken about in the third person ("she said", "ask her"), and the listener addressed ("you"); contractions
-    // ("she's", "you're") match at the apostrophe's word boundary. The words are fixed: the agent the round 35 evaluation
-    // measured presents as female, the agent card carries no pronouns, and a gender-neutral list measured worse.
-    private static readonly Regex ThirdPerson = new(@"\b(she|her|hers|herself)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // The listener addressed ("you"); contractions ("you're") match at the apostrophe's word boundary. The agent spoken
+    // about in the third person is its own pronouns' words (AgentPronouns.Mentioned: "she said", "ask her" for she/her/hers,
+    // as round 35 measured; round 36 made them the agent's, since a gender-neutral list measured worse).
     private static readonly Regex SecondPerson = new(@"\b(you|your|yours|yourself|ya)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>
     /// Whether the threshold addresses a scored message to the agent (docs/channels.md "Audience threshold"; measured in
     /// review/feature-audit-20261111/audience-r35.md). Never in a crowded room (the model was evaluated with at most 8
-    /// people); in voice (the only mode measured) never for a line that speaks of her in the third person without a "you",
+    /// people); in voice (the only mode measured) never for a line that speaks of her in the third person (her pronouns,
+    /// <see cref="AgentPronouns.ThirdPersonWords"/>; none set, no such line) without a "you",
     /// nor for one that ended while her reply was still playing (reactions to her answer, mostly to the others). Otherwise: the agent is the
     /// top person (ties go to her) with P(agent) at or above the threshold; or, in voice, the line answers her question:
     /// her last reply went to this speaker, ended with "?" at most <see cref="AnswerWindow"/> before the line, and no one
@@ -231,7 +231,7 @@ internal sealed class ChannelAudienceAdmission(
     {
         if (scene.CrowdOrNone.Crowded) return false;
         var voice = scene.ChannelMode == "voice";
-        if (voice && ThirdPerson.IsMatch(scene.Text) && !SecondPerson.IsMatch(scene.Text)) return false;
+        if (voice && AgentPronouns.Mentioned(scene.Text, scene.AgentPronouns ?? []) && !SecondPerson.IsMatch(scene.Text)) return false;
         var reply = voice ? scene.LastReply : null;
         if (reply is not null && reply.EndedAt >= scene.At) return false;
         if (agentTop && agentProbability >= threshold) return true;
@@ -312,9 +312,9 @@ internal sealed class ChannelAudienceAdmission(
     /// <param name="StoredAgentTop">Whether no other person of that row was more likely than the agent.</param>
     /// <param name="StoredCrowded">Whether that row's room was crowded (as scored then).</param>
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
-        double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room);
+        double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room, string[] AgentPronouns);
 
-    // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
+    // The binding's threshold where it applies, the agent's name and pronouns, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
     // refuses a source edited since the claim (its turn revision).
     private static async Task<Candidate?> ReadCandidateAsync(NpgsqlConnection connection, ChannelInboundReceipt receipt, Guid bindingId,
@@ -327,7 +327,7 @@ internal sealed class ChannelAudienceAdmission(
                    s.people IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM jsonb_array_elements(s.people) person
                        WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability),
-                   COALESCE(s.crowded, true)
+                   COALESCE(s.crowded, true), agent.pronouns
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -347,7 +347,7 @@ internal sealed class ChannelAudienceAdmission(
             reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(10) ? null : reader.GetDouble(10),
             !reader.IsDBNull(11) && reader.GetBoolean(11), reader.GetBoolean(12),
             AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetString(9)));
+                reader.GetString(9)), reader.GetFieldValue<string[]>(13));
     }
 
     /// <summary>

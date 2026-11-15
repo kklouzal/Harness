@@ -1230,7 +1230,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt, step_limit
+            SELECT id, owner_user_id, name, system_prompt, step_limit, pronouns
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -1268,11 +1268,14 @@ internal static class FeatureEndpoints
         }
         if (!RunStepLimit.IsValid(request.StepLimit))
             return Invalid(StepLimitError);
+        var pronouns = request.Pronouns is null ? [] : AgentPronouns.Normalize(request.Pronouns);
+        if (pronouns is null)
+            return Invalid(AgentPronouns.Error);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit)
-            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit)
-            RETURNING id, owner_user_id, name, system_prompt, step_limit;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, pronouns)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @pronouns)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit, pronouns;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1284,6 +1287,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
         command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.StepLimit ?? DBNull.Value;
+        command.Parameters.Add("pronouns", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text).Value = pronouns;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
@@ -1310,15 +1314,20 @@ internal static class FeatureEndpoints
         }
         if (!RunStepLimit.IsValid(request.StepLimit))
             return Invalid(StepLimitError);
+        // Omitted (or null) pronouns stay as they are; an empty list clears them.
+        string[]? pronouns = null;
+        if (request.Pronouns is not null && (pronouns = AgentPronouns.Normalize(request.Pronouns)) is null)
+            return Invalid(AgentPronouns.Error);
 
         // The step limit is snapshotted onto each run at admission; changing it
         // affects later runs only and does not alter any provider continuation.
         const string sql = """
             WITH updated AS (
                 UPDATE agents
-                SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit
+                SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit,
+                    pronouns = COALESCE(@pronouns, pronouns)
                 WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt, step_limit
+                RETURNING id, owner_user_id, name, system_prompt, step_limit, pronouns
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
@@ -1328,7 +1337,7 @@ internal static class FeatureEndpoints
                   AND EXISTS (SELECT 1 FROM updated)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt, step_limit FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit, pronouns FROM updated;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1340,6 +1349,8 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
         command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.StepLimit ?? DBNull.Value;
+        command.Parameters.Add("pronouns", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text).Value =
+            (object?)pronouns ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -3436,7 +3447,8 @@ internal static class FeatureEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null);
+    // Pronouns: at most three (AgentPronouns); omitted on create is none, omitted or null on update keeps them.
+    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, IReadOnlyList<string?>? Pronouns = null);
     internal sealed record CreateConversationRequest(string? Title);
     internal sealed record CreateMessageRequest(string? Content);
     internal sealed record CreateTurnRequest(
@@ -3582,14 +3594,14 @@ internal static class FeatureEndpoints
         internal static readonly ComposerMediaLimits Current = new(AttachmentLimits.MediaCeilingBytes, AttachmentLimits.MaxFileBytes, global::MediaLimits.DefaultBytes,
             AttachmentLimits.MaxFilesPerTurn, AttachmentLimits.MaxTurnBytes, global::MediaLimits.PreviewBytes, global::MediaLimits.ModelMediaTypes);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit);
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string[] Pronouns);
 
     private static readonly string StepLimitError =
         $"Step limit must be omitted or null for unlimited, or an integer from {RunStepLimit.Minimum} to {RunStepLimit.Maximum}.";
 
     private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
-        reader.IsDBNull(4) ? null : reader.GetInt32(4));
+        reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.GetFieldValue<string[]>(5));
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, fixed at creation)

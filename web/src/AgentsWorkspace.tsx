@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormE
 import { Icon } from './icons.tsx'
 import { AgentActiveMemory } from './AgentActiveMemory.tsx'
 import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
-import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
+import { AGENT_PRONOUN_MAX_LENGTH, AGENT_PRONOUN_PRESETS, AGENT_PRONOUNS_MAX, AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentPronouns, parseAgentStepLimit } from './agentView.ts'
 import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
@@ -32,6 +32,11 @@ import type { WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
 // Names need not be unique (the server allows duplicates), but every agent selector lists names only.
+// The editor always shows one input per allowed pronoun; blank ones are not saved.
+function pronounEntries(pronouns: readonly string[]): string[] {
+  return Array.from({ length: AGENT_PRONOUNS_MAX }, (_, index) => pronouns[index] ?? '')
+}
+
 const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
 
 type AgentsWorkspaceProps = {
@@ -85,6 +90,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setEditStepLimit(agent?.stepLimit?.toString() ?? '')
+    setEditPronouns(pronounEntries(agent?.pronouns ?? []))
     setAgentEditStatus(null)
     setAgentError(null)
   }
@@ -101,9 +107,16 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const [editAgentName, setEditAgentName] = useState('')
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
   const [editStepLimit, setEditStepLimit] = useState('')
+  const [editPronouns, setEditPronouns] = useState<string[]>(() => pronounEntries([]))
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
+
+  function changePronouns(pronouns: string[]) {
+    editDraftGenerationRef.current += 1
+    setEditPronouns(pronouns)
+    setAgentEditStatus(null)
+  }
 
   const editingAgentMutating = editingAgent ? agentMutations.has(editingAgent.id) : false
   const systemPromptBytes = useMemo(() => agentSystemPromptBytes(systemPrompt), [systemPrompt])
@@ -113,12 +126,15 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const systemPromptLimitKiB = AGENT_SYSTEM_PROMPT_MAX_BYTES / 1024
   const parsedEditStepLimit = parseAgentStepLimit(editStepLimit)
   const editStepLimitError = 'error' in parsedEditStepLimit ? parsedEditStepLimit.error : null
+  const parsedEditPronouns = parseAgentPronouns(editPronouns)
+  const editPronounsError = 'error' in parsedEditPronouns ? parsedEditPronouns.error : null
   const newAgentNameTaken = agentNameTaken(agents, agentName, null)
   const editAgentNameTaken = agentNameTaken(agents, editAgentName, editingAgentId)
   const editingAgentDirty = editingAgent
-    ? editStepLimitError !== null || agentDraftIsDirty(editingAgent, {
+    ? editStepLimitError !== null || editPronounsError !== null || agentDraftIsDirty(editingAgent, {
       name: editAgentName, systemPrompt: editSystemPrompt,
       stepLimit: 'value' in parsedEditStepLimit ? parsedEditStepLimit.value : null,
+      pronouns: 'value' in parsedEditPronouns ? parsedEditPronouns.value : [],
     })
     : false
 
@@ -184,9 +200,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!editingAgentId || editSystemPromptTooLarge || !('value' in parsedEditStepLimit)
+    if (!editingAgentId || editSystemPromptTooLarge || !('value' in parsedEditStepLimit) || !('value' in parsedEditPronouns)
         || !tryAcquireAgentMutation(editingAgentId)) return
     const stepLimit = parsedEditStepLimit.value
+    const pronouns = parsedEditPronouns.value
     const agentId = editingAgentId
     const editorGeneration = editorGenerationRef.current
     const draftGeneration = editDraftGenerationRef.current
@@ -202,7 +219,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
-        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit }, 'PUT'),
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit, pronouns }, 'PUT'),
         () => {
           acknowledged = true
           if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
@@ -225,6 +242,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         setEditAgentName(updated.name)
         setEditSystemPrompt(updated.systemPrompt)
         setEditStepLimit(updated.stepLimit?.toString() ?? '')
+        setEditPronouns(pronounEntries(updated.pronouns))
         setAgentEditStatus('Saved.')
       }
     } catch (reason) {
@@ -397,7 +415,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
                     {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
                   </span>
-                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
+                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null || editPronounsError !== null} type="submit">
                     {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                   </button>
                 </>}
@@ -408,6 +426,23 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
                   <input aria-describedby={editAgentNameTaken ? 'edit-agent-name-taken' : undefined} autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                   {editAgentNameTaken && <small className="agent-name-taken" id="edit-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
+                </section>
+                <section className={`${workspaceClasses.surface} agent-pronouns-surface`} aria-labelledby="agent-pronouns-title">
+                  <WorkspaceSurfaceHeader description="Optional, up to three. In voice channels, Audience treats a line that uses one of them without a “you” as talk about the agent, not to it." title="Pronouns" titleId="agent-pronouns-title" />
+                  <fieldset aria-describedby={editPronounsError ? 'edit-agent-pronouns-error' : undefined} className="agent-pronouns-fields">
+                    <legend className="visually-hidden">Pronouns</legend>
+                    {editPronouns.map((pronoun, index) => (
+                      <input aria-invalid={editPronounsError !== null} aria-label={`Pronoun ${index + 1} of ${AGENT_PRONOUNS_MAX}`} autoCapitalize="none" autoComplete="off" id={`edit-agent-pronoun-${index + 1}`} key={index} maxLength={AGENT_PRONOUN_MAX_LENGTH * 2} spellCheck={false} value={pronoun}
+                        onChange={(e) => changePronouns(editPronouns.map((entry, at) => at === index ? e.target.value : entry))} />
+                    ))}
+                  </fieldset>
+                  <div aria-label="Pronoun presets" className="agent-pronoun-presets" role="group">
+                    {AGENT_PRONOUN_PRESETS.map((preset) => (
+                      <button className="secondary-button" key={preset.join('/')} onClick={() => changePronouns(pronounEntries(preset))} type="button">{preset.join('/')}</button>
+                    ))}
+                    <button className="secondary-button" disabled={editPronouns.every((entry) => entry === '')} onClick={() => changePronouns(pronounEntries([]))} type="button">Clear</button>
+                  </div>
+                  {editPronounsError && <small id="edit-agent-pronouns-error" role="alert">{editPronounsError}</small>}
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
                   <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent. It takes precedence over the instruction files below where they conflict." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
