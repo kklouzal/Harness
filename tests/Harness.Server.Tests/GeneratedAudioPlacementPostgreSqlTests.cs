@@ -230,6 +230,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed class SpeechTextProvider : IProviderPlugin, IProviderTextToSpeechCapability
     {
         internal List<string> Requests { get; } = [];
+        internal List<string?> ContextIds { get; } = [];
         internal string? FailOn { get; init; }
         internal Func<string, Task>? OnSynthesize { get; init; }
 
@@ -241,6 +242,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             if (request.Text == FailOn) throw new ProviderUnavailableException("Speech provider is down.");
             if (OnSynthesize is not null) await OnSynthesize(request.Text);
             Requests.Add(request.Text);
+            ContextIds.Add(request.ContextId);
             await destination.WriteAsync(Encoding.UTF8.GetBytes("speech:" + request.Text), cancellationToken);
             return new("audio/wav");
         }

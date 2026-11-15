@@ -216,6 +216,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(["speech:" + First, "speech:" + Second, "speech:Would you like to hear more?"], session.Player.Played);
                 Assert.Equal([true, false, false], session.Player.Quiet);
                 Assert.Equal([true, true, false], session.Player.Continues);
+                // Every chunk of the one reply names the same speech context: the reply's delivery.
+                Assert.Equal(Enumerable.Repeat<string?>(item.Id.ToString("N"), 3), session.Tts.ContextIds);
                 // One row, played, holding the reply as it was spoken; the stream is released.
                 Assert.Equal($"played|true||{First} {Second} Would you like to hear more?", await session.RowAsync());
                 Assert.Equal(1L, await ScalarAsync<long>(voice.Cs, "SELECT count(*) FROM channel_voice_outbox WHERE owner_user_id=@id", voice.Owner));

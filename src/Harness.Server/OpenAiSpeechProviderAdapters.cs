@@ -5,6 +5,9 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 {
     internal const string HttpClientName = "openai.speech";
     internal static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(3);
+    // A standalone request omits context_id rather than sending null.
+    private static readonly JsonSerializerOptions RequestJsonOptions =
+        new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
 
     /// <summary>
     /// One <c>GET v1/models</c> with the provider's credential. The OpenAI speech API has no health route and many
@@ -118,8 +121,9 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             model = provider.Model,
             input = text,
             voice,
-            response_format = "wav"
-        });
+            response_format = "wav",
+            context_id = input.ContextId
+        }, RequestJsonOptions);
         if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
             throw new InvalidOperationException("Text-to-speech request exceeded the 4 MiB limit.");
 
