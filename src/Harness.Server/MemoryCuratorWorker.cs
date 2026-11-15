@@ -380,8 +380,12 @@ internal sealed class MemoryCuratorWorker(
             foreach (var path in first.ConflictPaths)
                 if (await wikiStore.GetAsync(first.OwnerUserId, first.AgentId, path, token) is { } page) conflictPages.Add(page);
             if (conflictPages.Count == 0)
-                return new([], [], [], []) { Requests = requests, Outcomes = [new(first.Id, "not_retained",
-                    "page_gone: every page this nomination conflicted with was removed or renamed before its change review.", [])] };
+                return new([], [], [], [])
+                {
+                    Requests = requests,
+                    Outcomes = [new(first.Id, "not_retained",
+                    "page_gone: every page this nomination conflicted with was removed or renamed before its change review.", [])]
+                };
         }
         var recentPages = await wikiStore.ListRecentAsync(first.OwnerUserId, first.AgentId, MaxContextPages, token);
         var pageQuery = BuildPageQuery(requests) ?? "";

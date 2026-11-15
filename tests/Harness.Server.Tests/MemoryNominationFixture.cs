@@ -57,7 +57,7 @@ internal sealed class MemoryNominationFixture
     }
 
     internal async Task<Guid> MessageAsync(Guid conversation, string role, string content, bool multiUser, CancellationToken token,
-        bool tool = false, (string Label, string NativeId)? speaker = null, DateTime? at = null)
+        bool tool = false, (string Label, string NativeId)? speaker = null, DateTime? at = null, bool voice = false)
     {
         var (run, message) = (Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(token, """
@@ -78,9 +78,9 @@ internal sealed class MemoryNominationFixture
             await ExecuteAsync(token, """
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
                         native_user_id,native_message_id,content,channel_mode,status,conversation_id,run_id,sender_label)
-                    VALUES(gen_random_uuid(),@owner,@account,@key,'message','group','room',@native,@key,@content,'text','admitted',
+                    VALUES(gen_random_uuid(),@owner,@account,@key,'message','group','room',@native,@key,@content,@mode,'admitted',
                         @conversation,@run,@label);
-                """, ("owner", Owner), ("account", account), ("key", Guid.NewGuid().ToString("N")), ("native", who.NativeId),
+                """, ("owner", Owner), ("account", account), ("key", Guid.NewGuid().ToString("N")), ("native", who.NativeId), ("mode", voice ? "voice" : "text"),
                 ("content", content), ("conversation", conversation), ("run", run), ("label", who.Label));
         return message;
     }

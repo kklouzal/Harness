@@ -67,7 +67,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
                 return Task.FromResult<object>(new
                 {
-                    operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                    operations = Array.Empty<object>(),
+                    suppressMemoryIds = Array.Empty<string>(),
+                    loadPageIds = Array.Empty<string>(),
                     outcomes = new[] { new { requestId = request.ToString("D"), status = "needs_change", reason = "It corrects the repository location.", pagePaths = new[] { page.Path } } }
                 });
             }
@@ -240,7 +242,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal("assistant report", Assert.Single(edit.GetProperty("evidence").EnumerateArray()).GetProperty("source").GetString());
             return Task.FromResult<object>(new
             {
-                operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                operations = Array.Empty<object>(),
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
                 outcomes = new[] { new { requestId = request.ToString("D"), status = "not_retained", reason = "An unsupported report cannot change the preference.", pagePaths = Array.Empty<string>() } }
             });
         });
@@ -276,7 +280,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal(("group participant", "Dana"), (evidence.GetProperty("source").GetString(), Assert.Single(evidence.GetProperty("speakers").EnumerateArray()).GetString()));
             return Task.FromResult<object>(new
             {
-                operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                operations = Array.Empty<object>(),
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
                 outcomes = new[] { report, group }.Select(id => new { requestId = id.ToString("D"), status = "not_retained", reason = "Withdrawn or not durable.", pagePaths = Array.Empty<string>() }).ToArray()
             });
         });

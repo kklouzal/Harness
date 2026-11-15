@@ -163,7 +163,7 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
             }
         }
         report["attempts"] = attempts;
-        report["valid"] = report.ContainsKey(stage == DreamSkillStage.Stage ? "signals" : "edits");
+        report["valid"] = report.ContainsKey(stage == DreamSkillStage.Stage ? "signals" : "memories");
         report["seconds"] = Math.Round(watch.Elapsed.TotalSeconds, 1);
         report["completionTokens"] = attempts.Sum(item => item!["completionTokens"]?.GetValue<int>() ?? 0);
         Directory.CreateDirectory(outputPath);
