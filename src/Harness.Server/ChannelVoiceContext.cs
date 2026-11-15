@@ -56,7 +56,11 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         _maxTranscripts = Setting(configuration, "MaxTranscriptsPerChannel", 2_000, 1, 100_000);
         _maxCharacters = Setting(configuration, "MaxTranscriptCharactersPerChannel", 1_000_000, 1, 10_000_000);
         _maxParticipants = Setting(configuration, "MaxRetainedParticipants", 10_000, 1, ChannelVoiceContract.MaxParticipants);
+        Presence = new(clock);
     }
+
+    /// <summary>The rooms' presence over time, from the rosters this store accepts (Audience's roster: ChannelAddresseeShadow).</summary>
+    internal ChannelVoicePresenceTimeline Presence { get; }
 
     private static int Setting(IConfiguration configuration, string name, int fallback, int minimum, int maximum)
     {
@@ -86,6 +90,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                 if (session.Status != "connected" || !session.CanListen || sessionId is null || sessionId == Guid.Empty)
                 {
                     _accounts.Remove(account.Id, out retired);
+                    Presence.Lose(account.Id);
                     return;
                 }
                 var now = _clock.GetUtcNow().UtcDateTime;
@@ -104,6 +109,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                 if (retainedCount > _maxParticipants || fresh && !_accounts.ContainsKey(account.Id) && _accounts.Count >= MaxAccounts)
                 {
                     _accounts.Remove(account.Id, out retired);
+                    Presence.Lose(account.Id);
                     if (fresh) rejected = context;
                     throw new ChannelProtocolException("Voice live context participant/account capacity exceeded; context was retired.");
                 }
@@ -125,6 +131,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                 context.ObservedAt = now;
                 Prune(context, now);
                 _accounts[account.Id] = context;
+                Presence.Observe(new(account.Id, account.StateNamespace, session.ScopeId!, session.ConversationId!), present);
                 if (fresh) retired = prior;
             }
         }
@@ -288,7 +295,10 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         lock (_gate)
             if (_accounts.TryGetValue(accountId, out var context)
                 && (runtimeRevision is null || context.Revision == runtimeRevision))
+            {
                 _accounts.Remove(accountId, out retired);
+                Presence.Lose(accountId);
+            }
         retired?.Lifetime.Retire();
     }
 
@@ -298,7 +308,10 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         lock (_gate)
             if (_accounts.TryGetValue(accountId, out var context) && context.Session.ScopeId == scopeId
                 && (runtimeRevision is null || context.Revision == runtimeRevision))
+            {
                 _accounts.Remove(accountId, out retired);
+                Presence.Lose(accountId);
+            }
         retired?.Lifetime.Retire();
     }
 
@@ -309,7 +322,10 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         {
             if (!_accounts.TryGetValue(accountId, out var context)) return;
             if (!targets.Any(t => t.ScopeId == context.Session.ScopeId && t.ConversationId == context.Session.ConversationId))
+            {
                 _accounts.Remove(accountId, out retired);
+                Presence.Lose(accountId);
+            }
             else
                 Prune(context, _clock.GetUtcNow().UtcDateTime);
         }

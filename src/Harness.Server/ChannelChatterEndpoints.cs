@@ -69,7 +69,8 @@ internal static class ChannelChatterEndpoints
                    (SELECT m.id FROM messages m WHERE m.run_id=e.run_id AND m.owner_user_id=e.owner_user_id AND m.role='user'
                     ORDER BY m.created_at, m.id LIMIT 1),
                    s.release, s.latency_ms, s.error, s.agent_probability, s.unclear, s.to_group, s.people::text,
-                   s.live_decision, s.live_reason, s.legacy_decision, s.shadow_decision, s.shadow_reason
+                   s.live_decision, s.live_reason, s.legacy_decision, s.shadow_decision, s.shadow_reason,
+                   s.roster_source, s.present_count, s.active_speakers, s.crowded
             FROM channel_addressee_scores s
             JOIN channel_inbound_events e ON e.id=s.event_id AND e.owner_user_id=s.owner_user_id
             LEFT JOIN channel_allowed_users u ON u.binding_id=s.binding_id AND u.owner_user_id=s.owner_user_id AND u.native_user_id=e.native_user_id
@@ -139,6 +140,16 @@ internal static class ChannelChatterEndpoints
                     shadow = Text(20),
                     shadowReason = Text(21),
                 },
+                // Where the people came from and how crowded the room was; null on rows scored before schema 37.
+                roster = Text(22) is { } source
+                    ? new
+                    {
+                        source,
+                        present = reader.IsDBNull(23) ? (int?)null : reader.GetInt32(23),
+                        speakers = reader.GetInt32(24),
+                        crowded = reader.GetBoolean(25),
+                    }
+                    : null,
             },
         };
     }

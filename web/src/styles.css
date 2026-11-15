@@ -1803,6 +1803,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .chatter-score[open] > summary::before { content: "▾"; }
 .chatter-score-top { color: var(--color-text-soft); font-weight: 600; }
 .chatter-score-error { color: var(--color-error-text); font-weight: 600; }
+.chatter-score-crowded { color: var(--color-warning-text); font-weight: 600; }
 .chatter-decisions { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
 .chatter-decision { padding: 0 0.375rem; border: 1px solid var(--color-border-strong); border-radius: 999px; color: var(--color-text-soft); }
 .chatter-decision[data-decision="respond"] { font-weight: 600; }

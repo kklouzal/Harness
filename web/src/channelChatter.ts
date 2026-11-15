@@ -31,6 +31,17 @@ export type ChatterScore = {
     shadow: ChatterDecision | null
     shadowReason: 'call' | 'score' | 'follow_up' | 'native' | 'always' | 'none' | null
   }
+  /** Where the people came from and how crowded the room was; null on scores recorded before it was kept (schema 37). */
+  roster: ChatterRoster | null
+}
+export type ChatterRoster = {
+  source: 'presence' | 'recent_speakers' | 'activity'
+  /** People in the voice room besides the bot and the speaker; null unless the source is presence. */
+  present: number | null
+  /** People besides the speaker who spoke in the 5 minutes before the line. */
+  speakers: number
+  /** Too many people for Audience: the threshold did not admit. */
+  crowded: boolean
 }
 export type ChannelChatterItem = {
   eventId: string
@@ -59,6 +70,15 @@ const DECISIONS = ['respond', 'ignore'] as const
 const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'none'] as const
 const SHADOW_REASONS = ['call', 'score', 'follow_up', 'native', 'always', 'none'] as const
 const MAX_PEOPLE = 8
+const ROSTER_SOURCES = ['presence', 'recent_speakers', 'activity'] as const
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
+
+function decodeRoster(value: unknown): ChatterRoster | null {
+  if (value === null) return null
+  if (!isRecord(value) || !isOneOf(ROSTER_SOURCES, value.source) || !count(value.speakers) || typeof value.crowded !== 'boolean'
+    || !(value.source === 'presence' ? count(value.present) : value.present === null)) throw new Error(INVALID)
+  return { source: value.source, present: value.present as number | null, speakers: value.speakers, crowded: value.crowded }
+}
 
 const text = (value: unknown): value is string => typeof value === 'string'
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -91,6 +111,7 @@ function decodeScore(value: unknown): ChatterScore {
     top: value.top === null ? null : decodePerson(value.top), people: value.people.map(decodePerson),
     decisions: { live: d.live, liveReason: d.liveReason, legacy: d.legacy,
       shadow: d.shadow as ChatterDecision | null, shadowReason: d.shadowReason as ChatterScore['decisions']['shadowReason'] },
+    roster: decodeRoster(value.roster),
   }
 }
 
@@ -459,6 +480,19 @@ export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveRe
 }
 export const SHADOW_REASON_TEXT: Readonly<Record<NonNullable<ChatterScore['decisions']['shadowReason']>, string>> = {
   call: 'name called', score: 'high score', follow_up: 'follow-up', native: 'mention or reply', always: 'always passes', none: 'no trigger',
+}
+
+export const ROSTER_SOURCE_TEXT: Readonly<Record<ChatterRoster['source'], string>> = {
+  presence: 'live', recent_speakers: 'recent speakers', activity: 'week\'s writers',
+}
+
+/** The roster line of a score's details: "live, 3 present, 1 speaking", and "crowded" when Audience could not admit. */
+export function rosterText(roster: ChatterRoster): string {
+  const parts = [ROSTER_SOURCE_TEXT[roster.source]]
+  if (roster.present !== null) parts.push(`${roster.present} present`)
+  parts.push(`${roster.speakers} speaking`)
+  if (roster.crowded) parts.push('crowded')
+  return parts.join(', ')
 }
 
 export const CHATTER_STATE_TEXT: Readonly<Record<ChannelChatterItem['state'], string>> = {
