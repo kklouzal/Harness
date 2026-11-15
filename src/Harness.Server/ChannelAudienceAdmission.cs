@@ -117,6 +117,24 @@ internal sealed class ChannelAudienceAdmission(
         END $audience_live_reason$;
         """;
 
+    // Schema 39: an event admitted (or waiting to be) because the threshold alone addressed it says so
+    // (channel_inbound_events.disposition_detail = 'audience'), so a score written after admission, such as an edited
+    // admitted message's new one, keeps the reason. Rows the threshold answered before schema 39 give their events it.
+    internal const string AdmittedDetailSql = """
+        DO $audience_detail$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_inbound_events'::regclass
+                AND conname='channel_inbound_events_disposition_detail_check' AND pg_get_constraintdef(oid) LIKE '%audience%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT IF EXISTS channel_inbound_events_disposition_detail_check;
+                ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_disposition_detail_check
+                    CHECK (disposition_detail IS NULL OR disposition_detail IN ('name_mentioned', 'audience'));
+                UPDATE channel_inbound_events e SET disposition_detail='audience'
+                FROM channel_addressee_scores s
+                WHERE s.event_id=e.id AND s.live_decision='respond' AND s.live_reason='audience' AND e.disposition_detail IS NULL
+                    AND e.status IN ('received', 'processing', 'admitted');
+            END IF;
+        END $audience_detail$;
+        """;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
@@ -138,9 +156,11 @@ internal sealed class ChannelAudienceAdmission(
     /// <summary>
     /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
     /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
-    /// message already scored live (a requeued one) keeps its first score and the decision it recorded, and is not scored
-    /// again; an edit retires the score (<see cref="ChannelAddresseeScores.RetireSql"/>), so an edited message is scored
-    /// again with its new text. Dispose the verdict once the message is finished.
+    /// message already scored live (a requeued one) keeps its first score and is not scored again: a recorded
+    /// <see cref="LiveReason"/> decision stands, and any other (it passed for a reason that may no longer hold, such as a
+    /// pending question since answered) is decided again by the current threshold from the stored score. An edit retires
+    /// the score (<see cref="ChannelAddresseeScores.RetireSql"/>), so an edited message is scored again with its new text.
+    /// Dispose the verdict once the message is finished.
     /// </summary>
     internal async Task<Verdict?> ScoreAsync(ChannelInboundReceipt receipt, Guid conversationId, CancellationToken cancellationToken)
     {
@@ -159,10 +179,13 @@ internal sealed class ChannelAudienceAdmission(
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName) == ChannelNameUse.Called;
         if (addressed) return null;
-        // A requeued message (it waited for a busy conversation) keeps the decision its row records, so the row and the
-        // outcome agree even when the threshold changed meanwhile.
+        // A requeued message (it waited for a busy conversation) keeps a threshold decision its row records, even when the
+        // threshold changed meanwhile. A row that says it passed for another reason (a pending question) records a
+        // condition of the conversation, which admission checks again: the threshold then applies to the stored score as
+        // it would have at the first claim. A row whose decision does not hold is rewritten by the shadow worker.
         if (candidate.ScoredReason is { } scored)
-            return new(this, receipt, bindingId, binding, candidate, scored == LiveReason,
+            return new(this, receipt, bindingId, binding, candidate,
+                scored == LiveReason || Admits(candidate.StoredTopProbability, true, candidate.Threshold),
                 null, null, null, null, null, Registered: false);
 
         // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
@@ -231,8 +254,9 @@ internal sealed class ChannelAudienceAdmission(
     }
 
     /// <param name="ScoredReason">The live reason of the message's score row when it has one (scored by an earlier claim).</param>
+    /// <param name="StoredTopProbability">That row's P(agent) when the agent was its top person in a room that was not crowded, else null.</param>
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
-        ChannelVoiceRoom? Room);
+        double? StoredTopProbability, ChannelVoiceRoom? Room);
 
     // The binding's threshold where it applies, the agent's name, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
@@ -242,7 +266,11 @@ internal sealed class ChannelAudienceAdmission(
     {
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id, b.audience_threshold, e.content, COALESCE(e.occurred_at, e.created_at),
-                   s.live_reason, a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id
+                   s.live_reason, a.id, a.state_namespace, b.native_scope_id, b.native_conversation_id,
+                   CASE WHEN s.crowded IS FALSE AND s.people IS NOT NULL AND NOT EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(s.people) person
+                       WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability)
+                   THEN s.agent_probability END
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -259,7 +287,7 @@ internal sealed class ChannelAudienceAdmission(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetDouble(2), reader.GetString(3),
-            reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(10) ? null : reader.GetDouble(10),
             AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 reader.GetString(9)));
     }
@@ -276,8 +304,9 @@ internal sealed class ChannelAudienceAdmission(
         private int _recorded;
 
         /// <summary>
-        /// The row for the decision admission took: responded (by the threshold, or for a reason that always passes) or
-        /// left unaddressed (<paramref name="detail"/>: the name was mentioned, not called). Call it only once that
+        /// The row for the decision admission took: responded (<paramref name="detail"/> <see cref="LiveReason"/>: by the
+        /// threshold alone; otherwise for a reason that always passes) or left unaddressed (<paramref name="detail"/>: the
+        /// name was mentioned, not called). Call it only once that
         /// decision applied. A message that already had its row, or whose scene could not be read, writes nothing (the
         /// shadow worker scores the latter later), and neither does one deleted or edited since it was claimed
         /// (<see cref="ChannelAddresseeShadowWorker.InsertAsync"/>). A failed write leaves the message as decided: logged,
@@ -287,7 +316,7 @@ internal sealed class ChannelAudienceAdmission(
         {
             if (!Registered || Scene is null || Request is null || Interlocked.Exchange(ref _recorded, 1) == 1) return;
             var live = new ShadowLive(responded,
-                responded ? Admits ? LiveReason : "always" : detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none");
+                responded ? detail == LiveReason ? LiveReason : "always" : detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none");
             var decisions = ChannelAddresseeRequests.Decide(Scene, live, Answer);
             try
             {

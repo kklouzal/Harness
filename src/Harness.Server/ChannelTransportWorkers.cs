@@ -410,13 +410,16 @@ internal sealed class ChannelInboxStore(
     }
 
     // steering: the active run that may take this waiting message at a tool-group
-    // boundary (RunSteeringStore); recomputed, or cleared, at every attempt.
+    // boundary (RunSteeringStore); recomputed, or cleared, at every attempt. dispositionDetail: why a message
+    // that waits to be answered addresses the agent (ChannelAudienceAdmission.LiveReason), kept by that delivery;
+    // also recomputed at every attempt.
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
         string disposition,
         CancellationToken cancellationToken,
-        ChannelSteeringTarget? steering = null)
+        ChannelSteeringTarget? steering = null,
+        string? dispositionDetail = null)
     {
         const string sql = """
             UPDATE channel_inbound_events
@@ -426,6 +429,7 @@ internal sealed class ChannelInboxStore(
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
                 steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
                 steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,
+                disposition_detail = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @detail END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
@@ -439,6 +443,7 @@ internal sealed class ChannelInboxStore(
             command.Parameters.AddWithValue("delay", delay);
             command.Parameters.Add("steering_run", NpgsqlDbType.Uuid).Value = (object?)steering?.RunId ?? DBNull.Value;
             command.Parameters.Add("steering_binding", NpgsqlDbType.Uuid).Value = (object?)steering?.BindingId ?? DBNull.Value;
+            command.Parameters.Add("detail", NpgsqlDbType.Text).Value = (object?)dispositionDetail ?? DBNull.Value;
             changed = await command.ExecuteNonQueryAsync(cancellationToken);
         }
         if (changed == 1) wakeSignal.Signal();
@@ -840,8 +845,8 @@ internal sealed class ChannelInboxWorker(
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
             : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, audience is { Admits: true }, cancellationToken);
-        // The score row records the addressing decision: answered (admitted, or waiting to be) or, once the event is ignored
-        // as read (below), left unaddressed.
+        // The score row records the addressing decision: answered (admitted, or waiting to be; by the threshold alone when
+        // the admission's detail says so) or, once the event is ignored as read (below), left unaddressed.
         if (audience is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
                 or ConversationTurnAdmissionStatus.Busy or ConversationTurnAdmissionStatus.CompactionPending
                 or ConversationTurnAdmissionStatus.WakePending)
@@ -863,7 +868,7 @@ internal sealed class ChannelInboxWorker(
                 // at its next tool-group boundary, or it becomes the next turn as before.
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     steeringTarget is null ? "waiting_for_active_run" : "waiting_for_steering_boundary",
-                    cancellationToken, steeringTarget);
+                    cancellationToken, steeringTarget, admission.DispositionDetail);
                 break;
             case ConversationTurnAdmissionStatus.CompactionPending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
@@ -1081,6 +1086,7 @@ internal sealed class ChannelInboxWorker(
                     reader.IsDBNull(6) ? null : reader.GetString(6));
         }
         string? agentName = null;
+        string? admittedDetail = null;
         // A group text binding with the requirement answers only what addresses the agent (ChannelAddressedTurns).
         var addressedOnly = requireAgentName && receipt.ChannelMode == "text" && receipt.ConversationKind == "group";
         if (requireAgentName && (receipt.ChannelMode == "voice" || addressedOnly))
@@ -1099,14 +1105,17 @@ internal sealed class ChannelInboxWorker(
             if (agentName is null)
                 return new(ConversationTurnAdmissionStatus.NotFound);
             // A turn command and an answer (a question's control, or any message while a question is pending in the
-            // conversation, which admission takes as its answer) always pass, and so does a message the binding's
-            // Audience threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission) while
-            // the locked binding still has a threshold.
-            if (!(audienceAdmits && audienceThreshold) && (addressedOnly
-                    ? commandTurn is null && receipt.QuestionId is null
-                        && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
-                        && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
-                    : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) != ChannelNameUse.Called))
+            // conversation, which admission takes as its answer) always pass. So does a message the binding's Audience
+            // threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission) while the locked
+            // binding still has a threshold; it is admitted by the threshold (detail "audience", which its event and score
+            // keep) only when nothing else addresses it, so legacy and shadow see the other reason.
+            var addressed = addressedOnly
+                ? commandTurn is not null || receipt.QuestionId is not null
+                    || ChannelAddressedTurns.Addresses(receipt, agentName, botId)
+                    || await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
+                : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName) == ChannelNameUse.Called;
+            if (!addressed && audienceAdmits && audienceThreshold) admittedDetail = ChannelAudienceAdmission.LiveReason;
+            else if (!addressed)
             {
                 // The skipped text message belongs to this conversation only (ChannelAddressedTurns.StampAsync).
                 if (addressedOnly)
@@ -1122,10 +1131,10 @@ internal sealed class ChannelInboxWorker(
         // none of which voice ingress produces) may join or replace other voice turns.
         if (receipt.ChannelMode == "voice" && voiceCoalescing && commandTurn is null && attachmentIds.Count == 0
             && receipt.Attachments.Count == 0 && receipt.QuestionId is null && receipt.RepliedTo is null)
-            return await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
+            return Decided(await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
                 new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName,
                     AudienceScored: agentName is not null && audienceThreshold),
-                senderLabel, cancellationToken);
+                senderLabel, admittedDetail, cancellationToken));
         var projected = ProjectContent(receipt with
         {
             // Files left out at staging are named after the text, so the model knows they were sent.
@@ -1149,14 +1158,18 @@ internal sealed class ChannelInboxWorker(
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
-            return outcome;
+            return Decided(outcome);
         await AdmitEventAsync(connection, transaction, receipt.Id, bindingId, conversationId, outcome.RunId!.Value,
-            senderLabel, replyLabel, cancellationToken);
+            senderLabel, replyLabel, admittedDetail, cancellationToken);
         if (carriesContext)
             await ChannelAddressedTurns.MarkCarriedAsync(connection, transaction, receipt, bindingId, conversationId, createdAt,
                 cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return outcome;
+        return Decided(outcome);
+
+        // Admitted (or waiting to be) by the threshold alone: the caller's score row and requeue say so.
+        ConversationTurnAdmissionOutcome Decided(ConversationTurnAdmissionOutcome decided) =>
+            admittedDetail is null ? decided : decided with { DispositionDetail = admittedDetail };
     }
 
     private static async Task<bool> HasPendingQuestionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -1170,15 +1183,16 @@ internal sealed class ChannelInboxWorker(
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    // Marks the claimed event admitted to its run, which it becomes the channel origin of.
+    // Marks the claimed event admitted to its run, which it becomes the channel origin of. detail: why it addresses the
+    // agent when the binding's Audience threshold alone did (ChannelAudienceAdmission.LiveReason), else null.
     private static async Task AdmitEventAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid eventId, Guid bindingId, Guid conversationId, Guid runId, string senderLabel, string? replyLabel,
-        CancellationToken cancellationToken)
+        string? detail, CancellationToken cancellationToken)
     {
         const string admitSql = """
             WITH admitted AS (
                 UPDATE channel_inbound_events
-                SET status='admitted', disposition='turn_admitted', disposition_detail=NULL,
+                SET status='admitted', disposition='turn_admitted', disposition_detail=@detail,
                     binding_id=@binding_id, conversation_id=@conversation_id,
                     run_id=@run_id, sender_label=@sender_label, reply_label=@reply_label,
                     lease_until=NULL, error=NULL,
@@ -1202,6 +1216,7 @@ internal sealed class ChannelInboxWorker(
         admit.Parameters.AddWithValue("id", eventId);
         admit.Parameters.AddWithValue("sender_label", senderLabel);
         ChannelInboxStore.AddNullableText(admit, "reply_label", replyLabel);
+        ChannelInboxStore.AddNullableText(admit, "detail", detail);
         if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
     }
@@ -1220,6 +1235,7 @@ internal sealed class ChannelInboxWorker(
         DateTime createdAt,
         ChannelVoiceCoalescing.Route route,
         string senderLabel,
+        string? admittedDetail,
         CancellationToken cancellationToken)
     {
         var head = new ChannelVoiceCoalescing.Utterance(receipt.Id, turnRevision, receipt.NativeUserId, senderLabel,
@@ -1269,7 +1285,7 @@ internal sealed class ChannelInboxWorker(
         if (outcome.Status == ConversationTurnAdmissionStatus.Replayed && candidate is not null)
             throw new InvalidOperationException("A superseding voice turn replayed an earlier admission.");
         await AdmitEventAsync(connection, transaction, receipt.Id, route.BindingId, route.ConversationId,
-            outcome.RunId!.Value, senderLabel, null, cancellationToken);
+            outcome.RunId!.Value, senderLabel, null, admittedDetail, cancellationToken);
         await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
             supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
