@@ -471,6 +471,96 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task AVoiceAnswerToTheAgentsQuestionPassesAndALineOverHerReplyDoesNot()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-audience-reply-{Guid.NewGuid():N}", "Channel audience reply"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId, called, run) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                async Task SeedAsync(string sql, Guid reply)
+                {
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand(sql, connection);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("account", accountId);
+                    seed.Parameters.AddWithValue("binding", bindingId);
+                    seed.Parameters.AddWithValue("agent", conversation.AgentId);
+                    seed.Parameters.AddWithValue("conversation", conversation.Id);
+                    seed.Parameters.AddWithValue("called", called);
+                    seed.Parameters.AddWithValue("run", run);
+                    seed.Parameters.AddWithValue("reply", reply);
+                    await seed.ExecuteNonQueryAsync();
+                }
+                // The speaker called Nova; her reply to them, a question, finished playing four seconds ago.
+                await SeedAsync("""
+                    UPDATE agents SET name='Nova' WHERE id=@agent;
+                    UPDATE channel_bindings SET audience_threshold=0.95 WHERE id=@binding;
+                    INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind, native_scope_id,
+                            native_conversation_id, native_user_id, native_user_display_name, native_message_id, content, status,
+                            disposition, channel_mode, binding_id, conversation_id, occurred_at, created_at)
+                        VALUES (@called, @owner, @account, 'c1', 'message', 'group', 'server', 'channel', 'allowed', 'Kyle', 'c1',
+                            'Nova, play a song', 'admitted', 'turn_admitted', 'voice', @binding, @conversation,
+                            now() - interval '30 seconds', now() - interval '30 seconds');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, channel_origin_event_id)
+                        VALUES (@run, @owner, @conversation, 'succeeded', now() - interval '29 seconds', @called);
+                    INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                            native_scope_id, native_conversation_id, content, status, first_audio_at, completed_at, created_at)
+                        VALUES (@reply, @owner, @account, @binding, @called, @run, 'server', 'channel', 'Which lamp should I dim?',
+                            'played', now() - interval '20 seconds', now() - interval '4 seconds', now() - interval '25 seconds');
+                    """, Guid.NewGuid());
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var probability = 0.2;
+                var model = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, probability, 0.01) };
+                var worker = CreateAudienceInboxWorker(factory, inbox, CreateAudienceAdmission(factory, connectionString, model));
+                async Task<string> SendAsync(string id, string text)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text) with { ChannelMode = "voice" }, CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return await ScalarAsync<string>(connectionString, """
+                        SELECT e.status || '/' || s.live_decision || '/' || s.live_reason FROM channel_inbound_events e
+                        JOIN channel_addressee_scores s ON s.event_id=e.id WHERE e.id=@id
+                        """, receipt.Id);
+                }
+
+                // Her question answered within ten seconds, nobody else speaking since: addressed although the model is unsure.
+                Assert.Equal("admitted/respond/audience", await SendAsync("a1", "the second one"));
+                Assert.Equal(1, model.Calls);
+
+                // A new reply of hers is still playing: a line over it is not for her, however sure the model is.
+                await SeedAsync("""
+                    WITH next AS (
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, channel_origin_event_id)
+                            VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded', now() - interval '3 seconds', @called) RETURNING id)
+                    INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                            native_scope_id, native_conversation_id, content, status, first_audio_at, created_at)
+                        SELECT @reply, @owner, @account, @binding, @called, next.id, 'server', 'channel', 'Here it comes.',
+                            'playing', now() - interval '1 second', now() - interval '2 seconds' FROM next;
+                    """, Guid.NewGuid());
+                probability = 0.999;
+                Assert.Equal("ignored/ignore/none", await SendAsync("a2", "oh that is so good"));
+
+                // Its playback was lost (recovery settled it indeterminate, with no completion): it ended then, not at every later line.
+                await SeedAsync("""
+                    UPDATE channel_voice_outbox SET status='indeterminate', updated_at=now() - interval '1 second'
+                    WHERE id=(SELECT id FROM channel_voice_outbox WHERE owner_user_id=@owner AND status='playing');
+                    """, Guid.NewGuid());
+                // (Admitted, or waiting for the conversation's earlier turn: the score row records the decision either way.)
+                Assert.EndsWith("/respond/audience", await SendAsync("a3", "turn the lamp a little warmer"), StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
         public async Task AVoiceLineOffersOnlyThePeoplePresentAtItsTimeAndACrowdedRoomNeverAdmits()
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;

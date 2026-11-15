@@ -119,8 +119,15 @@ internal sealed record ShadowCrowd(int? Present, int Speakers, bool Crowded)
 /// </summary>
 internal sealed record ShadowLine(DateTime At, string? NativeUserId, string Text, string? TriggeredBy = null);
 
-/// <summary>The agent's last reply before the line: whom it answered and when it ended (playback end, or sent).</summary>
-internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt);
+/// <summary>
+/// The agent's last reply before the line: whom it answered, when it ended (playback end, or sent; a voice reply still
+/// playing ends at the line), when it began (playback start, or sent) and whether it ended with a question.
+/// </summary>
+internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt, DateTime? StartedAt = null, bool AskedQuestion = false)
+{
+    /// <summary>Whether a reply's text ends with a question mark (after trailing space, quotes and emphasis marks).</summary>
+    internal static bool AsksQuestion(string text) => text.TrimEnd().TrimEnd('"', '\'', '*').EndsWith('?');
+}
 
 /// <summary>Everything one score reads, from the database or a test.</summary>
 internal sealed record ShadowScene(
@@ -575,7 +582,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                     !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
                     : item.Detail == ChannelAudienceAdmission.LiveReason ? ChannelAudienceAdmission.LiveReason
                     : item.Native ? "native"
-                    : ChannelAgentNameMatcher.Classify(item.Content, binding.AgentName) == ChannelNameUse.Called ? "call" : "always");
+                    : ChannelAgentNameMatcher.Classify(item.Content, binding.AgentName, speech: binding.ChannelMode == "voice") == ChannelNameUse.Called ? "call" : "always");
                 var request = ChannelAddresseeRequests.Build(scene);
                 AudienceAnswer? answer = null;
                 double? latency = null;
@@ -731,10 +738,13 @@ internal sealed class ChannelAddresseeShadowWorker(
         var earlier = new List<ShadowLine>();
         ShadowReply? lastReply = null;
         // Voice: a reply whose audio started before the line, played or still playing (scoring follows the line's decision
-        // within seconds, often while the reply still plays); one still playing has not ended, so it ends at the line.
+        // within seconds, often while the reply still plays); one still playing has not ended, so it ends at the line. One
+        // whose playback was lost (indeterminate by recovery, no completion) ended at the latest when recovery settled it.
         var replies = binding.ChannelMode == "voice"
             ? """
-              SELECT COALESCE(o.first_audio_at, o.completed_at), COALESCE(o.completed_at, @at), o.content, origin.native_user_id
+              SELECT COALESCE(o.first_audio_at, o.completed_at),
+                     COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at),
+                     o.content, origin.native_user_id
               FROM channel_voice_outbox o
               LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
               LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
@@ -782,7 +792,7 @@ internal sealed class ChannelAddresseeShadowWorker(
             {
                 var trigger = reader.IsDBNull(3) ? null : reader.GetString(3);
                 earlier.Add(new(reader.GetDateTime(0), null, reader.GetString(2), trigger));
-                lastReply ??= new(trigger, reader.GetDateTime(1));
+                lastReply ??= new(trigger, reader.GetDateTime(1), reader.GetDateTime(0), ShadowReply.AsksQuestion(reader.GetString(2)));
             }
         }
         return new(binding.ChannelMode, binding.AgentName, nativeUserId, content, at, humans, earlier, lastReply, source, crowd);

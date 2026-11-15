@@ -53,7 +53,7 @@ internal static class ChannelAddressedTurns
             foreach (var mention in receipt.Mentions)
                 if (mention.Kind == "user" && mention.NativeId is { } id && SameNativeId(id, botId)) return true;
         }
-        return ChannelAgentNameMatcher.Classify(receipt.Content ?? "", agentName) == ChannelNameUse.Called;
+        return ChannelAgentNameMatcher.Classify(receipt.Content ?? "", agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called;
     }
 
     /// <summary>
