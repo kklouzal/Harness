@@ -15,6 +15,7 @@ import {
   describeNextRetry, describeRoutine, describeRoutineFailure, relativeWhen, sortDreamTranscripts, requeueableFailed,
 } from './memoryStatus.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { RecentWikiChanges } from './WikiHistoryPanel.tsx'
 import type { Agent, MemoryMaintenanceStatus } from './appTypes.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
@@ -240,6 +241,13 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           {status.consolidation && <p>Latest run: {plural(status.consolidation.processedCount, 'page')} checked · {status.consolidation.databasePages.toLocaleString()} of {(status.consolidation.databasePageLimit ?? 0).toLocaleString()} pages compared without a model · {plural(status.consolidation.candidateCount, 'candidate')} · {status.consolidation.ambiguousCount.toLocaleString()} kept unchanged because the plan was uncertain · {plural(status.consolidation.attempts, 'failed attempt')} · {status.consolidation.consolidationComplete ? 'this pass is complete' : 'this pass continues tomorrow'}.</p>}
         </details>
       </section>}
+
+      <section aria-labelledby="memory-status-changes" className={`${workspaceClasses.surface} memory-status-section`}>
+        <WorkspaceSurfaceHeader
+          description="Every change to a Wiki page, by the curator, consolidation or a restore, keeps the version it replaced. Open a change to see what it did, and restore the earlier version if it was wrong."
+          title="Recent Wiki changes" titleId="memory-status-changes" />
+        <RecentWikiChanges agentId={agent.id} key={`changes-${agent.id}`} onRestored={reload} openPage={openPage} request={request} revision={requestsRevision} />
+      </section>
 
       <MemoryIndexPanel agentId={agent.id} key={agent.id} onSettled={refresh} openConversation={showConversation} request={request} />
     </WorkspaceBody>

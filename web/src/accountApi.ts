@@ -3,7 +3,8 @@ import { isRecord } from './jsonValues.ts'
 // Account routes (AccountEndpoints.cs). Everything here is metadata: no route exposes an account's private content.
 
 /** `recoveryEmail` is the confirmed address, or null while none is confirmed. */
-export type OwnProfile = { id: string; username: string; displayName: string; role: string; recoveryEmailConfirmed: boolean; recoveryEmail: string | null }
+/** `cloakUserId`: the account's own Cloak user id, as stored (32 lowercase hex digits), or null. */
+export type OwnProfile = { id: string; username: string; displayName: string; role: string; recoveryEmailConfirmed: boolean; recoveryEmail: string | null; cloakUserId: string | null }
 export type OwnSession = { id: string; createdAt: string; lastInteractiveAt: string; absoluteExpiresAt: string; clientLabel: string | null; current: boolean }
 export type ManagedAccount = {
   id: string
@@ -39,10 +40,19 @@ function decodeRows<T>(value: unknown, decode: (row: unknown) => T, label: strin
 
 export function decodeOwnProfile(value: unknown): OwnProfile {
   if (!isRecord(value) || !text(value.id) || !text(value.username) || !text(value.displayName) || !text(value.role)
-      || typeof value.recoveryEmailConfirmed !== 'boolean' || !nullableText(value.recoveryEmail ?? null))
+      || typeof value.recoveryEmailConfirmed !== 'boolean' || !nullableText(value.recoveryEmail ?? null)
+      || !(value.cloakUserId === null || (typeof value.cloakUserId === 'string' && /^[0-9a-f]{32}$/.test(value.cloakUserId))))
     throw new Error('Your account returned an invalid response.')
   return { id: value.id, username: value.username, displayName: value.displayName, role: value.role, recoveryEmailConfirmed: value.recoveryEmailConfirmed,
-    recoveryEmail: (value.recoveryEmail ?? null) as string | null }
+    recoveryEmail: (value.recoveryEmail ?? null) as string | null, cloakUserId: value.cloakUserId }
+}
+
+/** The stored form of an entered Cloak user id (trimmed, hyphens removed, lowercase), '' to clear it, or null when it is not one. */
+export function normalizeCloakUserId(value: string): string | null {
+  const trimmed = value.trim()
+  if (trimmed === '') return ''
+  return /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.test(trimmed)
+    ? trimmed.replaceAll('-', '').toLowerCase() : null
 }
 
 export const decodeOwnSessions = (value: unknown): OwnSession[] => decodeRows(value, (row) => {

@@ -44,6 +44,10 @@ try {
       transcript('Broken',{lastRunStatus:'failed',lastRunError:'provider_timeout',lastRunAt:hours(-9),nextRunState:'after_failure',nextRunAt:hours(14)})],
     dream:routine({conversationId}),consolidation:routine({callLimit:6,providerCalls:2,databasePageLimit:2048})})
   let edits=[]
+  // Page history: one curator change of the Database page, restorable once its revision is sent back.
+  const historyId='66666666-6666-4666-8666-666666666666', historyWrites=[]
+  let historyEntries=[{id:historyId,pageId:pageA,change:'updated',path:'systems/database',title:'Database',revision:4,changedAt:hours(-1),cause:'curation',
+    requestIds:[editId],maintenanceRunId:null,restoredFrom:null,withdrawnAt:null,keptUntil:hours(719),bytes:30}]
   let repeatCursor=false, failSearchTest=false, searchRevision=1, noAgents=false
   let search={settings:{revision:'10000000-0000-0000-0000-000000000001',enabled:false,keyConfigured:false,safeSearch:'moderate',country:'US',language:'en',countries:['US','GB'],languages:['en','de']},availability:{state:'disabled',checkedAt:null,detail:null,retryAt:null}}
   await page.route('**/*', async route => {
@@ -61,6 +65,14 @@ try {
         const body=request.postDataJSON();editWrites.push(body)
         edits=[{id:editId,action:body.action,snippet:body.content.slice(0,240),truncated:body.content.length>240,status:'pending',outcome:null,pagePaths:[],error:null,createdAt:hours(0),updatedAt:hours(0)},...edits]
         return route.fulfill({status:202,json:{id:editId,action:body.action,curationStatus:'pending',searchableNow:body.action==='remember'}})
+      }
+      if(pathname===wikiBase+'/history')return route.fulfill({json:{entries:historyEntries,nextCursor:null,retentionDays:30,withdrawnRetentionDays:7}})
+      if(pathname===wikiBase+'/history/'+historyId)return route.fulfill({json:{entry:historyEntries.find(entry=>entry.id===historyId),
+        markdown:'Primary on host A.\nBackups nightly.',after:'page',afterTitle:'Database',afterMarkdown:'Primary on host B.\nBackups nightly.',currentRevision:9}})
+      if(pathname===wikiBase+'/history/'+historyId+'/restore'){
+        historyWrites.push(request.postDataJSON())
+        historyEntries=[{...historyEntries[0],id:'77777777-7777-4777-8777-777777777777',cause:'restore',restoredFrom:historyId,revision:9,changedAt:hours(0)},...historyEntries]
+        return route.fulfill({json:{restored:true,page:{id:pageA,path:'systems/database',title:'Database',revision:10,updatedAt:hours(0)}}})
       }
       if(pathname.endsWith('/directory'))return route.fulfill({json:{pages:[wikiPages[url.searchParams.has('after')?1:0]],hasMore:!url.searchParams.has('after')||repeatCursor,nextCursor:!url.searchParams.has('after')||repeatCursor?'next':null}})
       if(pathname.endsWith('/links'))return route.fulfill({json:{backlinks:[],missingTargets:[],lint:[],incomplete:false,updatedAt:stamp}})
@@ -166,6 +178,22 @@ try {
   assert.match((await recent.allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
   assert.equal(await requests.getByRole('textbox',{name:'Forget'}).inputValue(),'')
   checks.push('A memory request from Memory status is queued once, trimmed, and listed with its state')
+
+  // Recent Wiki changes: a change opens as a line diff, and Restore asks first, then sends the revision it showed.
+  const changes=status.getByRole('region',{name:'Recent Wiki changes'})
+  const change=changes.getByRole('list',{name:'Recent Wiki changes'}).getByRole('listitem').first()
+  await change.waitFor()
+  assert.match(await change.innerText(),/^Changed\s*systems\/database\s*by the curator\s*1 hour ago/)
+  await change.getByRole('button',{name:'View change',exact:true}).click()
+  const diff=change.getByLabel('Line changes')
+  await diff.waitFor()
+  assert.equal((await diff.innerText()).trimEnd(),'− Primary on host A.\n+ Primary on host B.\n  Backups nightly.')
+  await change.getByRole('button',{name:'Restore this version',exact:true}).click()
+  assert.deepEqual(historyWrites,[])
+  await change.getByRole('button',{name:'Confirm restoring systems/database',exact:true}).click()
+  await changes.getByRole('list',{name:'Recent Wiki changes'}).getByRole('listitem').filter({hasText:'by a restore'}).waitFor()
+  assert.deepEqual(historyWrites,[{expectedRevision:9,confirmWithdrawn:false}])
+  checks.push('Recent Wiki changes shows a change as a line diff and restores the earlier version only after confirmation, with the shown revision')
 
   // A request about one page names the page; choosing a page leaves the status page.
   await page.getByRole('navigation',{name:'Wiki topics'}).getByRole('button',{name:/Database/}).click()

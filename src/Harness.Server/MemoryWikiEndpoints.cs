@@ -19,6 +19,7 @@ internal static class MemoryWikiEndpoints
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/curation/retry", RetryCurationAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/edits", ListEditsAsync);
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/edits", QueueEditAsync);
+        app.MapMemoryWikiHistory();
     }
 
     internal sealed record EditRequest(string? Action, string? Content);
