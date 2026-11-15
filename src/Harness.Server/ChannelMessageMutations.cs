@@ -15,7 +15,8 @@ internal sealed class ChannelMessageMutationService(
     ChannelAttachmentIngressService attachmentIngress,
     ILogger<ChannelMessageMutationService> logger,
     AssistantDeltaBroadcaster broadcaster,
-    GoalLedgerObserver? goalLedgerObserver = null)
+    GoalLedgerObserver? goalLedgerObserver = null,
+    ChannelAddresseeShadowWorker? addresseeShadow = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -370,6 +371,12 @@ internal sealed class ChannelMessageMutationService(
         // Announced now, not after the steering handoff (up to 15 s) and file cleanup (up to 10 s) below: they would
         // delay it, and a failure in either would withhold it from open streams and the workers.
         AnnounceCommitted(owner, stateChanged ? source.ConversationId : null);
+        // A changed message of a multi-user Cloak binding is chatter: its page hears of it, and an edit is scored again.
+        if (mutationStatus == "applied" && addresseeShadow is not null)
+        {
+            using var chatterAnnouncement = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await addresseeShadow.AnnounceMutationAsync(owner, source.Id, input.Kind == "edit", chatterAnnouncement.Token);
+        }
         if (steeredRunId is { } steeredId && steeredGeneration is { } generation)
         {
             var accepted = false;

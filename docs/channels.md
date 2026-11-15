@@ -312,8 +312,10 @@ saying the name) can be measured on real use, and shown in the conversation as [
   of a new person encodes their card too (about 30 to 90 ms). `Channels:Audience:Threads` (1 to 8, default 1) sets the
   intra-op threads, `Channels:Audience:ModelDirectory` the files' folder, `Channels:Audience:Enabled=false` turns
   scoring off.
-- **Never in the way.** Admission only signals the binding (`ChannelAddresseeShadowWorker`); one background worker reads
-  the binding's decided, unscored messages of the last day and scores them oldest first, one at a time. The signal queue
+- **Never in the way.** Admission, and an edit of a message, only signal the binding (`ChannelAddresseeShadowWorker`);
+  one background worker reads the binding's decided, unscored messages of the last day, and older ones edited in the
+  last day (found by their applied edits, so the read stays bounded by the day's rows), and scores them oldest first,
+  one at a time. The signal queue
   holds 256 bindings; a full queue drops the signal (logged), never a message, and a sweep every 10 minutes (and at
   start) signals every multi-user Cloak binding again. A missing model or a failed inference records the score with its
   `error` (`model_unavailable: …`, `inference_failed: …`); a failed load is retried after 10 minutes.
@@ -371,7 +373,7 @@ people who were not in the voice channel: until then the people were the binding
   server's wall clock at the roster's arrival; the bridge runs on the same host, so they compare with `occurred_at` up to
   event delivery (milliseconds) and any wall-clock step. It is process-local, so it is empty after a server restart.
 - **Voice, presence not known** (`recent_speakers`): the server started after the line, the bridge was down, the bot was
-  not listening, or the line is older than the timeline (the shadow sweep scores lines up to a day old). Then the
+  not listening, or the line is older than the timeline (the shadow sweep scores lines up to a day old, and older ones edited since). Then the
   people are those who spoke in the binding in the **10 minutes** before the line, never the week's regulars. Only
   lines before the line count, so live and later scoring see the same people.
 - **Ranking in voice**, when more than 7 qualify. First, everyone who spoke in the **180 s** before the line, or whose
@@ -385,6 +387,7 @@ people who were not in the voice channel: until then the people were the binding
   one-off speaker of 20 minutes ago. The card cache holds 64 cards by label text, so order changes cost nothing and
   roster churn costs only a new person's first encoding.
 - **Text** (`activity`): unchanged, the binding's writers of the week, by recent activity, then the week's, then label.
+  In both modes a deleted message counts as no activity, as it is no line of the history.
   A text channel has no presence to read, and a reader does not have to be "in" it to be addressed; the evaluation
   measured listing the week's regulars as better than recent writers only. Text has no reserved slots: recent activity
   is a sum, so a burst of earlier messages can outrank a single recent one (five lines 10 minutes ago, 5·e⁻² ≈ 0.68,
@@ -444,7 +447,9 @@ message anyway and the threshold does nothing.
   message while it is being scored live and finds it scored afterwards. A message that waits (a busy conversation)
   keeps its first score and the decision its row records, and is not scored again: a threshold changed while it waits
   does not turn a recorded `respond` into an ignored message. An edit (any binding, any state) removes the message's
-  score, because the message is decided again with its new text: that text is scored again, live or by the shadow worker. Admission takes a
+  score, because the message is decided again with its new text: that text is scored again, live or by the shadow worker,
+  which the edit signals at once, however old the message (its scene is still read at the line's own time: the history
+  and people before it, and in voice, since the presence timeline keeps only 2 hours, the recent speakers around it). Admission takes a
   live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
   message: the first row stays.
 
@@ -455,7 +460,9 @@ the model (dormant voice utterances and text messages) at their time, beside the
 every message, dormant or admitted (`GET /api/conversations/{id}/channel-chatter`, docs/api.md). Conversation lists
 mark such conversations (`channelChatter`), and the per-user event stream announces each new or changed item
 (`channel-chatter`), including the earlier messages an addressed message carried as context (dormant to carried),
-whether its row was written by the shadow worker or by live admission, and for a message that waited, once it is admitted. The owner sees only their own conversations' chatter.
+whether its row was written by the shadow worker or by live admission, for a message that waited, once it is admitted,
+and for a native edit or delete of a message (its score retired or stripped of its labels; an edited one again when it
+is scored anew). The owner sees only their own conversations' chatter.
 
 ## Replies, questions and semantic presentation
 

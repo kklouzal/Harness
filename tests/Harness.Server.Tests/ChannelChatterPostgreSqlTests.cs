@@ -159,5 +159,151 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
+
+        // A native delete or edit of a chatter message reaches the page showing it, and an edit is scored again at once (the
+        // shadow worker is signalled), however old the message: its scene is read at its own time.
+        [PostgreSqlFact]
+        public async Task MutationsAnnounceTheirChatterAndEditsAreScoredAgain()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-chatter-mutations-{Guid.NewGuid():N}", "Channel chatter mutations"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, "UPDATE agents SET name='Nova' WHERE id=@id", conversation.AgentId);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var shadow = factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>();
+                var worker = CreateInboxWorker(factory, inbox);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                async Task<ChannelInboundReceipt> ProcessNextAsync()
+                {
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return receipt;
+                }
+                async Task<ChannelInboundReceipt> SendAsync(string id, string text)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text), CancellationToken.None);
+                    return await ProcessNextAsync();
+                }
+                Task EditAsync(string id, string text) => mutations.ReceiveAsync(account,
+                    new($"edit:{id}:{Guid.NewGuid():N}", "edit", id, "server", "channel", text, []), CancellationToken.None);
+                Task DeleteAsync(string id) => mutations.ReceiveAsync(account,
+                    new($"delete:{id}", "delete", id, "server", "channel", null, []), CancellationToken.None);
+                Task<long> Rows(Guid id) => ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@id", id);
+                using var subscription = factory.Services.GetRequiredService<UserNotificationBroadcaster>().Subscribe(owner.Id)!;
+                List<(Guid Conversation, Guid Event)> Announced()
+                {
+                    var changes = new List<(Guid, Guid)>();
+                    while (subscription.Reader.TryRead(out var item))
+                        if (item.Chatter is { } change) changes.Add((change.ConversationId, change.EventId));
+                    return changes;
+                }
+
+                var old = await SendAsync("old", "meet at 5");
+                var gone = await SendAsync("gone", "my password is hunter2");
+                var addressed = await SendAsync("addressed", "Nova, what time is it?");
+                Assert.Equal("admitted", await ScalarAsync<string>(connectionString, "SELECT status FROM channel_inbound_events WHERE id=@id", addressed.Id));
+                Assert.Equal(3, await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None));
+                Announced();
+
+                // An unaddressed message deleted: the page hears of it, in the binding's conversation; nothing is scored again.
+                await DeleteAsync("gone");
+                Assert.Equal([(conversation.Id, gone.Id)], Announced());
+                Assert.False(shadow.IsSignalled(owner.Id, bindingId));
+                Assert.True(await IsNullAsync(connectionString, "SELECT people FROM channel_addressee_scores WHERE event_id=@id", gone.Id));
+
+                // An admitted message edited while its run waits: its score is retired, the page hears of it, and the worker is
+                // signalled, so the new text is scored now.
+                await EditAsync("addressed", "Nova, what day is it?");
+                Assert.Equal([(conversation.Id, addressed.Id)], Announced());
+                Assert.True(shadow.IsSignalled(owner.Id, bindingId));
+                Assert.Equal(0L, await Rows(addressed.Id));
+                Assert.Equal(1, await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None));
+                Assert.Equal(1L, await Rows(addressed.Id));
+                Announced();
+
+                // Deleted with its waiting run: the deletion marker replaces the text, the labels go, the page hears of it.
+                await DeleteAsync("addressed");
+                Assert.Equal([(conversation.Id, addressed.Id)], Announced());
+                Assert.True(await IsNullAsync(connectionString, "SELECT people FROM channel_addressee_scores WHERE event_id=@id", addressed.Id));
+
+                // A message older than the worker's day, edited: decided again and scored again, at its own time (nothing
+                // was said in the window before it then, though three lines came within minutes of it now).
+                await ExecuteAsync(connectionString, """
+                    UPDATE channel_inbound_events SET created_at=created_at - interval '2 days', occurred_at=occurred_at - interval '2 days'
+                    WHERE id=@id
+                    """, old.Id);
+                await EditAsync("old", "meet at 6");
+                Assert.Equal([(conversation.Id, old.Id)], Announced());
+                Assert.Equal(old.Id, (await ProcessNextAsync()).Id);
+                Assert.Equal("ignored/agent_name_not_present", await ScalarAsync<string>(connectionString,
+                    "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", old.Id));
+                Assert.Equal(0L, await Rows(old.Id));
+                Assert.Equal(1, await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None));
+                Assert.Equal((short)0, await ScalarAsync<short>(connectionString,
+                    "SELECT history_lines FROM channel_addressee_scores WHERE event_id=@id", old.Id));
+                Assert.True(await ScalarAsync<bool>(connectionString,
+                    "SELECT s.occurred_at = e.occurred_at AND s.occurred_at < now() - interval '1 day' FROM channel_addressee_scores s JOIN channel_inbound_events e ON e.id=s.event_id WHERE s.event_id=@id",
+                    old.Id));
+                Assert.Contains((conversation.Id, old.Id), Announced());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        // A deleted message is no activity: the roster leaves out a writer whose only lines of the week were deleted.
+        [PostgreSqlFact]
+        public async Task TheRosterCountsNoDeletedMessage()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-chatter-roster-{Guid.NewGuid():N}", "Channel chatter roster"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    requireAgentName: true, multiUser: true);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    // Sam's message erased (unaddressed), Kim's replaced by the deletion marker (admitted), Lee's kept.
+                    await using var seed = new NpgsqlCommand("""
+                        INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind, native_scope_id,
+                                native_conversation_id, native_user_id, native_user_display_name, native_message_id, content, status,
+                                disposition, channel_mode, binding_id, conversation_id, occurred_at)
+                            VALUES
+                            (gen_random_uuid(), @owner, @account, 't1', 'message', 'group', 'server', 'channel', 'sam', 'Sam', 't1',
+                                NULL, 'ignored', 'message_deleted', 'text', @binding, @conversation, now() - interval '3 minutes'),
+                            (gen_random_uuid(), @owner, @account, 't2', 'message', 'group', 'server', 'channel', 'kim', 'Kim', 't2',
+                                '[Deleted channel message.]', 'admitted', 'message_deleted', 'text', @binding, @conversation, now() - interval '2 minutes'),
+                            (gen_random_uuid(), @owner, @account, 't3', 'message', 'group', 'server', 'channel', 'lee', 'Lee', 't3',
+                                'hi all', 'ignored', 'agent_name_not_present', 'text', @binding, @conversation, now() - interval '1 minute');
+                        """, connection);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("account", accountId);
+                    seed.Parameters.AddWithValue("binding", bindingId);
+                    seed.Parameters.AddWithValue("conversation", conversation.Id);
+                    await seed.ExecuteNonQueryAsync();
+                }
+                await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner.Id, CancellationToken.None);
+                var (humans, source, crowd) = await factory.Services.GetRequiredService<AudienceRoster>().ReadHumansAsync(ownerDb.Connection,
+                    owner.Id, bindingId, new("text", "Runner", conversation.Id, null), "allowed", DateTime.UtcNow, CancellationToken.None);
+                Assert.Equal(AudienceRosterSource.Activity, source);
+                Assert.Equal(["lee"], humans.Select(human => human.NativeUserId));
+                Assert.Equal(1, crowd.Speakers);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
     }
 }

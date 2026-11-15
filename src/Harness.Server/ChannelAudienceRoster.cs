@@ -77,12 +77,14 @@ internal sealed class AudienceRoster
         CancellationToken cancellationToken)
     {
         // The week's speakers with their activity, their last line and the visible name they last had (else the owner's label).
+        // A deleted message is no activity, as it is no line of the scene's history (ReadSceneAsync).
         var speakers = new List<Speaker>();
         await using (var command = new NpgsqlCommand("""
             WITH lines AS (
                 SELECT e.native_user_id, COALESCE(e.occurred_at, e.created_at) AS at, e.native_user_display_name, e.native_user_name
                 FROM channel_inbound_events e
                 WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
+                  AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
                   AND e.created_at >= @week - interval '1 hour' AND e.created_at < @at + interval '1 hour')
             SELECT l.native_user_id,
                    COALESCE(sum(exp(-extract(epoch FROM (@at - l.at)) / @half_life)) FILTER (WHERE l.at >= @recent), 0),
