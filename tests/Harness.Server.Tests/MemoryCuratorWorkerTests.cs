@@ -68,7 +68,7 @@ public sealed class MemoryCuratorWorkerTests
                 ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
 
         var content = await MemoryCuratorWorker.CompleteAsync(
-            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None, allowReplacement: allowReplacement);
+            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None, mode: allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly);
 
         Assert.Equal("{\"operations\":[],\"suppressMemoryIds\":[]}", content);
         Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
@@ -163,9 +163,18 @@ public sealed class MemoryCuratorWorkerTests
     internal static void AssertScopedOutcomeIdentities(JsonElement requestBody, JsonElement source)
     {
         var expected = source.GetProperty("editRequests").EnumerateArray().Select(request => request.GetProperty("id").GetString()).Order(StringComparer.Ordinal);
-        var actual = OutcomeIdentity(requestBody.GetProperty("response_format").GetProperty("json_schema").GetProperty("schema"))
-            .GetProperty("enum").EnumerateArray().Select(id => id.GetString()).Order(StringComparer.Ordinal);
+        var actual = OutcomeIdentities(requestBody.GetProperty("response_format").GetProperty("json_schema").GetProperty("schema"))
+            .Order(StringComparer.Ordinal);
         Assert.Equal(expected, actual);
+    }
+
+    // The admitted ids, from the one outcome shape or from each anyOf shape (needs_change eligibility splits them).
+    internal static IEnumerable<string?> OutcomeIdentities(JsonElement schema)
+    {
+        var items = schema.GetProperty("properties").GetProperty("outcomes").GetProperty("items");
+        var shapes = items.TryGetProperty("anyOf", out var anyOf) ? anyOf.EnumerateArray().ToArray() : [items];
+        return shapes.SelectMany(shape => shape.GetProperty("properties").GetProperty("requestId").GetProperty("enum")
+            .EnumerateArray().Select(id => id.GetString())).ToArray();
     }
 
     private static JsonElement OutcomeIdentity(JsonElement schema) =>

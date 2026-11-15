@@ -66,7 +66,7 @@ public sealed class DreamSkillStageTests
             "not json",
             JsonSerializer.Serialize(new { signals = Array.Empty<object>(), extra = 1 }),
             JsonSerializer.Serialize(new { signals = new { } }),
-            JsonSerializer.Serialize(new { edits = Array.Empty<object>() }),
+            JsonSerializer.Serialize(new { memories = Array.Empty<object>() }),
             Answer(tooMany),
             Answer(Signal("skill", "A method.", "m2")),
             Answer(Signal("error_fix", "", "m2")),

@@ -138,7 +138,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await hold.ExecuteNonQueryAsync(deadline.Token));
                 }
                 var progress = dreamStore.RecordDreamProgressAsync(run, page, page.Messages,
-                    [new MemoryMaintenanceStore.DreamEdit(MemoryEditAction.Remember, fact, [message.Id])],
+                    [new MemoryMaintenanceStore.DreamNomination(fact, [message.Id])],
                     page.Messages.Count, 0, stageComplete: true, deadline.Token);
                 await WaitForLockWaitAsync(monitor, dreamApplication, barrier.ProcessID, deadline.Token);
 

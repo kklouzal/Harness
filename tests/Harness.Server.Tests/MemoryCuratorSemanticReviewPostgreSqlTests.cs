@@ -525,7 +525,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Semantic review evidence');
             INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                 VALUES(@message,@owner,@conversation,'user',@content,clock_timestamp()-interval '2 days');
-            UPDATE memory_write_candidates SET origin='dream',evidence_message_ids=ARRAY[@message]
+            UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb,evidence_message_ids=ARRAY[@message]
                 WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent;
             """, ("conversation", conversation), ("message", evidence), ("content", content), ("id", request.Id));
         return request.Id;

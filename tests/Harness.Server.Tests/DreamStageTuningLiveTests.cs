@@ -139,9 +139,8 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
                         ["evidence"] = Handles(signal.EvidenceMessageIds, messages)
                     }).ToArray());
                 else
-                    report["edits"] = new JsonArray(MemoryMaintenanceCoordinator.ParseDreamDecision(content, messages).Select(edit => (JsonNode)new JsonObject
+                    report["memories"] = new JsonArray(MemoryMaintenanceCoordinator.ParseDreamDecision(content, messages).Select(edit => (JsonNode)new JsonObject
                     {
-                        ["action"] = edit.Action.ToContractValue(),
                         ["content"] = edit.Content,
                         ["evidence"] = Handles(edit.EvidenceMessageIds, messages)
                     }).ToArray());

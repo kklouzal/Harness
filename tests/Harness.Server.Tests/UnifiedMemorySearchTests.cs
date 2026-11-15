@@ -47,7 +47,7 @@ public sealed class UnifiedMemorySearchTests
                 UPDATE memory_write_candidates SET status = 'processing', locked_at = clock_timestamp(),
                     lease_id = gen_random_uuid() WHERE id = @processing;
                 UPDATE memory_write_candidates SET status = 'curated' WHERE id = @curated;
-                UPDATE memory_write_candidates SET origin = 'dream', evidence_message_ids = ARRAY[gen_random_uuid()]
+                UPDATE memory_write_candidates SET origin = 'dream', action = 'nominate', authority = 'direct', evidence_provenance = '[]'::jsonb, evidence_message_ids = ARRAY[gen_random_uuid()]
                     WHERE id = @dreamed;
                 INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id)
                 VALUES (@owner, @agent, @suppressed, @suppressed);

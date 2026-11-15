@@ -31,7 +31,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     // also counts the instructions (for Dream, the longer stage task), never fewer bytes than the pre-generation guard.
     internal const int MaxSourceUtf8Bytes = 1024 * 1024;
     internal const int MaxDreamCompletionTokens = 16_384;
-    internal const string DreamCorrectionInstruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate.";
+    internal const string DreamCorrectionInstruction = "Nothing was recorded. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported item. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return memories:[] only when the supplied evidence supports no durable item.";
     // The chunk decision's reserve ({covered}), and the least a plan reserves.
     internal const int ConsolidationCompletionTokens = 4_096;
     // A plan may replace up to three complete pages of at most 32768 bytes each. A fixed 4,096-token reserve could
@@ -62,23 +62,23 @@ internal sealed class MemoryMaintenanceCoordinator(
         "\n" +
         "Material, when the page establishes it:\n" +
         "- People: who someone is, their role or relationships; standing preferences and instructions, such as how they want to be addressed or answered, and how they want work done (for example a design before code, or reviews before decisions). " +
-        "In a group conversation, attribute each one to the named speaker.\n" +
+        "In a group conversation, attribute each one to the named speaker; a person speaks for themselves, and what they say about someone else is their claim.\n" +
         "- Personas and characters that the user defines or keeps using: identity, traits, appearance and relationships, as stated or consistently kept. " +
         "Events of one scene are not traits.\n" +
         "- Work: what a project is and what it is for; where its source of truth lives and how it is built, run and verified; decisions and constraints the user set or accepted; agreed designs; questions still waiting for the user.\n" +
         "- Lessons: the cause and the fix of a failure, or a non-obvious behaviour of a tool or environment, stated as a general lesson for next time.\n" +
         "- Commitments: standing behaviours the assistant agreed to keep.\n" +
-        "- Changes: when a user message changes, corrects or retracts something stated earlier, in this page or before it, emit revise with the new state and what it replaces (or forget when it is withdrawn without replacement), citing that user message. " +
-        "Only user_request messages can change or withdraw knowledge.\n" +
+        "- Changes: when a user message changes, corrects or withdraws something stated earlier, in this page or before it, note the new state and say what it replaces, or that it was withdrawn, citing that user message. " +
+        "A change or withdrawal counts only when a user_request message makes it; an assistant correcting its own report is a report.\n" +
         "\n" +
         "Not material: small talk, jokes and banter, including running gags, games and provocations in a group chat; the play-by-play of a scene or story; requests that only concern the current task; progress reports, defect lists, measurements, pixel values and styling details that the next edit changes; one-off runtime events; recommendations or options that nobody adopted; the assistant's own flourishes or inventions that the user did not take up; a general trait or preference inferred from a single request; secrets, credentials and personal identifiers; tool mechanics.\n" +
         "\n" +
-        "Return only JSON with exactly one property, edits. edits is an array of at most thirty-two objects with exactly action, content, and evidenceMessageIds. action is remember, revise, or forget. content is concise standalone prose of at most 1000 Unicode characters: name its subject (the person, persona or project) so it reads correctly out of context, give each distinct fact, preference, decision or lesson its own edit of one to three sentences, and never repeat an edit. evidenceMessageIds is a nonempty array of at most sixteen message ids, such as m3, copied exactly from messages[].id: cite the most direct evidence, not every related message. " +
+        "Return only JSON with exactly one property, memories. memories is an array of at most thirty-two objects with exactly content and evidenceMessageIds. content is concise standalone prose of at most 1000 Unicode characters: name its subject (the person, persona or project) so it reads correctly out of context, give each distinct fact, preference, decision or lesson its own edit of one to three sentences, and never repeat an edit. evidenceMessageIds is a nonempty array of at most sixteen message ids, such as m3, copied exactly from messages[].id: cite the most direct evidence, not every related message. " +
         "Do not turn repeated delegated or scheduled text into independent corroboration. " +
         "Later timestamps are evidence of sequence, not proof of truth. " +
         "Assistant statements never override user-established knowledge. " +
         "If evidence conflicts or is ambiguous, emit nothing for it. " +
-        "Most pages hold only a few material items, and many hold none: return edits:[] then.";
+        "Most pages hold only a few material items, and many hold none: return memories:[] then.";
 
     internal static string DreamTask(int stage) => stage switch
     {
@@ -305,7 +305,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (!await store.IsDreamPageCurrentAsync(run, page, cancellationToken))
             throw new DreamProjectionChangedException();
         VerifiedCompletion completion;
-        IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits = [];
+        IReadOnlyList<MemoryMaintenanceStore.DreamNomination> edits = [];
         try
         {
             if (page.Stage == DreamSkillStage.Stage)
@@ -1395,47 +1395,42 @@ internal sealed class MemoryMaintenanceCoordinator(
 
     // Messages identify the failed rule by edit/id position and count only; they
     // never quote model-authored content, so they are safe to log.
-    internal static IReadOnlyList<MemoryMaintenanceStore.DreamEdit> ParseDreamDecision(
+    internal static IReadOnlyList<MemoryMaintenanceStore.DreamNomination> ParseDreamDecision(
         string json,
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> suppliedMessages)
     {
         using var document = ParseJson(json, "Dreaming returned invalid JSON.");
         var root = document.RootElement;
-        if (!MemoryCuratorWorker.HasExactProperties(root, ["edits"])
-            || root.GetProperty("edits").ValueKind != JsonValueKind.Array)
-            throw new ProviderProtocolException("Dreaming must return exactly one property, edits, containing an array.");
-        var count = root.GetProperty("edits").GetArrayLength();
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["memories"])
+            || root.GetProperty("memories").ValueKind != JsonValueKind.Array)
+            throw new ProviderProtocolException("Dreaming must return exactly one property, memories, containing an array.");
+        var count = root.GetProperty("memories").GetArrayLength();
         if (count > MaxDreamCandidates)
             throw new ProviderProtocolException(
-                $"Dreaming returned {count} edits; at most {MaxDreamCandidates} are allowed.");
+                $"Dreaming returned {count} memories; at most {MaxDreamCandidates} are allowed.");
         var handles = suppliedMessages.Select((message, index) => (DreamHandle(index), message.Id))
             .ToDictionary(pair => pair.Item1, pair => pair.Id, StringComparer.Ordinal);
-        var edits = new List<MemoryMaintenanceStore.DreamEdit>();
-        var identities = new HashSet<string>(StringComparer.Ordinal);
+        var nominations = new List<MemoryMaintenanceStore.DreamNomination>();
+        var contents = new HashSet<string>(StringComparer.Ordinal);
         var index = -1;
-        foreach (var item in root.GetProperty("edits").EnumerateArray())
+        foreach (var item in root.GetProperty("memories").EnumerateArray())
         {
             index++;
-            if (!MemoryCuratorWorker.HasExactProperties(item, ["action", "content", "evidenceMessageIds"])
+            if (!MemoryCuratorWorker.HasExactProperties(item, ["content", "evidenceMessageIds"])
                 || item.GetProperty("content").ValueKind != JsonValueKind.String
                 || item.GetProperty("evidenceMessageIds").ValueKind != JsonValueKind.Array)
                 throw new ProviderProtocolException(
-                    $"edits[{index}] must contain exactly a string action, a string content and an evidenceMessageIds array.");
-            if (item.GetProperty("action").ValueKind != JsonValueKind.String
-                || !MemoryEditActionExtensions.TryParse(
-                    item.GetProperty("action").GetString(), out var action))
-                throw new ProviderProtocolException(
-                    $"edits[{index}].action must be remember, revise or forget.");
+                    $"memories[{index}] must contain exactly a string content and an evidenceMessageIds array.");
             var content = item.GetProperty("content").GetString();
             if (content is null || content != content.Trim() || content.Length == 0
                 || content.EnumerateRunes().Count() > MaxDreamCandidateRunes)
                 throw new ProviderProtocolException(
-                    $"edits[{index}].content must be trimmed, nonempty and at most {MaxDreamCandidateRunes} Unicode characters.");
+                    $"memories[{index}].content must be trimmed, nonempty and at most {MaxDreamCandidateRunes} Unicode characters.");
             var evidence = item.GetProperty("evidenceMessageIds");
             var evidenceCount = evidence.GetArrayLength();
             if (evidenceCount is 0 or > MaxDreamEvidenceMessages)
                 throw new ProviderProtocolException(
-                    $"edits[{index}].evidenceMessageIds must contain 1 to {MaxDreamEvidenceMessages} ids; found {evidenceCount}.");
+                    $"memories[{index}].evidenceMessageIds must contain 1 to {MaxDreamEvidenceMessages} ids; found {evidenceCount}.");
             var evidenceIds = new List<Guid>();
             foreach (var value in evidence.EnumerateArray())
             {
@@ -1447,22 +1442,18 @@ internal sealed class MemoryMaintenanceCoordinator(
                     : "no supplied message has this id; copy one of messages[].id, such as m1";
                 if (invalid is not null)
                     throw new ProviderProtocolException(
-                        $"edits[{index}].evidenceMessageIds[{evidenceIds.Count}] is not an exact supplied message id: {invalid}.");
+                        $"memories[{index}].evidenceMessageIds[{evidenceIds.Count}] is not an exact supplied message id: {invalid}.");
                 if (evidenceIds.Contains(id))
                     throw new ProviderProtocolException(
-                        $"edits[{index}].evidenceMessageIds[{evidenceIds.Count}] repeats an earlier id.");
+                        $"memories[{index}].evidenceMessageIds[{evidenceIds.Count}] repeats an earlier id.");
                 evidenceIds.Add(id);
             }
-            if (action is MemoryEditAction.Revise or MemoryEditAction.Forget
-                && evidenceIds.All(id => !suppliedMessages.First(message => message.Id == id).IsHumanEvidence))
+            if (!contents.Add(content))
                 throw new ProviderProtocolException(
-                    $"edits[{index}] ({action.ToContractValue()}) requires direct user_request evidence.");
-            if (!identities.Add($"{action.ToContractValue()}\0{content}"))
-                throw new ProviderProtocolException(
-                    $"edits[{index}] duplicates an earlier edit with the same action and content.");
-            edits.Add(new MemoryMaintenanceStore.DreamEdit(action, content, evidenceIds));
+                    $"memories[{index}] duplicates an earlier item with the same content.");
+            nominations.Add(new MemoryMaintenanceStore.DreamNomination(content, evidenceIds));
         }
-        return edits;
+        return nominations;
     }
 
     private const string Contradiction = "is both kept and deleted in this decision; a deleted page's content must remain on an unchanged kept page";
@@ -1663,7 +1654,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     // invalid-decision cause (live replay: one mangled hex group); Core maps back.
     internal static string DreamHandle(int index) => $"m{index + 1}";
 
-    // Stage 1 decides memory edits; stage 2 returns skill signals (DreamSkillStage) under its own schema.
+    // Stage 1 nominates memories; stage 2 returns skill signals (DreamSkillStage) under its own schema.
     internal static HarnessTextCompletionOptions DreamOptions(int stage) =>
         stage == DreamSkillStage.Stage ? DreamSkillOptions : DreamCountOptions;
 

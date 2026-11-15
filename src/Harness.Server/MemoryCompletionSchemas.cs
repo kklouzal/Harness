@@ -5,21 +5,109 @@ internal static class MemoryCompletionSchemas
     internal static readonly HarnessJsonSchema Curator = BuildCurator(allowReplacement: true);
     internal static readonly HarnessJsonSchema AdditiveCurator = BuildCurator(allowReplacement: false);
 
-    internal static HarnessJsonSchema CuratorForRequests(bool allowReplacement, IReadOnlyList<Guid>? requestIds)
+    internal static readonly HarnessJsonSchema ChangeCurator = BuildChangeCurator();
+
+    internal static HarnessJsonSchema CuratorForRequests(bool allowReplacement, IReadOnlyList<Guid>? requestIds) =>
+        CuratorForRequests(allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly, requestIds);
+
+    internal static HarnessJsonSchema CuratorForRequests(CuratorMode mode, IReadOnlyList<Guid>? requestIds,
+        IReadOnlyList<Guid>? needsChangeIds = null)
     {
-        var baseline = allowReplacement ? Curator : AdditiveCurator;
+        var baseline = mode switch
+        {
+            CuratorMode.Revision => Curator,
+            CuratorMode.Change => ChangeCurator,
+            _ => AdditiveCurator
+        };
         if (requestIds is null) return baseline;
         if (requestIds.Count is < 1 or > MemoryCuratorWorker.BatchSize)
             throw new ArgumentOutOfRangeException(nameof(requestIds));
+        var eligible = (needsChangeIds ?? []).Where(requestIds.Contains).ToArray();
+        if (mode != CuratorMode.AdditionsOnly && eligible.Length > 0) throw new ArgumentException("needs_change is additive-only.", nameof(needsChangeIds));
         // The model selects an admitted identity; it never has to regenerate a
         // UUID. Both counting and generation receive this same owned schema.
         var schema = System.Text.Json.Nodes.JsonNode.Parse(baseline.Schema.GetRawText())!;
-        schema["properties"]!["outcomes"]!["items"]!["properties"]!["requestId"] = JsonSerializer.SerializeToNode(new
+        var items = schema["properties"]!["outcomes"]!["items"]!;
+        var others = requestIds.Except(eligible).ToArray();
+        System.Text.Json.Nodes.JsonNode Shape(IReadOnlyList<Guid> ids, bool needsChange)
         {
-            type = "string",
-            @enum = requestIds.Select(id => id.ToString("D")).ToArray()
-        });
+            var shape = items.DeepClone();
+            shape["properties"]!["requestId"] = JsonSerializer.SerializeToNode(new
+            {
+                type = "string",
+                @enum = ids.Select(id => id.ToString("D")).ToArray()
+            });
+            if (needsChange)
+                shape["properties"]!["status"] = JsonSerializer.SerializeToNode(new { type = "string", @enum = AdditiveStatuses.Append("needs_change").ToArray() });
+            return shape;
+        }
+        // Only a nomination with change authority may wait for a change review (E34): its id gets its own outcome shape.
+        // The shapes differ in their requestId enums, so anyOf accepts exactly one per outcome.
+        schema["properties"]!["outcomes"]!["items"] = eligible.Length == 0 ? Shape(requestIds, false)
+            : others.Length == 0 ? Shape(eligible, true)
+            : JsonSerializer.SerializeToNode(new { anyOf = new[] { Shape(eligible, true), Shape(others, false) } });
         return new HarnessJsonSchema(baseline.Name, JsonSerializer.SerializeToElement(schema));
+    }
+
+    private static readonly string[] AdditiveStatuses = ["applied", "already_represented", "not_retained", "deferred"];
+
+    private static HarnessJsonSchema BuildChangeCurator()
+    {
+        object Operation(string action, params string[] fields)
+        {
+            var properties = new Dictionary<string, object> { ["action"] = new { @const = action } };
+            foreach (var field in fields) properties[field] = new { type = "string" };
+            return new { type = "object", additionalProperties = false, properties, required = properties.Keys.ToArray() };
+        }
+        return new("memory_curator_change_review", JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                operations = new
+                {
+                    type = "array",
+                    maxItems = MemoryCuratorWorker.MaxOperations,
+                    items = new
+                    {
+                        anyOf = new[]
+                        {
+                            Operation("replace", "path", "find", "with"),
+                            Operation("append", "path", "markdown"),
+                            Operation("create", "path", "title", "markdown"),
+                            Operation("delete", "path")
+                        }
+                    }
+                },
+                outcomes = new
+                {
+                    type = "array",
+                    maxItems = 1,
+                    items = new
+                    {
+                        type = "object",
+                        additionalProperties = false,
+                        properties = new
+                        {
+                            requestId = new { type = "string" },
+                            status = new { type = "string", @enum = new[] { "updated", "removed", "applied", "already_represented", "not_retained", "deferred" } },
+                            reason = new { type = "string" },
+                            pagePaths = new { type = "array", maxItems = MemoryCuratorWorker.MaxOperations, items = new { type = "string" } }
+                        },
+                        required = new[] { "requestId", "status", "reason", "pagePaths" }
+                    }
+                },
+                loadPageIds = new { type = "array", maxItems = 4, items = new { type = "string" } },
+                suppressMemoryIds = new
+                {
+                    type = "array",
+                    maxItems = MemoryCuratorWorker.MaxContextMemories,
+                    items = new { type = "string" }
+                }
+            },
+            required = new[] { "operations", "suppressMemoryIds", "outcomes", "loadPageIds" }
+        }));
     }
 
     private static HarnessJsonSchema BuildCurator(bool allowReplacement) => new(
@@ -119,7 +207,7 @@ internal static class MemoryCompletionSchemas
             additionalProperties = false,
             properties = new
             {
-                edits = new
+                memories = new
                 {
                     type = "array",
                     maxItems = MemoryMaintenanceCoordinator.MaxDreamCandidates,
@@ -129,11 +217,6 @@ internal static class MemoryCompletionSchemas
                         additionalProperties = false,
                         properties = new
                         {
-                            action = new
-                            {
-                                type = "string",
-                                @enum = new[] { "remember", "revise", "forget" }
-                            },
                             content = new { type = "string" },
                             evidenceMessageIds = new
                             {
@@ -143,11 +226,11 @@ internal static class MemoryCompletionSchemas
                                 items = new { type = "string" }
                             }
                         },
-                        required = new[] { "action", "content", "evidenceMessageIds" }
+                        required = new[] { "content", "evidenceMessageIds" }
                     }
                 }
             },
-            required = new[] { "edits" }
+            required = new[] { "memories" }
         }));
 
     internal static readonly HarnessJsonSchema Consolidation = new(

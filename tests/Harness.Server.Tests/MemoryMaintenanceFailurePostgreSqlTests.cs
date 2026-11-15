@@ -113,11 +113,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)
                         ? Completion(new
                         {
-                            edits = new[]
+                            memories = new[]
                             {
                                 new
                                 {
-                                    action = "remember",
                                     content = modelText,
                                     evidenceMessageIds = new[] { "m9" }
                                 }
@@ -134,7 +133,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal("dream_unprocessable", lastError);
                 var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);
                 Assert.Contains($"recorded message {message.Id} as unprocessable at stage 1: ProviderProtocolException: "
-                    + "edits[0].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+                    + "memories[0].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
                     warning.Message, StringComparison.Ordinal);
                 Assert.All(logger.Entries, entry =>
                     Assert.DoesNotContain(modelText, entry.Message, StringComparison.Ordinal));
@@ -188,7 +187,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         Encoding.UTF8.GetByteCount(item.GetProperty("content").GetString()!)));
                     using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
                     suppliedSegment = source.RootElement.GetProperty("messages")[0].GetProperty("content").GetString();
-                    return Completion(new { edits = Array.Empty<object>() });
+                    return Completion(new { memories = Array.Empty<object>() });
                 });
 
                 Assert.True((await coordinator.ProcessOneAsync()).Claimed);

@@ -365,7 +365,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var dream = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "A Dreaming finding.", f.Token);
         var curated = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "Already curated.", f.Token);
         await f.Sql("""
-            UPDATE memory_write_candidates SET origin='dream', evidence_message_ids=ARRAY[gen_random_uuid()] WHERE id=@dream;
+            UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb, evidence_message_ids=ARRAY[gen_random_uuid()] WHERE id=@dream;
             UPDATE memory_write_candidates SET status='failed', attempts=5, last_error='invalid_provider_response'
                 WHERE id IN (@remember, @revise, @dream);
             UPDATE memory_write_candidates SET status='curated' WHERE id=@curated;

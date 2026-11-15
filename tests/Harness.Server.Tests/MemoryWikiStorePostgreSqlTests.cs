@@ -516,7 +516,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand(
-                    "UPDATE memory_write_candidates SET origin='dream', evidence_message_ids=ARRAY[gen_random_uuid()] WHERE owner_user_id=@owner",
+                    "UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb, evidence_message_ids=ARRAY[gen_random_uuid()] WHERE owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 await command.ExecuteNonQueryAsync();

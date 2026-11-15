@@ -165,8 +165,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) firstCallSizes.Add(supplied.Length);
                     return supplied.Contains(PoisonContent)
-                        ? Completion(new { edits = new[] { new { action = "remember", content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
-                        : Completion(new { edits = new[] { new { action = "remember", content = $"Durable: {supplied[0]}", evidenceMessageIds = new[] { "m1" } } } });
+                        ? Completion(new { memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
+                        : Completion(new { memories = new[] { new { content = $"Durable: {supplied[0]}", evidenceMessageIds = new[] { "m1" } } } });
                 });
 
                 Assert.True((await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken)).Claimed);
@@ -233,7 +233,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     calls++;
                     return Task.FromResult(Completion(new
                     {
-                        edits = new[] { new { action = "remember", content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } }
+                        memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } }
                     }));
                 });
 
@@ -271,7 +271,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             {
                 var coordinator = Coordinator(source.Owner, request => Task.FromResult(
                     request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)
-                        ? Completion(new { edits = new[] { new { action = "remember", content = "UTC is preferred.", evidenceMessageIds = new[] { "m1" } } } })
+                        ? Completion(new { memories = new[] { new { content = "UTC is preferred.", evidenceMessageIds = new[] { "m1" } } } })
                         : Admission(request)));
                 for (var unit = 0; unit < 10 && await DreamRunStatusAsync(source.Owner) != "succeeded"; unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);

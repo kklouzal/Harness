@@ -117,7 +117,25 @@ internal static class MemoryWikiEditorial
         })).Trim();
 
     internal static void ValidateOutcomes(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
-        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context)
+        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context) =>
+        ValidateOutcomes(requests, decision, context, MemoryCuratorChangeReview.ModeOf(requests));
+
+    // The statuses each mode permits (design 7.3): needs_change only in the additive pass and only for a nomination with
+    // change authority; updated for a revise or a change review; removed for a forget or a change review.
+    private static string? StatusProblem(MemoryEditQueue.MemoryEditRequest request, string status, CuratorMode mode) => status switch
+    {
+        "applied" or "already_represented" or "not_retained" or "deferred" => null,
+        "needs_change" when mode == CuratorMode.AdditionsOnly && MemoryCuratorChangeReview.MayNeedChange(request) => null,
+        "needs_change" => request.Action == MemoryEditAction.Nominate && mode == CuratorMode.AdditionsOnly
+            ? $"needs_change is not available to this request (authority {request.Authority}); append it qualified and attributed, or not_retained"
+            : "needs_change is only for a nominate request in the additive pass",
+        "updated" when mode == CuratorMode.Change || request.Action == MemoryEditAction.Revise => null,
+        "removed" when mode == CuratorMode.Change || request.Action == MemoryEditAction.Forget => null,
+        _ => $"{status} is not an outcome of this request"
+    };
+
+    internal static void ValidateOutcomes(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
+        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context, CuratorMode mode)
     {
         var outcomes = decision.Outcomes;
         if (outcomes.Count != requests.Count || outcomes.Select(item => item.RequestId).Distinct().Count() != requests.Count
@@ -153,8 +171,10 @@ internal static class MemoryWikiEditorial
         foreach (var outcome in outcomes)
         {
             var request = requests.Single(item => item.Id == outcome.RequestId);
-            if (outcome.Status is not ("applied" or "already_represented" or "not_retained" or "deferred")
-                || string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
+            if (StatusProblem(request, outcome.Status, mode) is { } statusProblem)
+                throw new WikiEditorialException([new("wiki_outcome_shape", outcome.RequestId.ToString(),
+                    statusProblem + "; no request was applied.", true)]);
+            if (string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
                 || outcome.Reason.EnumerateRunes().Count() > 256 || outcome.PagePaths is null
                 || outcome.PagePaths.Length > MemoryCuratorWorker.MaxOperations
                 || outcome.PagePaths.Distinct(StringComparer.Ordinal).Count() != outcome.PagePaths.Length
@@ -162,18 +182,34 @@ internal static class MemoryWikiEditorial
                 throw new WikiEditorialException([new("wiki_outcome_shape", outcome.RequestId.ToString(),
                     (outcome.Status is "not_retained" && outcome.PagePaths is { Length: > 0 } ? "not_retained names destination pages; return empty pagePaths. " : "")
                     + "Supply valid distinct page paths and a specific reason; not_retained and deferred have no destination pages.", true)]);
+            if (outcome.Status == "needs_change")
+            {
+                // The conflicting pages are the supplied ones its change review loads again, as they are then (at most five);
+                // this pass writes nothing for the request.
+                if (outcome.PagePaths.Length == 0 || outcome.PagePaths.Any(path => !known.Contains(path)))
+                    throw new WikiEditorialException([new("wiki_outcome_target", outcome.RequestId.ToString(),
+                        "needs_change names the conflicting supplied existing pages (one to five pagePaths from existingPages); no request was applied.", true)]);
+                continue;
+            }
             var written = writes.Count == 0 ? "this batch writes no page" : $"this batch writes {string.Join(", ", writes)}";
-            var problem = outcome.PagePaths.FirstOrDefault(removed.Contains) is { } deleted
+            var additive = request.Action is MemoryEditAction.Remember or MemoryEditAction.Nominate;
+            var problem = outcome.Status != "removed" && outcome.PagePaths.FirstOrDefault(removed.Contains) is { } deleted
                     ? $"pagePaths names {deleted}, which this batch deletes"
+                : outcome.Status == "removed" && outcome.PagePaths.FirstOrDefault(path => !writes.Contains(path) && !removed.Contains(path)) is { } kept
+                    ? $"removed names {kept}, which this batch neither changes nor deletes"
+                : outcome.Status is "updated" or "removed" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
+                    ? $"{outcome.Status}, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
+                : outcome.Status == "updated" && !outcome.PagePaths.Any(writes.Contains)
+                    ? $"updated, but its pagePaths [{string.Join(", ", outcome.PagePaths)}] name no page written by this batch ({written})"
                 : outcome.PagePaths.FirstOrDefault(path => !known.Contains(path) && !writes.Contains(path)) is { } unknown
                     ? $"pagePaths names {unknown}, which is neither a supplied existing page nor written by this batch ({written})"
                 : outcome.Status == "already_represented" && outcome.PagePaths.FirstOrDefault(path => !known.Contains(path)) is { } fresh
                     ? $"already_represented names {fresh}, which is not a supplied existing page; mark a request whose page this batch writes applied"
-                : outcome.Status == "already_represented" && request.Action == MemoryEditAction.Remember && outcome.PagePaths.Length == 0
+                : outcome.Status == "already_represented" && additive && outcome.PagePaths.Length == 0
                     ? "already_represented needs the supplied existing page that represents it"
                 : outcome.Status == "applied" && decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
                     ? "applied, but this batch has no operations or suppressions; use already_represented, not_retained or deferred"
-                : outcome.Status == "applied" && request.Action == MemoryEditAction.Remember && !outcome.PagePaths.Any(writes.Contains)
+                : outcome.Status == "applied" && additive && !outcome.PagePaths.Any(writes.Contains)
                     ? $"applied, but its pagePaths [{string.Join(", ", outcome.PagePaths)}] name no page written by this batch ({written})"
                 : null;
             if (problem is not null)
@@ -190,9 +226,9 @@ internal static class MemoryWikiEditorial
         IReadOnlyList<Guid> suppressedMemoryIds, IReadOnlyList<MemoryEditQueue.ContextMemory> supplied)
     {
         if (suppressedMemoryIds.Count == 0) return;
-        if (!requests.Any(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget))
+        if (!requests.Any(MemoryCuratorChangeReview.MaySuppress))
             throw new WikiEditorialException([new("wiki_suppression_action", "suppressMemoryIds",
-                "Only an admitted revise or forget request permits suppression. This batch has neither; return an empty suppressMemoryIds array. No operations were applied.", true)]);
+                "Only an admitted revise or forget request, or a change review with direct or speaker authority, permits suppression. This batch has neither; return an empty suppressMemoryIds array. No operations were applied.", true)]);
         if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count())
             throw new WikiEditorialException([new("wiki_suppression_identity", "suppressMemoryIds",
                 "Copy each selected id from existingMemories at most once. No operations were applied.", true)]);

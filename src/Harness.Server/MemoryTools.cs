@@ -471,7 +471,9 @@ internal enum MemoryEditAction
 {
     Remember,
     Revise,
-    Forget
+    Forget,
+    // A Dream stage-1 item: the curator decides whether it is new, a change or a withdrawal. Never parsed from input.
+    Nominate
 }
 
 internal static class MemoryEditActionExtensions
@@ -481,6 +483,7 @@ internal static class MemoryEditActionExtensions
         MemoryEditAction.Remember => "remember",
         MemoryEditAction.Revise => "revise",
         MemoryEditAction.Forget => "forget",
+        MemoryEditAction.Nominate => "nominate",
         _ => throw new ArgumentOutOfRangeException(nameof(action))
     };
 

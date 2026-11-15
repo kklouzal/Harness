@@ -271,11 +271,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             await request.Content!.ReadAsByteArrayAsync()));
                         return Completion(new
                         {
-                            edits = new[]
+                            memories = new[]
                             {
                                 new
                                 {
-                                    action = "remember",
                                     content = "The user prefers dark mode.",
                                     evidenceMessageIds = new[] { "m1" }
                                 }
@@ -380,7 +379,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     invalidate.Parameters.AddWithValue("conversation", conversation.Id);
                     invalidate.Parameters.AddWithValue("message", message.Id);
                     Assert.Equal(2, await invalidate.ExecuteNonQueryAsync());
-                    return Completion(new { edits = Array.Empty<object>() });
+                    return Completion(new { memories = Array.Empty<object>() });
                 });
 
                 var result = await coordinator.ProcessOneAsync();
@@ -848,8 +847,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     await store.LoadDueDreamPageAsync(run));
                 Assert.True(await store.RecordDreamProgressAsync(run, page, [page.Messages[0]],
                 [
-                    new MemoryMaintenanceStore.DreamEdit(
-                        MemoryEditAction.Remember, "The user prefers tabs.", [posted[0].Id])
+                    new MemoryMaintenanceStore.DreamNomination("The user prefers tabs.", [posted[0].Id])
                 ], 1, 0, stageComplete: false));
                 page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
                     await store.LoadDueDreamPageAsync(run));
@@ -1248,7 +1246,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         prompts.Add(requestBody.RootElement.GetProperty("messages")[2]
                             .GetProperty("content").GetString()!);
                         reviewStages.Add(DreamRequests.Stage(requestBody.RootElement.GetProperty("messages"))!.Value);
-                        return Completion(new { edits = Array.Empty<object>() });
+                        return Completion(new { memories = Array.Empty<object>() });
                     }
                     return Admission(request);
                 });
@@ -1496,11 +1494,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             .GetProperty("id").GetString()!;
                         return Completion(new
                         {
-                            edits = new[]
+                            memories = new[]
                             {
                                 new
                                 {
-                                    action = "remember",
                                     content = "Shared durable candidate.",
                                     evidenceMessageIds = new[] { evidenceId }
                                 }
@@ -1932,8 +1929,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.NotNull(page);
                 Assert.True(await store.RecordDreamProgressAsync(run, page, admitted,
                 [
-                    new MemoryMaintenanceStore.DreamEdit(
-                        MemoryEditAction.Remember,
+                    new MemoryMaintenanceStore.DreamNomination(
                         "The user prefers Vim as their editor.",
                         [sourceMessage.Id])
                 ], page.Messages.Count, 0, stageComplete: true));

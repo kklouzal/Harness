@@ -142,11 +142,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
                 // Only Dreaming's reviews carry a stage task; anything else (consolidation) proposes nothing.
                 if (DreamRequests.Stage(messages) is not int stage)
-                    return Completion(new { edits = Array.Empty<object>() });
+                    return Completion(new { memories = Array.Empty<object>() });
                 var supplied = source.RootElement.GetProperty("messages").GetArrayLength();
                 reviews.Add((stage, supplied));
                 prefixes?.Add(messages[0].GetProperty("content").GetString() + "\u0000" + messages[1].GetProperty("content").GetString());
-                if (stage != DreamSkillStage.Stage) return Completion(new { edits = Array.Empty<object>() });
+                if (stage != DreamSkillStage.Stage) return Completion(new { memories = Array.Empty<object>() });
                 Assert.Equal(DreamSkillStage.Task, messages[2].GetProperty("content").GetString());
                 return Completion(new { signals = signals?.Invoke(supplied) ?? [] });
             }, skillLearning: scene.Learning);
@@ -391,7 +391,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     if (path.EndsWith("/v1/models", StringComparison.Ordinal))
                         return Json("{\"data\":[{\"id\":\"maintenance-model\",\"n_ctx\":40960,\"max_model_len\":40960}],\"models\":[{\"name\":\"maintenance-model\",\"capabilities\":[\"completion\"]}]}");
                     if (path.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                        return Completion(new { edits = Array.Empty<object>() });
+                        return Completion(new { memories = Array.Empty<object>() });
                     var body = await request.Content!.ReadAsStringAsync();
                     if (path.EndsWith("/apply-template", StringComparison.Ordinal))
                         return Json(JsonSerializer.Serialize(new { prompt = new string('p', body.Length) }));

@@ -12,10 +12,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     // Evidence cites chunk-local handles; the one-message source is m1.
     private static string DreamRepairDecision(string firstEvidence, string secondEvidence) => JsonSerializer.Serialize(new
     {
-        edits = new[]
+        memories = new[]
         {
-            new { action = "remember", content = "Dark mode is preferred.", evidenceMessageIds = new[] { firstEvidence } },
-            new { action = "remember", content = "UTC is preferred.", evidenceMessageIds = new[] { secondEvidence } }
+            new { content = "Dark mode is preferred.", evidenceMessageIds = new[] { firstEvidence } },
+            new { content = "UTC is preferred.", evidenceMessageIds = new[] { secondEvidence } }
         }
     });
 
@@ -94,7 +94,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     using var feedback = JsonDocument.Parse(messages[4].GetProperty("content").GetString()!);
                     Assert.Equal("harness_dream_validation", feedback.RootElement.GetProperty("origin").GetString());
                     Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
-                    Assert.Equal("edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+                    Assert.Equal("memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
                         feedback.RootElement.GetProperty("error").GetString());
                     Assert.Equal((0L, 0L, 0), await DreamRepairProgressAsync(source.Owner));
                     Assert.Equal(2, (await DreamRunStateAsync(InstanceScope.ConnectionString!,

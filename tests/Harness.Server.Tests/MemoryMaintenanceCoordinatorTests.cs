@@ -6,44 +6,35 @@ namespace Harness.Server.Tests;
 public sealed class MemoryMaintenanceCoordinatorTests
 {
     [Fact]
-    public void DreamDecisionRequiresExactGroundedShapeAndUserEvidenceForRetractions()
+    public void DreamDecisionIsActionFreeAndAnyOriginMayNominate()
     {
         var user = Message("user", "The dog's name is Frank.");
         var assistant = Message("assistant", "The dog's name changed.");
-        var json = JsonSerializer.Serialize(new
+        // A change is stated in prose and cited; Core, not the model, decides what its evidence may change (design K1/K2).
+        var nomination = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
         {
-            edits = new[]
-            {
-                new
-                {
-                    action = "revise",
-                    content = "The dog's name is Frank.",
-                    evidenceMessageIds = new[] { "m1" }
-                }
-            }
-        });
-
-        var edit = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(
-            json, [user, assistant]));
-        Assert.Equal(MemoryEditAction.Revise, edit.Action);
-        Assert.Equal([user.Id], edit.EvidenceMessageIds);
-
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
-            {
-                edits = new[]
-                {
-                    new
-                    {
-                        action = "forget",
-                        content = "Forget the prior dog name.",
-                        evidenceMessageIds = new[] { "m2" }
-                    }
-                }
-            }), [user, assistant]));
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryMaintenanceCoordinator.ParseDreamDecision(
-                "{\"edits\":[],\"extra\":true}", [user]));
+            memories = new[] { new { content = "The dog's name is now Frank, replacing Rex.", evidenceMessageIds = new[] { "m1" } } }
+        }), [user, assistant]));
+        Assert.Equal("The dog's name is now Frank, replacing Rex.", nomination.Content);
+        Assert.Equal([user.Id], nomination.EvidenceMessageIds);
+        Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
+        {
+            memories = new[] { new { content = "An assistant reported the dog's name changed.", evidenceMessageIds = new[] { "m2" } } }
+        }), [user, assistant]));
+        // The old shape and an action field are rejected.
+        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
+        {
+            memories = new[] { new { action = "revise", content = "x", evidenceMessageIds = new[] { "m1" } } }
+        }), [user]));
+        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseDreamDecision(
+            "{\"edits\":[]}", [user]));
+        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseDreamDecision(
+            "{\"memories\":[],\"extra\":true}", [user]));
+        // The schema has no action either.
+        var item = MemoryCompletionSchemas.Dream.Schema.GetProperty("properties").GetProperty("memories").GetProperty("items");
+        Assert.Equal(["content", "evidenceMessageIds"], item.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
+        Assert.DoesNotContain("revise", MemoryMaintenanceCoordinator.DreamMemoryTask, StringComparison.Ordinal);
+        Assert.Contains("an assistant correcting its own report is a report", MemoryMaintenanceCoordinator.DreamMemoryTask, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -53,9 +44,9 @@ public sealed class MemoryMaintenanceCoordinatorTests
         string Decision(string evidence, string content = "Durable preference.") =>
             JsonSerializer.Serialize(new
             {
-                edits = new[]
+                memories = new[]
                 {
-                    new { action = "remember", content, evidenceMessageIds = new[] { evidence } }
+                    new { content, evidenceMessageIds = new[] { evidence } }
                 }
             });
 
@@ -67,9 +58,8 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 Decision("m1", new string('x', 1_001)), [message]));
         var duplicate = JsonSerializer.Serialize(new
         {
-            edits = Enumerable.Repeat(new
+            memories = Enumerable.Repeat(new
             {
-                action = "remember",
                 content = "Durable preference.",
                 evidenceMessageIds = new[] { "m1" }
             }, 2)
@@ -85,7 +75,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         // evidence ids (81+) in one edit when a 4,096-token cap ended it. The
         // bound must be enforced while decoding, not only after the budget is spent.
         var evidence = MemoryCompletionSchemas.Dream.Schema.GetProperty("properties")
-            .GetProperty("edits").GetProperty("items").GetProperty("properties")
+            .GetProperty("memories").GetProperty("items").GetProperty("properties")
             .GetProperty("evidenceMessageIds");
         Assert.Equal(1, evidence.GetProperty("minItems").GetInt32());
         Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
@@ -97,11 +87,10 @@ public sealed class MemoryMaintenanceCoordinatorTests
             .Select(index => Message("user", $"Durable fact {index}.")).ToArray();
         string Decision(int count) => JsonSerializer.Serialize(new
         {
-            edits = new[]
+            memories = new[]
             {
                 new
                 {
-                    action = "remember",
                     content = "Durable fact.",
                     evidenceMessageIds = messages.Take(count).Select((_, index) => $"m{index + 1}").ToArray()
                 }
@@ -114,7 +103,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         var rejected = Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(
                 Decision(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1), messages));
-        Assert.Equal("edits[0].evidenceMessageIds must contain 1 to 16 ids; found 17.", rejected.Message);
+        Assert.Equal("memories[0].evidenceMessageIds must contain 1 to 16 ids; found 17.", rejected.Message);
     }
 
     [Fact]
@@ -123,12 +112,12 @@ public sealed class MemoryMaintenanceCoordinatorTests
         const string modelText = "MODEL-AUTHORED-PRIVATE-TEXT";
         var user = Message("user", "Durable preference.");
         var assistant = Message("assistant", "A report.");
-        string Decision(string action, string content, params string[] evidence) => JsonSerializer.Serialize(new
+        string Decision(string content, params string[] evidence) => JsonSerializer.Serialize(new
         {
-            edits = new[]
+            memories = new[]
             {
-                new { action = "remember", content = "Valid first.", evidenceMessageIds = new[] { "m1" } },
-                new { action, content, evidenceMessageIds = evidence }
+                new { content = "Valid first.", evidenceMessageIds = new[] { "m1" } },
+                new { content, evidenceMessageIds = evidence }
             }
         });
         string Rejection(string json) => Assert.Throws<ProviderProtocolException>(() =>
@@ -136,28 +125,24 @@ public sealed class MemoryMaintenanceCoordinatorTests
 
         var cases = new Dictionary<string, string>
         {
-            [Decision("remember", modelText, "m3")] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
-            [Decision("remember", modelText, Guid.NewGuid().ToString("D"))] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
-            [Decision("remember", modelText, "m1", "m1")] =
-                "edits[1].evidenceMessageIds[1] repeats an earlier id.",
-            [Decision("remember", modelText + new string('x', 1_000), "m1")] =
-                "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision("remember", " " + modelText, "m1")] =
-                "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision("forget", modelText, "m2")] =
-                "edits[1] (forget) requires direct user_request evidence.",
-            [Decision("remember", "Valid first.", "m1")] =
-                "edits[1] duplicates an earlier edit with the same action and content.",
-            [Decision("archive", modelText, "m1")] =
-                "edits[1].action must be remember, revise or forget.",
-            [Decision("remember", modelText)] =
-                "edits[1].evidenceMessageIds must contain 1 to 16 ids; found 0.",
-            [Decision("remember", modelText, user.ConversationId.ToString("D"))] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
-            [Decision("remember", modelText, "M1")] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1."
+            [Decision(modelText, "m3")] =
+                "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+            [Decision(modelText, Guid.NewGuid().ToString("D"))] =
+                "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+            [Decision(modelText, "m1", "m1")] =
+                "memories[1].evidenceMessageIds[1] repeats an earlier id.",
+            [Decision(modelText + new string('x', 1_000), "m1")] =
+                "memories[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
+            [Decision(" " + modelText, "m1")] =
+                "memories[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
+            [Decision("Valid first.", "m1")] =
+                "memories[1] duplicates an earlier item with the same content.",
+            [Decision(modelText)] =
+                "memories[1].evidenceMessageIds must contain 1 to 16 ids; found 0.",
+            [Decision(modelText, user.ConversationId.ToString("D"))] =
+                "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+            [Decision(modelText, "M1")] =
+                "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1."
         };
         foreach (var (json, expected) in cases)
         {
@@ -444,14 +429,14 @@ public sealed class MemoryMaintenanceCoordinatorTests
         var messages = new[] { Message("user", "one"), Message("user", "two"), Message("user", "three") };
         var edit = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
         {
-            edits = new[] { new { action = "remember", content = "Fact.", evidenceMessageIds = new[] { "m3", "m1" } } }
+            memories = new[] { new { content = "Fact.", evidenceMessageIds = new[] { "m3", "m1" } } }
         }), messages));
         Assert.Equal([messages[2].Id, messages[0].Id], edit.EvidenceMessageIds);
         // A real message UUID is not a handle: only the supplied chunk-local ids resolve.
         Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseDreamDecision(
             JsonSerializer.Serialize(new
             {
-                edits = new[] { new { action = "remember", content = "Fact.", evidenceMessageIds = new[] { messages[0].Id.ToString("D") } } }
+                memories = new[] { new { content = "Fact.", evidenceMessageIds = new[] { messages[0].Id.ToString("D") } } }
             }), messages));
     }
 

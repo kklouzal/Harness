@@ -101,7 +101,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync(token);
                     await using var dream = new NpgsqlCommand("""
-                        UPDATE memory_write_candidates SET origin='dream', effective_at=@at, evidence_message_ids=@evidence WHERE id=@id;
+                        UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb, effective_at=@at, evidence_message_ids=@evidence WHERE id=@id;
                         """, connection);
                     dream.Parameters.AddWithValue("at", fixture.GetProperty("effectiveAt").GetDateTime());
                     dream.Parameters.AddWithValue("evidence", fixture.GetProperty("evidenceMessageIds").EnumerateArray()
