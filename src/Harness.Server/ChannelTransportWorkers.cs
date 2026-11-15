@@ -411,8 +411,8 @@ internal sealed class ChannelInboxStore(
 
     // steering: the active run that may take this waiting message at a tool-group
     // boundary (RunSteeringStore); recomputed, or cleared, at every attempt. dispositionDetail: why a message
-    // that waits to be answered addresses the agent (ChannelAudienceAdmission.LiveReason), kept by that delivery;
-    // also recomputed at every attempt.
+    // that waits to be answered (busy, compaction or wake) addresses the agent (ChannelAudienceAdmission.LiveReason),
+    // kept by a steering delivery; also recomputed at every attempt.
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
@@ -872,7 +872,7 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.CompactionPending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
-                    "waiting_for_conversation_compaction", cancellationToken);
+                    "waiting_for_conversation_compaction", cancellationToken, dispositionDetail: admission.DispositionDetail);
                 break;
             case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
                 await FailWithResponseAsync(receipt, "scope_selection_required",
@@ -886,7 +886,7 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.WakePending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
-                    "waiting_for_conversation_wake", cancellationToken);
+                    "waiting_for_conversation_wake", cancellationToken, dispositionDetail: admission.DispositionDetail);
                 break;
             case ConversationTurnAdmissionStatus.SubagentReadOnly:
                 await FailWithResponseAsync(receipt, "subagent_read_only",
