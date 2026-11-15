@@ -76,6 +76,14 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                         stamp.Parameters.AddWithValue("id", stored.Id);
                         await stamp.ExecuteNonQueryAsync(token);
                     }
+                    // The fixture's pages were written before the page history existed (as production pages are at the
+                    // release); seeding them now is no history, else every page would look written after all evidence.
+                    await using (var unrecord = new NpgsqlCommand(
+                        "DELETE FROM agent_memory_wiki_page_history WHERE owner_user_id=@owner AND agent_id=@agent;", connection))
+                    {
+                        unrecord.Parameters.AddWithValue("owner", owner.Id); unrecord.Parameters.AddWithValue("agent", agent);
+                        await unrecord.ExecuteNonQueryAsync(token);
+                    }
                     var transcript = new[] { "messages", "memories" }
                         .SelectMany(name => input.RootElement.TryGetProperty(name, out var items) ? items.EnumerateArray() : [])
                         .ToArray();

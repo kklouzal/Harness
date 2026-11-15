@@ -143,6 +143,11 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Reported)]));
         Assert.False(MemoryCuratorChangeReview.MayNeedChange(reported));
         Assert.True(MemoryCuratorChangeReview.MayNeedChange(direct));
+        // The GB10-tuned nomination block (round 34): the change check comes first, observed is add-only like reported.
+        Assert.Contains("never append the change as an update, a 'changed from' note or a new section", MemoryCuratorChangeReview.NominationRules);
+        Assert.Contains("is needs_change too, never not_retained or a withdrawal note", MemoryCuratorChangeReview.NominationRules);
+        Assert.Contains("With authority observed or reported, never change existing knowledge", MemoryCuratorChangeReview.NominationRules);
+        Assert.Contains(MemoryCuratorChangeReview.NominationRules, MemoryCuratorWorker.SystemPrompt);
         // Observed is add-only (GB10 round 34 fallback): never offered needs_change, a change-stage row is curated additively.
         Assert.False(MemoryCuratorChangeReview.MayNeedChange(Nomination(MemoryAuthority.Observed, change: false)));
         Assert.Equal(CuratorMode.AdditionsOnly, MemoryCuratorChangeReview.ModeOf([Nomination(MemoryAuthority.Observed)]));
