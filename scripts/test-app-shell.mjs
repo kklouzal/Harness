@@ -483,6 +483,7 @@ try {
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
       if (/\/memory-wiki\/edits$/.test(p)) return json({ edits: [] })
+      if (/\/memory-wiki\/changes$/.test(p)) return json({ changes: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
       if (p === '/api/providers/provider-a/deletion-preview') return json({ providerId: 'provider-a', providerName: 'Fixture provider',
         conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',

@@ -55,6 +55,8 @@ test('a request is posted once; its acknowledgement precedes receipt validation'
 
 test('what became of a request reads in words, never as a stored code', () => {
   assert.equal(memoryEditStatusLabel(edit), 'Waiting for the curator')
+  assert.equal(memoryEditStatusLabel({ ...edit, status: 'curated', outcome: 'updated' }), 'Updated')
+  assert.equal(memoryEditStatusLabel({ ...edit, status: 'curated', outcome: 'removed' }), 'Removed')
   assert.equal(memoryEditStatusLabel({ ...edit, error: 'provider_unavailable' }), 'Waiting to retry (provider unavailable)')
   assert.equal(memoryEditStatusLabel({ ...edit, status: 'processing' }), 'Curating now')
   assert.equal(memoryEditStatusLabel({ ...edit, status: 'failed', error: 'wiki_validation_failed' }), 'Failed: wiki edit failed validation')

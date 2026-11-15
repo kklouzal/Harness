@@ -67,3 +67,17 @@ test('restore wording and refusals', () => {
   assert.match(restoreFailureText('revision_conflict', 'x'), /changed since/)
   assert.equal(restoreFailureText(null, 'server text'), 'server text')
 })
+
+test('Dream changes decode with their authority and reject malformed rows', async () => {
+  const { decodeWikiDreamChanges, wikiDreamChangesPath, authorityLabels } = await import('./wikiHistory.ts')
+  assert.equal(wikiDreamChangesPath(agent), `/api/agents/${agent}/memory-wiki/changes`)
+  const change = { id: 'dddddddd-0000-4000-8000-000000000001', snippet: 'The repository moved to Forgejo.', truncated: false, authority: 'direct',
+    outcome: 'updated', pagePaths: ['projects/harness'], effectiveAt: '2026-11-15T10:00:00Z', curatedAt: '2026-11-15T11:00:00Z' }
+  const [decoded] = decodeWikiDreamChanges({ changes: [change] })
+  assert.equal(decoded.authority, 'direct')
+  assert.equal(authorityLabels.direct, 'you said it')
+  assert.equal(decodeWikiDreamChanges({ changes: [{ ...change, authority: null }] })[0].authority, null)
+  for (const bad of [{ ...change, outcome: 'applied' }, { ...change, authority: 'owner' }, { ...change, id: 'x' }])
+    assert.throws(() => decodeWikiDreamChanges({ changes: [bad] }))
+  assert.throws(() => decodeWikiDreamChanges({}))
+})

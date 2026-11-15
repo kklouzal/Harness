@@ -73,6 +73,8 @@ export async function submitMemoryEdit(request: Request, agentId: string, action
 
 const outcomes: Record<string, string> = {
   applied: 'Applied',
+  updated: 'Updated',
+  removed: 'Removed',
   already_represented: 'Already in the Wiki',
   not_retained: 'Not kept',
 }

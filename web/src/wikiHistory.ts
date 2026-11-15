@@ -186,3 +186,41 @@ export function restoreFailureText(code: string | null, message: string): string
     default: return message
   }
 }
+
+/** A Dream note whose change review updated or removed Wiki knowledge (GET .../memory-wiki/changes). */
+export type WikiDreamChange = {
+  id: string
+  snippet: string
+  truncated: boolean
+  /** Core's class of the note's evidence (docs/memory.md "Authority"). */
+  authority: 'direct' | 'speaker' | 'observed' | 'reported' | null
+  outcome: 'updated' | 'removed'
+  pagePaths: string[]
+  effectiveAt: string
+  curatedAt: string
+}
+
+const authorities = ['direct', 'speaker', 'observed', 'reported'] as const
+export const wikiDreamChangesPath = (agentId: string) => `${agentRoot(agentId)}/changes`
+
+export function decodeWikiDreamChanges(value: unknown): WikiDreamChange[] {
+  if (!isRecord(value) || !Array.isArray(value.changes) || value.changes.length > MAX_LIST)
+    throw new Error('The server returned invalid Dream changes.')
+  return value.changes.map((item: unknown) => {
+    if (!isRecord(item) || !isUuid(item.id) || !text(item.snippet) || typeof item.truncated !== 'boolean'
+      || !(item.authority === null || isOneOf(authorities, item.authority)) || !isOneOf(['updated', 'removed'] as const, item.outcome)
+      || !Array.isArray(item.pagePaths) || !item.pagePaths.every(text) || !timestamp(item.effectiveAt) || !timestamp(item.curatedAt))
+      throw new Error('The server returned an invalid Dream change.')
+    return {
+      id: item.id, snippet: item.snippet, truncated: item.truncated, authority: item.authority as WikiDreamChange['authority'],
+      outcome: item.outcome as WikiDreamChange['outcome'], pagePaths: item.pagePaths as string[], effectiveAt: item.effectiveAt, curatedAt: item.curatedAt,
+    }
+  })
+}
+
+export const authorityLabels: Record<NonNullable<WikiDreamChange['authority']>, string> = {
+  direct: 'you said it',
+  speaker: 'a group participant said it about themselves',
+  observed: 'a tool-backed assistant report',
+  reported: 'a report',
+}

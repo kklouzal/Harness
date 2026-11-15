@@ -196,11 +196,11 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           ? <>
             <dl className="memory-status-facts">
               <div><dt>Queue</dt><dd>{curationQueueLabel(curation)}</dd></div>
-              <div><dt>Waiting</dt><dd>{plural(curation.readyExplicit, 'request')} · {plural(curation.readyDream, 'Dreaming finding')}</dd></div>
+              <div><dt>Waiting</dt><dd>{plural(curation.readyExplicit, 'request')} · {plural(curation.readyDream, 'Dreaming finding')}{curation.changeReviewWaiting ? ` · ${curation.changeReviewWaiting.toLocaleString()} waiting for a change review` : ''}</dd></div>
               <div><dt>In progress</dt><dd>{curation.processing.toLocaleString()}</dd></div>
               <div><dt>Held until later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${describeNextRetry(curation.nextRetryAt, now)}` : ''}</dd></div>
               <div><dt>Failed</dt><dd>{curation.failed.toLocaleString()}</dd></div>
-              <div><dt>Done</dt><dd>{curation.applied.toLocaleString()} applied · {curation.alreadyRepresented.toLocaleString()} already in the Wiki · {curation.notRetained.toLocaleString()} not kept</dd></div>
+              <div><dt>Done</dt><dd>{curation.applied.toLocaleString()} applied · {(curation.updated ?? 0).toLocaleString()} updated · {(curation.removed ?? 0).toLocaleString()} removed · {curation.alreadyRepresented.toLocaleString()} already in the Wiki · {curation.notRetained.toLocaleString()} not kept</dd></div>
             </dl>
             {curation.state === 'ordered_head_backoff' && <p className="memory-status-notice" role="status">
               {describeCurationWait(curation, now)}

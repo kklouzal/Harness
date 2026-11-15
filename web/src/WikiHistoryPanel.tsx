@@ -6,8 +6,9 @@ import { ApiError } from './appApi.ts'
 import { formatDateTime } from './dateTime.ts'
 import { relativeWhen } from './memoryStatus.ts'
 import {
-  decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, restoreFailureText, wikiCauseLabels, wikiChangeLabels,
-  wikiHistoryDetailPath, wikiHistoryPath, wikiHistoryRestorePath, type WikiHistoryDetail, type WikiHistoryEntry,
+  authorityLabels, decodeWikiDreamChanges, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, restoreFailureText,
+  wikiCauseLabels, wikiChangeLabels, wikiDreamChangesPath, wikiHistoryDetailPath, wikiHistoryPath, wikiHistoryRestorePath,
+  type WikiDreamChange, type WikiHistoryDetail, type WikiHistoryEntry,
 } from './wikiHistory.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
@@ -29,7 +30,22 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
   const [loadingMore, setLoadingMore] = useState(false)
   const [open, setOpen] = useState<string | null>(null)
   const [reloads, setReloads] = useState(0)
+  // The Dream notes behind change-review writes, by request id: what was noted and on whose authority.
+  const [notes, setNotes] = useState<Map<string, WikiDreamChange> | null>(null)
+  const [notesError, setNotesError] = useState<string | null>(null)
   const generation = useRef(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setNotesError(null)
+    request<unknown>(wikiDreamChangesPath(agentId), { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setNotes(new Map(decodeWikiDreamChanges(value).map((change) => [change.id, change]))) })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted && (reason as Error).name !== 'AbortError')
+          setNotesError(reason instanceof Error ? reason.message : 'The Dream notes could not be read.')
+      })
+    return () => controller.abort()
+  }, [agentId, request, revision, reloads])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -85,10 +101,15 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
               {open === entry.id ? 'Hide change' : 'View change'}
             </button>
           </div>
+          {entry.requestIds.map((id) => notes?.get(id)).filter((note) => note !== undefined).slice(0, 1).map((note) =>
+            <p className="muted wiki-history-note" key={note.id}>
+              Dream note{note.authority ? ` (${authorityLabels[note.authority]})` : ''}: {note.snippet}{note.truncated ? '…' : ''}
+            </p>)}
           {open === entry.id && <WikiChangeDetail agentId={agentId} entry={entry} onRestored={restored} request={request} />}
         </li>)}
       </ul>}
     {error && <p className="error" role="alert">{error}</p>}
+    {notesError && <p className="muted" role="status">The Dream notes behind change reviews could not be read: {notesError}</p>}
     {cursor && <div><button disabled={loadingMore} onClick={() => void more()} type="button">{loadingMore ? 'Loading…' : 'Show older changes'}</button></div>}
   </>
 }
