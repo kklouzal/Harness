@@ -415,9 +415,14 @@ internal sealed class MemoryCuratorWorker(
             explicitMemories = await queue.SearchAsync(first.OwnerUserId, first.AgentId, reconciliationQuery, MaxContextMemories, token);
             sourceMemories = await memoryStore.SearchLexicalAsync(first.OwnerUserId, first.AgentId, reconciliationQuery, MaxContextMemories, token);
         }
+        // A nomination's own evidence messages are its source, not records it could withdraw or contradict: on GB10 (round 38)
+        // offering them as existingMemories made the additive pass append direct corrections instead of routing them.
+        var evidenceIds = requests.Where(request => request.Action == MemoryEditAction.Nominate)
+            .SelectMany(request => request.EvidenceMessageIds).ToHashSet();
         var memories = SelectContextMemories(MergeContextMemories(
             explicitMemories.Select(memory => new ContextMemoryPayload(memory.Id.ToString("D"), memory.Content)).ToArray(),
-            sourceMemories.Select(memory => new ContextMemoryPayload(memory.SuppressionId.ToString("D"), memory.Content)).ToArray()));
+            sourceMemories.Where(memory => !evidenceIds.Contains(memory.SuppressionId))
+                .Select(memory => new ContextMemoryPayload(memory.SuppressionId.ToString("D"), memory.Content)).ToArray()));
         var proofMemories = memories.Select(memory => new MemoryEditQueue.ContextMemory(Guid.Parse(memory.Id), memory.Content)).ToArray();
         // Tombstones (K8): both passes see later withdrawals, so a replayed older note cannot restore forgotten knowledge.
         IReadOnlyList<MemoryEditQueue.LaterWithdrawal>? laterWithdrawals = nominationIds.Length == 0 ? null
@@ -523,7 +528,18 @@ internal sealed class MemoryCuratorWorker(
                         mode: mode, promptCaching: caching, instruction: MemoryCuratorChangeReview.LocatePrompt,
                         schema: MemoryCompletionSchemas.ChangeLocate(view!.Ids(context)));
                     if (input is not null) attempt.Input = input;
-                    try { located = MemoryCuratorChangeReview.ParseLocate(answer, view); }
+                    try
+                    {
+                        located = MemoryCuratorChangeReview.ParseLocate(answer, view);
+                        // Beside a located change, ids of pages already supplied (or that name no page) ask for nothing and are
+                        // dropped, as beside a complete decision (GB10 round 38: gemma4 listed the located page there).
+                        if (located.Decision == "change" && (located.Blocks.Count > 0 || located.NewText || located.SuppressMemoryIds.Count > 0 || located.DeletePages.Count > 0))
+                            located = located with
+                            {
+                                LoadPageIds = located.LoadPageIds.Where(id => TryParseCanonicalGuid(id, out var page)
+                                    && context.All(item => item.PageId != page)).ToArray()
+                            };
+                    }
                     catch (Exception exception) when (!repaired && exception is WikiEditorialException or ProviderProtocolException)
                     {
                         repaired = true;
@@ -826,7 +842,7 @@ internal sealed class MemoryCuratorWorker(
                     diff.Action,
                     diff.Path,
                     diff.Block,
-                    source = diff.Origin,
+                    establishedBy = diff.Origin,
                     diff.Title,
                     removed = diff.Removed,
                     added = diff.Added,

@@ -53,7 +53,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 Assert.Equal("replace", change.GetProperty("action").GetString());
                 Assert.Equal("The repository lives on GitHub.", change.GetProperty("removed").GetString());
                 Assert.Equal("b2", change.GetProperty("block").GetString());
-                Assert.StartsWith("unknown · ", change.GetProperty("source").GetString(), StringComparison.Ordinal);
+                Assert.StartsWith("unknown · ", change.GetProperty("establishedBy").GetString(), StringComparison.Ordinal);
                 Assert.Contains("Releases need owner approval.", change.GetProperty("context").GetString(), StringComparison.Ordinal);
                 return Task.FromResult(SemanticApproval());
             }

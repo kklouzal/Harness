@@ -79,12 +79,13 @@ internal static partial class MemoryCuratorChangeReview
         "In-story statements change only persona or character pages, never facts about real people or work. " +
         "A spelling or name difference in a spoken transcript is not evidence of a rename. " +
         "A request to forget or withdraw something is never written to a page as a fact; it removes the statement or suppresses the record, or it is not_retained. " +
+        "When conflictPages is empty, only existingMemories records hold what the request addresses: suppress those records with no page operation, and add a corrected statement only for a correction. " +
         "Keep history when it explains a decision: 'X (until 2026-11-14: Y)'. Never remove qualifications of statements you keep, and never remove knowledge the request does not address. " +
         "Never copy secrets; a reason never restates a withdrawn value. ";
 
     private const string ChangeOperations =
-        "replace has exactly action:'replace', block and with: with is the block's complete new text (an empty with removes the block); replace a block at most once. " +
-        "replace_range has exactly action:'replace_range', from, through and with and replaces the consecutive blocks from one block through a later block of the same page (a section with its heading, for example) with one new text; an empty with removes them all. " +
+        "replace has exactly action:'replace', block and with: with is the block's complete new page text, without its bracket (an empty with removes the block); replace a block at most once. " +
+        "replace_range has exactly action:'replace_range', from, through and with and replaces the consecutive blocks from one block through a later block of the same page (a section with its heading, for example) with one new text; an empty with removes them all, so use it only when every block in the range belongs to what the request addresses, never across another subject's blocks. " +
         "insert_after has exactly action:'insert_after', block and markdown and adds new material after that block. " +
         "append has exactly action:'append', path and markdown and adds only new material at the end of a supplied page. create has exactly action:'create', path, title and markdown for a genuinely new page. " +
         "delete has exactly action:'delete' and path and removes a whole page whose entire subject is withdrawn; it needs direct or speaker authority and newerThanSources for that page. " +
