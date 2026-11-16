@@ -217,7 +217,8 @@ public sealed class MemoryCuratorChangeReviewTests
             MemoryCuratorWorker.ParseDecision(JsonSerializer.Serialize(new
             {
                 operations = new[] { new { action = "append", path = page.Path, markdown = "- **Profession**: Software Developer" } },
-                suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
                 outcomes = writers.Select(writer => new { requestId = writer.Id.ToString("D"), status = "applied", reason = "r", pagePaths = new[] { page.Path } })
             }), [page], allowReplacement: false);
         Assert.Equal("# Profile\n\n- Likes tea.\n\n- **Profession**: Software Developer (unverified report)", Assert.Single(
