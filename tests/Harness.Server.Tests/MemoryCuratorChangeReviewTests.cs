@@ -87,7 +87,7 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Equal("## Tater\n\n- Speaks English.\n- Likes chess.\n- Lives in Lyon.\n\nPlays on Fridays.",
             Assert.Single(Parse(page, new { action = "replace", block = "b2", with = "[b2 · owner · 2026-11-12] - Speaks English." }).Operations).Markdown);
         Assert.Equal("- a\n  - b\nSee [context](wiki:x).", MemoryCuratorChangeReview.WithoutLabels("[context] - a\n  [b3_1 · owner · 2026-11-12] - b\nSee [context](wiki:x)."));
-                // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
+        // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
         var latex = Page("music/rhythm", "Notes:\n\n$\\frac{3}{4}$ time with \\*swing\\* and a `5/8` bar — see [ref](wiki:music/meter).\n\nKeep practising.");
         Assert.Equal("Notes:\n\nKeep practising.", Assert.Single(Parse(latex, new { action = "replace", block = "b2", with = "" }).Operations).Markdown);
     }
