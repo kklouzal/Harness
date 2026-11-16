@@ -186,7 +186,7 @@ internal static partial class MemoryCuratorChangeReview
                 throw new ProviderProtocolException($"operations[{index}] ({action}) must contain exactly {string.Join(", ", expected)} as strings.");
             ViewBlock Supplied(string name)
             {
-                var id = operation.GetProperty(name).GetString()!;
+                var id = BlockReference(operation.GetProperty(name).GetString()!);
                 return view.Block(id) is { } block && context.Any(page => page.PageId == block.PageId) ? block
                     : throw new WikiEditorialException([new("wiki_change_block", "operations",
                         $"operations[{index}].{name} names block {id}, which is not a supplied block; use a block id exactly as a supplied page shows it. No operation was applied.", true)]);
@@ -358,6 +358,16 @@ internal static partial class MemoryCuratorChangeReview
 
     [System.Text.RegularExpressions.GeneratedRegex(@"(?m)^([ \t]*)\[b[0-9]+(?:_[0-9]+)?(?: · [^\]\n]*)?\](?!\()[ \t]?")]
     private static partial System.Text.RegularExpressions.Regex LabelPattern();
+
+    // A block field names a block by its id. Above MemoryCompletionSchemas.MaxEnumeratedBlocks the schema no longer lists
+    // the ids, and gemma4 then copied the block's whole shown line ("[b7 · unknown · 2026-10-15] - **Layout…") into the
+    // field, so the review failed for good (production 2026-11-16). A value that starts with an id, bracketed as shown or
+    // followed by whitespace or the label separator, names that id; any other value is validated as given.
+    internal static string BlockReference(string value) =>
+        BlockReferencePattern().Match(value) is { Success: true } match ? match.Groups[1].Value : value;
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*\[?(b[0-9]+(?:_[0-9]+)?)(?=$|[\]\s·])")]
+    private static partial System.Text.RegularExpressions.Regex BlockReferencePattern();
 
     private static void RequireBody(string markdown, int index)
     {

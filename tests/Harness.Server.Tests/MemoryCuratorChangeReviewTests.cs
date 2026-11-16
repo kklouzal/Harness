@@ -368,6 +368,16 @@ public sealed class MemoryCuratorChangeReviewTests
     }
 
     [Theory]
+    [InlineData("b7", "b7")]
+    [InlineData("[b7 · unknown · 2026-10-15] - **Layout & Alignment**:\n  - Prefers grids", "b7")]
+    [InlineData(" [b12] text", "b12")]
+    [InlineData("b3_2 · owner", "b3_2")]
+    [InlineData("b7x", "b7x")]
+    [InlineData("block b7", "block b7")]
+    public void BlockFieldsAcceptACopiedLabelForItsId(string value, string expected) =>
+        Assert.Equal(expected, MemoryCuratorChangeReview.BlockReference(value));
+
+    [Theory]
     [InlineData(MemoryCompletionSchemas.MaxEnumeratedBlocks, true)]
     [InlineData(MemoryCompletionSchemas.MaxEnumeratedBlocks + 1, false)]
     [InlineData(1_200, false)]
