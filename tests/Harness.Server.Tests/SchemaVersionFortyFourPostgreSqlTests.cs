@@ -40,8 +40,8 @@ public sealed class SchemaVersionFortyFourPostgreSqlTests
         var cs = upgraded.ConnectionString;
 
         // Down, twice (idempotent): version 43, the count column back, and this build refuses it.
-        await ExecuteAsync(cs, RestoreSchemaFortyThreeSql);
-        await ExecuteAsync(cs, RestoreSchemaFortyThreeSql);
+        await ExecuteAsync(cs, SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + RestoreSchemaFortyThreeSql);
+        await ExecuteAsync(cs, SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + RestoreSchemaFortyThreeSql);
         Assert.Equal(43, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {

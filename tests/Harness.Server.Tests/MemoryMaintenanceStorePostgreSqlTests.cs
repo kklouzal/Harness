@@ -29,10 +29,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
         bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null,
         ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm,
-        BackgroundProviderLoadGate? loadGate = null, SkillLearningStore? skillLearning = null)
+        BackgroundProviderLoadGate? loadGate = null, SkillLearningStore? skillLearning = null, Guid? providerId = null)
     {
         var provider = new ProviderConfig(
-            Guid.NewGuid(), ownerId, "Maintenance", providerType,
+            providerId ?? Guid.NewGuid(), ownerId, "Maintenance", providerType,
             new Uri("http://provider.invalid/"), "maintenance-model",
             TimeSpan.FromSeconds(30), true, 0,
             EmbeddingDimensions: useEmbeddingProvider ? 2 : null, ConfigurationJson: providerType == ProviderTypes.Vllm

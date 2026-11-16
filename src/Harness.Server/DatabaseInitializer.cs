@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 44;
+    internal const int SchemaVersion = 45;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3909,6 +3909,9 @@ internal sealed class DatabaseInitializer(
         // Schema 44: Dream narrows by measured tokens (DreamSizing.SchemaSql), after schema 43's step.
         await using (var dreamSizing = new NpgsqlCommand(DreamSizing.SchemaSql, connection, transaction))
             await dreamSizing.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 45: Dream chunk attempts for the self-tuning start budget (DreamSelfTuning.SchemaSql), after schema 44's step.
+        await using (var dreamAttempts = new NpgsqlCommand(DreamSelfTuning.SchemaSql, connection, transaction))
+            await dreamAttempts.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
