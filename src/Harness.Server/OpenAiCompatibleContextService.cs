@@ -901,7 +901,8 @@ internal sealed class OpenAiCompatibleContextService
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
                     "The live provider validates model modalities, media limits and context capacity; its configured limits are not advertised by the standard model API.")
                 { StatusCode = response.StatusCode };
-            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).")
+            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).{
+                await RejectionDetailAsync(response, cancellationToken)}")
             { StatusCode = response.StatusCode };
         }
 
@@ -1041,7 +1042,41 @@ internal sealed class OpenAiCompatibleContextService
         ProviderCompatibility Compatibility);
     private sealed record ModelMetadata(int? ContextMaximum, bool CompletionCapable);
     private sealed record LlamaMetadata(ProviderMetadata Metadata, bool CompletionCapable);
+    // A rejection's own reason (an OpenAI-style {"error":{"message"}} or {"error":"…"} body), whitespace-collapsed and cut
+    // to RejectionDetailCharacters, or nothing. Without it a TensorFold tokenize 400 recorded only "HTTP 400" and the
+    // request it refused could not be diagnosed (production, 2026-11-16).
+    internal const int RejectionDetailCharacters = 300;
+    private const int RejectionBodyBytes = 4096;
+
+    internal static async Task<string> RejectionDetailAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            var buffer = new byte[RejectionBodyBytes];
+            var read = 0;
+            while (read < buffer.Length && await stream.ReadAsync(buffer.AsMemory(read), cancellationToken) is var count and > 0)
+                read += count;
+            using var document = JsonDocument.Parse(buffer.AsMemory(0, read));
+            if (!document.RootElement.TryGetProperty("error", out var error)) return "";
+            var message = error.ValueKind == JsonValueKind.String ? error.GetString()
+                : error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String
+                    ? text.GetString() : null;
+            if (string.IsNullOrWhiteSpace(message)) return "";
+            var collapsed = string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            var runes = collapsed.EnumerateRunes().ToArray();
+            return " Provider: " + (runes.Length <= RejectionDetailCharacters ? collapsed
+                : string.Concat(runes.Take(RejectionDetailCharacters - 1).Select(rune => rune.ToString())) + "…");
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or HttpRequestException)
+        {
+            // A truncated, non-JSON or unreadable body leaves the status alone; it is a diagnostic, never the failure.
+            return "";
+        }
+    }
 }
+
+
 
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 

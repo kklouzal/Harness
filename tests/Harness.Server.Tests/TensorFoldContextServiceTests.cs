@@ -155,6 +155,36 @@ public sealed class TensorFoldContextServiceTests
                 [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
     }
 
+    [Theory]
+    [InlineData("{\"error\":{\"message\":\"response_format   enum\\nhas too many values\",\"type\":\"invalid_request_error\"}}", " Provider: response_format enum has too many values")]
+    [InlineData("{\"error\":\"bad request\"}", " Provider: bad request")]
+    [InlineData("not json", "")]
+    [InlineData("{\"detail\":\"x\"}", "")]
+    public async Task TokenizeRejectionCarriesTheProvidersBoundedReason(string body, string expected)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+
+        var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
+        Assert.Equal("TensorFold v1/tokenize failed (HTTP 400)." + expected, exception.Message);
+        Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+    }
+
+    [Fact]
+    public async Task TokenizeRejectionReasonIsCut()
+    {
+        var body = JsonSerializer.Serialize(new { error = new { message = new string('é', 400) } });
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+
+        var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
+        Assert.EndsWith(" Provider: " + new string('é', 299) + "…", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TokenCountingEnforcesBoundedResponseSize()
     {
