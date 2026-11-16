@@ -901,8 +901,8 @@ internal sealed class OpenAiCompatibleContextService
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
                     "The live provider validates model modalities, media limits and context capacity; its configured limits are not advertised by the standard model API.")
                 { StatusCode = response.StatusCode };
-            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).{
-                await RejectionDetailAsync(response, cancellationToken)}")
+            var detail = await RejectionDetailAsync(response, cancellationToken);
+            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).{detail}")
             { StatusCode = response.StatusCode };
         }
 
