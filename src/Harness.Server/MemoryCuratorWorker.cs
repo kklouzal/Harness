@@ -1271,14 +1271,12 @@ internal sealed class MemoryCuratorWorker(
                     : outcome.GetProperty("reason").ValueKind != JsonValueKind.String
                         || string.IsNullOrWhiteSpace(outcome.GetProperty("reason").GetString())
                         ? "reason must be a nonempty specific explanation"
-                    : outcome.GetProperty("reason").GetString()!.EnumerateRunes().Count() is var length and > 256
-                        ? $"reason has {length} characters; shorten it to at most 256 Unicode characters"
                     : outcome.GetProperty("pagePaths").ValueKind != JsonValueKind.Array
                         || outcome.GetProperty("pagePaths").GetArrayLength() > MaxOperations
                         ? "pagePaths must be an array of at most five page paths"
                     : null;
                 if (problem is not null)
-                    throw new ProviderProtocolException($"outcomes[{outcomeIndex}] {problem}. Each outcome needs a supplied requestId, valid status, 1–256 character reason and up to five pagePaths.");
+                    throw new ProviderProtocolException($"outcomes[{outcomeIndex}] {problem}. Each outcome needs a supplied requestId, valid status, a concise nonempty reason and up to five pagePaths.");
                 var id = Guid.ParseExact(outcome.GetProperty("requestId").GetString()!, "D");
                 var references = new List<string>();
                 foreach (var value in outcome.GetProperty("pagePaths").EnumerateArray())
@@ -1288,7 +1286,7 @@ internal sealed class MemoryCuratorWorker(
                         throw new ProviderProtocolException($"outcomes[{outcomeIndex}].pagePaths must be unique normalized Wiki paths.");
                     references.Add(path!);
                 }
-                outcomes.Add(new(id, outcome.GetProperty("status").GetString()!, outcome.GetProperty("reason").GetString()!, references.ToArray()));
+                outcomes.Add(new(id, outcome.GetProperty("status").GetString()!, BoundReason(outcome.GetProperty("reason").GetString()!), references.ToArray()));
             }
             var ids = root.GetProperty("loadPageIds");
             if (ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() > 4)
@@ -1334,6 +1332,17 @@ internal sealed class MemoryCuratorWorker(
     }
 
     // An object with exactly these property names, each once. Shared by every memory decision parser.
+    // A reason is the model's explanation of its outcome, stored and shown with the request, never Wiki knowledge. gemma4
+    // at temperature 0 repeats the same over-long reason on every retry, so rejecting it failed an otherwise valid
+    // decision for good (production 2026-11-16: a correct change review lost to a 262-character reason). Core keeps the
+    // first 255 Unicode characters and marks the cut; dropping text adds nothing a reason may not say.
+    internal static string BoundReason(string reason)
+    {
+        const int Maximum = 256;
+        var runes = reason.EnumerateRunes().ToArray();
+        return runes.Length <= Maximum ? reason : string.Concat(runes.Take(Maximum - 1).Select(rune => rune.ToString())) + "…";
+    }
+
     internal static bool HasExactProperties(JsonElement element, IReadOnlyList<string> names)
     {
         if (element.ValueKind != JsonValueKind.Object) return false;

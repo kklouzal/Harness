@@ -183,7 +183,7 @@ public sealed class MemoryCuratorWorkerTests
     // Production 2026-11-05..12: 11 requests failed five attempts each on the one generic outcome message and 5 on the
     // generic loadPageIds message; the one correction could not tell which outcome or field to fix.
     [Fact]
-    public void OutcomeAndLoadRejectionsNameTheOutcomeFieldAndMeasuredLength()
+    public void OutcomeAndLoadRejectionsNameTheOutcomeFieldAndOverlongReasonsAreBounded()
     {
         var request = Guid.NewGuid().ToString("D");
         string Outcome(object outcome) => JsonSerializer.Serialize(new
@@ -193,9 +193,10 @@ public sealed class MemoryCuratorWorkerTests
             outcomes = new[] { new { requestId = request, status = "not_retained", reason = "Transient chatter.", pagePaths = Array.Empty<string>() }, outcome },
             loadPageIds = Array.Empty<string>()
         });
-        Assert.Equal("outcomes[1] reason has 300 characters; shorten it to at most 256 Unicode characters. Each outcome needs a supplied requestId, valid status, 1–256 character reason and up to five pagePaths.",
-            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
-                new { requestId = request, status = "applied", reason = new string('é', 300), pagePaths = Array.Empty<string>() }))).Message);
+        var bounded = MemoryCuratorWorker.ParseDecision(Outcome(
+            new { requestId = request, status = "not_retained", reason = new string('é', 299) + "😀", pagePaths = Array.Empty<string>() })).Outcomes[1].Reason;
+        Assert.Equal(new string('é', 255) + "…", bounded);
+        Assert.Equal("Exactly 256: " + new string('x', 243), MemoryCuratorWorker.BoundReason("Exactly 256: " + new string('x', 243)));
         Assert.StartsWith("outcomes[1] reason must be a nonempty specific explanation.",
             Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(Outcome(
                 new { requestId = request, status = "applied", reason = " ", pagePaths = Array.Empty<string>() }))).Message);
