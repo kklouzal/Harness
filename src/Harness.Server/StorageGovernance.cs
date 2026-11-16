@@ -600,7 +600,8 @@ internal sealed class StorageGovernanceStore
 
     // Terminal memory-maintenance runs older than the retention window, in bounded batches. Kept:
     // every pending or processing run; runs Dream receipts (FK, ON DELETE CASCADE: the receipts are
-    // the Dream evidence) or write candidates (their cleanup provenance) reference; and per
+    // the Dream evidence) or write candidates (their cleanup provenance) reference (Dream attempt records
+    // cascade with their run: DreamSelfTuning reads 7 days of them, well inside this 30-day window); and per
     // (owner, agent, kind, conversation) the newest terminal and the newest succeeded run, which
     // continuation, scheduling and status read; per agent the newest consolidation that can
     // certify semantic retirement (RetireSemanticIndexesAsync). Older terminal runs only feed

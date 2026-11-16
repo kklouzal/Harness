@@ -709,12 +709,14 @@ public sealed class StorageGovernancePostgreSqlTests
         {
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
-            // Every foreign key that references a run is one of the two the retention predicate checks.
+            // Every foreign key that references a run is one the retention predicate checks, or Dream attempt
+            // records, which cascade with their run: runs are kept 30 days and the self-tuning reads 7, so no
+            // attempt it can still read goes with a pruned run.
             await using (var references = new NpgsqlCommand("""
                 SELECT string_agg(DISTINCT conrelid::regclass::text, ',' ORDER BY conrelid::regclass::text)
                 FROM pg_constraint WHERE contype='f' AND confrelid='memory_maintenance_runs'::regclass;
                 """, connection))
-                Assert.Equal("memory_dream_receipts,memory_write_candidates", await references.ExecuteScalarAsync());
+                Assert.Equal("memory_dream_attempts,memory_dream_receipts,memory_write_candidates", await references.ExecuteScalarAsync());
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'runs', '');
                 INSERT INTO conversations (id, owner_user_id, agent_id, title)
