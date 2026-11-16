@@ -87,6 +87,12 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Equal("## Tater\n\n- Speaks English.\n- Likes chess.\n- Lives in Lyon.\n\nPlays on Fridays.",
             Assert.Single(Parse(page, new { action = "replace", block = "b2", with = "[b2 · owner · 2026-11-12] - Speaks English." }).Operations).Markdown);
         Assert.Equal("- a\n  - b\nSee [b2](wiki:x).", MemoryCuratorChangeReview.WithoutLabels("[b1 · owner · 2026-11-12] - a\n  [b3_1 · owner · 2026-11-12] - b\nSee [b2](wiki:x)."));
+        // A range stays inside one heading section (round 38 c2): it may start at a heading (b3 through b4), but a range
+        // reaching a later heading (b2 through b4 crosses b3) is refused.
+        var sections = Page("people/neo", "## Neo\n\n- Tea.\n\n## Work\n\n- Remote.");
+        Assert.Equal("wiki_change_range", Assert.Single(Assert.Throws<WikiEditorialException>(() => Parse(sections,
+            new { action = "replace_range", from = "b2", through = "b4", with = "" })).Issues).Code);
+        Assert.Equal("## Neo\n\n- Tea.", Assert.Single(Parse(sections, new { action = "replace_range", from = "b3", through = "b4", with = "" }).Operations).Markdown);
         // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
         var latex = Page("music/rhythm", "Notes:\n\n$\\frac{3}{4}$ time with \\*swing\\* and a `5/8` bar — see [ref](wiki:music/meter).\n\nKeep practising.");
         Assert.Equal("Notes:\n\nKeep practising.", Assert.Single(Parse(latex, new { action = "replace", block = "b2", with = "" }).Operations).Markdown);
@@ -183,6 +189,14 @@ public sealed class MemoryCuratorChangeReviewTests
         var neoReplace = MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "replace", block = "b1", with = "Neo prefers tea." }), [page], neo);
         Gates(speaker, Decision(neoReplace, speaker, "updated", [page.Path]), neo, page);
 
+        // Existing knowledge changes only on the request's conflict pages (round 38 c2); another page takes additions only.
+        var elsewhere = Page("projects/other", "The repository lives on GitHub.");
+        var elsewhereView = View(null, elsewhere);
+        var elsewhereReplace = MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "replace", block = "b1", with = "x." }), [elsewhere], elsewhereView);
+        Assert.Equal("wiki_change_conflict_page", Assert.Single(Assert.Throws<WikiEditorialException>(() =>
+            Gates(direct, Decision(elsewhereReplace, direct, "updated", [elsewhere.Path]), elsewhereView, elsewhere)).Issues).Code);
+        Gates(direct, Decision(MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "append", path = elsewhere.Path, markdown = "More." }),
+            [elsewhere], elsewhereView), direct, "applied", [elsewhere.Path]), elsewhereView, elsewhere);
         // A no-write outcome carries no operation or suppression.
         var append = MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "append", path = page.Path, markdown = "More." }), [page], view);
         Assert.Contains(Assert.Throws<WikiEditorialException>(() => Gates(direct, Decision(append, direct, "not_retained", []), view, page)).Issues,

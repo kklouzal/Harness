@@ -569,11 +569,13 @@ internal sealed class MemoryCuratorWorker(
                 if (mode == CuratorMode.Change && !duplicatesScanned)
                 {
                     duplicatesScanned = true;
-                    var others = await queue.PagesContainingAsync(first.OwnerUserId, first.AgentId,
+                    // Only conflict pages can change (MemoryCuratorChangeReview.ValidateGates), so only they are named.
+                    var others = (await queue.PagesContainingAsync(first.OwnerUserId, first.AgentId,
                         MemoryCuratorChangeReview.RemovedTexts(parsed.Diffs),
-                        parsed.Operations.Where(operation => operation.ExistingPageId is not null).Select(operation => operation.ExistingPageId!.Value).ToArray(), token);
+                        parsed.Operations.Where(operation => operation.ExistingPageId is not null).Select(operation => operation.ExistingPageId!.Value).ToArray(), token))
+                        .Where(page => first.ConflictPaths.Contains(page.Path, StringComparer.Ordinal)).ToArray();
                     var unsupplied = others.Where(page => context.All(item => item.PageId != page.Id)).ToArray();
-                    if (others.Count > 0 && (unsupplied.Length == 0 || !expanded))
+                    if (others.Length > 0 && (unsupplied.Length == 0 || !expanded))
                     {
                         if (unsupplied.Length > 0)
                         {

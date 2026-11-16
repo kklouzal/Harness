@@ -200,6 +200,11 @@ internal static partial class MemoryCuratorChangeReview
                     throw new WikiEditorialException([new("wiki_change_block", "operations",
                         $"operations[{index}] replaces {from.Id} through {through.Id}; a range runs forward from one block to a later block of the same page. No operation was applied.", true)]);
                 blocks = view.Page(from.PageId)!.Blocks.Skip(from.Index).Take(through.Index - from.Index + 1).ToArray();
+                // A range stays inside one heading section: it may start at a heading, but no later block of it is one
+                // (GB10 round 38: a four-block range across a heading rewrote two sections for a restatement).
+                if (blocks.Skip(1).FirstOrDefault(block => block.Unit.Heading) is { } heading)
+                    throw new WikiEditorialException([new("wiki_change_range", "operations",
+                        $"operations[{index}] replaces {from.Id} through {through.Id}, across the heading {heading.Id}; a range stays inside one section. Replace each section's blocks separately. No operation was applied.", true)]);
                 path = from.Path;
             }
             else if (operation.TryGetProperty("block", out _))
@@ -429,7 +434,8 @@ internal static partial class MemoryCuratorChangeReview
         };
     }
 
-    // The gates of a parsed change decision (design 7.2, round 38): every replaced or removed block and every block of a
+    // The gates of a parsed change decision (design 7.2, round 38): a replace or page delete only on a conflict page; every
+    // replaced or removed block and every block of a
     // deleted page must be one this request may change (MemoryWikiProvenance.ChangeViolation: newer evidence, and the
     // authority's provenance rule); removing knowledge, deleting a page and suppressing recall need withdrawal authority;
     // a page delete also needs evidence newer than every source of the page; a no-write outcome writes nothing.
@@ -453,6 +459,11 @@ internal static partial class MemoryCuratorChangeReview
                 issues.Add(new("wiki_change_provenance", delete.Path,
                     $"operations[{delete.OperationIndex}] deletes {delete.Path}, but it holds block {kept.Id}, which this request may not change: {MemoryWikiProvenance.ChangeViolation(request, kept.Source)}. Change only the blocks this request may change, or keep the page.", true));
         }
+        // Existing knowledge changes only on the pages the additive pass named as conflicting (round 38 c2); every other
+        // supplied page takes additions only.
+        foreach (var change in diffs.Where(diff => diff.Action is "replace" or "delete" && !request.ConflictPaths.Contains(diff.Path, StringComparer.Ordinal)))
+            issues.Add(new("wiki_change_conflict_page", change.Path,
+                $"operations[{change.OperationIndex}] ({change.Action}) changes {change.Path}, which is not one of this request's conflict pages ({(request.ConflictPaths.Count == 0 ? "none" : string.Join(", ", request.ConflictPaths))}); add to it with insert_after or append, or keep it.", true));
         foreach (var replace in diffs.Where(diff => diff.Action == "replace"))
         {
             if (replace.Covered!.Select(block => (block, MemoryWikiProvenance.ChangeViolation(request, block.Source))).FirstOrDefault(item => item.Item2 is not null)

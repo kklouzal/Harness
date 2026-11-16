@@ -285,7 +285,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var other = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "archive/hosts", "Hosts", "Inventory note: the deploy host is atlas-01 in rack four.", f.Token);
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/deploy", "Deploy", "The deploy host is atlas-01 in rack four.\n\nDeploys need approval.", f.Token);
         var said = await n.MessageAsync(n.WebConversation, "user", "The deploy host moved to helios.", false, f.Token);
-        var request = await NominateAsync(f, "The deploy host moved to helios, replacing atlas-01.", [said], change: true, conflicts: [page.Path]);
+        // Both pages are conflict pages: only those can change, so only those are named by the duplicate scan (round 38 c2).
+        var request = await NominateAsync(f, "The deploy host moved to helios, replacing atlas-01.", [said], change: true, conflicts: [page.Path, other.Path]);
         var proposals = 0;
         var handler = new SemanticNativeHandler((review, messages, source) =>
         {

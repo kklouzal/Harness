@@ -13,7 +13,8 @@ internal static partial class MemoryWikiBlocks
 {
     // Start/End: the unit's source span (Lines). Key: its identity for deduplication and provenance (Key). List: the index
     // of the top-level list holding it, or -1. Marker: a list item's leading indentation, marker and following space.
-    internal sealed record Unit(int Start, int End, string Text, string Key, int List, string? Marker)
+    // Heading: a heading block.
+    internal sealed record Unit(int Start, int End, string Text, string Key, int List, string? Marker, bool Heading = false)
     {
         internal string Hash => HashOf(Key);
     }
@@ -45,7 +46,7 @@ internal static partial class MemoryWikiBlocks
             start = Math.Max(start, cursor);
             if (end <= start) continue;
             Gap(start);
-            units.Add(new(start, end, markdown[start..end], Key(markdown[start..end], block), -1, null));
+            units.Add(new(start, end, markdown[start..end], Key(markdown[start..end], block), -1, null, block is HeadingBlock));
             cursor = end;
         }
         Gap(markdown.Length);
