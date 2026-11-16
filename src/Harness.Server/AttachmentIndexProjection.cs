@@ -34,7 +34,10 @@ internal static class AttachmentIndexProjection
     internal const string TruncationMarker = "\n[attachment text truncated]";
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    internal static string Build(string messageContent, IReadOnlyList<AttachmentIndexSource> attachments)
+    // maxTextBytesPerAttachment below MaxTextBytesPerAttachment bounds each attachment's text further (Dream pages:
+    // DreamSizing.AttachmentTextBytes); a cut text ends with the truncation marker.
+    internal static string Build(string messageContent, IReadOnlyList<AttachmentIndexSource> attachments,
+        int maxTextBytesPerAttachment = MaxTextBytesPerAttachment)
     {
         if (attachments.Count == 0) return messageContent;
 
@@ -59,7 +62,7 @@ internal static class AttachmentIndexProjection
 
             decoded = SanitizeText(decoded.TrimStart('\uFEFF'));
             if (string.IsNullOrWhiteSpace(decoded)) continue;
-            var allowed = Math.Min(remainingExtractedBytes, MaxTextBytesPerAttachment);
+            var allowed = Math.Min(remainingExtractedBytes, Math.Min(maxTextBytesPerAttachment, MaxTextBytesPerAttachment));
             var bounded = TruncateUtf8(decoded, allowed, out var projectionTruncated);
             remainingExtractedBytes -= StrictUtf8.GetByteCount(bounded);
             builder.Append("\n  text:\n").Append(bounded);

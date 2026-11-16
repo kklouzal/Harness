@@ -102,6 +102,22 @@ public sealed class AttachmentMediaTests
             projection, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void APerAttachmentBoundCutsEachTextAtItsBoundOnAScalarBoundary()
+    {
+        // DreamSizing.AttachmentTextBytes: each attachment keeps at most the bound, the cut ends with the marker, and a
+        // text within the bound is unchanged.
+        var cut = "ab😀" + new string('x', 100);
+        var projection = AttachmentIndexProjection.Build("Files.",
+        [
+            new("cut.txt", "file", "text/plain", cut.Length, new string('a', 64), System.Text.Encoding.UTF8.GetBytes(cut), false),
+            new("whole.txt", "file", "text/plain", 3, new string('b', 64), System.Text.Encoding.UTF8.GetBytes("xyz"), false)
+        ], maxTextBytesPerAttachment: 5);
+
+        Assert.Contains("text:\nab" + AttachmentIndexProjection.TruncationMarker + "\n- name: whole.txt", projection, StringComparison.Ordinal);
+        Assert.EndsWith("text:\nxyz", projection, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]

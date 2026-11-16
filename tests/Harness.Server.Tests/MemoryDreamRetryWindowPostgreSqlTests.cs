@@ -22,7 +22,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
-            UPDATE memory_dream_pages SET stage_chunk_limit=@limit,stage_retry_stage=@stage,
+            UPDATE memory_dream_pages SET stage_chunk_tokens=@limit,stage_retry_stage=@stage,
                 stage_retry_until_item=@until,stage_item_cursor=@cursor WHERE id=@page;
             """, connection);
         command.Parameters.AddWithValue("page", page);
@@ -39,7 +39,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT current_stage,stage_item_cursor,stage_character_offset,stage_chunk_limit,
+            SELECT current_stage,stage_item_cursor,stage_character_offset,stage_chunk_tokens,
                 stage_retry_stage,stage_retry_until_item FROM memory_dream_pages WHERE owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
@@ -68,7 +68,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var coordinator = Coordinator(source.Owner, async request =>
                 {
                     if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                        return Admission(request);
+                        return await SizedAdmission(request);
                     calls++;
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) sizes.Add(supplied.Length);
@@ -87,8 +87,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 for (var unit = 0; unit < 20 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
-                // Nine is deliberately uneven: both failed ranges must be retained
-                // while the five valid subchunks cover all nine independent facts.
+                // Nine is deliberately uneven: half of nine messages' measured size holds four, half of four holds two;
+                // both failed ranges are retained while the five valid subchunks cover all nine independent facts.
                 Assert.Equal([9, 4, 2, 2, 2, 2, 1], sizes);
                 Assert.Equal(9, calls);
                 Assert.Equal(source.Messages.Select(id => (id, "processed")),
@@ -113,7 +113,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var coordinator = Coordinator(source.Owner, async request =>
                 {
                     if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                        return Admission(request);
+                        return await SizedAdmission(request);
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) sizes.Add(supplied.Length);
                     return supplied.Contains(PoisonContent)
@@ -131,7 +131,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 for (var unit = 0; unit < 25 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
-                Assert.Equal([16, 8, 4, 2, 1, 1, 1, 2, 4, 7], sizes);
+                // 16 -> 7 (half the measured size) -> 2 -> 1, the poison retired unprocessable; the restarted budget
+                // (DreamSizing.MinSegmentTokens) holds the whole valid remainder.
+                Assert.Equal([16, 7, 2, 1, 1, 14], sizes);
                 Assert.Equal((1, 15, 0), await DreamRunCountersAsync(source.Owner));
                 Assert.Equal(source.Messages.Select((id, index) => (id, index == 1 ? "unprocessable" : "processed")),
                     await StageReceiptsAsync(source.Owner, 1, source.Messages));
@@ -171,22 +173,22 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             try
             {
                 var (run, store, page) = await CreateRetryWindowPageAsync(source.Conversation);
-                Assert.True(await store.NarrowDreamChunkAsync(run, page, 8, "outer", TestContext.Current.CancellationToken));
+                Assert.True(await store.NarrowDreamChunkAsync(run, page, 8, 400, "outer", TestContext.Current.CancellationToken));
                 page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run));
-                Assert.True(await store.NarrowDreamChunkAsync(run, page, 4, "nested", TestContext.Current.CancellationToken));
-                Assert.Equal((1, 0, 0, 2, 1, 8), await RetryWindowStateAsync(source.Owner));
+                Assert.True(await store.NarrowDreamChunkAsync(run, page, 4, 200, "nested", TestContext.Current.CancellationToken));
+                Assert.Equal((1, 0, 0, 200, 1, 8), await RetryWindowStateAsync(source.Owner));
                 page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run));
 
                 // A context-limited content prefix has not traversed even one item.
                 Assert.True(await store.RecordDreamProgressAsync(run, page,
                     [page.Messages[0] with { Content = page.Messages[0].Content[..2] }], [], 0, 2, false,
                     TestContext.Current.CancellationToken));
-                Assert.Equal((1, 0, 2, 2, 1, 8), await RetryWindowStateAsync(source.Owner));
+                Assert.Equal((1, 0, 2, 200, 1, 8), await RetryWindowStateAsync(source.Owner));
                 page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run));
                 Assert.True(await store.RecordDreamProgressAsync(run, page,
                     [page.Messages[0] with { Content = page.Messages[0].Content[2..] }], [], 1, 0, false,
                     TestContext.Current.CancellationToken));
-                Assert.Equal((1, 1, 0, 2, 1, 8), await RetryWindowStateAsync(source.Owner));
+                Assert.Equal((1, 1, 0, 200, 1, 8), await RetryWindowStateAsync(source.Owner));
             }
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }
@@ -226,23 +228,23 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var (run, store, page) = await CreateRetryWindowPageAsync(source.Conversation);
                 await SetRetryWindowStateAsync(page.Id, 4, 2, 8, 0);
                 page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(run));
-                Assert.True(await store.NarrowDreamChunkAsync(run, page, 3, "new range", TestContext.Current.CancellationToken));
-                Assert.Equal((1, 0, 0, 1, 1, 3), await RetryWindowStateAsync(source.Owner));
+                Assert.True(await store.NarrowDreamChunkAsync(run, page, 3, 2, "new range", TestContext.Current.CancellationToken));
+                Assert.Equal((1, 0, 0, 2, 1, 3), await RetryWindowStateAsync(source.Owner));
             }
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }
 
         [PostgreSqlTheory]
-        [InlineData(0)]
-        [InlineData(1)]
-        [InlineData(3)]
-        public async Task InvalidFailedCountsCannotCreateOrMoveTheRetryWindow(int failedCount)
+        [InlineData(0, 10)]
+        [InlineData(3, 10)]
+        [InlineData(1, 0)]
+        public async Task InvalidFailedCountsCannotCreateOrMoveTheRetryWindow(int failedCount, int budgetTokens)
         {
             var source = await CreateAgedDreamConversationAsync("First fact.", "Second fact.");
             try
             {
                 var (run, store, page) = await CreateRetryWindowPageAsync(source.Conversation);
-                Assert.False(await store.NarrowDreamChunkAsync(run, page, failedCount, "invalid", TestContext.Current.CancellationToken));
+                Assert.False(await store.NarrowDreamChunkAsync(run, page, failedCount, budgetTokens, "invalid", TestContext.Current.CancellationToken));
                 Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), await RetryWindowStateAsync(source.Owner));
             }
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
@@ -258,7 +260,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             {
                 var (run, store, page) = await CreateRetryWindowPageAsync(source.Conversation);
                 Assert.False(await store.NarrowDreamChunkAsync(run with { LeaseId = Guid.NewGuid() }, page,
-                    2, "stale", TestContext.Current.CancellationToken));
+                    2, 10, "stale", TestContext.Current.CancellationToken));
                 Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), await RetryWindowStateAsync(source.Owner));
                 await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
@@ -270,7 +272,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await correction.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
                 }
                 await Assert.ThrowsAsync<DreamProjectionChangedException>(() => store.NarrowDreamChunkAsync(run, page,
-                    2, "changed evidence", TestContext.Current.CancellationToken));
+                    2, 10, "changed evidence", TestContext.Current.CancellationToken));
                 if (hidden)
                     Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), await RetryWindowStateAsync(source.Owner));
                 else

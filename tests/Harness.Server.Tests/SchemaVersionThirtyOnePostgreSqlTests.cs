@@ -15,7 +15,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionThirtyOnePostgreSqlTests
 {
     // Schema 38's, 37's, 36's, 35's, 34's, 33's then 32's down-SQL run first, so this is the whole way down from the current schema.
-    internal const string RestoreSchemaThirtySql = SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql
+    internal const string RestoreSchemaThirtySql = SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + SchemaVersionThirtyFivePostgreSqlTests.RestoreSchemaThirtyFourSql
         + SchemaVersionThirtyFourPostgreSqlTests.RestoreSchemaThirtyThreeSql
         + SchemaVersionThirtyThreePostgreSqlTests.RestoreSchemaThirtyTwoSql
         + SchemaVersionThirtyTwoPostgreSqlTests.RestoreSchemaThirtyOneSql + """
@@ -178,11 +178,11 @@ public sealed class SchemaVersionThirtyOnePostgreSqlTests
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
         // Every page and candidate stays; each page's state, in page order.
         Assert.Equal(
-            "1|0|0|0|1|1|1;1|1|0|1|||;1|1|0|1|||;1|1|0|1|||;2|1|0|0|2|1|1;2|1|1|1|||",
+            "1|0|0|0|1|1|;1|1|0|1|||;1|1|0|1|||;1|1|0|1|||;2|1|0|0|2|1|;2|1|1|1|||",
             await ScalarAsync<string>(cs, """
                 SELECT string_agg(concat_ws('|', current_stage, (stage_one_completed_at IS NOT NULL)::int,
                     (stage_two_completed_at IS NOT NULL)::int, (completed_at IS NOT NULL)::int, COALESCE(stage_retry_stage::text, ''), COALESCE(stage_retry_until_item::text, ''),
-                    COALESCE(stage_chunk_limit::text, '')), ';' ORDER BY ord)
+                    COALESCE(stage_chunk_tokens::text, '')), ';' ORDER BY ord)
                 FROM memory_dream_pages JOIN unnest(ARRAY[@p0,@p1,@p2,@p3,@p4,@p5]) WITH ORDINALITY AS p(id, ord) USING (id)
                 """, ids));
         // The finished memory review keeps its time: old stage 3's, or stage 1's for a page closed mid-way.

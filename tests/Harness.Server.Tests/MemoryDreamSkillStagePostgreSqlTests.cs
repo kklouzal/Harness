@@ -136,7 +136,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Coordinator(scene.Owner, async request =>
             {
                 if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                    return Admission(request);
+                    return await SizedAdmission(request);
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync());
                 var messages = body.RootElement.GetProperty("messages");
                 using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
@@ -206,9 +206,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 supplied => [Signal("discovered_technique", "Check each planned beat against the brief before writing.", "m1")]);
             await DrainAsync(scene, coordinator, async () => await scene.ScalarAsync<long>(
                 "SELECT count(*) FROM memory_dream_pages WHERE conversation_id=@conversation AND current_stage=2") == 1);
-            // Hold the stage to one message per chunk (a retained retry window of the skill stage).
+            // Hold the stage to one message per chunk (a retained retry window of the skill stage; both messages are larger
+            // than the budget and small enough to be read whole).
             await scene.ExecuteAsync("""
-                UPDATE memory_dream_pages SET stage_chunk_limit=1, stage_retry_stage=2, stage_retry_until_item=2
+                UPDATE memory_dream_pages SET stage_chunk_tokens=1, stage_retry_stage=2, stage_retry_until_item=2
                 WHERE conversation_id=@conversation AND current_stage=2;
                 """);
 
