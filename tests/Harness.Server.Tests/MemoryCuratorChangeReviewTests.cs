@@ -367,6 +367,27 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Throws<ArgumentException>(() => MemoryCompletionSchemas.CuratorForRequests(CuratorMode.Revision, [other], [other]));
     }
 
+    [Theory]
+    [InlineData(MemoryCompletionSchemas.MaxEnumeratedBlocks, true)]
+    [InlineData(MemoryCompletionSchemas.MaxEnumeratedBlocks + 1, false)]
+    [InlineData(1_200, false)]
+    public void ChangeSchemaStaysWithinStrictEnumLimits(int blocks, bool enumerated)
+    {
+        var ids = Enumerable.Range(1, blocks).Select(index => $"b{index}").ToArray();
+        var schema = MemoryCompletionSchemas.CuratorForRequests(CuratorMode.Change, [Guid.NewGuid()], blockIds: ids).Schema;
+        static int EnumValues(JsonElement node) => node.ValueKind switch
+        {
+            JsonValueKind.Object => node.EnumerateObject().Sum(property => property.Name == "enum"
+                ? property.Value.GetArrayLength() : EnumValues(property.Value)),
+            JsonValueKind.Array => node.EnumerateArray().Sum(EnumValues),
+            _ => 0
+        };
+        // TensorFold (like OpenAI strict mode) refuses a schema with more than 1,000 enum values.
+        Assert.InRange(EnumValues(schema), 0, 1_000);
+        var replace = schema.GetProperty("properties").GetProperty("operations").GetProperty("items").GetProperty("anyOf")[0];
+        Assert.Equal(enumerated, replace.GetProperty("properties").GetProperty("block").TryGetProperty("enum", out _));
+    }
+
     [Fact]
     public void ReviewCodesAreScopedByModeAndEachHasFeedback()
     {

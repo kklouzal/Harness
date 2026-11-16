@@ -51,13 +51,22 @@ internal static class MemoryCompletionSchemas
 
     private static readonly string[] AdditiveStatuses = ["applied", "already_represented", "not_retained", "deferred"];
 
+    // Strict schemas on TensorFold (as on OpenAI) allow at most 1,000 enum values in the whole schema. The block id enum
+    // appears in four fields (replace.block, replace_range.from/through, insert_after.block), so a change review with
+    // more than 240 blocks would exceed it with the status and requestId enums: TensorFold then refused the request
+    // (production 2026-11-16, an 18 KB conflict page plus routed pages), and the review could never run. Above this
+    // bound the fields are plain strings; Core still accepts only supplied block ids and names an unknown one in the
+    // correction.
+    internal const int MaxEnumeratedBlocks = 240;
+
     private static HarnessJsonSchema BuildChangeCurator(IReadOnlyList<string> blockIds)
     {
+        var enumerated = blockIds.Count <= MaxEnumeratedBlocks;
         object Operation(string action, params string[] fields)
         {
             var properties = new Dictionary<string, object> { ["action"] = new { @const = action } };
             foreach (var field in fields)
-                properties[field] = field is "block" or "from" or "through"
+                properties[field] = field is "block" or "from" or "through" && enumerated
                     ? new { type = "string", @enum = blockIds.ToArray() } : new { type = "string" };
             return new { type = "object", additionalProperties = false, properties, required = properties.Keys.ToArray() };
         }
