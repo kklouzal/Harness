@@ -1978,12 +1978,19 @@ internal sealed class DatabaseInitializer(
                 OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
                     AND stage_two_completed_at IS NOT NULL))
         );
-        -- A chunk whose decision stayed invalid is halved for bounded retries.
-        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_chunk_limit integer;
+        -- A chunk whose decision stayed invalid is halved for bounded retries (by message count until schema 44,
+        -- whose step replaces this column with stage_chunk_tokens: once that exists the count column is not added
+        -- again, so a migration of a schema-44 database neither re-adds nor re-drops it).
         DO $$ BEGIN
-            ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_chunk_limit_check
-                CHECK (stage_chunk_limit IS NULL OR stage_chunk_limit > 0);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='memory_dream_pages'::regclass
+                    AND attname='stage_chunk_tokens' AND NOT attisdropped) THEN
+                ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_chunk_limit integer;
+                BEGIN
+                    ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_chunk_limit_check
+                        CHECK (stage_chunk_limit IS NULL OR stage_chunk_limit > 0);
+                EXCEPTION WHEN duplicate_object THEN NULL; END;
+            END IF;
+        END $$;
         -- A rejected range is tagged by stage so rolling back to an older image
         -- may leave metadata behind without constraining its stage/cursor writes.
         -- New code ignores stale tags and clears them on its next progress write.

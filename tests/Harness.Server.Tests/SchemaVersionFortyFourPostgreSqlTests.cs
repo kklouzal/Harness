@@ -66,9 +66,17 @@ public sealed class SchemaVersionFortyFourPostgreSqlTests
             INSERT INTO memory_dream_page_messages(page_id,ordinal,source_message_id) VALUES(@page,0,@m0),(@page,1,@m1);
             """, ids);
 
-        // Up, twice: the range stays, the count goes, a budget must be positive, and the catalog is a fresh one's.
+        // Up, twice: the range stays, the count goes, a budget must be positive, and the catalog is a fresh one's. A
+        // repeated migration neither re-adds nor re-drops the count column (each dropped column keeps an attribute slot,
+        // and a table has at most 1,600).
+        const string droppedColumnsSql = """
+            SELECT count(*)::int FROM pg_attribute
+            WHERE attrelid=to_regclass(format('%I.memory_dream_pages', current_schema())) AND attisdropped
+            """;
         await TestDatabase.EnsureMigratedAsync(configuration, token);
+        var dropped = await ScalarAsync<int>(cs, droppedColumnsSql);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.Equal(dropped, await ScalarAsync<int>(cs, droppedColumnsSql));
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("1|2|", await ScalarAsync<string>(cs, """
             SELECT concat_ws('|', stage_retry_stage, stage_retry_until_item, COALESCE(stage_chunk_tokens::text, ''))
