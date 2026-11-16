@@ -19,7 +19,9 @@
 // - Recovery: while a budget holds, the first fresh chunk after ProbeInterval without any attempt above it is read at the
 //   provider limit (a probe). An accepted probe counts against the failing sizes, so two accepted probes outweigh two
 //   rejections; evidence also expires after Window. A random model failure therefore never ratchets the budget down for
-//   good, and a size that keeps failing costs at most one rejected probe a day.
+//   good, and a size that keeps failing costs at most one rejected probe a day. The page that probed keeps probing while
+//   its own attempts above the budget are accepted (its accepted attempts do not block it), so its skill review cuts the
+//   same chunks as its memory review and keeps their shared prefix cache; any rejection above the budget stops it.
 internal static class DreamSelfTuning
 {
     // Below this many source tokens the budget never goes: production reads the common 38-42k-token pages routinely
@@ -63,7 +65,8 @@ internal static class DreamSelfTuning
     // Tokens: the start budget in source tokens (null: none). Probe: this fresh chunk lifts it.
     internal readonly record struct StartBudget(int? Tokens, bool Probe);
 
-    internal static StartBudget Evaluate(IReadOnlyList<Evidence> attempts)
+    // page: the page being sized (its own accepted attempts do not block its probe).
+    internal static StartBudget Evaluate(IReadOnlyList<Evidence> attempts, Guid page)
     {
         var accepted = new List<int>();
         var rejected = new List<int>();
@@ -85,7 +88,8 @@ internal static class DreamSelfTuning
             var failures = AtOrAbove(rejected, sizes[index]);
             if (failures < MinRejections || failures <= AtOrAbove(accepted, sizes[index])) continue;
             var budget = Math.Max(FloorTokens, index > 0 ? sizes[index - 1] : 0);
-            return new(budget, !attempts.Any(attempt => attempt.SourceTokens > budget && attempt.Age < ProbeInterval));
+            return new(budget, !attempts.Any(attempt => attempt.SourceTokens > budget && attempt.Age < ProbeInterval
+                && !(attempt.PageId == page && attempt.Outcome == Accepted)));
         }
         return new(null, false);
 

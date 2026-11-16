@@ -874,9 +874,9 @@ internal sealed partial class MemoryMaintenanceStore
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    // The start budget the owner's recorded attempts with this provider and model support (DreamSelfTuning).
+    // The start budget the owner's recorded attempts with this provider and model support for the page (DreamSelfTuning).
     internal async Task<DreamSelfTuning.StartBudget> DreamStartBudgetAsync(
-        MaintenanceRun run, Guid providerId, string model, CancellationToken cancellationToken = default)
+        MaintenanceRun run, DreamPage page, Guid providerId, string model, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(DreamSelfTuning.EvidenceSql, ownerDb.Connection);
@@ -889,7 +889,7 @@ internal sealed partial class MemoryMaintenanceStore
             while (await reader.ReadAsync(cancellationToken))
                 attempts.Add(new(reader.GetGuid(0), reader.GetInt16(1), reader.GetInt32(2), reader.GetInt32(3),
                     reader.GetInt32(4), reader.GetString(5), TimeSpan.FromSeconds(reader.GetDouble(6))));
-        return DreamSelfTuning.Evaluate(attempts);
+        return DreamSelfTuning.Evaluate(attempts, page.Id);
     }
 
     private async Task<bool> RecordDreamChunkAsync(

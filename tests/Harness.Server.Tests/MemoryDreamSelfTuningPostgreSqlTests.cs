@@ -147,6 +147,46 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
+    // A narrowed budget binds while below the start budget and regrows by doubling; once it doubles past the start budget
+    // (60,000 > 32,768), the start budget bounds the chunk instead: two messages, never four.
+    [PostgreSqlFact]
+    public async Task ARegrownNarrowedBudgetIsBoundedByTheStartBudget()
+    {
+        var source = await CreateAgedDreamConversationAsync([.. Enumerable.Repeat(new string('x', 15_000), 8)]);
+        try
+        {
+            var provider = Guid.NewGuid();
+            await SeedDreamAttemptsAsync(source.Owner, source.Agent, provider, TimeSpan.FromHours(1));
+            var sizes = new List<int>();
+            var coordinator = Coordinator(source.Owner, async request =>
+            {
+                if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
+                    return await LargeContextAdmission(request);
+                var (supplied, correction) = await DreamRequestAsync(request);
+                var size = supplied.Sum(content => content.Length);
+                if (!correction) sizes.Add(size);
+                // The first chunk and its correction are rejected; everything else is accepted.
+                return sizes.Count == 1
+                    ? Completion(new { memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
+                    : Completion(new { memories = new[] { new { content = $"Read {size} characters.", evidenceMessageIds = new[] { "m1" } } } });
+            }, providerId: provider);
+            for (var unit = 0; unit < 30 && await ConversationDreamActiveAsync(source.Conversation); unit++)
+                await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
+
+            Assert.Equal([30_000, 15_000, 15_000, 30_000, 30_000, 30_000], sizes);
+            Assert.Equal(
+                [(DreamSelfTuning.AdaptiveLimit, 30_000, DreamSelfTuning.Narrowed, DreamSelfTuning.InvalidDecision, 2),
+                 (DreamSelfTuning.NarrowedLimit, 15_000, DreamSelfTuning.Accepted, null, 1),
+                 (DreamSelfTuning.NarrowedLimit, 15_000, DreamSelfTuning.Accepted, null, 1),
+                 (DreamSelfTuning.NarrowedLimit, 30_000, DreamSelfTuning.Accepted, null, 1),
+                 (DreamSelfTuning.AdaptiveLimit, 30_000, DreamSelfTuning.Accepted, null, 1),
+                 (DreamSelfTuning.AdaptiveLimit, 30_000, DreamSelfTuning.Accepted, (string?)null, 1)],
+                await DreamAttemptsAsync(source.Owner, source.Conversation));
+            Assert.Equal(source.Messages.Select(id => (id, "processed")), await StageReceiptsAsync(source.Owner, 1, source.Messages));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
+    }
+
     // A day after the last attempt above the budget, the next fresh chunk lifts it (a probe at the provider limit); it
     // is accepted here, and is recorded as a probe.
     [PostgreSqlFact]

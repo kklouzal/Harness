@@ -274,7 +274,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var limits = await promptLimit.Value;
         // The self-tuned start budget (DreamSelfTuning) bounds every chunk, a narrowed one included (a narrowed budget
         // regrows by doubling), except a fresh chunk that probes past it; a narrowed budget below it binds instead.
-        var start = await store.DreamStartBudgetAsync(run, provider.Id, provider.Model, cancellationToken);
+        var start = await store.DreamStartBudgetAsync(run, page, provider.Id, provider.Model, cancellationToken);
         int? sourceBudget = page.StageChunkTokens is null && start.Probe ? null : start.Tokens;
         var limitSource = start.Tokens is null ? DreamSelfTuning.ProviderLimit
             : sourceBudget is null ? DreamSelfTuning.ProbeLimit : DreamSelfTuning.AdaptiveLimit;
@@ -436,6 +436,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 logger.LogInformation(
                     "Dream review for run {RunId} rejected a decision and requested its one correction: {FailureDiagnostic}",
                     run.Id, MaintenanceFailureDiagnostics.Describe(exception));
+            trace.Generations = 2;
             try
             {
                 completion = await CompleteVerifiedAsync(
@@ -451,16 +452,10 @@ internal sealed class MemoryMaintenanceCoordinator(
             }
             catch (CorrectionDoesNotFitException)
             {
-                // A near-full chunk has no room for its correction; the caller narrows it.
-                trace.Rejection = DreamSelfTuning.CorrectionDoesNotFit;
+                // A near-full chunk has no room for its correction (no generation was sent); the caller narrows it.
+                (trace.Generations, trace.Rejection) = (1, DreamSelfTuning.CorrectionDoesNotFit);
                 ExceptionDispatchInfo.Throw(exception);
             }
-            catch (UnusableCompletionException)
-            {
-                trace.Generations = 2;
-                throw;
-            }
-            trace.Generations = 2;
             // A second invalid decision narrows the chunk (the caller); never
             // recursively repair, weaken validation or publish a valid subset.
             decision = parse(completion.Content, admitted);
