@@ -3,7 +3,7 @@
 import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 export const wikiChangeKinds = ['created', 'updated', 'deleted'] as const
-export const wikiWriteCauses = ['curation', 'change_review', 'consolidation', 'tidy', 'restore', 'unrecorded'] as const
+export const wikiWriteCauses = ['curation', 'change_review', 'consolidation', 'restore', 'unrecorded'] as const
 export type WikiChangeKind = typeof wikiChangeKinds[number]
 export type WikiWriteCause = typeof wikiWriteCauses[number]
 
@@ -100,7 +100,6 @@ export const wikiCauseLabels: Record<WikiWriteCause, string> = {
   curation: 'by the curator',
   change_review: 'by the curator’s change review',
   consolidation: 'by consolidation',
-  tidy: 'by tidying',
   restore: 'by a restore',
   unrecorded: 'directly',
 }

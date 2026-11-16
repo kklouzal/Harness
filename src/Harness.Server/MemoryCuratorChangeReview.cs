@@ -400,7 +400,7 @@ internal static partial class MemoryCuratorChangeReview
         foreach (var unit in MemoryWikiBlocks.Parse(markdown).Reverse())
         {
             var start = unit.Text.TrimStart();
-            if (unit.Key.StartsWith('\0') || start.StartsWith('#') || start.StartsWith('|') || start.StartsWith('>')
+            if (unit.Key.StartsWith('\0') || unit.Heading || start.StartsWith('|') || start.StartsWith('>')
                 || !unit.Text.Any(char.IsLetter) || Reported(unit.Text))
                 continue;
             // A list item is marked at the end of its first line (before nested content), anything else at its end.
@@ -484,13 +484,32 @@ internal static partial class MemoryCuratorChangeReview
         if (issues.Count > 0) throw new WikiEditorialException(issues);
     }
 
+    // Gate 4 (design 7.2): the supplied conflict pages this decision does not write that still hold text it removes
+    // (RemovedTexts). Only conflict pages can change (ValidateGates), and every one is supplied in full (the worker defers a
+    // change review whose conflict page does not fit), so the scan reads the supplied bodies the decision was made against.
+    internal static IReadOnlyList<string> PagesRepeating(IReadOnlyList<Diff> diffs,
+        IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations, IReadOnlyList<MemoryCuratorWorker.SelectedContextPage> context,
+        IReadOnlyCollection<string> conflictPaths)
+    {
+        var removed = RemovedTexts(diffs);
+        if (removed.Count == 0) return [];
+        var written = operations.Where(operation => operation.ExistingPageId is not null).Select(operation => operation.ExistingPageId!.Value).ToHashSet();
+        return context.Where(page => conflictPaths.Contains(page.Path, StringComparer.Ordinal) && !written.Contains(page.PageId)
+                && ScanForm(page.Payload.Markdown) is var body && removed.Any(text => body.Contains(text, StringComparison.Ordinal)))
+            .Select(page => page.Path).Order(StringComparer.Ordinal).ToArray();
+    }
+
     // Gate 4's input: the text each replace actually removes (the replaced block without the prefix and suffix its new text
-    // keeps, widened to whole words and, when shorter, to the words around it) of at least MinDuplicateScanChars characters, whitespace-normalized and lowercased
-    // (matching MemoryEditQueue.PagesContainingAsync).
+    // keeps, widened to whole words and, when shorter, to the words around it) of at least MinDuplicateScanChars characters,
+    // in ScanForm.
     internal static IReadOnlyList<string> RemovedTexts(IReadOnlyList<Diff> diffs) => diffs
         .Where(diff => diff.Action == "replace" && diff.Removed is not null)
-        .Select(diff => string.Join(' ', ChangedSpan(diff.Removed!, diff.Added ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant())
+        .Select(diff => ScanForm(ChangedSpan(diff.Removed!, diff.Added ?? "")))
         .Where(text => text.Length >= MinDuplicateScanChars).Distinct(StringComparer.Ordinal).ToArray();
+
+    // Whitespace runs collapsed to one space, trimmed, lowercased.
+    private static string ScanForm(string text) =>
+        string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
 
     internal static string ChangedSpan(string removed, string added)
     {

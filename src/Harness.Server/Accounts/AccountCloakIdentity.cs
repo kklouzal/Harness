@@ -82,24 +82,4 @@ internal static partial class AccountCloakIdentity
         await transaction.CommitAsync(cancellationToken);
         return SetOutcome.Saved;
     }
-
-    /// <summary>
-    /// The configured Cloak user id of a channel binding's owner (normalized as <see cref="AudienceRoster.NormalizedId"/>),
-    /// or null when the binding is absent or its owner has none. A sender is the owner when
-    /// <c>AudienceRoster.NormalizedId(nativeUserId)</c> equals it. Only Cloak bindings are matched: another channel
-    /// type's native ids are a different namespace.
-    /// </summary>
-    internal static async Task<string?> ResolveBindingOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
-        Guid bindingId, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("""
-            SELECT owner.cloak_user_id
-            FROM channel_bindings binding
-            JOIN channel_accounts account ON account.id = binding.account_id
-            JOIN users owner ON owner.id = binding.owner_user_id
-            WHERE binding.id = @binding AND account.type = 'cloak';
-            """, connection, transaction);
-        command.Parameters.AddWithValue("binding", bindingId);
-        return await command.ExecuteScalarAsync(cancellationToken) as string;
-    }
 }

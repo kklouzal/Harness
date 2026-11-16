@@ -5,20 +5,18 @@ internal static class MemoryCompletionSchemas
     internal static readonly HarnessJsonSchema Curator = BuildCurator(allowReplacement: true);
     internal static readonly HarnessJsonSchema AdditiveCurator = BuildCurator(allowReplacement: false);
 
-    internal static readonly HarnessJsonSchema ChangeCurator = BuildChangeCurator();
-
     internal static HarnessJsonSchema CuratorForRequests(bool allowReplacement, IReadOnlyList<Guid>? requestIds) =>
         CuratorForRequests(allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly, requestIds);
 
-    // blockIds: a change review's addressable blocks (MemoryCuratorChangeReview.BlockView); replace, replace_range and
-    // insert_after may name only these.
+    // blockIds: a change review's addressable blocks (MemoryCuratorChangeReview.BlockView), required in that mode; replace,
+    // replace_range and insert_after may name only these.
     internal static HarnessJsonSchema CuratorForRequests(CuratorMode mode, IReadOnlyList<Guid>? requestIds,
         IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null)
     {
         var baseline = mode switch
         {
             CuratorMode.Revision => Curator,
-            CuratorMode.Change => blockIds is null ? ChangeCurator : BuildChangeCurator(blockIds),
+            CuratorMode.Change => BuildChangeCurator(blockIds ?? throw new ArgumentNullException(nameof(blockIds))),
             _ => AdditiveCurator
         };
         if (requestIds is null) return baseline;
@@ -53,19 +51,19 @@ internal static class MemoryCompletionSchemas
 
     private static readonly string[] AdditiveStatuses = ["applied", "already_represented", "not_retained", "deferred"];
 
-    private static HarnessJsonSchema BuildChangeCurator(IReadOnlyList<string>? blockIds = null)
+    private static HarnessJsonSchema BuildChangeCurator(IReadOnlyList<string> blockIds)
     {
         object Operation(string action, params string[] fields)
         {
             var properties = new Dictionary<string, object> { ["action"] = new { @const = action } };
             foreach (var field in fields)
-                properties[field] = field is "block" or "from" or "through" && blockIds is not null
+                properties[field] = field is "block" or "from" or "through"
                     ? new { type = "string", @enum = blockIds.ToArray() } : new { type = "string" };
             return new { type = "object", additionalProperties = false, properties, required = properties.Keys.ToArray() };
         }
         var operations = new List<object>();
         // A page always has a block; an empty id list (no supplied page) offers no block edit.
-        if (blockIds is null || blockIds.Count > 0)
+        if (blockIds.Count > 0)
         {
             operations.Add(Operation("replace", "block", "with"));
             operations.Add(Operation("replace_range", "from", "through", "with"));

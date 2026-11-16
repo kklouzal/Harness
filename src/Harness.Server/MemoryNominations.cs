@@ -200,7 +200,7 @@ internal sealed partial class MemoryEditQueue
                  WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page),
                 (SELECT max(version.changed_at) FROM agent_memory_wiki_page_history version
                  WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page
-                   AND version.cause NOT IN ('curation', 'change_review', 'tidy')));
+                   AND version.cause NOT IN ('curation', 'change_review')));
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("path", path); command.Parameters.AddWithValue("created_at", pageCreatedAt);
@@ -294,33 +294,6 @@ internal sealed partial class MemoryEditQueue
             word.Clear();
         }
         if (word.Length >= 3) yield return word.ToString();
-    }
-
-    // Other pages of the agent holding any of the removed texts (whitespace-normalized, case-insensitive), at most four,
-    // excluding pages already supplied (design 7.2 gate 4).
-    internal async Task<IReadOnlyList<MemoryWikiStore.WikiPage>> PagesContainingAsync(Guid owner, Guid agent,
-        IReadOnlyCollection<string> texts, IReadOnlyCollection<Guid> excluded, CancellationToken token)
-    {
-        if (texts.Count == 0) return [];
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
-        await using var command = new NpgsqlCommand("""
-            SELECT page.id FROM agent_memory_wiki_pages page
-            CROSS JOIN LATERAL (SELECT lower(regexp_replace(page.markdown, '\s+', ' ', 'g')) AS body OFFSET 0) normalized
-            WHERE page.owner_user_id=@owner AND page.agent_id=@agent AND NOT (page.id=ANY(@excluded))
-              AND EXISTS (SELECT 1 FROM unnest(@texts) wanted(text) WHERE strpos(normalized.body, wanted.text) > 0)
-            ORDER BY page.path COLLATE "C" LIMIT 4;
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
-        command.Parameters.AddWithValue("excluded", excluded.ToArray());
-        command.Parameters.AddWithValue("texts", texts.ToArray());
-        var ids = new List<Guid>();
-        await using (var reader = await command.ExecuteReaderAsync(token))
-            while (await reader.ReadAsync(token)) ids.Add(reader.GetGuid(0));
-        var store = new MemoryWikiStore(_connectionString);
-        var pages = new List<MemoryWikiStore.WikiPage>();
-        foreach (var id in ids)
-            if (await store.GetByIdAsync(owner, agent, id, token) is { } page) pages.Add(page);
-        return pages;
     }
 
     // At most 32 distinct lowercase terms of at least two characters, as SearchAsync uses.

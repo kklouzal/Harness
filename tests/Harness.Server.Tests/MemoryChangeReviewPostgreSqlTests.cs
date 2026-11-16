@@ -561,15 +561,4 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal("not_retained/reported", await f.Value(
             "SELECT (curation_outcome->>'status') || '/' || authority FROM memory_write_candidates WHERE id=@id", ("id", request)));
     }
-
-    [PostgreSqlFact]
-    public async Task PagesContainingFindsNormalizedTextOnOtherPagesOnly()
-    {
-        await using var f = await Fixture.Create();
-        var a = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "a/one", "One", "The deploy   host is\natlas-01 in rack four.", f.Token);
-        var b = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "a/two", "Two", "the DEPLOY host is atlas-01 in rack four, still.", f.Token);
-        await f.Wiki.UpsertAsync(f.Owner, f.Agent, "a/three", "Three", "Nothing related.", f.Token);
-        var found = await f.Queue.PagesContainingAsync(f.Owner, f.Agent, ["the deploy host is atlas-01 in rack four"], [a.Id], f.Token);
-        Assert.Equal([b.Id], found.Select(page => page.Id));
-    }
 }

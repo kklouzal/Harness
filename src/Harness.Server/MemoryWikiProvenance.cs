@@ -315,7 +315,7 @@ internal static class MemoryWikiProvenance
         {
             var rows = history.GetValueOrDefault(page.Id) ?? [];
             var sources = requests.Values.Where(request => request.UpdatedAt >= page.CreatedAt && request.Paths.Contains(page.Path)).ToArray();
-            var unrecorded = rows.Where(row => row.Cause is not ("curation" or "change_review" or "tidy")).ToArray();
+            var unrecorded = rows.Where(row => row.Cause is not ("curation" or "change_review")).ToArray();
             var newest = sources.Select(source => source.Writer.At)
                 .Concat(rows.SelectMany(row => row.Requests).Select(id => requests.GetValueOrDefault(id)?.Writer.At).OfType<DateTime>())
                 .Concat(unrecorded.Select(row => row.ChangedAt))

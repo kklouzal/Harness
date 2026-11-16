@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>What wrote a Wiki page version: recorded on its history row (docs/memory.md "Page history").</summary>
-internal enum WikiWriteCause { Curation, ChangeReview, Consolidation, Tidy, Restore }
+internal enum WikiWriteCause { Curation, ChangeReview, Consolidation, Restore }
 
 /// <summary>
 /// Schema 41: Wiki page history (docs/memory.md "Page history"). A trigger on <c>agent_memory_wiki_pages</c> records every
@@ -39,7 +39,7 @@ internal static class MemoryWikiHistory
             markdown text,
             revision bigint CHECK (revision > 0),
             changed_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            cause text NOT NULL CHECK (cause IN ('curation', 'change_review', 'consolidation', 'tidy', 'restore', 'unrecorded')),
+            cause text NOT NULL CHECK (cause IN ('curation', 'change_review', 'consolidation', 'restore', 'unrecorded')),
             request_ids uuid[] NOT NULL DEFAULT '{}' CHECK (cardinality(request_ids) <= {{MaxRequestIds}}),
             maintenance_run_id uuid,
             restored_from uuid,
@@ -103,7 +103,6 @@ internal static class MemoryWikiHistory
         WikiWriteCause.Curation => "curation",
         WikiWriteCause.ChangeReview => "change_review",
         WikiWriteCause.Consolidation => "consolidation",
-        WikiWriteCause.Tidy => "tidy",
         WikiWriteCause.Restore => "restore",
         _ => throw new ArgumentOutOfRangeException(nameof(cause)),
     };

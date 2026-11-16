@@ -7,7 +7,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // An account's own Cloak user id (docs/accounts.md "Cloak user id"): validated, normalized, unique per instance, clearable,
-// behind a fresh password check, and resolved for a Cloak binding's owner.
+// and behind a fresh password check.
 public sealed partial class AccountSessionPostgreSqlTests
 {
     public sealed class AccountCloakIdentityCases
@@ -70,40 +70,6 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Contains("cloak_user_id_taken", await taken.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             }
             Assert.Equal(JsonValueKind.Null, (await MeAsync(other)).GetProperty("cloakUserId").ValueKind);
-
-            // Resolved for the owner's Cloak bindings only, in the owner's transaction (bindings are private rows).
-            var (agent, cloak, discord, conversation, conversation2, cloakBinding, discordBinding) =
-                (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync();
-                await using var seed = new NpgsqlCommand("""
-                    INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Nova','Nova');
-                    INSERT INTO providers (id, owner_user_id, name, type, model, request_timeout_seconds, enabled, display_order)
-                        VALUES (@provider, @owner, 'My Codex', 'codex', 'm', 60, TRUE, 0);
-                    INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
-                        VALUES(@conversation,@owner,@agent,'Room',@provider,'m'),(@conversation2,@owner,@agent,'Room 2',@provider,'m');
-                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state) VALUES
-                        (@cloak,@owner,'Cloak','cloak','not_required'),(@discord,@owner,'Other','discord','not_required');
-                    INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
-                            native_scope_id,native_conversation_id,channel_mode,require_agent_name,multi_user) VALUES
-                        (@cloak_binding,@owner,@cloak,@agent,@conversation,'Room','group','server','room','text',TRUE,TRUE),
-                        (@discord_binding,@owner,@discord,@agent,@conversation2,'Room 2','group','server','room2','text',TRUE,TRUE);
-                    """, connection);
-                foreach (var (name, value) in new[] { ("agent", agent), ("owner", firstId), ("conversation", conversation), ("conversation2", conversation2), ("cloak", cloak),
-                             ("discord", discord), ("cloak_binding", cloakBinding), ("discord_binding", discordBinding), ("provider", Guid.NewGuid()) })
-                    seed.Parameters.AddWithValue(name, value);
-                await seed.ExecuteNonQueryAsync();
-            }
-            await using (var ownerDb = await OwnerDb.BeginAsync(fixture.ConnectionString, firstId, TestContext.Current.CancellationToken))
-            {
-                Assert.Equal(Normalized, await AccountCloakIdentity.ResolveBindingOwnerAsync(ownerDb.Connection, ownerDb.Transaction, cloakBinding,
-                    TestContext.Current.CancellationToken));
-                Assert.Null(await AccountCloakIdentity.ResolveBindingOwnerAsync(ownerDb.Connection, ownerDb.Transaction, discordBinding,
-                    TestContext.Current.CancellationToken));
-                Assert.Null(await AccountCloakIdentity.ResolveBindingOwnerAsync(ownerDb.Connection, ownerDb.Transaction, Guid.NewGuid(),
-                    TestContext.Current.CancellationToken));
-            }
 
             // Cleared with an empty value; the other account can then use it. The audit says it changed, never the id.
             using (var clear = await browser.SendAsync(HttpMethod.Put, "/api/account/cloak-user-id", new { cloakUserId = "" }))

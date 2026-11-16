@@ -563,34 +563,21 @@ internal sealed class MemoryCuratorWorker(
                     MemoryCuratorChangeReview.ValidateGates(first, parsed, parsed.Diffs, newerThanSources, view!, context);
                 await wikiStore.ValidateProposalAsync(first.OwnerUserId, first.AgentId, parsed.Operations,
                     requests.Any(request => request.Action == MemoryEditAction.Forget), token);
-                // Gate 4 (design 7.2): obsolete text removed here may also stand on other pages. They are named once, and
-                // those not yet supplied are loaded (the context expansion); a corrected decision that still keeps them stands
-                // (a deliberate historical mention).
+                // Gate 4 (design 7.2): obsolete text removed here may also stand on another conflict page. Those pages are
+                // named once; a corrected decision that still keeps the text there stands (a deliberate historical mention).
                 if (mode == CuratorMode.Change && !duplicatesScanned)
                 {
                     duplicatesScanned = true;
-                    // Only conflict pages can change (MemoryCuratorChangeReview.ValidateGates), so only they are named.
-                    var others = (await queue.PagesContainingAsync(first.OwnerUserId, first.AgentId,
-                        MemoryCuratorChangeReview.RemovedTexts(parsed.Diffs),
-                        parsed.Operations.Where(operation => operation.ExistingPageId is not null).Select(operation => operation.ExistingPageId!.Value).ToArray(), token))
-                        .Where(page => first.ConflictPaths.Contains(page.Path, StringComparer.Ordinal)).ToArray();
-                    var unsupplied = others.Where(page => context.All(item => item.PageId != page.Id)).ToArray();
-                    if (others.Length > 0 && (unsupplied.Length == 0 || !expanded))
+                    var others = MemoryCuratorChangeReview.PagesRepeating(parsed.Diffs, parsed.Operations, context, first.ConflictPaths);
+                    if (others.Count > 0)
                     {
-                        if (unsupplied.Length > 0)
-                        {
-                            expanded = true;
-                            context = ExpandContext(context, unsupplied);
-                            view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, unsupplied.Select(page => page.Id).ToArray(), token));
-                        }
-
                         history.Clear();
                         history.Add(HarnessMessage.Assistant(content));
                         history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
                         {
                             origin = "harness_curator_validation",
                             applied = false,
-                            error = $"wiki_duplicate_text: text this decision removes also stands on {string.Join(", ", others.Select(page => page.Path))}, supplied in full in existingPages. Change it there too where it is equally obsolete, or keep it deliberately as a historical mention.",
+                            error = $"wiki_duplicate_text: text this decision removes also stands on {string.Join(", ", others)}, supplied in full in existingPages. Change it there too where it is equally obsolete, or keep it deliberately as a historical mention.",
                             instruction = CorrectionInstruction
                         })));
                         continue;

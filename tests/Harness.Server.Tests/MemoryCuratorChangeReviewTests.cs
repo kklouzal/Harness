@@ -220,10 +220,26 @@ public sealed class MemoryCuratorChangeReviewTests
     }
 
     [Fact]
+    public void TheDuplicateScanNamesOtherConflictPagesHoldingTheRemovedText()
+    {
+        var written = Page("a/one", "The deploy host is atlas-01 in rack four.");
+        var other = Page("a/two", "the DEPLOY   host is\natlas-01 in rack four. Still.");
+        var unrelated = Page("a/three", "The deploy host is atlas-01 in rack four.");
+        var view = View(OwnerSource, written, other, unrelated);
+        var (operations, diffs) = MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "replace", block = "b1", with = "The deploy host is helios." }),
+            [written, other, unrelated], view);
+        // a/three holds it too but is no conflict page (it cannot change); the written page itself is not named.
+        Assert.Equal(["a/two"], MemoryCuratorChangeReview.PagesRepeating(diffs, operations, [written, other, unrelated], ["a/one", "a/two"]));
+        Assert.Empty(MemoryCuratorChangeReview.PagesRepeating(diffs, operations, [written, other, unrelated], ["a/one"]));
+    }
+
+    [Fact]
     public void AdditionsOnlyReportedNominationsWriteNoPlainFact()
     {
         Assert.Equal("## Work\n\n- **Profession**: Software Developer (unverified report)\n  - Uses C#.\n- A scheduled notice reported a move.\n\nWorks remotely (unverified report)",
             MemoryCuratorChangeReview.Qualify("## Work\n\n- **Profession**: Software Developer\n  - Uses C#.\n- A scheduled notice reported a move.\n\nWorks remotely"));
+        // A setext heading stays a heading: its underline line takes no qualifier.
+        Assert.Equal("Work\n====\n\nWorks remotely (unverified report)", MemoryCuratorChangeReview.Qualify("Work\n====\n\nWorks remotely"));
         var page = Page("user/profile", "# Profile\n\n- Likes tea.");
         var reported = Nomination(MemoryAuthority.Reported, change: false);
         var direct = Nomination(MemoryAuthority.Direct, change: false);
