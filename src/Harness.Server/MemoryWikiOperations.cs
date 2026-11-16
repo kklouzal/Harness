@@ -52,7 +52,7 @@ internal sealed partial class MemoryEditQueue
         // diagnostic suffix may quote model output and is kept for the database.
         const string sql = $$"""
             WITH scoped AS (
-                SELECT id,status,origin,created_at,effective_at,available_at,locked_at,
+                SELECT id,status,origin,created_at,effective_at,available_at,locked_at,curation_stage,
                        curation_outcome->>'status' AS outcome,
                        substring(last_error from '^([a-z][a-z_]{0,63})(?::|$)') AS error
                 FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent
@@ -80,7 +80,10 @@ internal sealed partial class MemoryEditQueue
                    ARRAY(SELECT error FROM failures ORDER BY failed DESC,error NULLS LAST),
                    ARRAY(SELECT failed FROM failures ORDER BY failed DESC,error NULLS LAST),
                    (SELECT count(*) FROM ({{RequeueEligibleSql}}) eligible
-                    WHERE eligible.origin='dream' OR eligible.duplicate_rank=1)
+                    WHERE eligible.origin='dream' OR eligible.duplicate_rank=1),
+                   count(*) FILTER(WHERE status IN ('pending','processing') AND curation_stage='change'),
+                   count(*) FILTER(WHERE status='curated' AND outcome='updated'),
+                   count(*) FILTER(WHERE status='curated' AND outcome='removed')
             FROM scoped;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
@@ -97,7 +100,8 @@ internal sealed partial class MemoryEditQueue
             reader.GetInt64(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6),
             reader.IsDBNull(7) ? "idle" : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11),
             reader.IsDBNull(12) ? null : reader.GetString(12),
-            errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray(), reader.GetInt64(15));
+            errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray(), reader.GetInt64(15),
+            reader.GetInt64(16), reader.GetInt64(17), reader.GetInt64(18));
     }
 
     internal async Task<bool> AgentExistsAsync(Guid owner, Guid agent, CancellationToken token)
@@ -155,7 +159,46 @@ internal sealed partial class MemoryEditQueue
         long Completed, long Applied, long AlreadyRepresented, long NotRetained,
         string? HeadLastError, IReadOnlyList<FailedCategoryCount> FailedErrors,
         // Of Failed, those an explicit requeue would schedule; the rest were superseded and need nothing.
-        long RequeueableFailed);
+        long RequeueableFailed,
+        // Dream nominations waiting for (or in) their change review; curated outcomes that changed or withdrew knowledge.
+        long ChangeReviewWaiting = 0, long Updated = 0, long Removed = 0);
+
+    internal const int MaxListedWikiChanges = 30;
+
+    // A Dream nomination whose change review updated or removed Wiki knowledge (Memory status, Recent Wiki changes).
+    internal sealed record WikiChange(Guid Id, string Snippet, bool Truncated, string? Authority, string Outcome,
+        IReadOnlyList<string> PagePaths, DateTime EffectiveAt, DateTime CuratedAt);
+
+    // The agent's newest Dream updated/removed outcomes, newest first; null when the agent is not the owner's.
+    internal async Task<IReadOnlyList<WikiChange>?> ListWikiChangesAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        const string sql = """
+            SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
+            SELECT id, left(content, @snippet), char_length(content) > @snippet, authority, curation_outcome->>'status',
+                   COALESCE(ARRAY(SELECT jsonb_array_elements_text(
+                       CASE WHEN jsonb_typeof(curation_outcome->'pagePaths')='array'
+                            THEN curation_outcome->'pagePaths' ELSE '[]'::jsonb END) LIMIT 8), ARRAY[]::text[]),
+                   effective_at, updated_at
+            FROM memory_write_candidates
+            WHERE owner_user_id=@owner AND agent_id=@agent AND origin='dream' AND status='curated'
+              AND curation_outcome->>'status' IN ('updated','removed')
+            ORDER BY updated_at DESC, id DESC LIMIT @limit;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("snippet", ExplicitRequestSnippetLength);
+        command.Parameters.AddWithValue("limit", MaxListedWikiChanges);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        if (!reader.GetBoolean(0)) return null;
+        await reader.NextResultAsync(token);
+        var changes = new List<WikiChange>();
+        while (await reader.ReadAsync(token))
+            changes.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4), reader.GetFieldValue<string[]>(5), reader.GetDateTime(6), reader.GetDateTime(7)));
+        return changes;
+    }
 
     // Null means a persisted error without a recognizable coarse category.
     internal sealed record FailedCategoryCount(string? Error, long Count);

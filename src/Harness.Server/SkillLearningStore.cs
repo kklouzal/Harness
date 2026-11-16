@@ -793,7 +793,12 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     // The tool outline of each run (DreamSkillStage.Outline): its visible completed tool calls in run order, bounded per
     // run. A rewind can hide the end of a run whose earlier reply stays on the page; its hidden calls never reach the model.
-    internal async Task<IReadOnlyDictionary<Guid, string>> DreamToolOutlinesAsync(Guid owner, IReadOnlyCollection<Guid> runs, CancellationToken token)
+    internal Task<IReadOnlyDictionary<Guid, string>> DreamToolOutlinesAsync(Guid owner, IReadOnlyCollection<Guid> runs, CancellationToken token) =>
+        ToolOutlinesAsync(connectionString, owner, runs, token);
+
+    // Shared with the curator's change review, whose observed evidence shows the same outline.
+    internal static async Task<IReadOnlyDictionary<Guid, string>> ToolOutlinesAsync(string connectionString, Guid owner,
+        IReadOnlyCollection<Guid> runs, CancellationToken token)
     {
         var calls = new Dictionary<Guid, List<(string Name, string Status, string Text)>>();
         if (runs.Count == 0) return new Dictionary<Guid, string>();

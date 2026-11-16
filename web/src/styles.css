@@ -913,6 +913,13 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .memory-request-list time { margin-left: auto; color: var(--color-muted); font-size: var(--text-2xs); }
 .memory-request-list p { margin: 0.375rem 0 0; color: var(--color-text-soft); overflow-wrap: anywhere; white-space: pre-wrap; }
 .memory-request-pages { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--color-muted); font-size: var(--text-xs); }
+.wiki-history-detail { display: grid; gap: var(--space-2); margin-top: var(--space-2); min-width: 0; }
+.wiki-history-detail > p { margin: 0; }
+.wiki-diff { max-height: 28rem; margin: 0; padding: var(--space-2); overflow: auto; border: 1px solid var(--color-divider); border-radius: var(--radius-control); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wiki-diff-removed { display: block; color: var(--color-error-text); }
+.wiki-diff-added { display: block; color: var(--color-success); }
+.wiki-diff-same { display: block; color: var(--color-text-soft); }
+.wiki-diff-skipped { display: block; color: var(--color-muted); font-style: italic; }
 .memory-request-pages button { min-height: 1.5rem; padding: 0 var(--space-2); font-family: var(--font-mono); font-size: var(--text-2xs); }
 .memory-index-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .memory-index-toolbar .checkbox-label, .memory-index-failures .checkbox-label { margin: 0; }

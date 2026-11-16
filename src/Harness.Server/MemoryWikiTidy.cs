@@ -141,24 +141,7 @@ internal static class MemoryWikiTidy
         return starts.TrueForAll(blockStarts.Contains);
     }
 
-    // A block's source from the start of its first line to the end of its last
-    // nonblank line (without the line break), so leading indentation stays with
-    // it. A list item's span can end with the line break or blank line after it.
-    private static (int Start, int End) Lines(string markdown, Block block)
-    {
-        var start = block.Span.Start;
-        while (start > 0 && markdown[start - 1] != '\n') start--;
-        var end = Math.Min(block.Span.End + 1, markdown.Length);
-        while (end < markdown.Length && markdown[end] is not ('\n' or '\r')) end++;
-        while (end > start)
-        {
-            var lineBreak = markdown.LastIndexOf('\n', end - 1, end - start);
-            if (lineBreak < 0 || !markdown.AsSpan(lineBreak + 1, end - lineBreak - 1).IsWhiteSpace()) break;
-            end = lineBreak;
-        }
-        if (end > start && markdown[end - 1] == '\r') end--;
-        return (start, end);
-    }
+    private static (int Start, int End) Lines(string markdown, Block block) => MemoryWikiBlocks.Lines(markdown, block);
 
     // CommonMark heading text: an ATX heading without its opening run and a
     // closing run of #s (which needs a preceding space or nothing before it);
@@ -173,17 +156,7 @@ internal static class MemoryWikiTidy
         return Normalize(text).ToLowerInvariant();
     }
 
-    private static string Normalize(string text)
-    {
-        var normalized = new StringBuilder(text.Length);
-        foreach (var character in text)
-        {
-            if (!char.IsWhiteSpace(character)) normalized.Append(character);
-            else if (normalized.Length > 0 && normalized[^1] != ' ') normalized.Append(' ');
-        }
-        if (normalized.Length > 0 && normalized[^1] == ' ') normalized.Length--;
-        return normalized.ToString();
-    }
+    private static string Normalize(string text) => MemoryWikiBlocks.Normalize(text);
 
     // A retained unit's text and source range; PreviousEnd is where the source block before it ended.
     private sealed record Part(string Text, int Start, int End, int PreviousEnd);
@@ -194,16 +167,12 @@ internal static class MemoryWikiTidy
         internal List<Section> Children { get; } = [];
         private readonly HashSet<string> seen = new(StringComparer.Ordinal);
 
-        // False for a unit that verbatim repeats a unit already kept in this section.
-        // Code and HTML keep their whitespace (indentation can be meaning there), so a
-        // unit holding either compares by its lines without trailing whitespace.
+        // False for a unit that verbatim repeats a unit already kept in this section
+        // (MemoryWikiBlocks.Key: code and HTML keep their whitespace, since indentation can
+        // be meaning there, so a unit holding either compares by its lines without trailing whitespace).
         internal bool Keep(string unit, Block block)
         {
-            var exact = block is CodeBlock or HtmlBlock
-                || block is ContainerBlock container && container.Descendants().Any(child => child is CodeBlock or HtmlBlock);
-            var normalized = Normalize(unit);
-            return normalized.Length < MinDedupeLength
-                || seen.Add(exact ? "\0" + string.Join('\n', unit.Split('\n').Select(line => line.TrimEnd())) : normalized);
+            return Normalize(unit).Length < MinDedupeLength || seen.Add(MemoryWikiBlocks.Key(unit, block));
         }
 
         internal void Emit(List<Part> parts)

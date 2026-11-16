@@ -3547,7 +3547,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 40;
+    internal const int SchemaVersion = 43;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3888,6 +3888,17 @@ internal sealed class DatabaseInitializer(
         // Schema 40: an agent's gender (AgentGender.SchemaSql), after schema 39's step.
         await using (var agentGender = new NpgsqlCommand(AgentGender.SchemaSql, connection, transaction))
             await agentGender.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 41: Wiki page history (MemoryWikiHistory.SchemaSql) and an account's Cloak user id
+        // (AccountCloakIdentity.SchemaSql), after schema 40's step.
+        await using (var wikiHistory = new NpgsqlCommand(MemoryWikiHistory.SchemaSql + AccountCloakIdentity.SchemaSql, connection, transaction))
+            await wikiHistory.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 42: Dream nominations with evidence provenance and authority, and the curator's change stage
+        // (MemoryNominationSchema.SchemaSql), after schema 41's step.
+        await using (var nominations = new NpgsqlCommand(MemoryNominationSchema.SchemaSql, connection, transaction))
+            await nominations.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 43: per-block Wiki provenance (MemoryWikiProvenance.SchemaSql), after schema 42's step.
+        await using (var provenance = new NpgsqlCommand(MemoryWikiProvenance.SchemaSql, connection, transaction))
+            await provenance.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

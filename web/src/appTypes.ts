@@ -211,6 +211,8 @@ export type MemoryMaintenanceStatus = {
     headLastError?: string | null; failedErrors?: CurationFailureCount[];
     /** Of `failed`, the requests a requeue would schedule; the rest were replaced by a later request. Absent from older servers. */
     requeueableFailed?: number;
+    /** Dream notes waiting for (or in) their change review; outcomes that changed or withdrew knowledge. Absent from older servers. */
+    changeReviewWaiting?: number; updated?: number; removed?: number;
   }
   pageCount: number
   dreamBacklog: number

@@ -82,6 +82,7 @@ function isCuration(value: unknown): boolean {
     typeof value.state === 'string' && value.state.length > 0 &&
     (value.headLastError === undefined || nullableText(value.headLastError)) &&
     (value.requeueableFailed === undefined || count(value.requeueableFailed) && value.requeueableFailed <= (value.failed as number)) &&
+    ['changeReviewWaiting', 'updated', 'removed'].every((field) => value[field] === undefined || count(value[field])) &&
     (value.failedErrors === undefined || Array.isArray(value.failedErrors) && value.failedErrors.every((failure) =>
       isRecord(failure) && nullableText(failure.error) && count(failure.count)))
 }

@@ -21,6 +21,7 @@ internal static class AccountEndpoints
     internal sealed record ReauthenticateRequest(string? Password);
     internal sealed record ProfileRequest(string? DisplayName);
     internal sealed record RecoveryEmailRequest(string? Email);
+    internal sealed record CloakUserIdRequest(string? CloakUserId);
     internal sealed record RecoveryEmailVerifyRequest(string? Capability);
     internal sealed record CreateAccountRequest(string? Username, string? DisplayName, string? Role);
     internal sealed record RoleRequest(string? Role);
@@ -48,6 +49,8 @@ internal static class AccountEndpoints
         app.MapDelete("/api/account/sessions/{sessionId:guid}", RevokeSessionAsync);
         app.MapPost("/api/account/sessions/revoke-others", RevokeOtherSessionsAsync);
         app.MapPut("/api/account/recovery-email", SetRecoveryEmailAsync).WithMetadata(new RequireFreshAuthenticationAttribute());
+        // It gives that Cloak user the owner's authority over memory in group channels, so it asks for the password first.
+        app.MapPut("/api/account/cloak-user-id", SetCloakUserIdAsync).WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/auth/recovery-email/verify", VerifyRecoveryEmailAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
 
         app.MapGet("/api/admin/accounts", ListAccountsAsync).RequireAdministrator();
@@ -309,9 +312,12 @@ internal static class AccountEndpoints
     }
 
     // The recovery address is the account's own: only this route returns it, never the Administrators' list.
-    private static async Task<IResult> MeAsync(CurrentIdentity identity, UserManager<HarnessAccount> users)
+    private static async Task<IResult> MeAsync(CurrentIdentity identity, UserManager<HarnessAccount> users, IConfiguration configuration,
+        CancellationToken cancellationToken)
     {
         var account = await users.FindByIdAsync(identity.User.Id.ToString("D"));
+        var cloakUserId = account is null ? null
+            : await AccountCloakIdentity.GetAsync(configuration.GetConnectionString("Postgres")!, account.Id, cancellationToken);
         return account is null
             ? Results.Unauthorized()
             : Results.Ok(new
@@ -321,8 +327,23 @@ internal static class AccountEndpoints
                 displayName = account.DisplayName,
                 role = account.Role,
                 recoveryEmailConfirmed = account.RecoveryEmailConfirmed,
-                recoveryEmail = account.RecoveryEmailConfirmed ? account.RecoveryEmail : null
+                recoveryEmail = account.RecoveryEmailConfirmed ? account.RecoveryEmail : null,
+                cloakUserId
             });
+    }
+
+    // Empty or absent clears it. The stored form is returned: lowercase hex without hyphens.
+    private static async Task<IResult> SetCloakUserIdAsync(CloakUserIdRequest request, CurrentIdentity identity, IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        if (!AccountCloakIdentity.TryNormalize(request.CloakUserId, out var normalized))
+            return Results.BadRequest(new { error = "A Cloak user id is 32 hexadecimal digits, with or without hyphens (8-4-4-4-12).", code = "cloak_user_id_invalid" });
+        return await AccountCloakIdentity.SetAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, normalized, cancellationToken) switch
+        {
+            AccountCloakIdentity.SetOutcome.Taken => Results.Conflict(new { error = "Another account of this Harness already uses that Cloak user id.", code = "cloak_user_id_taken" }),
+            AccountCloakIdentity.SetOutcome.NotFound => Results.Unauthorized(),
+            _ => Results.Ok(new { cloakUserId = normalized }),
+        };
     }
 
     private static async Task<IResult> UpdateProfileAsync(ProfileRequest request, CurrentIdentity identity, UserManager<HarnessAccount> users)

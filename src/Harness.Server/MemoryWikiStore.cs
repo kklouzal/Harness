@@ -168,6 +168,14 @@ internal sealed partial class MemoryWikiStore
         return page;
     }
 
+    // The block provenance of these pages' current bodies (MemoryWikiProvenance.LoadAsync), for the change review's view.
+    internal async Task<IReadOnlyDictionary<Guid, MemoryWikiProvenance.PageProvenance>> ProvenanceAsync(Guid ownerUserId, Guid agentId,
+        IReadOnlyCollection<Guid> pageIds, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        return await MemoryWikiProvenance.LoadAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, agentId, pageIds, cancellationToken);
+    }
+
     private static WikiPage ReadPage(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
         reader.GetDateTime(4), reader.GetDateTime(5), reader.GetInt64(6));
@@ -310,11 +318,12 @@ internal sealed partial class MemoryEditQueue
             """;
         const string claimSql = """
             WITH ordered AS (
-                SELECT queued.id, queued.origin, queued.created_at, queued.effective_at,
+                SELECT queued.id, queued.origin, queued.created_at, queued.effective_at, queued.action,
                        ((queued.status='pending' AND queued.available_at <= statement_timestamp())
                         OR (queued.status='processing'
                             AND queued.locked_at < statement_timestamp() - interval '30 minutes')) AS ready,
-                       (queued.attempts > 0 OR queued.last_error IS NOT NULL) AS tried
+                       (queued.attempts > 0 OR queued.last_error IS NOT NULL
+                        OR queued.curation_stage='change') AS tried
                 FROM memory_write_candidates queued
                 WHERE queued.owner_user_id=@owner_user_id AND queued.agent_id=@agent_id
                   AND queued.status IN ('pending','processing')
@@ -329,7 +338,9 @@ internal sealed partial class MemoryEditQueue
                 LIMIT @limit
             ), ready_prefix AS (
                 SELECT id, bool_and(ready) OVER prefix
-                           AND (row_number() OVER prefix = 1 OR NOT bool_or(tried) OVER prefix) AS ready
+                           AND (row_number() OVER prefix = 1 OR NOT bool_or(tried) OVER prefix)
+                           AND NOT (origin='dream'
+                               AND bool_or(origin='explicit' AND action IN ('revise','forget')) OVER prefix) AS ready
                 FROM ordered
                 WINDOW prefix AS (
                     ORDER BY (origin='explicit') DESC,
@@ -355,7 +366,8 @@ internal sealed partial class MemoryEditQueue
             RETURNING queued.id, queued.owner_user_id, queued.agent_id,
                       queued.action, queued.content, queued.attempts, queued.available_at,
                       queued.created_at, queued.lease_id, queued.origin,
-                      queued.effective_at, queued.evidence_message_ids;
+                      queued.effective_at, queued.evidence_message_ids,
+                      queued.authority, queued.curation_stage, queued.conflict_paths;
             """;
         var results = new List<MemoryEditRequest>();
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
@@ -393,7 +405,11 @@ internal sealed partial class MemoryEditQueue
         // its lease) is claimed only as the head and alone, and ends the prefix
         // of the untried requests before it: a lease fails as a whole, so one
         // request the curator keeps rejecting would otherwise fail the requests
-        // batched with it and be batched with them again.
+        // batched with it and be batched with them again. A nomination waiting
+        // for its change review is claimed the same way, alone as the head, so
+        // nothing after it starts first (design 7.2). A Dream nomination never
+        // joins a batch holding an explicit revise or forget (K9): it must not
+        // ride that request's revision authority.
         await using (var command = new NpgsqlCommand(claimSql, connection, transaction))
         {
             command.Parameters.AddWithValue("owner_user_id", owner);
@@ -408,7 +424,12 @@ internal sealed partial class MemoryEditQueue
                     ParseStoredAction(reader.GetString(3)), reader.GetString(4),
                     reader.GetInt32(5), reader.GetDateTime(6), reader.GetDateTime(7), reader.GetGuid(8),
                     ParseStoredOrigin(reader.GetString(9)), reader.GetDateTime(10),
-                    reader.GetFieldValue<Guid[]>(11)));
+                    reader.GetFieldValue<Guid[]>(11))
+                {
+                    Authority = reader.IsDBNull(12) ? null : reader.GetString(12),
+                    ChangeStage = reader.GetString(13) == "change",
+                    ConflictPaths = reader.IsDBNull(14) ? [] : reader.GetFieldValue<string[]>(14)
+                });
             }
         }
         await transaction.CommitAsync(cancellationToken);
@@ -584,7 +605,8 @@ internal sealed partial class MemoryEditQueue
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
         if (outcomes is not null)
-            MemoryWikiEditorial.ValidateOutcomes(requests, new(operations, suppressedMemoryIds) { Outcomes = outcomes }, suppliedContext);
+            MemoryWikiEditorial.ValidateOutcomes(requests, new(operations, suppressedMemoryIds) { Outcomes = outcomes }, suppliedContext,
+                recallSupplied: suppliedMemories.Count > 0);
         if (suppliedContext.Select(page => page.Path).Distinct(StringComparer.Ordinal).Count() != suppliedContext.Count
             || suppliedContext.Select(page => page.Id).Distinct().Count() != suppliedContext.Count
             || suppliedMemories.Select(memory => memory.Id).Distinct().Count() != suppliedMemories.Count)
@@ -593,8 +615,10 @@ internal sealed partial class MemoryEditQueue
         var suppliedMemoryIds = suppliedMemories.Select(memory => memory.Id).ToHashSet();
         if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count()
             || suppressedMemoryIds.Any(id => !suppliedMemoryIds.Contains(id))
-            || (suppressedMemoryIds.Count > 0 && requests.All(request =>
-                request.Action == MemoryEditAction.Remember))) return false;
+            || (suppressedMemoryIds.Count > 0 && !requests.Any(MemoryCuratorChangeReview.MaySuppress))) return false;
+        // A needs_change nomination writes nothing now: it stays pending, at its place in the order, for its change review.
+        var waiting = (outcomes ?? []).Where(outcome => outcome.Status == "needs_change").ToDictionary(outcome => outcome.RequestId);
+        var completed = ids.Where(id => !waiting.ContainsKey(id)).ToArray();
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, first.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -621,6 +645,39 @@ internal sealed partial class MemoryEditQueue
                 var id = reader.GetGuid(0);
                 if (!remainingMemories.Remove(id, out var expected)
                     || !string.Equals(reader.GetString(1), expected.Content, StringComparison.Ordinal)) return false;
+            }
+        }
+
+        // A nomination commits under the authority it was curated with (design 6, E25): its evidence messages are
+        // read-locked, so a rewind or deletion waits for this transaction, and the class is computed again. Evidence
+        // that changed while the model ran is a conflict; the retry curates with the class that holds then.
+        var nominations = requests.Where(request => request.Action == MemoryEditAction.Nominate).ToArray();
+        if (nominations.Length > 0)
+        {
+            await using var evidence = new NpgsqlCommand("""
+                SELECT message.id FROM messages message
+                WHERE message.id=ANY(@evidence) AND message.owner_user_id=@owner_user_id
+                ORDER BY message.id
+                FOR SHARE OF message;
+                SELECT candidate.id, harness_memory_evidence_authority(
+                    harness_memory_evidence_provenance(@owner_user_id, candidate.evidence_message_ids))
+                FROM memory_write_candidates candidate
+                WHERE candidate.id=ANY(@nominations) AND candidate.owner_user_id=@owner_user_id AND candidate.action='nominate';
+                """, connection, transaction);
+            evidence.Parameters.AddWithValue("evidence", nominations.SelectMany(request => request.EvidenceMessageIds).Distinct().ToArray());
+            evidence.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            evidence.Parameters.AddWithValue("nominations", nominations.Select(request => request.Id).ToArray());
+            var live = new Dictionary<Guid, string>();
+            await using (var reader = await evidence.ExecuteReaderAsync(cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken)) { }
+                await reader.NextResultAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) live[reader.GetGuid(0)] = reader.GetString(1);
+            }
+            if (nominations.Any(request => !live.TryGetValue(request.Id, out var authority) || authority != request.Authority))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
             }
         }
 
@@ -669,6 +726,9 @@ internal sealed partial class MemoryEditQueue
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, first.OwnerUserId, first.AgentId, cancellationToken);
         await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, first.OwnerUserId, first.AgentId,
             operations, requests.Any(request => request.Action == MemoryEditAction.Forget), cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction,
+            MemoryCuratorChangeReview.ModeOf(requests) == CuratorMode.Change ? WikiWriteCause.ChangeReview : WikiWriteCause.Curation,
+            cancellationToken, ids);
 
         // A new page or a no-op can depend on any supplied existing page, not
         // just the path being mutated. Keep that bounded evidence current until
@@ -693,6 +753,12 @@ internal sealed partial class MemoryEditQueue
             if (matched != suppliedContext.Count) return false;
         }
 
+        // Block provenance (MemoryWikiProvenance): each changed page's blocks as they are now, under the locks taken above;
+        // its unchanged blocks keep their sources, and new or changed ones take the writer's.
+        var priorProvenance = await MemoryWikiProvenance.LoadAsync(connection, transaction, first.OwnerUserId, first.AgentId,
+            operations.Where(operation => operation.Action == CuratorPageAction.Upsert && operation.ExistingPageId.HasValue)
+                .Select(operation => operation.ExistingPageId!.Value).ToArray(), cancellationToken);
+        var writtenAt = DateTime.UtcNow;
         foreach (var operation in operations.OrderBy(operation => operation.Path, StringComparer.Ordinal))
         {
             // Row locks cannot protect a missing path: the editorial lock taken above (held by every
@@ -742,14 +808,14 @@ internal sealed partial class MemoryEditQueue
                   AND id = @existing_page_id AND updated_at = @existing_updated_at;
                 """ : validExisting ? """
                 UPDATE agent_memory_wiki_pages
-                SET title = @title, markdown = @markdown,
+                SET title = @title, markdown = @markdown, block_provenance = @provenance::jsonb,
                     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                 WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = @path
                   AND id = @existing_page_id AND updated_at = @existing_updated_at;
                 """ : """
                 INSERT INTO agent_memory_wiki_pages (
-                    id, owner_user_id, agent_id, path, title, markdown)
-                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @path, @title, @markdown)
+                    id, owner_user_id, agent_id, path, title, markdown, block_provenance)
+                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @path, @title, @markdown, @provenance::jsonb)
                 ON CONFLICT (owner_user_id, agent_id, path) DO NOTHING;
                 """;
             await using var write = new NpgsqlCommand(writeSql, connection, transaction);
@@ -760,6 +826,9 @@ internal sealed partial class MemoryEditQueue
             {
                 write.Parameters.AddWithValue("title", operation.Title!);
                 write.Parameters.AddWithValue("markdown", operation.Markdown!);
+                var prior = validExisting && priorProvenance.TryGetValue(operation.ExistingPageId!.Value, out var page) ? page.Pairs : [];
+                write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(MemoryWikiProvenance.Carry(prior, operation.Markdown!,
+                    MemoryWikiProvenance.BatchWriter(requests, outcomes, operation.Path, writtenAt))));
             }
             if (validExisting)
             {
@@ -773,10 +842,17 @@ internal sealed partial class MemoryEditQueue
             }
         }
 
+        // A forget or a removal withdraws knowledge from the pages it changed or deleted: their stored versions are purged a
+        // week later (owner decision 2026-11-15).
+        if (requests.Any(request => request.Action == MemoryEditAction.Forget)
+            || (outcomes ?? []).Any(outcome => outcome.Status == "removed"))
+            await MemoryWikiHistory.MarkWithdrawnAsync(connection, transaction, first.OwnerUserId, first.AgentId,
+                operations.Where(operation => operation.ExistingPageId.HasValue).Select(operation => operation.ExistingPageId!.Value).ToArray(),
+                cancellationToken);
+
         if (suppressedMemoryIds.Count > 0)
         {
-            var retractionRequestId = requests.Last(request =>
-                request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget).Id;
+            var retractionRequestId = requests.Last(MemoryCuratorChangeReview.MaySuppress).Id;
             await using var suppress = new NpgsqlCommand("""
                 INSERT INTO agent_memory_recall_suppressions (
                     owner_user_id, agent_id, memory_id, request_id)
@@ -798,21 +874,41 @@ internal sealed partial class MemoryEditQueue
             WHERE id = ANY(@ids) AND status = 'processing' AND lease_id = @lease_id;
             """, connection, transaction))
         {
-            complete.Parameters.AddWithValue("ids", ids);
+            complete.Parameters.AddWithValue("ids", completed);
             complete.Parameters.AddWithValue("lease_id", first.LeaseId);
-            if (await complete.ExecuteNonQueryAsync(cancellationToken) != requests.Count)
+            if (await complete.ExecuteNonQueryAsync(cancellationToken) != completed.Length)
+                throw new InvalidOperationException("Memory curator lease changed before completion.");
+        }
+        foreach (var (id, outcome) in waiting)
+        {
+            // Pending again without an attempt or a delay; the claim takes it alone as the ordered head (ClaimBatchAsync). A
+            // nomination that conflicts only with a recall record names no page (NULL).
+            await using var wait = new NpgsqlCommand("""
+                UPDATE memory_write_candidates
+                SET status='pending', curation_stage='change', conflict_paths=NULLIF(@paths, '{}'::text[]), locked_at=NULL, lease_id=NULL,
+                    available_at=clock_timestamp(), last_error=NULL, updated_at=clock_timestamp()
+                WHERE id=@id AND status='processing' AND lease_id=@lease_id AND action='nominate';
+                """, connection, transaction);
+            wait.Parameters.AddWithValue("id", id);
+            wait.Parameters.AddWithValue("paths", outcome.PagePaths);
+            wait.Parameters.AddWithValue("lease_id", first.LeaseId);
+            if (await wait.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Memory curator lease changed before completion.");
         }
         if (outcomes is not null)
-            foreach (var outcome in outcomes)
+            foreach (var outcome in outcomes.Where(outcome => !waiting.ContainsKey(outcome.RequestId)))
             {
+                // A nomination keeps the authority it was curated with: its evidence as it was then (design 6).
                 await using var receipt = new NpgsqlCommand("""
-                    UPDATE memory_write_candidates SET curation_outcome=@outcome
+                    UPDATE memory_write_candidates SET curation_outcome=@outcome,
+                        authority=CASE WHEN action='nominate' THEN COALESCE(@authority, authority) ELSE authority END
                     WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent AND status='curated';
                     """, connection, transaction);
                 receipt.Parameters.AddWithValue("id", outcome.RequestId);
                 receipt.Parameters.AddWithValue("owner", first.OwnerUserId); receipt.Parameters.AddWithValue("agent", first.AgentId);
                 receipt.Parameters.AddWithValue("outcome", NpgsqlDbType.Jsonb, System.Text.Json.JsonSerializer.Serialize(outcome, MemoryWikiEditorial.Json));
+                receipt.Parameters.Add(new NpgsqlParameter("authority", NpgsqlDbType.Text)
+                { Value = (object?)requests.First(request => request.Id == outcome.RequestId).Authority ?? DBNull.Value });
                 if (await receipt.ExecuteNonQueryAsync(cancellationToken) != 1)
                     throw new InvalidOperationException("Memory curation outcome ownership changed.");
             }
@@ -968,8 +1064,10 @@ internal sealed partial class MemoryEditQueue
                 && request.AgentId == scope.AgentId && request.LeaseId == scope.LeaseId);
     }
 
+    // Only Core stores nominate (Dream stage 1); tool and API input never parses to it.
     private static MemoryEditAction ParseStoredAction(string value) =>
-        MemoryEditActionExtensions.TryParse(value, out var action)
+        value == "nominate" ? MemoryEditAction.Nominate
+        : MemoryEditActionExtensions.TryParse(value, out var action)
             ? action
             : throw new InvalidOperationException("Stored memory edit action was invalid.");
 
@@ -992,6 +1090,13 @@ internal sealed partial class MemoryEditQueue
             ? CreatedAt
             : EffectiveAtValue ?? CreatedAt;
         internal IReadOnlyList<Guid> EvidenceMessageIds => EvidenceMessageIdsValue ?? [];
+        // Nominations only: the authority class (stored at Dream time; the curator replaces it with the class of the
+        // evidence that still exists, MemoryEditQueue.LoadEvidenceAsync), and the change review it waits for.
+        internal string? Authority { get; init; }
+        internal bool ChangeStage { get; init; }
+        internal IReadOnlyList<string> ConflictPaths { get; init; } = [];
+        // Model-facing evidence (no ids or hashes), set by the curator from the live provenance.
+        internal IReadOnlyList<MemoryEvidence> Evidence { get; init; } = [];
     }
     internal sealed record ContextPage(string Path, Guid Id, DateTime UpdatedAt);
     internal sealed record ContextMemory(Guid Id, string Content);

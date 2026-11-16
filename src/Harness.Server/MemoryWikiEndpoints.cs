@@ -19,6 +19,20 @@ internal static class MemoryWikiEndpoints
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/curation/retry", RetryCurationAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/edits", ListEditsAsync);
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/edits", QueueEditAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/changes", ListChangesAsync);
+        app.MapMemoryWikiHistory();
+    }
+
+    // The newest Dream nominations whose change review updated or removed Wiki knowledge (Memory status, Recent Wiki
+    // changes); each page's earlier version is in its history. The curator's reason stays private.
+    private static async Task<IResult> ListChangesAsync(
+        Guid agentId,
+        MemoryEditQueue editQueue,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var changes = await editQueue.ListWikiChangesAsync(currentIdentity.User.Id, agentId, cancellationToken);
+        return changes is null ? Results.NotFound(new { error = "Memory wiki not found." }) : Results.Ok(new { changes });
     }
 
     internal sealed record EditRequest(string? Action, string? Content);

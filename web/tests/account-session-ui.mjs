@@ -40,6 +40,9 @@ function createServer() {
     account: null, context: null, token: 'token-anonymous', fresh: false, generation: 0,
     emailRecovery: false,
     recoveryEmail: null,
+    // The account's Cloak user id as the server stores it, and the ids other accounts of the instance hold.
+    cloakUserId: null,
+    takenCloakUserIds: ['ffffffffffffffffffffffffffffffff'],
     mail: { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null },
     mailTests: [],
     // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture.
@@ -197,7 +200,15 @@ async function handle(server, route, labels) {
     : reply({ error: 'This browser’s notification subscription has expired. Enable desktop notifications again.', code: 'subscription_expired' }, 410)
   if (pathname === `/api/push/subscriptions/${pushSubscriptionId}` && method === 'DELETE') return empty()
   if (pathname === '/api/notifications/state/v2') return reply(attentionPage(url))
-  if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: server.recoveryEmail !== null, recoveryEmail: server.recoveryEmail })
+  if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: server.recoveryEmail !== null, recoveryEmail: server.recoveryEmail, cloakUserId: server.cloakUserId })
+  if (pathname === '/api/account/cloak-user-id' && method === 'PUT') {
+    if (!server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
+    const value = request.postDataJSON().cloakUserId
+    if (value !== null && !/^[0-9a-f]{32}$/.test(value)) return reply({ error: 'A Cloak user id is 32 hexadecimal digits, with or without hyphens (8-4-4-4-12).', code: 'cloak_user_id_invalid' }, 400)
+    if (server.takenCloakUserIds.includes(value)) return reply({ error: 'Another account of this Harness already uses that Cloak user id.', code: 'cloak_user_id_taken' }, 409)
+    server.cloakUserId = value
+    return reply({ cloakUserId: value })
+  }
   if (pathname === '/api/account/profile') {
     server.account.displayName = request.postDataJSON().displayName
     return empty()
@@ -834,6 +845,36 @@ try {
     await focusOn(first, 'Display name')
     assert.equal(server.log.filter((entry) => entry.pathname === '/api/account/profile').at(-1).antiforgery, server.token)
     assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
+  })
+
+  await check('Account saves the person’s own Cloak user id normalized, after a password check, refuses one another account holds, and clears it', async () => {
+    await nav(first, 'Account').click()
+    const form = first.getByRole('region', { name: 'Cloak user id' })
+    await form.getByText('recognise you in group channels', { exact: false }).waitFor()
+    const field = form.getByLabel('Your Cloak user id')
+    const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/cloak-user-id')
+    await field.fill('FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF')
+    server.fresh = true
+    await form.getByRole('button', { name: 'Save Cloak user id' }).click()
+    await form.getByText('already uses that Cloak user id', { exact: false }).waitFor()
+    await field.fill('not an id')
+    await form.getByRole('button', { name: 'Save Cloak user id' }).click()
+    await form.getByText('32 hexadecimal digits', { exact: false }).waitFor()
+    assert.equal(puts().length, 1, 'An id that is not one is refused before it is sent')
+    server.fresh = false
+    await field.fill(' 0F8FAD5B-D9CB-469F-A165-70867728950E ')
+    await form.getByRole('button', { name: 'Save Cloak user id' }).click()
+    const prompt = first.getByRole('dialog', { name: 'Confirm your password' })
+    await prompt.waitFor()
+    await prompt.getByLabel('Password').fill(accounts.alice.password)
+    await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
+    await form.getByText('Cloak user id saved.').waitFor()
+    assert.equal(server.cloakUserId, '0f8fad5bd9cb469fa16570867728950e')
+    assert.equal(await field.inputValue(), '0f8fad5bd9cb469fa16570867728950e')
+    await field.fill('')
+    await form.getByRole('button', { name: 'Remove' }).click()
+    await form.getByText('Cloak user id removed.').waitFor()
+    assert.equal(server.cloakUserId, null)
   })
 
   await check('Account asks before another panel discards a typed display name, by keyboard, and asks nothing once it is saved or untouched', async () => {

@@ -73,12 +73,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) sizes.Add(supplied.Length);
                     return supplied.Length > 2
-                        ? Completion(new { edits = new[] { new { action = "remember", content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
+                        ? Completion(new { memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
                         : Completion(new
                         {
-                            edits = supplied.Select((content, index) => new
+                            memories = supplied.Select((content, index) => new
                             {
-                                action = "remember",
                                 content,
                                 evidenceMessageIds = new[] { $"m{index + 1}" }
                             }).ToArray()
@@ -118,12 +117,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) sizes.Add(supplied.Length);
                     return supplied.Contains(PoisonContent)
-                        ? Completion(new { edits = new[] { new { action = "remember", content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
+                        ? Completion(new { memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
                         : Completion(new
                         {
-                            edits = supplied.Select((content, index) => new
+                            memories = supplied.Select((content, index) => new
                             {
-                                action = "remember",
                                 content,
                                 evidenceMessageIds = new[] { $"m{index + 1}" }
                             }).ToArray()

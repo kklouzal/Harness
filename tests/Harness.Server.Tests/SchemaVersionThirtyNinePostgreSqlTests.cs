@@ -77,8 +77,8 @@ public sealed class SchemaVersionThirtyNinePostgreSqlTests
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => SetDetailAsync(admitted, "threshold"))).SqlState);
 
         // Down, twice (idempotent): version 38, the detail cleared and refused, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
-        await ExecuteAsync(cs, SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
+        await ExecuteAsync(cs, SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
+        await ExecuteAsync(cs, SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
         Assert.Equal(38, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("-", await Detail(admitted));
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => SetDetailAsync(admitted, "audience"))).SqlState);

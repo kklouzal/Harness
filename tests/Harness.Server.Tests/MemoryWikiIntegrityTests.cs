@@ -64,7 +64,7 @@ public sealed class MemoryWikiIntegrityTests
         await using var f = await Fixture.Create();
         var evidence = await f.Message("Original durable context.");
         var old = await f.Edit(MemoryEditAction.Remember, "An earlier dreamed fact.");
-        await f.Sql("UPDATE memory_write_candidates SET origin='dream',evidence_message_ids=ARRAY[@evidence] WHERE id=@id",
+        await f.Sql("UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb,evidence_message_ids=ARRAY[@evidence] WHERE id=@id",
             ("evidence", evidence), ("id", old));
         var expired = await f.Queue.ClaimBatchAsync(1, f.Token);
         Assert.Equal(old, Assert.Single(expired).Id);
@@ -304,15 +304,12 @@ public sealed class MemoryWikiIntegrityTests
             var page = await store.LoadDueDreamPageAsync(work, f.Token);
             Assert.NotNull(page);
             Assert.Equal(origin, Assert.Single(page.Messages, item => item.Id == message).Origin);
-            if (origin != "user_request")
-            {
-                Assert.False(await store.RecordDreamProgressAsync(work, page, page.Messages,
-                    [new(MemoryEditAction.Forget, "Forget a previous assertion.", [message])], page.Messages.Count, 0, true, f.Token));
-                Assert.Equal(0L, await f.Value("SELECT count(*) FROM memory_write_candidates WHERE dream_page_id=@id", ("id", page.Id)));
-            }
+            // Any origin may support a nomination; its recorded authority says what it may change (design 6).
             Assert.True(await store.RecordDreamProgressAsync(work, page, page.Messages,
-                [new(MemoryEditAction.Remember, "Source-supported durable context.", [message])], page.Messages.Count, 0, true, f.Token));
+                [new("Source-supported durable context.", [message])], page.Messages.Count, 0, true, f.Token));
             Assert.Equal(1L, await f.Value("SELECT count(*) FROM memory_write_candidates WHERE dream_page_id=@id", ("id", page.Id)));
+            Assert.Equal(origin == "user_request" ? "direct" : "reported", await f.Value(
+                "SELECT authority FROM memory_write_candidates WHERE dream_page_id=@id AND action='nominate'", ("id", page.Id)));
         }
     }
 

@@ -17,7 +17,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
         // Correct one rejected decision with a native submission. The existing
         // parser still checks exact admitted identity, uniqueness and authority.
         var schema = System.Text.Json.Nodes.JsonNode.Parse(MemoryCompletionSchemas.Dream.Schema.GetRawText())!;
-        schema["properties"]!["edits"]!["items"]!["properties"]!["evidenceMessageIds"]!["items"]!["pattern"] = "^m[1-9][0-9]*$";
+        schema["properties"]!["memories"]!["items"]!["properties"]!["evidenceMessageIds"]!["items"]!["pattern"] = "^m[1-9][0-9]*$";
         return ProviderFunctionSchema.Create("submit_dream_decision",
             "Submit the complete corrected durable memory decision grounded in the supplied transcript. Cite separate message handles, one per evidenceMessageIds string; never join handles into one string.",
             JsonSerializer.SerializeToElement(schema));
@@ -156,7 +156,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
             else
                 content = await MemoryCuratorWorker.CompleteAsync(catalog, provider, replaySource.ToJsonString(), token,
                     feedback: history, completionTokens: MemoryCuratorWorker.CompletionReserve(requests, selected),
-                    allowReplacement: allowReplacement, requestIds: requests.Select(request => request.Id).ToArray());
+                    mode: allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly, requestIds: requests.Select(request => request.Id).ToArray());
             try
             {
                 var proof = pages.Select(page => new MemoryEditQueue.ContextPage(page.Path, page.Id, page.UpdatedAt)).ToArray();
@@ -245,7 +245,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
         Assert.False(schema && (function || correction));
         var submission = correction ? CorrectionFunction
             : function ? ProviderFunctionSchema.Create("submit_dream_decision",
-            "Submit the complete durable memory decision grounded in the supplied transcript, or edits:[] when unsupported.",
+            "Submit the complete durable memory decision grounded in the supplied transcript, or memories:[] when unsupported.",
             MemoryCompletionSchemas.Dream.Schema) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: budget != 0,
             JsonSchema: schema ? MemoryCompletionSchemas.Dream : null, ThinkingTokenBudget: budget, Function: submission);

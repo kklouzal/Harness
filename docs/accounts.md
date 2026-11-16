@@ -34,6 +34,17 @@ kubectl -n harness exec deploy/harness-server -c server -- \
 
 It ends the account's sessions, revokes its old password and outstanding links, records an audit event, and prints a one-time link valid for an hour. The link also works for a disabled account: the password is set, the page tells its holder that the account is disabled and that an Administrator can reactivate it, and sign-in stays refused until then. Pass the link to its owner over a channel you trust. Each owner changes their own password on their Account page.
 
+## Cloak user id
+
+Account → Profile and security → **Cloak user id** (owner decision 2026-11-15) is each person's own Cloak account user id. Harness uses this to recognise you in group channels; your statements there then carry owner authority for memory, as in a private chat with your agent (see [multi-user channels](channels.md#multi-user-channels)). Without it, you are a participant of a group channel like anyone else.
+
+- **Format.** A Cloak user id is a UUID: 32 hexadecimal digits, entered with or without hyphens (8-4-4-4-12), in any case, with surrounding spaces trimmed. It is stored as Cloak compares ids: lowercase, without hyphens (`users.cloak_user_id`, schema 41). Anything else is refused (`400 cloak_user_id_invalid`).
+- **One account each.** An id belongs to at most one account of the Harness instance (`409 cloak_user_id_taken` for a second one). Saving the field empty removes it, which frees it for another account.
+- **A password check.** It gives that Cloak user the account's authority over memory in group channels, so saving it needs a password confirmed in the last five minutes, like the recovery address. The account audit records `account.cloak_user_id` with whether it was set or removed, never the id itself.
+- **For all bindings.** It is one setting per account and applies to every Cloak binding the account owns. A message counts as the owner's when its sender's native user id, compared without hyphens and case, equals it (`AccountCloakIdentity.ResolveBindingOwnerAsync` resolves it for a Cloak binding's owner). Other channel types are a different id namespace and never match.
+
+The routes are `GET /api/me` (`cloakUserId`) and `PUT /api/account/cloak-user-id` ([API](api.md#accounts-and-sessions)). Deleting the account removes it with the account row.
+
 ## Settlement
 
 The account's state, the end of its sessions and a row in `account_lifecycle_settlements` commit together, so the account is denied from

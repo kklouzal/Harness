@@ -516,7 +516,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand(
-                    "UPDATE memory_write_candidates SET origin='dream', evidence_message_ids=ARRAY[gen_random_uuid()] WHERE owner_user_id=@owner",
+                    "UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb, evidence_message_ids=ARRAY[gen_random_uuid()] WHERE owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 await command.ExecuteNonQueryAsync();
@@ -1474,7 +1474,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
     private static HttpResponseMessage CuratorResponse(object decision, JsonElement source, string[]? represented = null)
     {
         var value = JsonSerializer.SerializeToElement(decision);
-        var additionsOnly = source.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() == "remember");
+        var additionsOnly = source.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() is "remember" or "nominate");
         Assert.Equal(additionsOnly ? "additions_only" : "revision", source.GetProperty("editMode").GetString());
         var operations = value.GetProperty("operations").EnumerateArray().Select(operation =>
         {
@@ -1495,13 +1495,13 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             outcomes = source.GetProperty("editRequests").EnumerateArray().Select(edit => new
             {
                 requestId = edit.GetProperty("id").GetString(),
-                status = represented is not null ? "already_represented" : edit.GetProperty("action").GetString() == "remember" && destinations.Length == 0
+                status = represented is not null ? "already_represented" : edit.GetProperty("action").GetString() is "remember" or "nominate" && destinations.Length == 0
                     ? "not_retained" : changed ? "applied" : "not_retained",
                 reason = represented is not null ? "The complete supplied page already represents the fixture fact."
-                    : changed && (edit.GetProperty("action").GetString() != "remember" || destinations.Length > 0)
+                    : changed && (edit.GetProperty("action").GetString() is not ("remember" or "nominate") || destinations.Length > 0)
                         ? "The fixture decision applies the supplied request."
                         : "The fixture candidate is transient or superseded by the later explicit request.",
-                pagePaths = represented ?? (edit.GetProperty("action").GetString() == "remember" ? destinations : Array.Empty<string>())
+                pagePaths = represented ?? (edit.GetProperty("action").GetString() is "remember" or "nominate" ? destinations : Array.Empty<string>())
             }).ToArray()
         });
     }

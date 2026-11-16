@@ -383,8 +383,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     [PostgreSqlTheory]
     [InlineData(false, true, "remember", false)]
     [InlineData(true, false, "remember", false)]
-    [InlineData(true, true, "revise", false)]
-    [InlineData(true, true, "forget", false)]
+    [InlineData(true, false, "revise", false)]
+    [InlineData(true, false, "forget", false)]
     [InlineData(true, true, "remember", true)]
     public async Task SemanticReviewDoesNotAddCallsOutsideItsQualifiedDreamAdditionRegion(bool tensorFold, bool dream, string actionValue, bool noOp)
     {
@@ -525,7 +525,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Semantic review evidence');
             INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                 VALUES(@message,@owner,@conversation,'user',@content,clock_timestamp()-interval '2 days');
-            UPDATE memory_write_candidates SET origin='dream',evidence_message_ids=ARRAY[@message]
+            UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb,evidence_message_ids=ARRAY[@message]
                 WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent;
             """, ("conversation", conversation), ("message", evidence), ("content", content), ("id", request.Id));
         return request.Id;
@@ -547,11 +547,11 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var messages = body.RootElement.GetProperty("messages");
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
-            var review = messages[0].GetProperty("content").GetString() == MemoryCuratorSemanticReview.Prompt;
+            var review = messages[0].GetProperty("content").GetString() is MemoryCuratorSemanticReview.Prompt or MemoryCuratorSemanticReview.ChangePrompt;
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
             // Reviews always think; proposals think on TensorFold (this handler's native counts) in additions-only batches.
             var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
-            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() == "additions_only", thinking);
+            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() is "additions_only" or "change_review", thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {

@@ -3,7 +3,7 @@
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
-import { accountPaths, decodeOwnProfile, decodeOwnSessions, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
+import { accountPaths, decodeOwnProfile, decodeOwnSessions, normalizeCloakUserId, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
 import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
@@ -146,6 +146,7 @@ function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
     <AppearanceSection />
     <ChangePasswordForm setUnsaved={setUnsaved} username={session.user.username} />
     {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} setUnsaved={setUnsaved} />}
+    {profile && <CloakUserIdForm current={profile.cloakUserId} onSaved={(cloakUserId) => setProfile({ ...profile, cloakUserId })} setUnsaved={setUnsaved} />}
     {/* Without email recovery there is nothing to set up here, and the person should know before the day they need it. */}
     {!session.emailRecovery && <section aria-labelledby="account-recovery-none-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader description="This Harness has no email recovery. If you forget your password, the person who operates it can issue a one-time recovery link; an Administrator cannot reset it."
@@ -294,6 +295,46 @@ function RecoveryEmailForm({ current, setUnsaved }: { current: string | null; se
       <label>{current ? 'New address' : 'Address'}<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || email.length === 0} type="submit">{busy ? 'Saving…' : 'Send confirmation'}</button></div>
+    </form>
+  </section>
+}
+
+/** The person's own Cloak user id (server: AccountCloakIdentity): one per account, unique on this Harness, cleared by saving it empty. */
+function CloakUserIdForm({ current, onSaved, setUnsaved }: { current: string | null; onSaved: (value: string | null) => void; setUnsaved: SetUnsaved }) {
+  const [value, setValue] = useState(current ?? '')
+  const normalized = normalizeCloakUserId(value)
+  const changed = normalized === null || (normalized === '' ? current !== null : normalized !== current)
+  useUnsavedReport(setUnsaved, 'cloak', changed)
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<FormStatusValue | null>(null)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (normalized === null) {
+      setStatus({ text: 'A Cloak user id is 32 hexadecimal digits, with or without hyphens.', failed: true })
+      return
+    }
+    const restoreFocus = rememberFocus()
+    setBusy(true)
+    setStatus(null)
+    try {
+      await api<unknown>('/api/account/cloak-user-id', jsonRequest({ cloakUserId: normalized === '' ? null : normalized }, 'PUT'))
+      setStatus({ text: normalized === '' ? 'Cloak user id removed.' : 'Cloak user id saved.', failed: false })
+      setValue(normalized)
+      onSaved(normalized === '' ? null : normalized)
+    } catch (failure) {
+      setStatus({ text: failureText(failure, 'Your Cloak user id could not be saved.'), failed: true })
+    } finally {
+      setBusy(false)
+      restoreFocus()
+    }
+  }
+  return <section aria-labelledby="account-cloak-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description="Harness uses this to recognise you in group channels; your statements there then carry owner authority for memory. Without it you are a participant like anyone else. Paste your Cloak account’s user id, with or without hyphens; saving may ask for your password again."
+      title="Cloak user id" titleId="account-cloak-title" />
+    <form onSubmit={(event) => void submit(event)}>
+      <label>Your Cloak user id<input autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setValue(event.target.value)} placeholder="0f8fad5b-d9cb-469f-a165-70867728950e" spellCheck={false} value={value} /></label>
+      <FormStatus status={status} />
+      <div className="form-actions"><button disabled={busy || !changed} type="submit">{busy ? 'Saving…' : normalized === '' ? 'Remove' : 'Save Cloak user id'}</button></div>
     </form>
   </section>
 }

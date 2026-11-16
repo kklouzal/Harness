@@ -139,9 +139,8 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
                         ["evidence"] = Handles(signal.EvidenceMessageIds, messages)
                     }).ToArray());
                 else
-                    report["edits"] = new JsonArray(MemoryMaintenanceCoordinator.ParseDreamDecision(content, messages).Select(edit => (JsonNode)new JsonObject
+                    report["memories"] = new JsonArray(MemoryMaintenanceCoordinator.ParseDreamDecision(content, messages).Select(edit => (JsonNode)new JsonObject
                     {
-                        ["action"] = edit.Action.ToContractValue(),
                         ["content"] = edit.Content,
                         ["evidence"] = Handles(edit.EvidenceMessageIds, messages)
                     }).ToArray());
@@ -164,7 +163,7 @@ public sealed class DreamStageTuningLiveTests(ITestOutputHelper output)
             }
         }
         report["attempts"] = attempts;
-        report["valid"] = report.ContainsKey(stage == DreamSkillStage.Stage ? "signals" : "edits");
+        report["valid"] = report.ContainsKey(stage == DreamSkillStage.Stage ? "signals" : "memories");
         report["seconds"] = Math.Round(watch.Elapsed.TotalSeconds, 1);
         report["completionTokens"] = attempts.Sum(item => item!["completionTokens"]?.GetValue<int>() ?? 0);
         Directory.CreateDirectory(outputPath);

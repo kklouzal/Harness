@@ -238,7 +238,7 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
             var newerDuplicate = await f.Failed(MemoryEditAction.Revise, "The endpoint moved to port 8443.");
             Assert.NotEqual(olderDuplicate, newerDuplicate);
             var dream = await f.Failed(MemoryEditAction.Remember, "A dreamed durable preference.");
-            await f.Sql("UPDATE memory_write_candidates SET origin='dream',evidence_message_ids=ARRAY[gen_random_uuid()] WHERE id=@id",
+            await f.Sql("UPDATE memory_write_candidates SET origin='dream', action='nominate', authority='direct', evidence_provenance='[]'::jsonb,evidence_message_ids=ARRAY[gen_random_uuid()] WHERE id=@id",
                 ("id", dream));
 
             await using var ownerApp = new DatabaseApplicationFactory(f.ConnectionString, f.Owner);

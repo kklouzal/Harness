@@ -368,11 +368,11 @@ public sealed class StorageGovernancePostgreSqlTests
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
                         effective_at, evidence_message_ids, status, attempts, available_at,
                         created_at, updated_at, dream_maintenance_run_id,
-                        dream_page_id)
-                    VALUES (gen_random_uuid(), @owner, @agent, 'remember', 'unresolved fact',
+                        dream_page_id, authority, evidence_provenance)
+                    VALUES (gen_random_uuid(), @owner, @agent, 'nominate', 'unresolved fact',
                         sha256(convert_to('unresolved fact', 'UTF8')), 'dream', @dream_at,
                         ARRAY[@blocked]::uuid[], 'failed', 5, @dream_at, @dream_at, @dream_at,
-                        @dream, @blocked_dream_page);
+                        @dream, @blocked_dream_page, 'direct', '[]'::jsonb);
                     """, connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("agent", agent);

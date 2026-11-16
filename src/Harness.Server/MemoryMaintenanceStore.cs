@@ -29,7 +29,10 @@ internal sealed partial class MemoryMaintenanceStore
     internal const int MaxStatusTranscripts = 50;
     // Model-facing role is not human authorship. These tables are Core-owned
     // admission provenance; the transcript content/hash itself stays unchanged.
-    private const string DreamOriginSql = """
+    // A turn Harness started itself writes its opening user message (request id
+    // wake:…, ConversationReadModels.WakeSql): a wake batch, or a scheduled job's
+    // result notice (CronDelivery), which has no wake row of its own.
+    internal const string DreamOriginSql = """
         CASE
             WHEN message.role='user' AND EXISTS (
                 SELECT 1 FROM subagent_tasks child WHERE child.id=message.run_id
@@ -40,6 +43,10 @@ internal sealed partial class MemoryMaintenanceStore
                   AND wake.delivery_kind='turn') THEN 'internal_continuation'
             WHEN message.role='user' AND EXISTS (
                 SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=message.run_id) THEN 'scheduled_request'
+            WHEN message.role='user' AND EXISTS (
+                SELECT 1 FROM runs harness_turn WHERE harness_turn.id=message.run_id
+                  AND harness_turn.owner_user_id=message.owner_user_id
+                  AND harness_turn.request_id LIKE 'wake:%') THEN 'internal_continuation'
             WHEN message.role='user' THEN 'user_request'
             WHEN EXISTS (SELECT 1 FROM subagent_tasks child
                 WHERE child.owner_user_id=message.owner_user_id
@@ -647,7 +654,7 @@ internal sealed partial class MemoryMaintenanceStore
         MaintenanceRun run,
         DreamPage page,
         IReadOnlyList<DreamMessage> suppliedMessages,
-        IReadOnlyList<DreamEdit> edits,
+        IReadOnlyList<DreamNomination> edits,
         int nextItemCursor,
         int nextCharacterOffset,
         bool stageComplete,
@@ -838,7 +845,7 @@ internal sealed partial class MemoryMaintenanceStore
         MaintenanceRun run,
         DreamPage page,
         IReadOnlyList<DreamMessage> suppliedMessages,
-        IReadOnlyList<DreamEdit> edits,
+        IReadOnlyList<DreamNomination> edits,
         int nextItemCursor,
         int nextCharacterOffset,
         bool stageComplete,
@@ -871,9 +878,7 @@ internal sealed partial class MemoryMaintenanceStore
         var evidence = suppliedMessages.GroupBy(message => message.Id)
             .ToDictionary(group => group.Key, group => group.First());
         if (edits.Any(edit => edit.EvidenceMessageIds.Count == 0
-                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))
-                || edit.Action is MemoryEditAction.Revise or MemoryEditAction.Forget
-                    && !edit.EvidenceMessageIds.Any(id => evidence[id].IsHumanEvidence)))
+                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))))
             return false;
 
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
@@ -912,10 +917,11 @@ internal sealed partial class MemoryMaintenanceStore
                 INSERT INTO memory_write_candidates (
                     id, owner_user_id, agent_id, action, content, content_hash,
                     origin, effective_at, evidence_message_ids, dream_maintenance_run_id,
-                    dream_page_id)
-                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @action, @content,
+                    dream_page_id, evidence_provenance, authority)
+                SELECT gen_random_uuid(), @owner_user_id, @agent_id, 'nominate', @content,
                     @content_hash, 'dream', @effective_at, @evidence_message_ids, @run_id,
-                    @page_id)
+                    @page_id, provenance.value, harness_memory_evidence_authority(provenance.value)
+                FROM (SELECT harness_memory_evidence_provenance(@owner_user_id, @evidence_message_ids) AS value) provenance
                 ON CONFLICT (
                     owner_user_id, agent_id, origin, action, content_hash, dream_page_id)
                     WHERE status IN ('pending', 'processing')
@@ -926,7 +932,6 @@ internal sealed partial class MemoryMaintenanceStore
             insert.Parameters.AddWithValue("agent_id", run.AgentId);
             insert.Parameters.AddWithValue("run_id", run.Id);
             insert.Parameters.AddWithValue("page_id", page.Id);
-            insert.Parameters.AddWithValue("action", edit.Action.ToContractValue());
             insert.Parameters.AddWithValue("content", edit.Content);
             insert.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
                 SHA256.HashData(Encoding.UTF8.GetBytes(edit.Content)));
@@ -1445,6 +1450,8 @@ internal sealed partial class MemoryMaintenanceStore
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction, WikiWriteCause.Consolidation, cancellationToken,
+            maintenanceRunId: run.Id);
         await ValidateConsolidationPagesAsync(
             connection, transaction, run, supplied, cancellationToken);
         updates ??= [];
@@ -1457,15 +1464,23 @@ internal sealed partial class MemoryMaintenanceStore
                 || Encoding.UTF8.GetByteCount(supplied[update.PageId].Markdown) > MemoryMaintenanceCoordinator.MaxConsolidationRewriteSourceBytes)) return false;
         var operations = ConsolidationOperations(suppliedPages, deletePageIds, updates);
         await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, run.OwnerUserId, run.AgentId, operations, false, cancellationToken);
+        // A rewrite merges the reviewed pages: a block any of them held keeps its provenance, and a rewritten block's source
+        // is unknown (person-established) at the newest time any of them knew (MemoryWikiProvenance).
+        var provenance = updates.Count == 0 ? new Dictionary<Guid, MemoryWikiProvenance.PageProvenance>()
+            : await MemoryWikiProvenance.LoadAsync(connection, transaction, run.OwnerUserId, run.AgentId, supplied.Keys, cancellationToken);
+        var pool = provenance.Values.SelectMany(page => page.Pairs).ToArray();
+        var rewriter = new MemoryWikiProvenance.BlockSource(MemoryWikiProvenance.Unknown, null, null, null,
+            pool.Select(pair => pair.Source.At).DefaultIfEmpty(DateTime.UtcNow).Max());
         foreach (var update in updates.OrderBy(item => supplied[item.PageId].Path, StringComparer.Ordinal))
         {
             var original = supplied[update.PageId];
             await using var write = new NpgsqlCommand("""
-                UPDATE agent_memory_wiki_pages SET title=@title,markdown=@markdown,
+                UPDATE agent_memory_wiki_pages SET title=@title,markdown=@markdown,block_provenance=@provenance::jsonb,
                     updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
                 WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent AND revision=@revision RETURNING revision;
                 """, connection, transaction);
             write.Parameters.AddWithValue("title", update.Title); write.Parameters.AddWithValue("markdown", update.Markdown);
+            write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(MemoryWikiProvenance.Carry(pool, update.Markdown, rewriter)));
             write.Parameters.AddWithValue("id", original.Id); write.Parameters.AddWithValue("owner", run.OwnerUserId);
             write.Parameters.AddWithValue("agent", run.AgentId); write.Parameters.AddWithValue("revision", original.Revision);
             if (await write.ExecuteScalarAsync(cancellationToken) is not long revision) throw new ConsolidationProjectionChangedException();
@@ -1539,6 +1554,8 @@ internal sealed partial class MemoryMaintenanceStore
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
+        await MemoryWikiHistory.SetWriteContextAsync(connection, transaction, WikiWriteCause.Consolidation, cancellationToken,
+            maintenanceRunId: run.Id);
         await ValidateConsolidationPagesAsync(connection, transaction, run,
             new[] { target.Page, keep.Page }.ToDictionary(page => page.Id), cancellationToken);
 
@@ -2575,8 +2592,8 @@ internal sealed partial class MemoryMaintenanceStore
         // The outline of the tool calls behind this assistant message (DreamSkillStage.Outline), in both stages' source.
         internal string? Tools { get; init; }
     }
-    internal sealed record DreamEdit(
-        MemoryEditAction Action, string Content, IReadOnlyList<Guid> EvidenceMessageIds);
+    // A stage-1 item: what is worth remembering and the messages that establish it. Core adds provenance and authority.
+    internal sealed record DreamNomination(string Content, IReadOnlyList<Guid> EvidenceMessageIds);
     internal sealed record DreamMessageBatch(
         IReadOnlyList<DreamMessage> Messages, bool HasMore);
     internal sealed record DreamPage(

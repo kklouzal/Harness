@@ -25,7 +25,7 @@ public sealed class MemoryWikiTextAndOriginTests
     public void DreamRejectsDecodedUnpersistableFactsBeforeReturningEdits(string encoded)
     {
         var human = Message("user", "user_request");
-        var json = "{\"edits\":[{\"action\":\"remember\",\"content\":\"" + encoded
+        var json = "{\"memories\":[{\"content\":\"" + encoded
             + "\",\"evidenceMessageIds\":[\"m1\"]}]}";
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(json, [human]));
@@ -75,29 +75,22 @@ public sealed class MemoryWikiTextAndOriginTests
     [InlineData("assistant", "assistant_report", false)]
     [InlineData("assistant", "delegated_assistant_report", false)]
     [InlineData("assistant", "user_request", false)]
-    public void DreamCorrectionsRequireHumanOriginNotMerelyUserRole(string role, string origin, bool allowed)
+    public void HumanEvidenceIsTheOriginNotMerelyTheUserRole(string role, string origin, bool human)
     {
+        // Stage 1 nominates from any evidence; what a nomination may change is Core's authority class of that evidence
+        // (MemoryNominationSchema), not the model's text.
         var message = Message(role, origin);
-        Assert.Equal(allowed, message.IsHumanEvidence);
-        foreach (var action in new[] { "revise", "forget" })
-        {
-            var json = Decision(action, "m1");
-            if (allowed) Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(json, [message]));
-            else Assert.Throws<ProviderProtocolException>(() =>
-                MemoryMaintenanceCoordinator.ParseDreamDecision(json, [message]));
-        }
-        // Nonhuman context remains evidence data, not forcibly discarded. The
-        // model still decides whether it supports a genuinely durable remember.
-        Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(Decision("remember", "m1"), [message]));
+        Assert.Equal(human, message.IsHumanEvidence);
+        Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(Decision("m1"), [message]));
     }
 
     [Fact]
-    public void HumanAndReportEvidenceCanSupportACorrectionWithoutPromotingTheReport()
+    public void HumanAndReportEvidenceCanSupportOneNominationWithoutPromotingTheReport()
     {
         var user = Message("user", "user_request");
         var report = Message("assistant", "delegated_assistant_report");
         var edit = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(
-            Decision("revise", "m1", "m2"), [user, report]));
+            Decision("m1", "m2"), [user, report]));
         Assert.Equal(new[] { user.Id, report.Id }, edit.EvidenceMessageIds);
         Assert.False(report.IsHumanEvidence);
         Assert.Equal("unchanged evidence", report.Content);
@@ -112,9 +105,9 @@ public sealed class MemoryWikiTextAndOriginTests
         { Origin = origin };
 
     // Evidence cites the chunk-local handles (m1, m2, ...) supplied to the model.
-    private static string Decision(string action, params string[] evidence) => JsonSerializer.Serialize(new
+    private static string Decision(params string[] evidence) => JsonSerializer.Serialize(new
     {
-        edits = new[] { new { action, content = "The supplied direct correction establishes the new value.",
+        memories = new[] { new { content = "The supplied direct correction establishes the new value.",
             evidenceMessageIds = evidence } }
     });
 }

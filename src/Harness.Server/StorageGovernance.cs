@@ -662,6 +662,23 @@ internal sealed class StorageGovernanceStore
         return removed;
     }
 
+    // Wiki page history past its retention (MemoryWikiHistory: 30 days, 7 after a withdrawal mark), in committed batches.
+    internal Task<int> RemoveExpiredWikiHistoryAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync((owner, token) => RepeatBatchesAsync(batchToken => RemoveExpiredWikiHistoryBatchAsync(owner, batchToken), token),
+            cancellationToken);
+
+    private async Task<int> RemoveExpiredWikiHistoryBatchAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(MemoryWikiHistory.PruneSql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("cutoff", now.AddDays(-MemoryWikiHistory.RetentionDays));
+        command.Parameters.AddWithValue("withdrawn_cutoff", now.AddDays(-MemoryWikiHistory.WithdrawnRetentionDays));
+        command.Parameters.AddWithValue("limit", CleanupBatchSize);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private DateTime Cutoff() =>
         _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MinimumAgeDays);
 
@@ -732,12 +749,13 @@ internal sealed class StorageGovernanceWorker(
                     "channel-receipts", store.RemoveExpiredChannelReceiptsAsync);
                 var maintenanceRuns = await RunClassAsync(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
-                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns;
+                var wikiHistory = await RunClassAsync("wiki-history", store.RemoveExpiredWikiHistoryAsync);
+                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0)
+                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, and removed {RemovedMaintenanceRuns} terminal memory maintenance runs",
-                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, and removed {RemovedWikiHistory} expired Wiki page versions",
+                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
