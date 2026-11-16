@@ -83,7 +83,11 @@ public sealed class MemoryCuratorChangeReviewTests
             new { action = "replace_range", from = "b4", through = "b2", with = "" })).Issues).Code);
         Assert.Equal("wiki_replace_overlap", Assert.Single(Assert.Throws<WikiEditorialException>(() => Parse(page,
             new { action = "replace_range", from = "b2", through = "b3", with = "" }, new { action = "replace", block = "b3", with = "x" })).Issues).Code);
-        // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
+        // A copied block label is never page text (round 38 GB10: gemma4 copied "[b10 · owner · 2026-11-12] " into with).
+        Assert.Equal("## Tater\n\n- Speaks English.\n- Likes chess.\n- Lives in Lyon.\n\nPlays on Fridays.",
+            Assert.Single(Parse(page, new { action = "replace", block = "b2", with = "[b2 · owner · 2026-11-12] - Speaks English." }).Operations).Markdown);
+        Assert.Equal("- a\n  - b\nSee [context](wiki:x).", MemoryCuratorChangeReview.WithoutLabels("[context] - a\n  [b3_1 · owner · 2026-11-12] - b\nSee [context](wiki:x)."));
+                // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
         var latex = Page("music/rhythm", "Notes:\n\n$\\frac{3}{4}$ time with \\*swing\\* and a `5/8` bar — see [ref](wiki:music/meter).\n\nKeep practising.");
         Assert.Equal("Notes:\n\nKeep practising.", Assert.Single(Parse(latex, new { action = "replace", block = "b2", with = "" }).Operations).Markdown);
     }

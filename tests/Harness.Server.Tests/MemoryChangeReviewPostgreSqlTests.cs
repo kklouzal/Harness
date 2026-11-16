@@ -222,7 +222,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 VALUES(gen_random_uuid(),@owner,@agent,'remember','Old receipt.',sha256(convert_to('Old receipt.','UTF8')),'curated',
                     '{"status":"applied","pagePaths":[]}',clock_timestamp()-interval '30 days',clock_timestamp()-interval '30 days');
             """);
-        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/ci", "CI", "CI runs on runner-3.\n\nBuilds take 4 minutes.", f.Token);
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/ci", "CI", "CI runs on runner-3 in the lab.\n\nBuilds take 4 minutes.", f.Token);
         // Pages written before the page history have none (production at the release).
         await f.Sql("DELETE FROM agent_memory_wiki_page_history WHERE page_id=@page", ("page", page.Id));
         async Task SourceAsync(string authority, int daysAgo) => await f.Sql("""
@@ -238,10 +238,20 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         // Every known source is an assistant report: so is every block, at the newest source's time.
         Assert.All(resolved, block => Assert.Equal(MemoryAuthority.Reported, block.Origin));
         Assert.True(resolved[0].At < DateTime.UtcNow.AddDays(-1));
+        // A block whose words a source states takes that source (round 38): here the oldest, observed, at its own time.
+        await f.Sql("""
+            INSERT INTO memory_write_candidates(id,owner_user_id,agent_id,action,content,content_hash,origin,effective_at,evidence_message_ids,
+                    status,curation_outcome,authority,created_at,updated_at)
+                VALUES(gen_random_uuid(),@owner,@agent,'remember','CI now runs on runner-3 in the lab.',sha256(convert_to('m','UTF8')),'dream',
+                    clock_timestamp()-interval '5 days',ARRAY[gen_random_uuid()],'curated','{"status":"applied","pagePaths":["systems/ci"]}',
+                    'observed',clock_timestamp(),clock_timestamp());
+            """);
+        var matched = (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks;
+        Assert.Equal((MemoryAuthority.Observed, MemoryAuthority.Reported), (matched[0].Origin, matched[1].Origin));
+        Assert.True(matched[0].At < DateTime.UtcNow.AddDays(-4) && matched[1].At > DateTime.UtcNow.AddDays(-4));
         // A person among the sources makes them unknown (person-established), at the newest known time.
         await SourceAsync(MemoryAuthority.Direct, 1);
-        Assert.All((await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks,
-            block => Assert.Equal(MemoryWikiProvenance.Unknown, block.Origin));
+        Assert.Equal(MemoryWikiProvenance.Unknown, (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks[1].Origin);
     }
 
     [PostgreSqlTheory]

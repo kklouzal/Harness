@@ -24,7 +24,7 @@ internal enum ChangeProposer
 // inserts after blocks by id, appends, creates or deletes pages, and Core applies the edits to the exact page bytes, gates
 // each changed block on its provenance, derives the outcome from the actual edits and publishes the append tidy of each
 // changed page through the guarded upsert/delete path of every other curation.
-internal static class MemoryCuratorChangeReview
+internal static partial class MemoryCuratorChangeReview
 {
     internal const int DiffContextChars = 300;
     internal const int MinDuplicateScanChars = 24;
@@ -269,7 +269,7 @@ internal static class MemoryCuratorChangeReview
                     throw new WikiEditorialException([new("wiki_page_context", path,
                         $"operations[{firstIndex}] creates {path}, a supplied existing page; change it with replace, insert_after or append. No operation was applied.", true)]);
                 var title = first.GetProperty("title").GetString()!.Trim();
-                var markdown = first.GetProperty("markdown").GetString()!;
+                var markdown = WithoutLabels(first.GetProperty("markdown").GetString()!);
                 if (title.Length == 0 || title.EnumerateRunes().Count() > MemoryWikiValidation.MaxTitleLength)
                     throw new ProviderProtocolException($"operations[{firstIndex}] has an invalid title.");
                 RequireBody(markdown, firstIndex);
@@ -295,7 +295,7 @@ internal static class MemoryCuratorChangeReview
             {
                 if (action == "append")
                 {
-                    var markdown = operation.GetProperty("markdown").GetString()!;
+                    var markdown = WithoutLabels(operation.GetProperty("markdown").GetString()!);
                     RequireBody(markdown, operationIndex);
                     additions.Add(markdown);
                     diffs.Add(new(operationIndex, "append", path, null, null, markdown, null, null));
@@ -305,7 +305,7 @@ internal static class MemoryCuratorChangeReview
                 var window = original[Math.Max(0, firstUnit.Start - DiffContextChars)..Math.Min(original.Length, lastUnit.End + DiffContextChars)];
                 if (action == "insert_after")
                 {
-                    var markdown = operation.GetProperty("markdown").GetString()!;
+                    var markdown = WithoutLabels(operation.GetProperty("markdown").GetString()!);
                     RequireBody(markdown, operationIndex);
                     if (!inserts.TryGetValue(blocks[0].Index, out var after)) inserts[blocks[0].Index] = after = [];
                     after.Add(markdown);
@@ -315,7 +315,7 @@ internal static class MemoryCuratorChangeReview
                 if (blocks.FirstOrDefault(block => replacements.ContainsKey(block.Index)) is { } taken)
                     throw new WikiEditorialException([new("wiki_replace_overlap", path,
                         $"operations[{operationIndex}] and operations[{replacements[taken.Index].Index}] both replace block {taken.Id}; replace each block once. No operation was applied.", true)]);
-                var with = operation.GetProperty("with").GetString()!;
+                var with = WithoutLabels(operation.GetProperty("with").GetString()!);
                 // A list item keeps its marker when the new text leaves it out, so it stays an item of its list.
                 if (blocks.Count == 1 && firstUnit.Marker is { } marker && !string.IsNullOrWhiteSpace(with) && !MemoryWikiBlocks.StartsListItem(with))
                     with = marker + with.TrimStart();
@@ -388,6 +388,13 @@ internal static class MemoryCuratorChangeReview
         }
         return output.Append(original[units[^1].End..]).ToString();
     }
+
+    // The model copies the block labels it was shown ("[b10 · owner · 2026-11-12] ", "[context] ") into new text (round 38's
+    // first GB10 replay); a label is never page text, so a line's leading label is removed.
+    internal static string WithoutLabels(string text) => LabelPattern().Replace(text, "$1");
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?m)^([ \t]*)\[(?:b[0-9]+(?:_[0-9]+)?(?: · [^\]\n]*)?|context)\](?!\()[ \t]?")]
+    private static partial System.Text.RegularExpressions.Regex LabelPattern();
 
     private static void RequireBody(string markdown, int index)
     {

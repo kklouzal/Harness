@@ -219,11 +219,38 @@ internal static class MemoryWikiProvenance
     }
 
     private sealed record HistoryRow(string Change, string? Markdown, string Cause, Guid[] Requests, DateTime ChangedAt);
-    private sealed record SourceRequest(Guid Id, BlockSource Writer, string[] Paths, DateTime UpdatedAt);
+    private sealed record SourceRequest(Guid Id, BlockSource Writer, string[] Paths, DateTime UpdatedAt, IReadOnlySet<string> Words);
 
-    // Backfill (best effort): the page history walked oldest first, each write's new units taking that write's source, and
-    // for units no recorded write explains, the page's curated sources when they are complete and all of one protection,
-    // else unknown at the newest known source time (the page's update time when none is known).
+    // Lowercase words of at least three letters or digits.
+    internal static IReadOnlySet<string> Words(string text)
+    {
+        var words = new HashSet<string>(StringComparer.Ordinal);
+        var word = new System.Text.StringBuilder();
+        foreach (var character in text + " ")
+        {
+            if (char.IsLetterOrDigit(character)) { word.Append(char.ToLowerInvariant(character)); continue; }
+            if (word.Length >= 3) words.Add(word.ToString());
+            word.Clear();
+        }
+        return words;
+    }
+
+    // The curated sources that state a block: at least MinMatchWords of its words, and at least half of them, occur in the
+    // source's content. Several: one protection, else unknown, at the newest of their times.
+    internal const int MinMatchWords = 3;
+    private static BlockSource? Matched(string block, IReadOnlyList<SourceRequest> sources)
+    {
+        var words = Words(block);
+        if (words.Count < MinMatchWords) return null;
+        var matches = sources.Where(source => words.Count(source.Words.Contains) is var shared && shared >= MinMatchWords && shared * 2 >= words.Count)
+            .Select(source => source.Writer).ToArray();
+        return matches.Length == 0 ? null : Combine(matches, DateTime.MinValue);
+    }
+
+    // Backfill (best effort): the page history walked oldest first, each write's new units taking that write's source; for
+    // units no recorded write explains, the curated sources whose content states the unit (Matched), else the page's curated
+    // sources when they are complete and all of one protection, else unknown, at the newest known source time (the page's
+    // update time when none is known).
     private static async Task<IReadOnlyList<PageProvenance>> ResolveAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid owner, Guid agent, IReadOnlyList<(Guid Id, string Path, string Markdown, string? Json, DateTime CreatedAt, DateTime UpdatedAt)> pages,
         CancellationToken token)
@@ -252,7 +279,7 @@ internal static class MemoryWikiProvenance
                    candidate.evidence_provenance::text,
                    ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(candidate.curation_outcome->'pagePaths')='array'
                        THEN candidate.curation_outcome->'pagePaths' ELSE '[]'::jsonb END)),
-                   candidate.updated_at
+                   candidate.updated_at, left(candidate.content, @chars)
             FROM memory_write_candidates candidate
             WHERE candidate.owner_user_id=@owner AND candidate.agent_id=@agent
               AND (candidate.id=ANY(@requests) OR candidate.status='curated'
@@ -266,6 +293,7 @@ internal static class MemoryWikiProvenance
             command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
             command.Parameters.AddWithValue("requests", history.Values.SelectMany(rows => rows).SelectMany(row => row.Requests).Distinct().ToArray());
             command.Parameters.AddWithValue("paths", pages.Select(page => page.Path).Distinct().ToArray());
+            command.Parameters.AddWithValue("chars", 4000);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {
@@ -276,7 +304,7 @@ internal static class MemoryWikiProvenance
                     ? new BlockSource(Explicit, id, OwnerSubject, null, at)
                     : FromAuthority(id, reader.IsDBNull(2) ? null : reader.GetString(2),
                         reader.IsDBNull(4) ? [] : MemoryAuthority.ParseProvenance(reader.GetString(4)), at);
-                requests[id] = new(id, writer, reader.GetFieldValue<string[]>(5), reader.GetDateTime(6));
+                requests[id] = new(id, writer, reader.GetFieldValue<string[]>(5), reader.GetDateTime(6), Words(reader.GetString(7)));
             }
             await reader.NextResultAsync(token);
             await reader.ReadAsync(token);
@@ -306,7 +334,11 @@ internal static class MemoryWikiProvenance
                         earlier.AddRange(stale.Select(entry => (entry.Hash, entry.Source)));
                 }
                 catch (JsonException) { }
-            var walked = Walk(rows, page.Markdown, fallback, row => row.Cause switch
+            // A unit no recorded write explains takes the curated sources that state it (best effort: round 38's first GB10
+            // replay refused a correct correction because every unit of a page took its newest source's time), else the
+            // fallback. The marker (never stored) tells those units apart.
+            var marker = fallback with { Request = Guid.NewGuid() };
+            var walked = Walk(rows, page.Markdown, marker, row => row.Cause switch
             {
                 "curation" or "change_review" when row.Requests.Select(id => requests.GetValueOrDefault(id)).OfType<SourceRequest>().ToArray() is { Length: > 0 } writers
                     => Combine((writers.Where(writer => writer.Paths.Contains(page.Path)).ToArray() is { Length: > 0 } named ? named : writers)
@@ -314,8 +346,10 @@ internal static class MemoryWikiProvenance
                 "restore" => new BlockSource(Restore, null, OwnerSubject, null, row.ChangedAt),
                 _ => new BlockSource(Unknown, null, null, null, row.ChangedAt)
             });
-            var carried = Carry(earlier.Concat(walked), page.Markdown, fallback);
-            resolved.Add(new(page.Id, page.Markdown, carried.Blocks.Select(entry => entry.Source).ToArray()));
+            var carried = Carry(earlier.Concat(walked), page.Markdown, marker);
+            var units = MemoryWikiBlocks.Parse(page.Markdown);
+            resolved.Add(new(page.Id, page.Markdown, carried.Blocks.Select((entry, index) => entry.Source != marker ? entry.Source
+                : Matched(units[index].Text, sources) ?? fallback).ToArray()));
         }
         return resolved;
     }
