@@ -33,7 +33,7 @@ function serverCategories(): string[] {
     ...classifier(curator), ...classifier(coordinator),
     ...literal(curator, /ProviderUnavailableCategory = "([a-z_]+)"/g),
     ...literal(curator, /const string category = "([a-z_]+)"/g),
-    ...literal(coordinator, /"(dream_[a-z_]+)", cancellationToken/g),
+    ...literal(coordinator, /"(dream_[a-z_]+)",\s*cancellationToken/g),
     ...literal(store, /THEN '(dream_[a-z_]+)' END/g),
   ])].sort()
 }
