@@ -10,16 +10,15 @@ internal static class MemoryCompletionSchemas
     internal static HarnessJsonSchema CuratorForRequests(bool allowReplacement, IReadOnlyList<Guid>? requestIds) =>
         CuratorForRequests(allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly, requestIds);
 
-    // blockIds: a change review's addressable blocks (MemoryCuratorChangeReview.BlockView); replace and insert_after may
-    // name only these. addition: whether append, create and insert_after are offered (the two-step edit offers them only when
-    // its locate step asked for new text).
+    // blockIds: a change review's addressable blocks (MemoryCuratorChangeReview.BlockView); replace, replace_range and
+    // insert_after may name only these.
     internal static HarnessJsonSchema CuratorForRequests(CuratorMode mode, IReadOnlyList<Guid>? requestIds,
-        IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null, bool addition = true)
+        IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null)
     {
         var baseline = mode switch
         {
             CuratorMode.Revision => Curator,
-            CuratorMode.Change => blockIds is null && addition ? ChangeCurator : BuildChangeCurator(blockIds, addition),
+            CuratorMode.Change => blockIds is null ? ChangeCurator : BuildChangeCurator(blockIds),
             _ => AdditiveCurator
         };
         if (requestIds is null) return baseline;
@@ -52,29 +51,9 @@ internal static class MemoryCompletionSchemas
         return new HarnessJsonSchema(baseline.Name, JsonSerializer.SerializeToElement(schema));
     }
 
-    // The two-step change review's locate step (MemoryCuratorChangeReview.LocatePrompt): which supplied blocks the change
-    // affects, whether it needs new text, which recall records it withdraws, or why it changes nothing.
-    internal static HarnessJsonSchema ChangeLocate(IReadOnlyList<string> blockIds) => new("memory_curator_change_locate",
-        JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            additionalProperties = false,
-            properties = new
-            {
-                blocks = new { type = "array", maxItems = MemoryCuratorChangeReview.MaxLocatedBlocks, items = new { type = "string", @enum = blockIds.ToArray() } },
-                newText = new { type = "boolean" },
-                deletePages = new { type = "array", maxItems = MemoryCuratorWorker.MaxOperations, items = new { type = "string" } },
-                suppressMemoryIds = new { type = "array", maxItems = MemoryCuratorWorker.MaxContextMemories, items = new { type = "string" } },
-                decision = new { type = "string", @enum = new[] { "change", "already_represented", "not_retained", "deferred" } },
-                reason = new { type = "string" },
-                loadPageIds = new { type = "array", maxItems = 4, items = new { type = "string" } }
-            },
-            required = new[] { "blocks", "newText", "deletePages", "suppressMemoryIds", "decision", "reason", "loadPageIds" }
-        }));
-
     private static readonly string[] AdditiveStatuses = ["applied", "already_represented", "not_retained", "deferred"];
 
-    private static HarnessJsonSchema BuildChangeCurator(IReadOnlyList<string>? blockIds = null, bool addition = true)
+    private static HarnessJsonSchema BuildChangeCurator(IReadOnlyList<string>? blockIds = null)
     {
         object Operation(string action, params string[] fields)
         {
@@ -85,17 +64,15 @@ internal static class MemoryCompletionSchemas
             return new { type = "object", additionalProperties = false, properties, required = properties.Keys.ToArray() };
         }
         var operations = new List<object>();
+        // A page always has a block; an empty id list (no supplied page) offers no block edit.
         if (blockIds is null || blockIds.Count > 0)
         {
             operations.Add(Operation("replace", "block", "with"));
             operations.Add(Operation("replace_range", "from", "through", "with"));
+            operations.Add(Operation("insert_after", "block", "markdown"));
         }
-        if (addition)
-        {
-            if (blockIds is null || blockIds.Count > 0) operations.Add(Operation("insert_after", "block", "markdown"));
-            operations.Add(Operation("append", "path", "markdown"));
-            operations.Add(Operation("create", "path", "title", "markdown"));
-        }
+        operations.Add(Operation("append", "path", "markdown"));
+        operations.Add(Operation("create", "path", "title", "markdown"));
         operations.Add(Operation("delete", "path"));
         return new("memory_curator_change_review", JsonSerializer.SerializeToElement(new
         {

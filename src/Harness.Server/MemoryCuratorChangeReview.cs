@@ -10,15 +10,6 @@ internal enum CuratorMode
     Change
 }
 
-// How the change review writes its proposal (round 38 item 7): one generation that edits blocks directly, or a locate
-// step (which blocks, whether new text is needed) followed by an edit step that sees only the located blocks. Both build
-// the same operations, gates and semantic review; the winner on GB10 is kept and the other removed (D9/D16).
-internal enum ChangeProposer
-{
-    SingleStep,
-    TwoStep
-}
-
 // The change review (design 7.2, round 38): block-addressed edits instead of whole-page rewrites or copied text. Every
 // supplied page is shown as numbered blocks with their provenance (MemoryWikiProvenance); the model replaces, removes or
 // inserts after blocks by id, appends, creates or deletes pages, and Core applies the edits to the exact page bytes, gates
@@ -29,10 +20,6 @@ internal static partial class MemoryCuratorChangeReview
     internal const int DiffContextChars = 300;
     internal const int MinDuplicateScanChars = 24;
     internal const int MaxDeleteBodyBytes = 32 * 1024;
-    internal const int MaxLocatedBlocks = 12;
-
-    // The proposer the change review ships with until the GB10 comparison selects one (review/feature-audit-20261111/curator-r38.md).
-    internal const ChangeProposer DefaultProposer = ChangeProposer.SingleStep;
 
     internal static CuratorMode ModeOf(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests) =>
         requests is [{ Action: MemoryEditAction.Nominate, ChangeStage: true } single] && MemoryAuthority.MayChange(single.Authority)
@@ -67,7 +54,7 @@ internal static partial class MemoryCuratorChangeReview
         "With authority speaker, observed or reported, never change existing knowledge: append it qualified and attributed, or not_retained. " +
         "A nomination of knowledge that laterWithdrawals withdrew or replaced is not_retained. ";
 
-    // The change review's context and authority rules, shared by the single-step prompt and both two-step prompts.
+    // The change review's context and authority rules.
     private const string ChangeContext =
         "This is a change review of one nominate request that an earlier pass found to contradict, correct or withdraw knowledge on conflictPages or in existingMemories. " +
         "Its authority and evidence are Core provenance; excerpts quote its evidence messages; pageSources list the requests that established each conflict page, and newerThanSources says whether this request's evidence is newer than all of them; laterWithdrawals lists knowledge withdrawn or replaced later. " +
@@ -100,20 +87,6 @@ internal static partial class MemoryCuratorChangeReview
         "Operations, at most five: " + ChangeOperations +
         "Return only JSON with operations, suppressMemoryIds, outcomes and loadPageIds. " + ChangeOutcome +
         "Page directory metadata is discovery only: to see a missing page, return loadPageIds with up to four ids and the other arrays empty, once. " +
-        "If Core returns validation feedback, NONE of the attempted decision was applied; submit the complete corrected decision.";
-
-    internal const string LocatePrompt =
-        MemoryCuratorWorker.SharedRules + ChangeContext +
-        "This step only locates the change; a later step writes it. Return blocks: the ids of every supplied block the change replaces or removes (at most twelve), newText: true when it needs new text (a corrected statement, a new block or page), deletePages: paths of pages whose entire subject is withdrawn, suppressMemoryIds: supplied existingMemories ids this change makes obsolete, and decision change. " +
-        "If nothing changes, return decision already_represented, not_retained or deferred with empty arrays and newText false. reason is concise and specific, at most 256 Unicode characters. " +
-        "Page directory metadata is discovery only: to see a missing page, return loadPageIds with up to four ids, the other arrays empty and decision deferred, once. " +
-        "If Core returns validation feedback, nothing was applied; submit the complete corrected answer.";
-
-    internal const string EditPrompt =
-        MemoryCuratorWorker.SharedRules + ChangeContext +
-        "This step writes a change an earlier step located: existingPages hold only the located blocks, with neighbouring blocks marked [context] for reading only, and located says what the earlier step found. " +
-        "Edit only the located blocks; add new text only if located.newText is true; delete only pages in located.deletePages. Operations, at most five: " + ChangeOperations +
-        "Return only JSON with operations, suppressMemoryIds, outcomes and loadPageIds (always empty). " + ChangeOutcome +
         "If Core returns validation feedback, NONE of the attempted decision was applied; submit the complete corrected decision.";
 
     // One addressable block: its batch-local id, page and unit, and its provenance.
@@ -167,22 +140,6 @@ internal static partial class MemoryCuratorChangeReview
             blocks = (Page(page.PageId)?.Blocks ?? []).Select(block => block.Rendered).ToArray()
         };
 
-        // The two-step edit's page: the located blocks and their neighbours (marked context, not editable).
-        internal object? EditPayload(MemoryCuratorWorker.SelectedContextPage page, IReadOnlySet<string> located)
-        {
-            var view = Page(page.PageId);
-            if (view is null || view.Blocks.All(block => !located.Contains(block.Id))) return null;
-            var shown = new SortedSet<int>();
-            foreach (var block in view.Blocks.Where(block => located.Contains(block.Id)))
-                for (var index = Math.Max(0, block.Index - 1); index <= Math.Min(view.Blocks.Count - 1, block.Index + 1); index++) shown.Add(index);
-            return new
-            {
-                path = page.Path,
-                title = page.Payload.Title,
-                blocks = shown.Select(index => view.Blocks[index])
-                    .Select(block => located.Contains(block.Id) ? block.Rendered : $"[context] {block.Unit.Text}").ToArray()
-            };
-        }
     }
 
     // One model operation as Core applied it. Covered: the replaced blocks, or the anchoring block of an insert; Block names
@@ -390,11 +347,11 @@ internal static partial class MemoryCuratorChangeReview
         return output.Append(original[units[^1].End..]).ToString();
     }
 
-    // The model copies the block labels it was shown ("[b10 · owner · 2026-11-12] ", "[context] ") into new text (round 38's
+    // The model copies the block labels it was shown ("[b10 · owner · 2026-11-12] ") into new text (round 38's
     // first GB10 replay); a label is never page text, so a line's leading label is removed.
     internal static string WithoutLabels(string text) => LabelPattern().Replace(text, "$1");
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"(?m)^([ \t]*)\[(?:b[0-9]+(?:_[0-9]+)?(?: · [^\]\n]*)?|context)\](?!\()[ \t]?")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?m)^([ \t]*)\[b[0-9]+(?:_[0-9]+)?(?: · [^\]\n]*)?\](?!\()[ \t]?")]
     private static partial System.Text.RegularExpressions.Regex LabelPattern();
 
     private static void RequireBody(string markdown, int index)
@@ -465,86 +422,6 @@ internal static partial class MemoryCuratorChangeReview
         if (issues.Count > 0) throw new WikiEditorialException(issues);
     }
 
-    // The two-step edit (round 38 item 7): replace and insert_after only on located blocks, new text only when the locate
-    // step asked for it, and a page delete only of a located page.
-    internal static void ValidateLocated(IReadOnlyList<Diff> diffs, Located located)
-    {
-        var issues = new List<WikiLintIssue>();
-        foreach (var diff in diffs)
-        {
-            if (diff.Covered?.FirstOrDefault(block => !located.Blocks.Contains(block.Id)) is { } outside)
-                issues.Add(new("wiki_change_located", diff.Path, $"operations[{diff.OperationIndex}] edits block {outside.Id}, which was not located; edit only the located blocks.", true));
-            if (diff.Action is "append" or "create" or "insert_after" && !located.NewText)
-                issues.Add(new("wiki_change_located", diff.Path, $"operations[{diff.OperationIndex}] adds new text, but the located change needs none.", true));
-            if (diff.Action == "delete" && !located.DeletePages.Contains(diff.Path))
-                issues.Add(new("wiki_change_located", diff.Path, $"operations[{diff.OperationIndex}] deletes {diff.Path}, which was not located for deletion.", true));
-        }
-        if (issues.Count > 0) throw new WikiEditorialException(issues);
-    }
-
-    // What the locate step found. Raw: its answer, for a correction of the locate step itself.
-    internal sealed record Located(IReadOnlySet<string> Blocks, bool NewText, IReadOnlyList<string> DeletePages,
-        IReadOnlyList<string> SuppressMemoryIds, string Decision, string Reason, IReadOnlyList<string> LoadPageIds, string Raw)
-    {
-        internal bool NeedsEdit => LoadPageIds.Count == 0 && Decision == "change" && (Blocks.Count > 0 || NewText);
-    }
-
-    internal static Located ParseLocate(string content, BlockView view)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = 8 });
-            var root = document.RootElement;
-            MemoryWikiValidation.ValidateModelText(root);
-            if (!MemoryCuratorWorker.HasExactProperties(root, ["blocks", "newText", "deletePages", "suppressMemoryIds", "decision", "reason", "loadPageIds"])
-                || root.GetProperty("newText").ValueKind is not (JsonValueKind.True or JsonValueKind.False)
-                || root.GetProperty("decision").GetString() is not ("change" or "already_represented" or "not_retained" or "deferred")
-                || root.GetProperty("reason").ValueKind != JsonValueKind.String)
-                throw new ProviderProtocolException("The locate step must return exactly blocks, newText, deletePages, suppressMemoryIds, decision, reason and loadPageIds.");
-            string[] Strings(string name) => root.GetProperty(name).ValueKind == JsonValueKind.Array
-                ? root.GetProperty(name).EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString()!
-                    : throw new ProviderProtocolException($"{name} holds only strings.")).Distinct(StringComparer.Ordinal).ToArray()
-                : throw new ProviderProtocolException($"{name} must be an array.");
-            var blocks = Strings("blocks");
-            if (blocks.Length > MaxLocatedBlocks)
-                throw new WikiEditorialException([new("wiki_change_block", "blocks", $"Locate at most {MaxLocatedBlocks} blocks.", true)]);
-            if (blocks.FirstOrDefault(id => view.Block(id) is null) is { } unknown)
-                throw new WikiEditorialException([new("wiki_change_block", "blocks", $"blocks names {unknown}, which is not a supplied block.", true)]);
-            return new(blocks.ToHashSet(StringComparer.Ordinal), root.GetProperty("newText").GetBoolean(), Strings("deletePages"),
-                Strings("suppressMemoryIds"), root.GetProperty("decision").GetString()!, root.GetProperty("reason").GetString()!,
-                Strings("loadPageIds"), content);
-        }
-        catch (JsonException exception)
-        {
-            throw new ProviderProtocolException("The locate step returned invalid JSON.", exception);
-        }
-    }
-
-    // A located change that needs no edit step, as the decision the edit step would return: page deletes, suppressions and
-    // the outcome only (Core derives updated or removed), or a context request.
-    internal static string DecisionWithoutEdit(Located located, Guid requestId, IReadOnlyList<string> conflictPaths) =>
-        JsonSerializer.Serialize(new
-        {
-            operations = located.Decision == "change" && located.LoadPageIds.Count == 0 ? located.DeletePages.Select(path => new { action = "delete", path }).ToArray() : [],
-            suppressMemoryIds = located.Decision == "change" && located.LoadPageIds.Count == 0 ? located.SuppressMemoryIds : [],
-            outcomes = located.LoadPageIds.Count > 0 ? [] : new[]
-            {
-                new
-                {
-                    requestId = requestId.ToString("D"),
-                    status = located.Decision == "change" ? "removed" : located.Decision,
-                    reason = located.Reason,
-                    pagePaths = located.Decision switch
-                    {
-                        "change" => located.DeletePages.ToArray(),
-                        "already_represented" => conflictPaths.Take(MemoryCuratorWorker.MaxOperations).ToArray(),
-                        _ => []
-                    }
-                }
-            },
-            loadPageIds = located.LoadPageIds
-        });
-
     // Gate 4's input: the text each replace actually removes (the replaced block without the prefix and suffix its new text
     // keeps, widened to whole words and, when shorter, to the words around it) of at least MinDuplicateScanChars characters, whitespace-normalized and lowercased
     // (matching MemoryEditQueue.PagesContainingAsync).
@@ -580,11 +457,4 @@ internal static partial class MemoryCuratorChangeReview
         }
         return removed[start..end];
     }
-
-    // Blocks of the supplied pages (other than `except`) holding any of the texts, for the two-step edit after a duplicate scan.
-    internal static IEnumerable<string> BlocksContaining(BlockView view, IEnumerable<MemoryCuratorWorker.SelectedContextPage> pages,
-        IReadOnlyList<string> texts) => pages
-        .SelectMany(page => view.Page(page.PageId)?.Blocks ?? [])
-        .Where(block => texts.Any(text => MemoryWikiBlocks.Normalize(block.Unit.Text).ToLowerInvariant().Contains(text, StringComparison.Ordinal)))
-        .Select(block => block.Id);
 }

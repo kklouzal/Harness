@@ -4,7 +4,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // The change review's Core rules (stage1-r34-design.md 7.2, curator-r38.md): block edits, the provenance gates, the
-// derived outcome, the two-step locate answer and the outcome statuses each mode permits.
+// derived outcome and the outcome statuses each mode permits.
 public sealed class MemoryCuratorChangeReviewTests
 {
     private static readonly DateTime PageTime = new(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -86,7 +86,7 @@ public sealed class MemoryCuratorChangeReviewTests
         // A copied block label is never page text (round 38 GB10: gemma4 copied "[b10 · owner · 2026-11-12] " into with).
         Assert.Equal("## Tater\n\n- Speaks English.\n- Likes chess.\n- Lives in Lyon.\n\nPlays on Fridays.",
             Assert.Single(Parse(page, new { action = "replace", block = "b2", with = "[b2 · owner · 2026-11-12] - Speaks English." }).Operations).Markdown);
-        Assert.Equal("- a\n  - b\nSee [context](wiki:x).", MemoryCuratorChangeReview.WithoutLabels("[context] - a\n  [b3_1 · owner · 2026-11-12] - b\nSee [context](wiki:x)."));
+        Assert.Equal("- a\n  - b\nSee [b2](wiki:x).", MemoryCuratorChangeReview.WithoutLabels("[b1 · owner · 2026-11-12] - a\n  [b3_1 · owner · 2026-11-12] - b\nSee [b2](wiki:x)."));
         // LaTeX or long Markdown needs no copying: the block id addresses it (round 34 withdraw-rythm).
         var latex = Page("music/rhythm", "Notes:\n\n$\\frac{3}{4}$ time with \\*swing\\* and a `5/8` bar — see [ref](wiki:music/meter).\n\nKeep practising.");
         Assert.Equal("Notes:\n\nKeep practising.", Assert.Single(Parse(latex, new { action = "replace", block = "b2", with = "" }).Operations).Markdown);
@@ -228,33 +228,6 @@ public sealed class MemoryCuratorChangeReviewTests
     }
 
     [Fact]
-    public void TheTwoStepLocateAnswerIsCheckedAndBecomesADecisionWhenNoEditIsNeeded()
-    {
-        var page = Page("projects/harness", "First.\n\nSecond.");
-        var view = View(null, page);
-        var located = MemoryCuratorChangeReview.ParseLocate("""
-            {"blocks":["b2"],"newText":false,"deletePages":[],"suppressMemoryIds":[],"decision":"change","reason":"Second is withdrawn.","loadPageIds":[]}
-            """, view);
-        Assert.True(located.NeedsEdit);
-        Assert.Contains("b2", located.Blocks);
-        Assert.Equal("wiki_change_block", Assert.Single(Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ParseLocate("""
-            {"blocks":["b7"],"newText":false,"deletePages":[],"suppressMemoryIds":[],"decision":"change","reason":"r","loadPageIds":[]}
-            """, view)).Issues).Code);
-        // Edits outside the located change are refused.
-        var parsed = MemoryCuratorChangeReview.ParseOperations(Operations(new { action = "replace", block = "b1", with = "" },
-            new { action = "append", path = page.Path, markdown = "New." }), [page], view);
-        Assert.Equal(2, Assert.Throws<WikiEditorialException>(() => MemoryCuratorChangeReview.ValidateLocated(parsed.Diffs, located)).Issues.Count);
-        // A suppression-only change needs no edit step.
-        var recall = MemoryCuratorChangeReview.ParseLocate("""
-            {"blocks":[],"newText":false,"deletePages":[],"suppressMemoryIds":["0f8fad5b-d9cb-469f-a165-70867728950e"],"decision":"change","reason":"The address is withdrawn.","loadPageIds":[]}
-            """, view);
-        Assert.False(recall.NeedsEdit);
-        var decision = MemoryCuratorWorker.ParseDecision(MemoryCuratorChangeReview.DecisionWithoutEdit(recall, Guid.NewGuid(), []), [page], CuratorMode.Change, view);
-        Assert.Equal([Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e")], decision.SuppressedMemoryIds);
-        Assert.Equal("removed", Assert.Single(decision.Outcomes).Status);
-    }
-
-    [Fact]
     public void ModesAndOutcomeStatusesFollowTheRequests()
     {
         var reported = Nomination(MemoryAuthority.Reported, change: false);
@@ -336,10 +309,6 @@ public sealed class MemoryCuratorChangeReviewTests
         Assert.Equal(["replace", "replace_range", "insert_after", "append", "create", "delete"],
             shapes2.EnumerateArray().Select(shape => shape.GetProperty("properties").GetProperty("action").GetProperty("const").GetString()));
         Assert.Equal(["b1", "b2"], shapes2[0].GetProperty("properties").GetProperty("block").GetProperty("enum").EnumerateArray().Select(id => id.GetString()));
-        // The two-step edit without new text offers no addition.
-        Assert.Equal(["replace", "replace_range", "delete"], MemoryCompletionSchemas.CuratorForRequests(CuratorMode.Change, [other], blockIds: ["b2"], addition: false).Schema
-            .GetProperty("properties").GetProperty("operations").GetProperty("items").GetProperty("anyOf").EnumerateArray()
-            .Select(shape => shape.GetProperty("properties").GetProperty("action").GetProperty("const").GetString()));
         Assert.Contains("updated", change.GetProperty("properties").GetProperty("outcomes").GetProperty("items").GetProperty("properties")
             .GetProperty("status").GetProperty("enum").EnumerateArray().Select(status => status.GetString()));
         Assert.Throws<ArgumentException>(() => MemoryCompletionSchemas.CuratorForRequests(CuratorMode.Revision, [other], [other]));

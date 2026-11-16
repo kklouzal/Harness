@@ -126,53 +126,6 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks.Select(block => block.Origin));
     }
 
-    [PostgreSqlFact]
-    public async Task TheTwoStepChangeReviewLocatesThenEditsOnlyTheLocatedBlocks()
-    {
-        await using var f = await Fixture.Create();
-        var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
-        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "projects/harness", "Harness",
-            "# Harness\n\n- Repository: GitHub.\n- Releases need owner approval.\n- CI runs nightly.\n\nOwned by Kyle.", f.Token);
-        var said = await n.MessageAsync(n.WebConversation, "user", "We moved the repository to Forgejo today.", false, f.Token);
-        var request = await NominateAsync(f, "The Harness repository moved from GitHub to Forgejo.", [said], change: true, conflicts: [page.Path]);
-        var calls = new List<string>();
-        var handler = new SemanticNativeHandler((review, messages, source) =>
-        {
-            if (review) { calls.Add("review"); return Task.FromResult(SemanticApproval()); }
-            var instruction = messages[0].GetProperty("content").GetString();
-            if (instruction == MemoryCuratorChangeReview.LocatePrompt)
-            {
-                calls.Add("locate");
-                Assert.Equal("change_review", Mode(source));
-                return Task.FromResult<object>(new
-                {
-                    blocks = new[] { "b2" },
-                    newText = true,
-                    deletePages = Array.Empty<string>(),
-                    suppressMemoryIds = Array.Empty<string>(),
-                    decision = "change",
-                    reason = "The repository location changed.",
-                    loadPageIds = Array.Empty<string>()
-                });
-            }
-            calls.Add("edit");
-            Assert.Equal(MemoryCuratorChangeReview.EditPrompt, instruction);
-            Assert.Equal("change_edit", Mode(source));
-            Assert.False(source.TryGetProperty("pageDirectory", out _));
-            // Only the located block and its neighbours, the neighbours for reading only.
-            Assert.Equal(["[context] # Harness", "[b2 · unknown · ", "[context] - Releases need owner approval."],
-                source.GetProperty("existingPages")[0].GetProperty("blocks").EnumerateArray()
-                    .Select(block => block.GetString()!.StartsWith("[b2", StringComparison.Ordinal) ? block.GetString()![..16] : block.GetString()));
-            Assert.Equal(["b2"], source.GetProperty("located").GetProperty("blocks").EnumerateArray().Select(id => id.GetString()));
-            return Task.FromResult(ChangeDecision(source, [new { action = "replace", block = "b2", with = "Repository: Forgejo (until 2026-11-15: GitHub)." }],
-                "updated", [page.Path]));
-        });
-        Assert.Equal(1, await SemanticWorker(f, handler, changeProposer: ChangeProposer.TwoStep).ProcessAvailableAsync(f.Token));
-        Assert.Equal(["locate", "edit", "review"], calls);
-        Assert.Equal("# Harness\n\n- Repository: Forgejo (until 2026-11-15: GitHub).\n- Releases need owner approval.\n- CI runs nightly.\n\nOwned by Kyle.",
-            (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
-        Assert.Equal("updated", await f.Value("SELECT curation_outcome->>'status' FROM memory_write_candidates WHERE id=@id", ("id", request)));
-    }
 
     [PostgreSqlFact]
     public async Task AWithdrawalOfARecallOnlyFactReachesItsChangeReviewAndSuppressesTheRecord()

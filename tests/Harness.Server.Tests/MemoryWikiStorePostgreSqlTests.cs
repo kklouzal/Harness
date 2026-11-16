@@ -1184,8 +1184,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
         Guid ownerId,
         HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true,
         string providerType = ProviderTypes.Vllm, BackgroundProviderLoadGate? loadGate = null,
-        Func<TensorFoldProviderAdapter, IProviderPlugin>? decorateTensorFold = null, OwnerWorkFence? ownerWork = null,
-        ChangeProposer changeProposer = MemoryCuratorChangeReview.DefaultProposer)
+        Func<TensorFoldProviderAdapter, IProviderPlugin>? decorateTensorFold = null, OwnerWorkFence? ownerWork = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", providerType,
@@ -1216,7 +1215,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             new MemoryStore(PostgreSqlFactAttribute.ConnectionString!, registry, adapters),
             registry, adapters,
             new DatabaseInitializationReadiness(), maintenance,
-            NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate, ownerWork: ownerWork, changeProposer: changeProposer);
+            NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate, ownerWork: ownerWork);
     }
 
     // An account disabled after its batch was claimed is refused at the fence before anything runs. That is the account's

@@ -16,8 +16,7 @@ internal sealed class MemoryCuratorWorker(
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
     OwnerWorkFence? ownerWork = null,
-    UserNotificationBroadcaster? notifications = null,
-    ChangeProposer changeProposer = MemoryCuratorChangeReview.DefaultProposer) : BackgroundService
+    UserNotificationBroadcaster? notifications = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -451,10 +450,6 @@ internal sealed class MemoryCuratorWorker(
             }
         }
         var history = new List<HarnessMessage>();
-        var twoStep = mode == CuratorMode.Change && changeProposer == ChangeProposer.TwoStep;
-        // The two-step change review's located change, and the locate step's own correction (round 38 item 7).
-        MemoryCuratorChangeReview.Located? located = null;
-        var locateHistory = new List<HarnessMessage>();
         var repaired = false; var expanded = false; var duplicatesScanned = false;
         var semanticReviewRejected = false;
         while (true)
@@ -511,58 +506,10 @@ internal sealed class MemoryCuratorWorker(
             var caching = runtimeSettings is null
                 ? HarnessPromptCaching.NoReuse
                 : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory);
-            string content;
-            if (!twoStep)
-                content = await CompleteAsync(providerAdapters, provider, source, token, history,
-                    allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
-                    mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
-                    blockIds: view?.Ids(context));
-            else
-            {
-                // Locate (again after a context expansion or a correction of the locate answer), then edit only what it
-                // located; a located change without new text or blocks needs no edit step.
-                if (located is null)
-                {
-                    var answer = await CompleteAsync(providerAdapters, provider, source, token, locateHistory,
-                        allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
-                        mode: mode, promptCaching: caching, instruction: MemoryCuratorChangeReview.LocatePrompt,
-                        schema: MemoryCompletionSchemas.ChangeLocate(view!.Ids(context)));
-                    if (input is not null) attempt.Input = input;
-                    try
-                    {
-                        located = MemoryCuratorChangeReview.ParseLocate(answer, view);
-                        // Beside a located change, ids of pages already supplied (or that name no page) ask for nothing and are
-                        // dropped, as beside a complete decision (GB10 round 38: gemma4 listed the located page there).
-                        if (located.Decision == "change" && (located.Blocks.Count > 0 || located.NewText || located.SuppressMemoryIds.Count > 0 || located.DeletePages.Count > 0))
-                            located = located with
-                            {
-                                LoadPageIds = located.LoadPageIds.Where(id => TryParseCanonicalGuid(id, out var page)
-                                    && context.All(item => item.PageId != page)).ToArray()
-                            };
-                    }
-                    catch (Exception exception) when (!repaired && exception is WikiEditorialException or ProviderProtocolException)
-                    {
-                        repaired = true;
-                        locateHistory.Clear();
-                        locateHistory.Add(HarnessMessage.Assistant(answer));
-                        locateHistory.Add(HarnessMessage.User(JsonSerializer.Serialize(new
-                        {
-                            origin = "harness_curator_validation",
-                            applied = false,
-                            error = TextBounds.BoundDiagnostic(exception.Message, 3500),
-                            instruction = CorrectionInstruction
-                        })));
-                        continue;
-                    }
-                    history.Clear();
-                }
-                content = located.NeedsEdit
-                    ? await CompleteAsync(providerAdapters, provider, BuildEditSource(sourcePayload, located, context, view!), token, history,
-                        allowAdmissionShrink: false, completionTokens: CompletionReserve(requests, context), mode: mode,
-                        requestIds: admittedRequestIds, promptCaching: caching, instruction: MemoryCuratorChangeReview.EditPrompt,
-                        blockIds: located.Blocks.Order(StringComparer.Ordinal).ToArray(), addition: located.NewText)
-                    : MemoryCuratorChangeReview.DecisionWithoutEdit(located, first.Id, conflictPages.Select(page => page.Path).ToArray());
-            }
+            var content = await CompleteAsync(providerAdapters, provider, source, token, history,
+                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
+                blockIds: view?.Ids(context));
             if (input is not null) attempt.Input = input;
             try
             {
@@ -599,7 +546,6 @@ internal sealed class MemoryCuratorWorker(
                     }
                     context = ExpandContext(context, loaded);
                     view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, loaded.Select(page => page.Id).ToArray(), token));
-                    located = null;
                     // The next source contains the expanded full-page view.
                     // Keep any earlier rejected proposal and its correction:
                     // history contains neither the old source nor this load
@@ -613,10 +559,7 @@ internal sealed class MemoryCuratorWorker(
                 MemoryWikiEditorial.ValidateSuppressions(requests, parsed.SuppressedMemoryIds, proofMemories);
                 MemoryWikiEditorial.ValidateOutcomes(requests, parsed, proof, mode, recallSupplied: memories.Count > 0);
                 if (mode == CuratorMode.Change)
-                {
-                    if (twoStep && located!.NeedsEdit) MemoryCuratorChangeReview.ValidateLocated(parsed.Diffs, located);
                     MemoryCuratorChangeReview.ValidateGates(first, parsed, parsed.Diffs, newerThanSources, view!, context);
-                }
                 await wikiStore.ValidateProposalAsync(first.OwnerUserId, first.AgentId, parsed.Operations,
                     requests.Any(request => request.Action == MemoryEditAction.Forget), token);
                 // Gate 4 (design 7.2): obsolete text removed here may also stand on other pages. They are named once, and
@@ -637,15 +580,7 @@ internal sealed class MemoryCuratorWorker(
                             context = ExpandContext(context, unsupplied);
                             view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, unsupplied.Select(page => page.Id).ToArray(), token));
                         }
-                        // The two-step edit may now also edit the blocks of those pages that hold the removed text.
-                        if (twoStep && located is not null)
-                            located = located with
-                            {
-                                Blocks = located.Blocks.Concat(MemoryCuratorChangeReview.BlocksContaining(view!,
-                                    context.Where(page => others.Any(other => other.Id == page.PageId)),
-                                    MemoryCuratorChangeReview.RemovedTexts(parsed.Diffs))).Take(MemoryCuratorChangeReview.MaxLocatedBlocks * 2)
-                                    .ToHashSet(StringComparer.Ordinal)
-                            };
+
                         history.Clear();
                         history.Add(HarnessMessage.Assistant(content));
                         history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
@@ -693,21 +628,6 @@ internal sealed class MemoryCuratorWorker(
             {
                 repaired = true;
                 history.Clear();
-                if (twoStep && located is { NeedsEdit: false })
-                {
-                    // The decision came from the locate answer alone: that step is corrected and run again.
-                    locateHistory.Clear();
-                    locateHistory.Add(HarnessMessage.Assistant(located.Raw));
-                    locateHistory.Add(HarnessMessage.User(JsonSerializer.Serialize(new
-                    {
-                        origin = "harness_curator_validation",
-                        applied = false,
-                        error = TextBounds.BoundDiagnostic(exception.Message, 3500),
-                        instruction = CorrectionInstruction
-                    })));
-                    located = null;
-                    continue;
-                }
                 history.Add(HarnessMessage.Assistant(content));
                 history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
                 {
@@ -806,26 +726,6 @@ internal sealed class MemoryCuratorWorker(
             proposedAdditions = additions,
             outcomes = proposal.Outcomes
         }, SourceJson);
-    }
-
-    // The two-step edit step's input (round 38 item 7): the request and its evidence as the locate step saw them, and of
-    // the pages only the located blocks with their neighbours, the located change and the recall records.
-    internal static string BuildEditSource(object curatorSource, MemoryCuratorChangeReview.Located located,
-        IReadOnlyList<SelectedContextPage> context, MemoryCuratorChangeReview.BlockView view)
-    {
-        var source = JsonSerializer.SerializeToNode(curatorSource, SourceJson)!.AsObject();
-        source["editMode"] = "change_edit";
-        foreach (var name in new[] { "pageDirectory", "directoryIsPartial", "remainingContextRequests", "existingLint" }) source.Remove(name);
-        source["existingPages"] = JsonSerializer.SerializeToNode(context.Select(page => view.EditPayload(page, located.Blocks)).OfType<object>().ToArray(), SourceJson);
-        source["located"] = JsonSerializer.SerializeToNode(new
-        {
-            blocks = located.Blocks.Order(StringComparer.Ordinal).ToArray(),
-            newText = located.NewText,
-            deletePages = located.DeletePages,
-            suppressMemoryIds = located.SuppressMemoryIds,
-            reason = located.Reason
-        }, SourceJson);
-        return source.ToJsonString(SourceJson);
     }
 
     // The change reviewer judges Core's diff of each model operation (design 8), never whole rewritten pages; a block edit
@@ -942,11 +842,10 @@ internal sealed class MemoryCuratorWorker(
         int completionTokens = MaxCompletionTokens,
         HarnessPromptCaching promptCaching = HarnessPromptCaching.NoReuse,
         CuratorMode mode = CuratorMode.Revision, IReadOnlyList<Guid>? requestIds = null,
-        IReadOnlyList<Guid>? needsChangeIds = null, string? instruction = null, HarnessJsonSchema? schema = null,
-        IReadOnlyList<string>? blockIds = null, bool addition = true)
+        IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null)
     {
         if (completionTokens is < 4096 or > MaxCompletionTokens) throw new ArgumentOutOfRangeException(nameof(completionTokens));
-        HarnessMessage[] messages = [HarnessMessage.Instruction(instruction ?? (mode == CuratorMode.Change ? MemoryCuratorChangeReview.Prompt : SystemPrompt)),
+        HarnessMessage[] messages = [HarnessMessage.Instruction(mode == CuratorMode.Change ? MemoryCuratorChangeReview.Prompt : SystemPrompt),
             HarnessMessage.User(source), .. (feedback ?? [])];
         if (HarnessTranscript.MeasureUtf8(messages) > HarnessProviderLimits.MaxAggregateContextContentBytes)
         {
@@ -984,7 +883,7 @@ internal sealed class MemoryCuratorWorker(
         int? thinkingBudget = provider.Type == ProviderTypes.TensorFold && mode != CuratorMode.Revision
             ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,
-            JsonSchema: schema ?? MemoryCompletionSchemas.CuratorForRequests(mode, requestIds, needsChangeIds, blockIds, addition),
+            JsonSchema: MemoryCompletionSchemas.CuratorForRequests(mode, requestIds, needsChangeIds, blockIds),
             ThinkingTokenBudget: thinkingBudget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance);
         var allowance = ReasoningBudgetPolicy.CompletionAllowance(completionTokens, thinkingBudget);
         try

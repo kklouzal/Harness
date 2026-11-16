@@ -26,7 +26,7 @@ namespace Harness.Server.Tests;
 // written to OUTPUT/<set>/<id>/<run> and skipped when OUTPUT/<set>/<id>/done exists; a case is sent once (a failed attempt
 // is final, recorded with its cause, not retried by the sweeps; HARNESS_TEST_CURATOR_REPLAY_RETRY=1 restores retries);
 // each model call is capped at HARNESS_TEST_CURATOR_REPLAY_CALL_SECONDS (default 240), a timeout recorded as
-// NNN-timeout.json; HARNESS_TEST_CHANGE_PROPOSER=two-step selects the two-step change review. OUTPUT/summary.jsonl gets one
+// NNN-timeout.json. OUTPUT/summary.jsonl gets one
 // line per case with its setup and model seconds.
 public sealed partial class MemoryWikiStorePostgreSqlTests
 {
@@ -214,11 +214,9 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                     new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared), registry, adapters,
                     Microsoft.Extensions.Logging.Abstractions.NullLogger<MemoryMaintenanceCoordinator>.Instance);
                 var logger = new CapturingLogger();
-                var proposer = !scripted && Environment.GetEnvironmentVariable("HARNESS_TEST_CHANGE_PROPOSER") == "two-step"
-                    ? ChangeProposer.TwoStep : ChangeProposer.SingleStep;
                 var worker = new MemoryCuratorWorker(queue, wiki,
                     new MemoryStore(connectionString, registry, adapters), registry, adapters,
-                    new DatabaseInitializationReadiness(), maintenance, logger, changeProposer: proposer);
+                    new DatabaseInitializationReadiness(), maintenance, logger);
                 var attempts = int.TryParse(Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_REPLAY_ATTEMPTS"), out var value)
                     ? Math.Clamp(value, 1, 10) : 6;
                 var retry = Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_REPLAY_RETRY") == "1";
