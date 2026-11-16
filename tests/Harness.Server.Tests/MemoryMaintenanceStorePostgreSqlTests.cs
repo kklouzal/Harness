@@ -78,6 +78,45 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         throw new InvalidOperationException($"Unexpected provider path {path}.");
     }
 
+    // As Admission, but exact counts grow with the supplied transcript (Dream's narrowing measures sizes): 100 for the
+    // instructions plus one token per character of each supplied source message's content.
+    private static async Task<HttpResponseMessage> SizedAdmission(HttpRequestMessage request)
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        if (path.EndsWith("/apply-template", StringComparison.Ordinal))
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync());
+            return Json(JsonSerializer.Serialize(new { prompt = $"sized:{SourceCharacters(body.RootElement)}" }));
+        }
+        if (path.EndsWith("/tokenize", StringComparison.Ordinal))
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync());
+            var prompt = body.RootElement.TryGetProperty("prompt", out var value) ? value.GetString() ?? "" : "";
+            // A rendered prompt (from apply-template) carries its size; a chat-shaped count request carries the source.
+            var characters = prompt.StartsWith("sized:", StringComparison.Ordinal) ? int.Parse(prompt[6..])
+                : SourceCharacters(body.RootElement);
+            return Json($"{{\"count\":{100 + characters},\"tokens\":[1]}}");
+        }
+        return Admission(request);
+
+        // The content characters of the Dream source ({"messages":[{content}]}) any string value of the request holds.
+        static int SourceCharacters(JsonElement element) => element.ValueKind switch
+        {
+            JsonValueKind.Object => element.EnumerateObject().Sum(property => SourceCharacters(property.Value)),
+            JsonValueKind.Array => element.EnumerateArray().Sum(SourceCharacters),
+            JsonValueKind.String when element.GetString() is { } text && text.StartsWith("{\"messages\":", StringComparison.Ordinal) =>
+                ContentCharacters(text),
+            _ => 0
+        };
+
+        static int ContentCharacters(string source)
+        {
+            using var document = JsonDocument.Parse(source);
+            return document.RootElement.GetProperty("messages").EnumerateArray()
+                .Sum(message => message.GetProperty("content").GetString()!.Length);
+        }
+    }
+
     private static HttpResponseMessage Completion(object decision) => Json(JsonSerializer.Serialize(new
     {
         choices = new[]

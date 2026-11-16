@@ -55,12 +55,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             messages.GetArrayLength() > 3);
     }
 
-    private static async Task<(int Stage, int Cursor, int? ChunkLimit)> DreamPageStateAsync(Guid owner)
+    private static async Task<(int Stage, int Cursor, int? ChunkTokens)> DreamPageStateAsync(Guid owner)
     {
         await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT current_stage, stage_item_cursor, stage_chunk_limit
+            SELECT current_stage, stage_item_cursor, stage_chunk_tokens
             FROM memory_dream_pages WHERE owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
@@ -160,7 +160,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var coordinator = Coordinator(source.Owner, async request =>
                 {
                     if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                        return Admission(request);
+                        return await SizedAdmission(request);
                     calls++;
                     var (supplied, correction) = await DreamRequestAsync(request);
                     if (!correction) firstCallSizes.Add(supplied.Length);
@@ -174,19 +174,20 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(("pending", 2, 0, "dream_chunk_narrowed"), await DreamRunStateAsync(
                     InstanceScope.ConnectionString!, source.Owner, source.Conversation));
                 var narrowed = await DreamPageStateAsync(source.Owner);
-                Assert.Equal((1, 0, 2), (narrowed.Stage, narrowed.Cursor, narrowed.ChunkLimit));
+                // Half the rejected chunk's measured source (19 + 50 + 19 + 20 characters, one token each).
+                Assert.Equal((1, 0, 54), (narrowed.Stage, narrowed.Cursor, narrowed.ChunkTokens));
                 Assert.Equal(0L, await ReceiptCountAsync(source.Owner));
 
                 // Until the run settles (without skill learning a page takes the memory review only).
                 for (var unit = 0; unit < 30 && await DreamRunActiveAsync(source.Owner); unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
-                // A valid subchunk cannot regrow into the same rejected range. Retiring
-                // its isolated poison clears that range, so later valid input can grow.
-                Assert.Equal([4, 2, 1, 1, 1, 1], firstCallSizes);
-                Assert.Equal(9, calls);
+                // The first message fits the budget alone; the poison is next, alone, and is retired unprocessable
+                // (no larger than DreamSizing.MinSegmentTokens). That clears the range, so the rest is read together.
+                Assert.Equal([4, 1, 1, 2], firstCallSizes);
+                Assert.Equal(6, calls);
                 var completed = await DreamPageStateAsync(source.Owner);
-                Assert.Equal((1, 0, (int?)null), (completed.Stage, completed.Cursor, completed.ChunkLimit));
+                Assert.Equal((1, 0, (int?)null), (completed.Stage, completed.Cursor, completed.ChunkTokens));
                 Assert.Equal(
                     [(source.Messages[0], "processed"), (source.Messages[1], "unprocessable"),
                      (source.Messages[2], "processed"), (source.Messages[3], "processed")],
@@ -194,7 +195,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var (skipped, processed, attempts) = await DreamRunCountersAsync(source.Owner);
                 Assert.Equal((1, 3, 0), (skipped, processed, attempts));
                 var candidates = await DreamCandidatesAsync(source.Owner);
-                Assert.Equal(["Durable: First durable fact.", "Durable: Fourth durable fact.", "Durable: Third durable fact."],
+                Assert.Equal(["Durable: First durable fact.", "Durable: Third durable fact."],
                     candidates.Select(candidate => candidate.Content).Order(StringComparer.Ordinal));
                 Assert.DoesNotContain(candidates, candidate => candidate.Evidence.Contains(source.Messages[1]));
                 var status = await new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared)
@@ -218,6 +219,46 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
         }
 
+        // Production 2026-11-16: halving a rejected range by message count re-sent the same two attachment-heavy messages
+        // as 177-187k-token prompts five times. Narrowing by measured size reads the messages before the dominant one on
+        // their own, then the dominant message in segments of half the rejected size, never whole again.
+        [PostgreSqlFact]
+        public async Task ARejectedRangeDominatedByOneMessageReadsItInSegmentsOfHalfTheMeasuredSize()
+        {
+            var large = string.Concat(Enumerable.Range(0, 900).Select(index => $"Fact {index % 10:D4}."));
+            var source = await CreateAgedDreamConversationAsync(new string('a', 100), large, new string('c', 100));
+            try
+            {
+                Assert.Equal(9_000, large.Length);
+                var sizes = new List<int>();
+                var calls = 0;
+                var coordinator = Coordinator(source.Owner, async request =>
+                {
+                    if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
+                        return await SizedAdmission(request);
+                    calls++;
+                    var (supplied, correction) = await DreamRequestAsync(request);
+                    var size = supplied.Sum(content => content.Length);
+                    if (!correction) sizes.Add(size);
+                    // The model fails on any source over 4,000 tokens (one per character here).
+                    return size > 4_000
+                        ? Completion(new { memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } } })
+                        : Completion(new { memories = new[] { new { content = $"Read {size} characters.", evidenceMessageIds = new[] { "m1" } } } });
+                });
+                for (var unit = 0; unit < 30 && await DreamRunActiveAsync(source.Owner); unit++)
+                    await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
+
+                // 9,200 rejected -> budget 4,600: the first message alone, then a 4,600-character segment, rejected ->
+                // budget 2,300 for the rest of the large message, whose last 2,100 characters share a chunk with the
+                // last message. The large message is never sent whole again.
+                Assert.Equal([9_200, 100, 4_600, 2_300, 2_300, 2_300, 2_200], sizes);
+                Assert.Equal(9, calls);
+                Assert.Equal(source.Messages.Select(id => (id, "processed")), await StageReceiptsAsync(source.Owner, 1, source.Messages));
+                Assert.Equal((0, 3, 0), await DreamRunCountersAsync(source.Owner));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
+        }
+
         [PostgreSqlFact]
         public async Task ConsecutiveUnprocessableMessagesEndTheRunAtTheAttemptLimit()
         {
@@ -226,27 +267,28 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             try
             {
                 var calls = 0;
-                var coordinator = Coordinator(source.Owner, request =>
+                var coordinator = Coordinator(source.Owner, async request =>
                 {
                     if (!request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-                        return Task.FromResult(Admission(request));
+                        return await SizedAdmission(request);
                     calls++;
-                    return Task.FromResult(Completion(new
+                    return Completion(new
                     {
                         memories = new[] { new { content = "Unsupported.", evidenceMessageIds = new[] { "m99" } } }
-                    }));
+                    });
                 });
 
                 for (var unit = 0; unit < 30 && await DreamRunStatusAsync(source.Owner) != "failed"; unit++)
                     await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
-                // 6 -> 3 -> 1, then four unprocessable messages; the fifth consecutive failure
-                // fails the run instead of skipping again, leaving it unreviewed.
-                Assert.Equal(2 * (2 + 5), calls);
-                Assert.Equal(("failed", 14, MemoryMaintenanceStore.MaxAttempts, "provider_protocol"),
+                // Each rejected chunk halves by measured size (10 tokens a message): 6 -> 3 -> 1 unprocessable, then
+                // from the restarted budget 5 -> 2 -> 1, 4 -> 2 -> 1, 3 -> 1, and 2 -> 1, whose fifth consecutive failure
+                // fails the run instead of skipping again, leaving it unreviewed. Each chunk takes its correction too.
+                Assert.Equal(2 * 13, calls);
+                Assert.Equal(("failed", 26, MemoryMaintenanceStore.MaxAttempts, "provider_protocol"),
                     await DreamRunStateAsync(InstanceScope.ConnectionString!, source.Owner, source.Conversation));
                 var page = await DreamPageStateAsync(source.Owner);
-                Assert.Equal((1, 4, 1), (page.Stage, page.Cursor, page.ChunkLimit));
+                Assert.Equal((1, 4, 10), (page.Stage, page.Cursor, page.ChunkTokens));
                 Assert.Equal(
                     source.Messages.Take(4).Select(id => (id, "unprocessable")),
                     await StageReceiptsAsync(source.Owner, 1, source.Messages));

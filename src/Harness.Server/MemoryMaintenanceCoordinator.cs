@@ -197,7 +197,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             throw new InvalidOperationException("A Dreaming run was not scoped to a conversation.");
         var provider = await ResolveProviderAsync(run.OwnerUserId, cancellationToken);
         // One prompt limit serves every stage (DreamAdmissionMessages); counted once per quantum, when first needed.
-        var promptLimit = new Lazy<Task<int>>(() => DreamPromptTokenLimitAsync(provider, cancellationToken));
+        var promptLimit = new Lazy<Task<DreamLimits>>(() => DreamPromptTokenLimitAsync(provider, cancellationToken));
         try
         {
             var page = await store.LoadDueDreamPageAsync(run, cancellationToken)
@@ -229,7 +229,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         MemoryMaintenanceStore.MaintenanceRun run,
         MemoryMaintenanceStore.DreamPage page,
         ProviderConfig provider,
-        Lazy<Task<int>> promptLimit,
+        Lazy<Task<DreamLimits>> promptLimit,
         CancellationToken cancellationToken)
     {
         if (page.StageItemCursor >= page.Messages.Count)
@@ -268,12 +268,19 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
 
         // Both stages admit with the longer stage task, so they cut the same chunks and share their source as a
-        // cached prefix (a narrowed retry, stage_chunk_limit, still cuts that stage alone).
-        var limit = await promptLimit.Value;
-        var count = await LargestDreamFittingPrefixAsync(
-            provider, page.StageChunkLimit is int chunkLimit ? remaining.Take(chunkLimit).ToArray() : remaining,
-            limit, cancellationToken);
+        // cached prefix (a narrowed retry, stage_chunk_tokens, still cuts that stage alone). Sizing is upfront and exact
+        // (DreamSizing): the largest prefix whose counted prompt fits the limit, a narrowed budget included; a first
+        // message over a narrowed budget is read in segments, unless it is no larger than MinSegmentTokens.
+        var limits = await promptLimit.Value;
+        var limit = page.StageChunkTokens is int budget
+            ? (int)Math.Min(limits.Prompt, (long)limits.Empty + budget) : limits.Prompt;
+        // The exact counts admission took, by prefix length (a rejected chunk's measured size, without a recount).
+        var counted = new Dictionary<int, int>();
+        var count = await LargestDreamFittingPrefixAsync(provider, remaining, limit, cancellationToken, counted);
         count = PreserveCompleteTurnBoundary(remaining, count);
+        if (count == 0 && limit < limits.Prompt && await FitsDreamPromptAsync(provider, remaining, 1,
+                (int)Math.Min(limits.Prompt, (long)limits.Empty + DreamSizing.MinSegmentTokens), cancellationToken, counted))
+            count = 1;
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> admitted;
         int nextItemCursor;
         int nextCharacterOffset;
@@ -285,7 +292,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
         else
         {
-            var prefix = await LargestDreamFittingContentPrefixAsync(
+            (var prefix, counted[1]) = await LargestDreamFittingContentPrefixAsync(
                 provider, remaining[0], limit, cancellationToken);
             admitted = [remaining[0] with { Content = prefix }];
             var consumed = page.StageCharacterOffset + prefix.Length;
@@ -325,17 +332,21 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
         catch (ProviderProtocolException exception)
         {
-            // This chunk drew no valid decision even after its correction. Halve it for
-            // the rest of the stage; a single message that still fails is recorded as
-            // unprocessable so the page keeps moving. Neither publishes any edit.
-            if (admitted.Count > 1)
+            // This chunk drew no valid decision even after its correction. Narrow the rest of the stage to half its
+            // measured source tokens (DreamSizing); a single message (or segment) no larger than MinSegmentTokens is
+            // recorded as unprocessable so the page keeps moving. Neither publishes any edit.
+            var sourceTokens = counted.TryGetValue(admitted.Count, out var promptTokens)
+                ? Math.Max(0, promptTokens - limits.Empty)
+                : await DreamSourceTokensAsync(provider, source, limits.Empty, cancellationToken);
+            if (DreamSizing.Narrows(admitted.Count, sourceTokens))
             {
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning(
-                        "Dream review for run {RunId} narrowed a {Count}-message chunk after an invalid decision: {FailureDiagnostic}",
-                        run.Id, admitted.Count, MaintenanceFailureDiagnostics.Describe(exception));
+                        "Dream review for run {RunId} narrowed a {Count}-message chunk of {SourceTokens} source tokens after an invalid decision: {FailureDiagnostic}",
+                        run.Id, admitted.Count, sourceTokens, MaintenanceFailureDiagnostics.Describe(exception));
                 await RequireTransitionAsync(store.NarrowDreamChunkAsync(
-                    run, page, admitted.Count, "dream_chunk_narrowed", cancellationToken), run.Id);
+                    run, page, admitted.Count, DreamSizing.NarrowedBudget(sourceTokens), "dream_chunk_narrowed",
+                    cancellationToken), run.Id);
                 return new(run, false);
             }
             // Consecutive unprocessable messages point at the provider, not the content.
@@ -485,7 +496,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     private async Task<MemoryMaintenanceStore.DreamPage?> CreateNextDreamPageAsync(
         MemoryMaintenanceStore.MaintenanceRun run,
         ProviderConfig provider,
-        Lazy<Task<int>> promptLimit,
+        Lazy<Task<DreamLimits>> promptLimit,
         CancellationToken cancellationToken)
     {
         var selected = new List<MemoryMaintenanceStore.DreamMessage>();
@@ -499,7 +510,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 return skillLearning is null ? batch
                     : batch with { Messages = await WithToolOutlinesAsync(run, batch.Messages, cancellationToken, selected) };
             },
-            async length => await FitsDreamPromptAsync(provider, selected, length, await promptLimit.Value, cancellationToken));
+            async length => await FitsDreamPromptAsync(provider, selected, length, (await promptLimit.Value).Prompt, cancellationToken));
         if (count == 0) return null;
         // A full page (finished messages remain beyond it) is dreamed tonight whatever the conversation is doing; the
         // partial tail waits until the conversation has been idle for DreamIdlePeriod at the cutoff.
@@ -880,10 +891,11 @@ internal sealed class MemoryMaintenanceCoordinator(
         ProviderConfig provider,
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> candidates,
         int promptLimit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<int, int>? counted = null)
     {
         Task<bool> Fits(int length) =>
-            FitsDreamPromptAsync(provider, candidates, length, promptLimit, cancellationToken);
+            FitsDreamPromptAsync(provider, candidates, length, promptLimit, cancellationToken, counted);
         if (candidates.Count == 0) return 0;
         if (await Fits(candidates.Count)) return candidates.Count;
         var low = 1;
@@ -908,13 +920,15 @@ internal sealed class MemoryMaintenanceCoordinator(
         IReadOnlyList<MemoryMaintenanceStore.DreamMessage> candidates,
         int length,
         int promptLimit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<int, int>? counted = null)
     {
         var prompt = DreamAdmissionMessages(SerializeDreamSource(candidates.Take(length).ToArray()));
         if (!FitsContentBound(prompt)) return false;
         var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
                 .CountPlainPromptTokensAsync(provider, prompt, DreamAdmissionOptions, cancellationToken));
+        if (counted is not null) counted[length] = promptTokens;
         return promptTokens <= promptLimit;
     }
 
@@ -1002,7 +1016,8 @@ internal sealed class MemoryMaintenanceCoordinator(
         return Math.Max(1, PreserveCompleteTurnBoundary(selected, best));
     }
 
-    private async Task<string> LargestDreamFittingContentPrefixAsync(
+    // The longest content prefix of one message that fits, and its exact prompt count.
+    private async Task<(string Prefix, int PromptTokens)> LargestDreamFittingContentPrefixAsync(
         ProviderConfig provider,
         MemoryMaintenanceStore.DreamMessage message,
         int promptLimit,
@@ -1020,6 +1035,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 "Dreaming could not segment an empty transcript message.");
         var metrics = providerAdapters
             .ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
+        var fittingTokens = new Dictionary<int, int>();
         async Task<bool> Fits(int runeCount)
         {
             var content = message.Content[..runeEnds[runeCount - 1]];
@@ -1027,7 +1043,9 @@ internal sealed class MemoryMaintenanceCoordinator(
             if (!FitsContentBound(prompt)) return false;
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider, prompt, DreamAdmissionOptions, cancellationToken));
-            return promptTokens <= promptLimit;
+            if (promptTokens > promptLimit) return false;
+            fittingTokens[runeCount] = promptTokens;
+            return true;
         }
         var low = 1;
         var high = runeEnds.Count;
@@ -1045,10 +1063,14 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (best == 0)
             throw new ProviderContextUnavailableException(
                 "The Dreaming provider could not fit one transcript character inside its prompt budget.");
-        return message.Content[..runeEnds[best - 1]];
+        return (message.Content[..runeEnds[best - 1]], fittingTokens[best]);
     }
 
-    private async Task<int> DreamPromptTokenLimitAsync(
+    // Dream's prompt limit (the provider's context less the completion allowance and margin, at most
+    // DreamSizing.PromptTokenCap) and the prompt tokens of an empty source, which a chunk's source tokens are counted above.
+    private readonly record struct DreamLimits(int Prompt, int Empty);
+
+    private async Task<DreamLimits> DreamPromptTokenLimitAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
@@ -1063,13 +1085,21 @@ internal sealed class MemoryMaintenanceCoordinator(
         var emptyPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(provider,
                 DreamAdmissionMessages(SerializeDreamSource([])), DreamAdmissionOptions, cancellationToken));
-        var promptLimit = PromptTokenLimit(contextMaximum,
-            CompletionAllowance(MaxDreamCompletionTokens, DreamAdmissionOptions, contextMaximum));
+        var promptLimit = Math.Min(DreamSizing.PromptTokenCap, PromptTokenLimit(contextMaximum,
+            CompletionAllowance(MaxDreamCompletionTokens, DreamAdmissionOptions, contextMaximum)));
         if (promptLimit <= emptyPromptTokens)
             throw new ProviderContextUnavailableException(
                 "Dreaming instructions did not leave room for transcript content and completion output.");
-        return promptLimit;
+        return new(promptLimit, emptyPromptTokens);
     }
+
+    // A rejected chunk's measured size: its admission prompt's exact count above an empty source's.
+    private async Task<int> DreamSourceTokensAsync(
+        ProviderConfig provider, string source, int emptyPromptTokens, CancellationToken cancellationToken) =>
+        Math.Max(0, ProviderResultContract.ValidatePromptTokenCount(
+            await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
+                .CountPlainPromptTokensAsync(provider, DreamAdmissionMessages(source), DreamAdmissionOptions,
+                    cancellationToken)) - emptyPromptTokens);
 
 
     private async Task<IReadOnlyList<MemoryWikiStore.WikiPage>> LargestTokenBoundedPagePrefixAsync(

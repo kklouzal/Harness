@@ -465,7 +465,7 @@ internal sealed partial class MemoryMaintenanceStore
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null) return null;
         const string pageSql = """
             SELECT id, current_stage, stage_item_cursor, stage_character_offset,
-                   stage_one_completed_at, available_at, stage_chunk_limit
+                   stage_one_completed_at, available_at, stage_chunk_tokens
             FROM memory_dream_pages
             WHERE owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND conversation_id=@conversation_id
@@ -764,28 +764,29 @@ internal sealed partial class MemoryMaintenanceStore
     internal static string FinishSkillStageSql(string page, string condition) => $"""
         UPDATE memory_dream_pages {page}
         SET stage_two_completed_at=clock_timestamp(), completed_at=clock_timestamp(),
-            stage_item_cursor=0, stage_character_offset=0, stage_chunk_limit=NULL,
+            stage_item_cursor=0, stage_character_offset=0, stage_chunk_tokens=NULL,
             stage_retry_stage=NULL, stage_retry_until_item=NULL, updated_at=clock_timestamp()
         WHERE {page}.current_stage=2 AND {page}.completed_at IS NULL AND {condition};
         """;
 
-    // A rejected multi-message range narrows later chunks. Keep that cap until
-    // the failed range has been traversed rather than regrowing into the same
-    // rejected input after the first valid subchunk. A poison message clears the
-    // range when it is retired unprocessable, so unrelated input can regrow.
+    // A rejected range narrows later chunks of its stage to a source-token budget (DreamSizing.NarrowedBudget: half the
+    // rejected chunk's measured source tokens), held until the cursor has traversed the rejected range rather than
+    // regrowing into the same input after the first valid subchunk. failedMessageCount is the rejected range's message
+    // count (1 for a single message or a segment of one). The budget must shrink, so a retry is never as large as the
+    // chunk it replaces.
     internal async Task<bool> NarrowDreamChunkAsync(
         MaintenanceRun run,
         DreamPage page,
         int failedMessageCount,
+        int budgetTokens,
         string error,
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
-            || page.ConversationId != run.ConversationId || failedMessageCount < 2
+            || page.ConversationId != run.ConversationId || failedMessageCount < 1 || budgetTokens < 1
             || page.StageItemCursor < 0 || page.StageItemCursor >= page.Messages.Count
             || failedMessageCount > page.Messages.Count - page.StageItemCursor) return false;
-        var chunkLimit = failedMessageCount / 2;
-        if (chunkLimit >= (page.StageChunkLimit ?? int.MaxValue)) return false;
+        if (budgetTokens >= (page.StageChunkTokens ?? int.MaxValue)) return false;
         // The range is bounded by the immutable page's message count above.
         var retryUntilItem = page.StageItemCursor + failedMessageCount;
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
@@ -794,7 +795,7 @@ internal sealed partial class MemoryMaintenanceStore
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await using (var narrow = new NpgsqlCommand($"""
             UPDATE memory_dream_pages current
-            SET stage_chunk_limit=@chunk_limit,
+            SET stage_chunk_tokens=@budget_tokens,
                 stage_retry_stage=@stage::smallint,
                 stage_retry_until_item=CASE
                     WHEN stage_retry_stage=current_stage AND stage_retry_until_item>stage_item_cursor
@@ -810,7 +811,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND NOT {HiddenPageMemberSql("current")};
             """, connection, transaction))
         {
-            narrow.Parameters.AddWithValue("chunk_limit", chunkLimit);
+            narrow.Parameters.AddWithValue("budget_tokens", budgetTokens);
             narrow.Parameters.AddWithValue("retry_until_item", retryUntilItem);
             narrow.Parameters.AddWithValue("message_count", page.Messages.Count);
             narrow.Parameters.AddWithValue("page_id", page.Id);
@@ -986,16 +987,18 @@ internal sealed partial class MemoryMaintenanceStore
                     ELSE current_stage END,
                 stage_item_cursor=CASE WHEN @stage_complete THEN 0 ELSE @next_item_cursor END,
                 stage_character_offset=CASE WHEN @stage_complete THEN 0 ELSE @next_character_offset END,
-                -- Hold the narrowed cap until the cursor reaches/passes the rejected
+                -- Hold the narrowed budget until the cursor reaches/passes the rejected
                 -- range's end; subchunks need not stop exactly at that boundary.
-                -- After that, or when a poison message is retired, growth resumes.
+                -- After that it doubles with each valid chunk (admission never exceeds the
+                -- size policy's limit, so a large budget is harmless); a retired poison
+                -- message clears the range and restarts it at the smallest segment size.
                 -- Stage-tagged metadata from older-image writes is ignored/cleared.
-                stage_chunk_limit=CASE
+                stage_chunk_tokens=CASE
                     WHEN @stage_complete THEN NULL
-                    WHEN @unprocessable THEN 1
+                    WHEN @unprocessable THEN @restart_tokens
                     WHEN stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
-                        THEN stage_chunk_limit
-                    ELSE NULLIF(LEAST(stage_chunk_limit::bigint * 2, @max_chunk), @max_chunk)::integer END,
+                        THEN stage_chunk_tokens
+                    ELSE LEAST(stage_chunk_tokens::bigint * 2, @most_tokens)::integer END,
                 stage_retry_stage=CASE
                     WHEN NOT @stage_complete AND NOT @unprocessable
                         AND stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
@@ -1025,8 +1028,9 @@ internal sealed partial class MemoryMaintenanceStore
         {
             updatePage.Parameters.AddWithValue("stage_complete", stageComplete);
             updatePage.Parameters.AddWithValue("unprocessable", unprocessable);
+            updatePage.Parameters.AddWithValue("restart_tokens", DreamSizing.MinSegmentTokens);
+            updatePage.Parameters.AddWithValue("most_tokens", (long)int.MaxValue);
             updatePage.Parameters.AddWithValue("skill_stage", continueToSkillStage);
-            updatePage.Parameters.AddWithValue("max_chunk", (long)page.Messages.Count);
             updatePage.Parameters.AddWithValue("next_item_cursor", nextItemCursor);
             updatePage.Parameters.AddWithValue("next_character_offset", nextCharacterOffset);
             updatePage.Parameters.AddWithValue("page_id", page.Id);
@@ -2321,7 +2325,7 @@ internal sealed partial class MemoryMaintenanceStore
             var projected = current[index] with
             {
                 Content = AttachmentIndexProjection.Build(
-                    current[index].Content, attachments[current[index].Id])
+                    current[index].Content, attachments[current[index].Id], DreamSizing.AttachmentTextBytes)
             };
             // A message's tool outline is attached by the coordinator for sizing and both stages' source; it is not
             // stored transcript, so it is not part of the comparison (comparing it refused every page holding an
@@ -2405,7 +2409,7 @@ internal sealed partial class MemoryMaintenanceStore
         }
         return messages.Select(message => message with
         {
-            Content = AttachmentIndexProjection.Build(message.Content, attachments[message.Id])
+            Content = AttachmentIndexProjection.Build(message.Content, attachments[message.Id], DreamSizing.AttachmentTextBytes)
         }).ToArray();
     }
 
@@ -2601,7 +2605,9 @@ internal sealed partial class MemoryMaintenanceStore
         // StageOneCompletedAt: when the memory review finished (set while the page waits for or takes the skill stage).
         int StageCharacterOffset, DateTime? StageOneCompletedAt,
         DateTime AvailableAt, IReadOnlyList<DreamMessage> Messages,
-        int? StageChunkLimit = null);
+        // StageChunkTokens: the source-token budget a rejected range narrowed this stage to (DreamSizing), while the cursor
+        // has not passed that range.
+        int? StageChunkTokens = null);
     internal sealed record ConsolidationEmbeddingPage(
         Guid PageId, long Revision, string RoutingText);
     internal sealed record ConsolidationPage(
