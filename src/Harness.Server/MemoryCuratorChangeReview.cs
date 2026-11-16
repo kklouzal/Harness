@@ -360,6 +360,57 @@ internal static partial class MemoryCuratorChangeReview
             throw new ProviderProtocolException($"operations[{index}] has invalid markdown.");
     }
 
+    // What Core appends to a block that only reported nominations wrote (round 38): round 34's GB10 replay wrote a scheduled
+    // notice's claim as the plain fact "Profession: Software Developer". A report is never stored as a fact.
+    internal const string ReportedQualifier = "(unverified report)";
+
+    // Additions-only pages written only by `reported` nominations (every request whose outcome names the page): each new
+    // paragraph or list item of the addition (for a new page, of its body) that does not already say it is reported is marked
+    // ReportedQualifier; headings, code, HTML, tables and quotes are left as written. A page that other requests also name
+    // keeps the model's wording (Core cannot tell whose block is whose).
+    internal static MemoryCuratorWorker.ParsedCuratorDecision QualifyReported(MemoryCuratorWorker.ParsedCuratorDecision decision,
+        IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests, IReadOnlyList<MemoryCuratorWorker.SelectedContextPage> context)
+    {
+        if (!requests.Any(request => request is { Action: MemoryEditAction.Nominate, Authority: MemoryAuthority.Reported })) return decision;
+        var operations = decision.Operations.Select(operation =>
+        {
+            var writers = decision.Outcomes.Where(outcome => outcome.PagePaths.Contains(operation.Path, StringComparer.Ordinal))
+                .Select(outcome => requests.FirstOrDefault(request => request.Id == outcome.RequestId)).ToArray();
+            if (operation.Action != CuratorPageAction.Upsert || writers.Length == 0
+                || writers.Any(request => request is not { Action: MemoryEditAction.Nominate, Authority: MemoryAuthority.Reported }))
+                return operation;
+            if (context.FirstOrDefault(page => page.Path == operation.Path) is { } existing && decision.Additions.TryGetValue(operation.Path, out var addition))
+            {
+                var published = MemoryWikiTidy.Tidy(existing.Payload.Markdown + "\n\n" + Qualify(addition));
+                return Encoding.UTF8.GetByteCount(published) > MemoryWikiValidation.MaxMarkdownBytes ? operation : operation with { Markdown = published };
+            }
+            return operation.ExistingPageId is null ? operation with { Markdown = Qualify(operation.Markdown!) } : operation;
+        }).ToArray();
+        return decision with { Operations = operations };
+    }
+
+    internal static string Qualify(string markdown)
+    {
+        var text = new StringBuilder(markdown);
+        foreach (var unit in MemoryWikiBlocks.Parse(markdown).Reverse())
+        {
+            var start = unit.Text.TrimStart();
+            if (unit.Key.StartsWith('\0') || start.StartsWith('#') || start.StartsWith('|') || start.StartsWith('>')
+                || !unit.Text.Any(char.IsLetter) || Reported(unit.Text))
+                continue;
+            // A list item is marked at the end of its first line (before nested content), anything else at its end.
+            var firstLine = unit.Text.IndexOf('\n');
+            var at = unit.Start + (unit.Marker is not null && firstLine >= 0 ? firstLine : unit.Text.Length);
+            if (at > unit.Start && markdown[at - 1] == '\r') at--;
+            text.Insert(at, " " + ReportedQualifier);
+        }
+        return text.ToString();
+    }
+
+    private static bool Reported(string text) =>
+        new[] { "unverified", "reported", "according to", "claimed", "claims", "notice said", "not verified" }
+            .Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase));
+
     // The outcome is what the edits did (round 38 item 1), not the model's label: a decision that changes existing knowledge
     // (a replace, a page delete or a recall suppression) is removed when it writes no new text and updated when it does; one
     // that only adds is applied. Its pages are the pages it writes or deletes. A no-write status keeps its own validation.

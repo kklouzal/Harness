@@ -206,6 +206,28 @@ public sealed class MemoryCuratorChangeReviewTests
     }
 
     [Fact]
+    public void AdditionsOnlyReportedNominationsWriteNoPlainFact()
+    {
+        Assert.Equal("## Work\n\n- **Profession**: Software Developer (unverified report)\n  - Uses C#.\n- A scheduled notice reported a move.\n\nWorks remotely (unverified report)",
+            MemoryCuratorChangeReview.Qualify("## Work\n\n- **Profession**: Software Developer\n  - Uses C#.\n- A scheduled notice reported a move.\n\nWorks remotely"));
+        var page = Page("user/profile", "# Profile\n\n- Likes tea.");
+        var reported = Nomination(MemoryAuthority.Reported, change: false);
+        var direct = Nomination(MemoryAuthority.Direct, change: false);
+        MemoryCuratorWorker.ParsedCuratorDecision Appended(params MemoryEditQueue.MemoryEditRequest[] writers) =>
+            MemoryCuratorWorker.ParseDecision(JsonSerializer.Serialize(new
+            {
+                operations = new[] { new { action = "append", path = page.Path, markdown = "- **Profession**: Software Developer" } },
+                suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                outcomes = writers.Select(writer => new { requestId = writer.Id.ToString("D"), status = "applied", reason = "r", pagePaths = new[] { page.Path } })
+            }), [page], allowReplacement: false);
+        Assert.Equal("# Profile\n\n- Likes tea.\n\n- **Profession**: Software Developer (unverified report)", Assert.Single(
+            MemoryCuratorChangeReview.QualifyReported(Appended(reported), [reported], [page]).Operations).Markdown);
+        // A page another request also writes keeps the model's wording.
+        Assert.Equal("# Profile\n\n- Likes tea.\n\n- **Profession**: Software Developer", Assert.Single(
+            MemoryCuratorChangeReview.QualifyReported(Appended(reported, direct), [reported, direct], [page]).Operations).Markdown);
+    }
+
+    [Fact]
     public void TheOutcomeIsWhatTheEditsDid()
     {
         var page = Page("projects/nuke", "- Uses the nuke build.\n- Runs nightly.\n- Owned by Kyle.");

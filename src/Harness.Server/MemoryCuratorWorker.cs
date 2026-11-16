@@ -556,6 +556,7 @@ internal sealed class MemoryCuratorWorker(
                 }
                 if (mode == CuratorMode.Revision) parsed = parsed with { Outcomes = NormalizeRevisionOutcomes(requests, parsed.Outcomes) };
                 if (mode == CuratorMode.Change) parsed = MemoryCuratorChangeReview.DeriveOutcome(parsed);
+                if (mode == CuratorMode.AdditionsOnly) parsed = MemoryCuratorChangeReview.QualifyReported(parsed, requests, context);
                 MemoryWikiEditorial.ValidateSuppressions(requests, parsed.SuppressedMemoryIds, proofMemories);
                 MemoryWikiEditorial.ValidateOutcomes(requests, parsed, proof, mode, recallSupplied: memories.Count > 0);
                 if (mode == CuratorMode.Change)
