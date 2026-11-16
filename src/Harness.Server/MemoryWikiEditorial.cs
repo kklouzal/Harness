@@ -117,8 +117,8 @@ internal static class MemoryWikiEditorial
         })).Trim();
 
     internal static void ValidateOutcomes(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
-        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context) =>
-        ValidateOutcomes(requests, decision, context, MemoryCuratorChangeReview.ModeOf(requests));
+        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context, bool recallSupplied = false) =>
+        ValidateOutcomes(requests, decision, context, MemoryCuratorChangeReview.ModeOf(requests), recallSupplied);
 
     // The statuses each mode permits (design 7.3): needs_change only in the additive pass and only for a nomination with
     // change authority; updated for a revise or a change review; removed for a forget or a change review.
@@ -135,7 +135,8 @@ internal static class MemoryWikiEditorial
     };
 
     internal static void ValidateOutcomes(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
-        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context, CuratorMode mode)
+        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context, CuratorMode mode,
+        bool recallSupplied = false)
     {
         var outcomes = decision.Outcomes;
         if (outcomes.Count != requests.Count || outcomes.Select(item => item.RequestId).Distinct().Count() != requests.Count
@@ -185,10 +186,10 @@ internal static class MemoryWikiEditorial
             if (outcome.Status == "needs_change")
             {
                 // The conflicting pages are the supplied ones its change review loads again, as they are then (at most five);
-                // this pass writes nothing for the request.
-                if (outcome.PagePaths.Length == 0 || outcome.PagePaths.Any(path => !known.Contains(path)))
+                // none when only a supplied recall record conflicts (round 38). This pass writes nothing for the request.
+                if (outcome.PagePaths.Length == 0 && !recallSupplied || outcome.PagePaths.Any(path => !known.Contains(path)))
                     throw new WikiEditorialException([new("wiki_outcome_target", outcome.RequestId.ToString(),
-                        "needs_change names the conflicting supplied existing pages (one to five pagePaths from existingPages); no request was applied.", true)]);
+                        "needs_change names the conflicting supplied existing pages (one to five pagePaths from existingPages), or none when only an existingMemories record conflicts; no request was applied.", true)]);
                 continue;
             }
             var written = writes.Count == 0 ? "this batch writes no page" : $"this batch writes {string.Join(", ", writes)}";

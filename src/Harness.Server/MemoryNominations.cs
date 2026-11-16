@@ -35,7 +35,8 @@ internal sealed record MemoryEvidence(Guid MessageId, DateTime At, string Origin
     };
 }
 
-internal sealed record MemorySpeaker(string Label, bool Owner, bool Ambiguous);
+// Hash: the salted hash of the sender's native id (provenance only; never model-facing).
+internal sealed record MemorySpeaker(string Label, bool Owner, bool Ambiguous, string? Hash = null);
 
 // Authority classes (design section 6) and what each permits in a change review.
 internal static class MemoryAuthority
@@ -45,13 +46,19 @@ internal static class MemoryAuthority
     internal const string Observed = "observed";
     internal const string Reported = "reported";
 
-    // May return needs_change in the additive pass. Only direct: speaker and observed are add-only, like reported. On GB10
-    // (round 34, review/feature-audit-20261111/stage1-r34-tuning.md) an observed tool report changed a person's preference
-    // and profession with both reviews approving, and every tuned change-review wording approved a speaker's older claim
-    // about another person, so the predeclared fallbacks ship both classes without change authority.
-    internal static bool MayChange(string? authority) => authority is Direct;
-    // May remove knowledge, delete a page or suppress recall.
-    internal static bool MayWithdraw(string? authority) => authority is Direct;
+    // Whether speaker and observed nominations may change knowledge under the per-block provenance gates
+    // (MemoryWikiProvenance.ChangeViolation, round 38). Off: they are add-only, like reported, as round 34 shipped them after
+    // GB10 showed an observed report changing a person's preference and profession and every tuned change-review wording
+    // approving a speaker's older claim about another person (review/feature-audit-20261111/stage1-r34-tuning.md). The gates
+    // now refuse both in Core; this switches on only after the GB10 re-measurement passes round 34's destructive bars on the
+    // trap fixtures (review/feature-audit-20261111/curator-r38.md). The one switch of that behaviour.
+    internal static readonly bool ProvenanceGatedChange = false;
+
+    // May return needs_change in the additive pass, and so reach a change review.
+    internal static bool MayChange(string? authority) =>
+        authority is Direct || ProvenanceGatedChange && authority is Speaker or Observed;
+    // May remove knowledge, delete a page or suppress recall (speaker only its own blocks, by the provenance gates).
+    internal static bool MayWithdraw(string? authority) => authority is Direct || ProvenanceGatedChange && authority is Speaker;
 
     internal static IReadOnlyList<MemoryEvidence> ParseProvenance(string json)
     {
@@ -61,7 +68,8 @@ internal static class MemoryAuthority
         {
             var speakers = entry.TryGetProperty("speakers", out var list)
                 ? list.EnumerateArray().Select(speaker => new MemorySpeaker(speaker.GetProperty("label").GetString()!,
-                    speaker.GetProperty("owner").GetBoolean(), speaker.GetProperty("ambiguous").GetBoolean())).ToArray()
+                    speaker.GetProperty("owner").GetBoolean(), speaker.GetProperty("ambiguous").GetBoolean(),
+                    speaker.TryGetProperty("hash", out var hash) && hash.ValueKind == JsonValueKind.String ? hash.GetString() : null)).ToArray()
                 : [];
             evidence.Add(new(entry.GetProperty("message").GetGuid(), entry.GetProperty("at").GetDateTime().ToUniversalTime(),
                 entry.GetProperty("origin").GetString()!, entry.GetProperty("group").GetBoolean(),

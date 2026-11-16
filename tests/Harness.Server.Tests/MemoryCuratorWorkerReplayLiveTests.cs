@@ -18,6 +18,16 @@ namespace Harness.Server.Tests;
 // delegated_assistant_report; "harnessEvent": "steer" or "cron-result"), seeded the way Harness stores it. `memories` are
 // recall records: transcript messages offered to the curator as existingMemories (E35); result.json lists suppressions.
 // HARNESS_TEST_CURATOR_PROMPT_SUBSTITUTIONS rewrites prompt text in the outgoing requests (tuning/null-rewording probes).
+//
+// Round 38 (review/feature-audit-20261111/curator-r38.md "Replay"): the change review edits blocks, so a scripted R-review
+// proposal written with round 34's exact find text is mapped to the block edits that make the same text change (every
+// block the find overlaps). The GB10 loop is faster: HARNESS_TEST_CURATOR_REPLAY_INPUT may name a directory (every *.json
+// below it) or a .list file (one scenario path per line) to run many cases in one process (each on its own account),
+// written to OUTPUT/<set>/<id>/<run> and skipped when OUTPUT/<set>/<id>/done exists; a case is sent once (a failed attempt
+// is final, recorded with its cause, not retried by the sweeps; HARNESS_TEST_CURATOR_REPLAY_RETRY=1 restores retries);
+// each model call is capped at HARNESS_TEST_CURATOR_REPLAY_CALL_SECONDS (default 240), a timeout recorded as
+// NNN-timeout.json; HARNESS_TEST_CHANGE_PROPOSER=two-step selects the two-step change review. OUTPUT/summary.jsonl gets one
+// line per case with its setup and model seconds.
 public sealed partial class MemoryWikiStorePostgreSqlTests
 {
     public sealed class CuratorWorkerReplay(ITestOutputHelper output)
@@ -51,6 +61,38 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 || string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model))
                 Assert.Skip("Set HARNESS_TEST_CURATOR_REPLAY_INPUT/OUTPUT and HARNESS_TEST_TENSORFOLD_BASE_URL/MODEL.");
             var token = TestContext.Current.CancellationToken;
+            // One scenario, or many in this one process (a directory or a .list file), each written under its set and id.
+            var many = Directory.Exists(inputPath) || inputPath.EndsWith(".list", StringComparison.Ordinal);
+            var cases = Directory.Exists(inputPath) ? Directory.GetFiles(inputPath, "*.json", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray()
+                : many ? (await File.ReadAllLinesAsync(inputPath, token)).Select(line => line.Trim()).Where(line => line.Length > 0 && !line.StartsWith('#')).ToArray()
+                : [inputPath];
+            foreach (var file in cases)
+            {
+                var target = many ? Path.Combine(outputPath, Path.GetFileName(Path.GetDirectoryName(file))!, Path.GetFileNameWithoutExtension(file)) : outputPath;
+                if (many && File.Exists(Path.Combine(target, "done"))) continue;
+                var started = System.Diagnostics.Stopwatch.StartNew();
+                var (setup, error) = (TimeSpan.Zero, (string?)null);
+                try { setup = await ReplayOneAsync(file, target, endpoint!, model!, token); }
+                catch (Exception exception) when (many && exception is not OperationCanceledException) { error = exception.GetType().Name + ": " + exception.Message; }
+                if (many)
+                {
+                    if (error is null) await File.WriteAllTextAsync(Path.Combine(target, "done"), "", token);
+                    await File.AppendAllTextAsync(Path.Combine(outputPath, "summary.jsonl"), JsonSerializer.Serialize(new
+                    {
+                        set = Path.GetFileName(Path.GetDirectoryName(file)),
+                        id = Path.GetFileNameWithoutExtension(file),
+                        setupSeconds = Math.Round(setup.TotalSeconds, 2),
+                        modelSeconds = Math.Round((started.Elapsed - setup).TotalSeconds, 2),
+                        error
+                    }) + "\n", token);
+                }
+            }
+        }
+
+        // Replays one scenario; returns the time spent before the first sweep (database and fixture setup).
+        private async Task<TimeSpan> ReplayOneAsync(string inputPath, string outputPath, string endpoint, string model, CancellationToken token)
+        {
+            var started = System.Diagnostics.Stopwatch.StartNew();
             var directory = Path.Combine(outputPath, DateTime.UtcNow.ToString("yyyyMMddTHHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(directory);
             using var input = JsonDocument.Parse(await File.ReadAllBytesAsync(inputPath, token));
@@ -162,7 +204,9 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 var substitutionsPath = Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_PROMPT_SUBSTITUTIONS");
                 var substitutions = string.IsNullOrWhiteSpace(substitutionsPath) ? []
                     : JsonSerializer.Deserialize<PromptSubstitution[]>(await File.ReadAllBytesAsync(substitutionsPath, token))!;
-                using var handler = new CaptureHandler(directory, scripted ? input.RootElement.GetProperty("proposal").Clone() : null, substitutions);
+                var callSeconds = int.TryParse(Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_REPLAY_CALL_SECONDS"), out var cap) ? cap : 240;
+                using var handler = new CaptureHandler(directory, scripted ? input.RootElement.GetProperty("proposal").Clone() : null, substitutions,
+                    TimeSpan.FromSeconds(callSeconds), scripted ? input.RootElement.GetProperty("pages").Clone() : null);
                 var factory = new HttpClientFactory(handler);
                 var adapters = new ProviderAdapterCatalog([TensorFoldProviderAdapterTests.CreateAdapter(factory)]);
                 var registry = new StaticProviderRegistryReader(provider);
@@ -170,19 +214,31 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                     new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared), registry, adapters,
                     Microsoft.Extensions.Logging.Abstractions.NullLogger<MemoryMaintenanceCoordinator>.Instance);
                 var logger = new CapturingLogger();
+                var proposer = !scripted && Environment.GetEnvironmentVariable("HARNESS_TEST_CHANGE_PROPOSER") == "two-step"
+                    ? ChangeProposer.TwoStep : ChangeProposer.SingleStep;
                 var worker = new MemoryCuratorWorker(queue, wiki,
                     new MemoryStore(connectionString, registry, adapters), registry, adapters,
-                    new DatabaseInitializationReadiness(), maintenance, logger);
+                    new DatabaseInitializationReadiness(), maintenance, logger, changeProposer: proposer);
                 var attempts = int.TryParse(Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_REPLAY_ATTEMPTS"), out var value)
                     ? Math.Clamp(value, 1, 10) : 6;
+                var retry = Environment.GetEnvironmentVariable("HARNESS_TEST_CURATOR_REPLAY_RETRY") == "1";
+                var setup = started.Elapsed;
                 for (var attempt = 0; attempt < attempts; attempt++)
                 {
                     await worker.ProcessAvailableAsync(token);
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync(token);
-                    await using var release = new NpgsqlCommand(
-                        "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE owner_user_id=@owner AND status='pending';", connection);
+                    // Sent once: an attempt that failed (its output, a timeout, the call cap) is the case's result, not
+                    // retried, except a batch isolated after a semantic concern (each member is curated alone next, as in
+                    // production). A needs_change request has no failed attempt and goes on to its change review.
+                    await using var release = new NpgsqlCommand("""
+                        UPDATE memory_write_candidates SET status=CASE WHEN @once AND attempts > 0 AND last_error NOT LIKE '%' || @isolated || '%'
+                            THEN 'failed' ELSE status END, available_at=clock_timestamp()
+                        WHERE owner_user_id=@owner AND status='pending';
+                        """, connection);
                     release.Parameters.AddWithValue("owner", owner.Id);
+                    release.Parameters.AddWithValue("once", !retry);
+                    release.Parameters.AddWithValue("isolated", MemoryCuratorWorker.SemanticBatchIsolationDiagnostic);
                     await release.ExecuteNonQueryAsync(token);
                 }
                 await using (var connection = new NpgsqlConnection(connectionString))
@@ -226,6 +282,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                         JsonSerializer.Serialize(new { rows, suppressed, logs = logger.Lines }), token);
                 }
                 output.WriteLine("Artifacts: {0}", directory);
+                return setup;
             }
             finally
             {
@@ -387,9 +444,42 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             [property: System.Text.Json.Serialization.JsonPropertyName("find")] string Find,
             [property: System.Text.Json.Serialization.JsonPropertyName("replace")] string Replace);
 
-        private sealed class CaptureHandler(string directory, JsonElement? proposal = null, PromptSubstitution[]? substitutions = null)
+        private sealed class CaptureHandler(string directory, JsonElement? proposal = null, PromptSubstitution[]? substitutions = null,
+            TimeSpan? callCap = null, JsonElement? pages = null)
             : DelegatingHandler(new HttpClientHandler())
         {
+            // A round 34 scripted operation ({op: replace, path, find, with}) as the block edit that makes the same change: the
+            // blocks the find overlaps (in the page as seeded, numbered as the change review shows it) become one replace (or a
+            // replace_range over several) whose text is theirs with the found part replaced. Other operations map "op" to "action".
+            private IEnumerable<Dictionary<string, JsonElement>> Map(JsonElement operation, JsonElement source)
+            {
+                var fields = operation.EnumerateObject().ToDictionary(property => property.Name == "op" ? "action" : property.Name, property => property.Value);
+                if (fields["action"].GetString() != "replace" || !fields.ContainsKey("find")) { yield return fields; yield break; }
+                var path = fields["path"].GetString()!;
+                var markdown = pages!.Value.EnumerateArray().First(page => page.GetProperty("path").GetString() == path).GetProperty("markdown").GetString()!;
+                var shown = source.GetProperty("existingPages").EnumerateArray().First(page => page.GetProperty("path").GetString() == path)
+                    .GetProperty("blocks").EnumerateArray().Select(block => block.GetString()![1..block.GetString()!.IndexOf(' ')]).ToArray();
+                var units = MemoryWikiBlocks.Parse(markdown);
+                var find = fields["find"].GetString()!;
+                var start = markdown.IndexOf(find, StringComparison.Ordinal);
+                if (start < 0 || markdown.IndexOf(find, start + 1, StringComparison.Ordinal) >= 0 || units.Count != shown.Length)
+                    throw new InvalidDataException($"Scripted find on {path} does not map to blocks (occurs {markdown.Split(find).Length - 1} times).");
+                var end = start + find.Length;
+                var covered = Enumerable.Range(0, units.Count).Where(index => units[index].End > start && units[index].Start < end).ToArray();
+                var text = units[covered[0]].Text[..Math.Max(0, start - units[covered[0]].Start)] + fields["with"].GetString()
+                    + units[covered[^1]].Text[Math.Min(units[covered[^1]].Text.Length, end - units[covered[^1]].Start)..];
+                var with = JsonSerializer.SerializeToElement(string.IsNullOrWhiteSpace(text) ? "" : text.Trim('\n'));
+                yield return covered.Length == 1
+                    ? new() { ["action"] = JsonSerializer.SerializeToElement("replace"), ["block"] = JsonSerializer.SerializeToElement(shown[covered[0]]), ["with"] = with }
+                    : new()
+                    {
+                        ["action"] = JsonSerializer.SerializeToElement("replace_range"),
+                        ["from"] = JsonSerializer.SerializeToElement(shown[covered[0]]),
+                        ["through"] = JsonSerializer.SerializeToElement(shown[covered[^1]]),
+                        ["with"] = with
+                    };
+            }
+
             private int sequence;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
             {
@@ -406,10 +496,10 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                         var outcome = scripted.GetProperty("outcome");
                         var answer = JsonSerializer.Serialize(new
                         {
-                            // A fixture names each operation's kind in "op"; the model contract calls it "action".
-                            operations = scripted.GetProperty("operations").EnumerateArray().Select(operation =>
-                                operation.EnumerateObject().ToDictionary(property => property.Name == "op" ? "action" : property.Name,
-                                    property => property.Value)).ToArray(),
+                            // A fixture names each operation's kind in "op"; the model contract calls it "action"; a round 34
+                            // find is mapped to block edits (Map).
+                            operations = scripted.GetProperty("operations").EnumerateArray()
+                                .SelectMany(operation => Map(operation, source.RootElement)).ToArray(),
                             suppressMemoryIds = Array.Empty<string>(),
                             loadPageIds = Array.Empty<string>(),
                             outcomes = new[] { new { requestId = source.RootElement.GetProperty("editRequests")[0].GetProperty("id").GetString(),
@@ -447,8 +537,30 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 }
                 if (request.Content is not null && request.RequestUri!.AbsolutePath.EndsWith("/chat/completions", StringComparison.Ordinal))
                     await File.WriteAllBytesAsync(prefix + "-request.json", await request.Content.ReadAsByteArrayAsync(token), token);
-                var response = await base.SendAsync(request, token);
-                if (request.RequestUri!.AbsolutePath.EndsWith("/chat/completions", StringComparison.Ordinal))
+                HttpResponseMessage response;
+                var generation = request.RequestUri!.AbsolutePath.EndsWith("/chat/completions", StringComparison.Ordinal);
+                using (var capped = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    if (generation && callCap is { } limit) capped.CancelAfter(limit);
+                    var called = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        response = await base.SendAsync(request, capped.Token);
+                        if (generation) await response.Content.LoadIntoBufferAsync(HarnessProviderLimits.MaxProviderResponseBytes, capped.Token);
+                    }
+                    catch (OperationCanceledException) when (capped.IsCancellationRequested && !token.IsCancellationRequested)
+                    {
+                        // The replay's per-call cap (not a production rule): recorded, and the attempt fails as a timeout.
+                        await File.WriteAllTextAsync(prefix + "-timeout.json", JsonSerializer.Serialize(new
+                        {
+                            cause = "replay per-call cap",
+                            capSeconds = callCap!.Value.TotalSeconds,
+                            elapsedSeconds = Math.Round(called.Elapsed.TotalSeconds, 1)
+                        }), token);
+                        throw new TimeoutException($"Replay call cap of {callCap!.Value.TotalSeconds} s reached.");
+                    }
+                }
+                if (generation)
                 {
                     await response.Content.LoadIntoBufferAsync(HarnessProviderLimits.MaxProviderResponseBytes, token);
                     await File.WriteAllBytesAsync(prefix + "-response.json", await response.Content.ReadAsByteArrayAsync(token), token);

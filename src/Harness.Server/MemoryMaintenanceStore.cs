@@ -1464,15 +1464,23 @@ internal sealed partial class MemoryMaintenanceStore
                 || Encoding.UTF8.GetByteCount(supplied[update.PageId].Markdown) > MemoryMaintenanceCoordinator.MaxConsolidationRewriteSourceBytes)) return false;
         var operations = ConsolidationOperations(suppliedPages, deletePageIds, updates);
         await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, run.OwnerUserId, run.AgentId, operations, false, cancellationToken);
+        // A rewrite merges the reviewed pages: a block any of them held keeps its provenance, and a rewritten block's source
+        // is unknown (person-established) at the newest time any of them knew (MemoryWikiProvenance).
+        var provenance = updates.Count == 0 ? new Dictionary<Guid, MemoryWikiProvenance.PageProvenance>()
+            : await MemoryWikiProvenance.LoadAsync(connection, transaction, run.OwnerUserId, run.AgentId, supplied.Keys, cancellationToken);
+        var pool = provenance.Values.SelectMany(page => page.Pairs).ToArray();
+        var rewriter = new MemoryWikiProvenance.BlockSource(MemoryWikiProvenance.Unknown, null, null, null,
+            pool.Select(pair => pair.Source.At).DefaultIfEmpty(DateTime.UtcNow).Max());
         foreach (var update in updates.OrderBy(item => supplied[item.PageId].Path, StringComparer.Ordinal))
         {
             var original = supplied[update.PageId];
             await using var write = new NpgsqlCommand("""
-                UPDATE agent_memory_wiki_pages SET title=@title,markdown=@markdown,
+                UPDATE agent_memory_wiki_pages SET title=@title,markdown=@markdown,block_provenance=@provenance::jsonb,
                     updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
                 WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent AND revision=@revision RETURNING revision;
                 """, connection, transaction);
             write.Parameters.AddWithValue("title", update.Title); write.Parameters.AddWithValue("markdown", update.Markdown);
+            write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(MemoryWikiProvenance.Carry(pool, update.Markdown, rewriter)));
             write.Parameters.AddWithValue("id", original.Id); write.Parameters.AddWithValue("owner", run.OwnerUserId);
             write.Parameters.AddWithValue("agent", run.AgentId); write.Parameters.AddWithValue("revision", original.Revision);
             if (await write.ExecuteScalarAsync(cancellationToken) is not long revision) throw new ConsolidationProjectionChangedException();

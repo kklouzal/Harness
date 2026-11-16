@@ -49,8 +49,8 @@ public sealed class SchemaVersionFortyPostgreSqlTests
             "SELECT string_agg(change, ',' ORDER BY changed_at) FROM agent_memory_wiki_page_history WHERE page_id=@page", ("page", page)));
 
         // Down, twice (idempotent): version 39, no history, no Cloak user id, page writes go on, and this build refuses it.
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + RestoreSchemaThirtyNineSql);
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + RestoreSchemaThirtyNineSql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + RestoreSchemaThirtyNineSql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + RestoreSchemaThirtyNineSql);
         Assert.Equal(39, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('agent_memory_wiki_page_history') IS NOT NULL"));
         Assert.False(await ScalarAsync<bool>(cs, """

@@ -61,8 +61,8 @@ public sealed class SchemaVersionFortyOnePostgreSqlTests
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
 
-        await ExecuteAsync(cs, RestoreSchemaFortySql);
-        await ExecuteAsync(cs, RestoreSchemaFortySql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + RestoreSchemaFortySql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + RestoreSchemaFortySql);
         Assert.Equal(40, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
 
         var fixture = await MemoryNominationFixture.CreateAsync(cs, owner, token);
@@ -115,8 +115,8 @@ public sealed class SchemaVersionFortyOnePostgreSqlTests
         await Assert.ThrowsAsync<Npgsql.PostgresException>(() => OldRowAsync("remember", "pending", [fixture.WebUser], "Old shape."));
 
         // Down again: nominations are remembers for the schema-40 build, which refuses this build's database version.
-        await ExecuteAsync(cs, RestoreSchemaFortySql);
-        await ExecuteAsync(cs, RestoreSchemaFortySql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + RestoreSchemaFortySql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + RestoreSchemaFortySql);
         Assert.Equal(40, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_write_candidates WHERE action='nominate'"));
         Assert.Equal("remember", await ScalarAsync<string>(cs, "SELECT action FROM memory_write_candidates WHERE id=@id", ("id", web)));

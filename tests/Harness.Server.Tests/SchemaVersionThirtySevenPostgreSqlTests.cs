@@ -77,8 +77,8 @@ public sealed class SchemaVersionThirtySevenPostgreSqlTests
             Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ScoreAsync(bad))).SqlState);
 
         // Down, twice (idempotent): version 36, no columns, the rows stay, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
-        await ExecuteAsync(cs, SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
+        await ExecuteAsync(cs, SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
         Assert.Equal(36, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """
             SELECT count(*) FROM pg_attribute WHERE attrelid='channel_addressee_scores'::regclass

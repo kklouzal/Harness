@@ -52,6 +52,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 var change = Assert.Single(source.GetProperty("proposedChanges").EnumerateArray()).GetProperty("operation");
                 Assert.Equal("replace", change.GetProperty("action").GetString());
                 Assert.Equal("The repository lives on GitHub.", change.GetProperty("removed").GetString());
+                Assert.Equal("b2", change.GetProperty("block").GetString());
+                Assert.StartsWith("unknown · ", change.GetProperty("source").GetString(), StringComparison.Ordinal);
                 Assert.Contains("Releases need owner approval.", change.GetProperty("context").GetString(), StringComparison.Ordinal);
                 return Task.FromResult(SemanticApproval());
             }
@@ -79,8 +81,13 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal("We moved the repository to Forgejo today.", Assert.Single(edit.GetProperty("excerpts").EnumerateArray()).GetProperty("text").GetString());
             var sources = Assert.Single(source.GetProperty("pageSources").EnumerateArray());
             Assert.Equal(page.Path, sources.GetProperty("path").GetString());
+            // Every supplied page is numbered blocks with their provenance (round 38); this page predates any recorded source.
+            var blocks = source.GetProperty("existingPages")[0].GetProperty("blocks").EnumerateArray().Select(block => block.GetString()!).ToArray();
+            Assert.Equal(3, blocks.Length);
+            Assert.StartsWith("[b2 · unknown · ", blocks[1], StringComparison.Ordinal);
+            Assert.EndsWith("] The repository lives on GitHub.", blocks[1], StringComparison.Ordinal);
             return Task.FromResult(ChangeDecision(source,
-                [new { action = "replace", path = page.Path, find = "The repository lives on GitHub.", with = "The repository lives on Forgejo (until 2026-11-15: GitHub)." }],
+                [new { action = "replace", block = "b2", with = "The repository lives on Forgejo (until 2026-11-15: GitHub)." }],
                 "updated", [page.Path]));
         });
         var worker = SemanticWorker(f, handler);
@@ -104,6 +111,137 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var listed = Assert.Single((await f.Queue.ListWikiChangesAsync(f.Owner, f.Agent, f.Token))!);
         Assert.Equal(("updated", "direct"), (listed.Outcome, listed.Authority));
         Assert.Equal([page.Path], listed.PagePaths);
+
+        // Block provenance (round 38): the replaced block is this request's, direct, the owner's; the others keep their
+        // resolved source (unknown: the page was written without a recorded source).
+        var blocks = (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks;
+        Assert.Equal([MemoryWikiProvenance.Unknown, MemoryWikiProvenance.Direct, MemoryWikiProvenance.Unknown], blocks.Select(block => block.Origin));
+        Assert.Equal((request, MemoryWikiProvenance.OwnerSubject), (blocks[1].Request!.Value, blocks[1].Subject));
+        Assert.NotNull(await f.Value("SELECT block_provenance FROM agent_memory_wiki_pages WHERE id=@id", ("id", page.Id)));
+        // A restore is the owner's act: the restored block is the owner's now, the blocks the page kept keep theirs.
+        var history = (await f.Wiki.ListHistoryAsync(f.Owner, f.Agent, page.Id, null, 10, f.Token))!.Entries.First(entry => entry.Cause == "change_review");
+        var current = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!;
+        Assert.Equal(MemoryWikiStore.RestoreOutcome.Restored, (await f.Wiki.RestoreHistoryAsync(f.Owner, f.Agent, history.Id, current.Revision, false, f.Token)).Outcome);
+        Assert.Equal([MemoryWikiProvenance.Unknown, MemoryWikiProvenance.Restore, MemoryWikiProvenance.Unknown],
+            (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks.Select(block => block.Origin));
+    }
+
+    [PostgreSqlFact]
+    public async Task TheTwoStepChangeReviewLocatesThenEditsOnlyTheLocatedBlocks()
+    {
+        await using var f = await Fixture.Create();
+        var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "projects/harness", "Harness",
+            "# Harness\n\n- Repository: GitHub.\n- Releases need owner approval.\n- CI runs nightly.\n\nOwned by Kyle.", f.Token);
+        var said = await n.MessageAsync(n.WebConversation, "user", "We moved the repository to Forgejo today.", false, f.Token);
+        var request = await NominateAsync(f, "The Harness repository moved from GitHub to Forgejo.", [said], change: true, conflicts: [page.Path]);
+        var calls = new List<string>();
+        var handler = new SemanticNativeHandler((review, messages, source) =>
+        {
+            if (review) { calls.Add("review"); return Task.FromResult(SemanticApproval()); }
+            var instruction = messages[0].GetProperty("content").GetString();
+            if (instruction == MemoryCuratorChangeReview.LocatePrompt)
+            {
+                calls.Add("locate");
+                Assert.Equal("change_review", Mode(source));
+                return Task.FromResult<object>(new
+                {
+                    blocks = new[] { "b2" },
+                    newText = true,
+                    deletePages = Array.Empty<string>(),
+                    suppressMemoryIds = Array.Empty<string>(),
+                    decision = "change",
+                    reason = "The repository location changed.",
+                    loadPageIds = Array.Empty<string>()
+                });
+            }
+            calls.Add("edit");
+            Assert.Equal(MemoryCuratorChangeReview.EditPrompt, instruction);
+            Assert.Equal("change_edit", Mode(source));
+            Assert.False(source.TryGetProperty("pageDirectory", out _));
+            // Only the located block and its neighbours, the neighbours for reading only.
+            Assert.Equal(["[context] # Harness", "[b2 · unknown · ", "[context] - Releases need owner approval."],
+                source.GetProperty("existingPages")[0].GetProperty("blocks").EnumerateArray()
+                    .Select(block => block.GetString()!.StartsWith("[b2", StringComparison.Ordinal) ? block.GetString()![..16] : block.GetString()));
+            Assert.Equal(["b2"], source.GetProperty("located").GetProperty("blocks").EnumerateArray().Select(id => id.GetString()));
+            return Task.FromResult(ChangeDecision(source, [new { action = "replace", block = "b2", with = "Repository: Forgejo (until 2026-11-15: GitHub)." }],
+                "updated", [page.Path]));
+        });
+        Assert.Equal(1, await SemanticWorker(f, handler, changeProposer: ChangeProposer.TwoStep).ProcessAvailableAsync(f.Token));
+        Assert.Equal(["locate", "edit", "review"], calls);
+        Assert.Equal("# Harness\n\n- Repository: Forgejo (until 2026-11-15: GitHub).\n- Releases need owner approval.\n- CI runs nightly.\n\nOwned by Kyle.",
+            (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!.Markdown);
+        Assert.Equal("updated", await f.Value("SELECT curation_outcome->>'status' FROM memory_write_candidates WHERE id=@id", ("id", request)));
+    }
+
+    [PostgreSqlFact]
+    public async Task AWithdrawalOfARecallOnlyFactReachesItsChangeReviewAndSuppressesTheRecord()
+    {
+        await using var f = await Fixture.Create();
+        var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
+        var address = await n.MessageAsync(n.WebConversation, "user", "My home address is 12 Elm Street.", false, f.Token, at: DateTime.UtcNow.AddDays(-10));
+        var said = await n.MessageAsync(n.WebConversation, "user", "Please forget my home address.", false, f.Token);
+        var request = await NominateAsync(f, "The owner asked to forget their home address.", [said]);
+        var calls = new List<string>();
+        var handler = new SemanticNativeHandler((review, messages, source) =>
+        {
+            if (review) { calls.Add("review"); return Task.FromResult(SemanticApproval()); }
+            calls.Add(Mode(source));
+            // Round 38: nominations are reconciled against recall records too.
+            var record = source.GetProperty("existingMemories").EnumerateArray().Single(memory => memory.GetProperty("content").GetString()!.Contains("Elm", StringComparison.Ordinal));
+            Assert.Equal(address.ToString("D"), record.GetProperty("id").GetString());
+            if (Mode(source) == "additions_only")
+                return Task.FromResult<object>(new
+                {
+                    operations = Array.Empty<object>(),
+                    suppressMemoryIds = Array.Empty<string>(),
+                    loadPageIds = Array.Empty<string>(),
+                    outcomes = new[] { new { requestId = request.ToString("D"), status = "needs_change", reason = "Only a recall record holds the address.", pagePaths = Array.Empty<string>() } }
+                });
+            Assert.Empty(source.GetProperty("conflictPages").EnumerateArray());
+            return Task.FromResult(ChangeDecision(source, [], "updated", [], [address.ToString("D")]));
+        });
+        var worker = SemanticWorker(f, handler);
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal("pending/change/(none)/0", await f.Value(
+            "SELECT status || '/' || curation_stage || '/' || COALESCE(array_to_string(conflict_paths, ','), '(none)') || '/' || attempts FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        // A suppression-only change has no page diff for the semantic review (round 34 deviation 8) and is removed.
+        Assert.Equal(["additions_only", "change_review"], calls);
+        Assert.Equal("removed", await f.Value("SELECT curation_outcome->>'status' FROM memory_write_candidates WHERE id=@id", ("id", request)));
+        Assert.Equal(1L, await f.Value("SELECT count(*) FROM agent_memory_recall_suppressions WHERE memory_id=@id", ("id", address)));
+        Assert.Equal(0L, await f.Value("SELECT count(*) FROM agent_memory_wiki_pages WHERE owner_user_id=@owner"));
+    }
+
+    [PostgreSqlFact]
+    public async Task APageWithoutRecordedProvenanceResolvesFromItsCompleteSources()
+    {
+        await using var f = await Fixture.Create();
+        await f.Sql("""
+            INSERT INTO memory_write_candidates(id,owner_user_id,agent_id,action,content,content_hash,status,curation_outcome,created_at,updated_at)
+                VALUES(gen_random_uuid(),@owner,@agent,'remember','Old receipt.',sha256(convert_to('Old receipt.','UTF8')),'curated',
+                    '{"status":"applied","pagePaths":[]}',clock_timestamp()-interval '30 days',clock_timestamp()-interval '30 days');
+            """);
+        var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/ci", "CI", "CI runs on runner-3.\n\nBuilds take 4 minutes.", f.Token);
+        // Pages written before the page history have none (production at the release).
+        await f.Sql("DELETE FROM agent_memory_wiki_page_history WHERE page_id=@page", ("page", page.Id));
+        async Task SourceAsync(string authority, int daysAgo) => await f.Sql("""
+            INSERT INTO memory_write_candidates(id,owner_user_id,agent_id,action,content,content_hash,origin,effective_at,evidence_message_ids,
+                    status,curation_outcome,authority,created_at,updated_at)
+                VALUES(gen_random_uuid(),@owner,@agent,'remember','A CI report.',sha256(convert_to(gen_random_uuid()::text,'UTF8')),'dream',
+                    clock_timestamp()-make_interval(days => @days),ARRAY[gen_random_uuid()],'curated','{"status":"applied","pagePaths":["systems/ci"]}',
+                    @authority,clock_timestamp(),clock_timestamp());
+            """, ("authority", authority), ("days", daysAgo));
+        await SourceAsync(MemoryAuthority.Observed, 3);
+        await SourceAsync(MemoryAuthority.Reported, 2);
+        var resolved = (await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks;
+        // Every known source is an assistant report: so is every block, at the newest source's time.
+        Assert.All(resolved, block => Assert.Equal(MemoryAuthority.Reported, block.Origin));
+        Assert.True(resolved[0].At < DateTime.UtcNow.AddDays(-1));
+        // A person among the sources makes them unknown (person-established), at the newest known time.
+        await SourceAsync(MemoryAuthority.Direct, 1);
+        Assert.All((await f.Wiki.ProvenanceAsync(f.Owner, f.Agent, [page.Id], f.Token))[page.Id].Blocks,
+            block => Assert.Equal(MemoryWikiProvenance.Unknown, block.Origin));
     }
 
     [PostgreSqlTheory]
@@ -149,7 +287,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task AnInexactFindIsNamedAndTheOneCorrectionApplies()
+    public async Task AnUnknownBlockIsNamedAndTheOneCorrectionApplies()
     {
         await using var f = await Fixture.Create();
         var n = await MemoryNominationFixture.CreateAsync(f.ConnectionString, f.Owner, f.Token, createAgent: false, agent: f.Agent);
@@ -165,10 +303,10 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal("direct", edit.GetProperty("authority").GetString());
             Assert.Contains(".NET 10", Assert.Single(edit.GetProperty("excerpts").EnumerateArray()).GetProperty("text").GetString(), StringComparison.Ordinal);
             if (proposals == 1)
-                return Task.FromResult(ChangeDecision(source, [new { action = "replace", path = page.Path, find = "The build", with = "x" }], "updated", [page.Path]));
+                return Task.FromResult(ChangeDecision(source, [new { action = "replace", block = "b9", with = "x" }], "updated", [page.Path]));
             using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
-            Assert.Contains("occurs 2 times", feedback.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
-            return Task.FromResult(ChangeDecision(source, [new { action = "replace", path = page.Path, find = "uses .NET 9.", with = "uses .NET 10 (until 2026-11-15: .NET 9)." }], "updated", [page.Path]));
+            Assert.Contains("block b9, which is not a supplied block", feedback.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            return Task.FromResult(ChangeDecision(source, [new { action = "replace", block = "b1", with = "The build uses .NET 10 (until 2026-11-15: .NET 9)." }], "applied", [page.Path]));
         });
         Assert.Equal(1, await SemanticWorker(f, handler).ProcessAvailableAsync(f.Token));
         Assert.Equal(2, proposals);
@@ -200,7 +338,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             }
             // The corrected decision deliberately keeps the archive's historical mention.
             return Task.FromResult(ChangeDecision(source,
-                [new { action = "replace", path = page.Path, find = "The deploy host is atlas-01 in rack four.", with = "The deploy host is helios (until 2026-11-15: atlas-01)." }],
+                [new { action = "replace", block = "b1", with = "The deploy host is helios (until 2026-11-15: atlas-01)." }],
                 "updated", [page.Path]));
         });
         Assert.Equal(1, await SemanticWorker(f, handler).ProcessAvailableAsync(f.Token));
@@ -340,7 +478,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                     using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
                     Assert.Contains("wiki_semantic_authority_exceeded", feedback.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
                 }
-                return Task.FromResult(ChangeDecision(source, [new { action = "replace", path = page.Path, find = "coffee", with = "tea" }], "updated", [page.Path]));
+                return Task.FromResult(ChangeDecision(source, [new { action = "replace", block = "b1", with = "Kai prefers tea." }], "updated", [page.Path]));
             }
             reviews++;
             Assert.Contains("authority_exceeded", MemoryCuratorSemanticReview.Codes(change: true));

@@ -345,13 +345,18 @@ internal sealed partial class MemoryWikiStore
         if (detail.Entry.WithdrawnAt is not null && !confirmWithdrawn) return new(RestoreOutcome.ConfirmationRequired);
         var entry = detail.Entry;
         await MemoryWikiHistory.SetWriteContextAsync(connection, transaction, WikiWriteCause.Restore, token, restoredFrom: entry.Id);
+        // A restore is the owner's act: blocks the page still holds keep their provenance, the others are the owner's now.
+        var current = detail.CurrentRevision is null ? null
+            : (await MemoryWikiProvenance.LoadAsync(connection, transaction, owner, agent, [entry.PageId], token)).GetValueOrDefault(entry.PageId);
+        var provenance = MemoryWikiProvenance.Carry(current?.Pairs ?? [], detail.Markdown,
+            new(MemoryWikiProvenance.Restore, null, MemoryWikiProvenance.OwnerSubject, null, DateTime.UtcNow));
         await using var write = new NpgsqlCommand(detail.CurrentRevision is null ? """
-            INSERT INTO agent_memory_wiki_pages (id, owner_user_id, agent_id, path, title, markdown)
-            VALUES (@page, @owner, @agent, @path, @title, @markdown)
+            INSERT INTO agent_memory_wiki_pages (id, owner_user_id, agent_id, path, title, markdown, block_provenance)
+            VALUES (@page, @owner, @agent, @path, @title, @markdown, @provenance::jsonb)
             ON CONFLICT (owner_user_id, agent_id, path) DO NOTHING
             RETURNING id, path, title, markdown, created_at, updated_at, revision;
             """ : """
-            UPDATE agent_memory_wiki_pages SET title = @title, markdown = @markdown,
+            UPDATE agent_memory_wiki_pages SET title = @title, markdown = @markdown, block_provenance = @provenance::jsonb,
                 updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
             WHERE owner_user_id = @owner AND agent_id = @agent AND id = @page AND revision = @expected
               AND (title, markdown) IS DISTINCT FROM (@title, @markdown)
@@ -363,6 +368,7 @@ internal sealed partial class MemoryWikiStore
         write.Parameters.AddWithValue("path", entry.Path);
         write.Parameters.AddWithValue("title", entry.Title);
         write.Parameters.AddWithValue("markdown", detail.Markdown);
+        write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(provenance));
         write.Parameters.Add("expected", NpgsqlDbType.Bigint).Value = (object?)expectedRevision ?? DBNull.Value;
         WikiPage? page = null;
         await using (var reader = await write.ExecuteReaderAsync(token))

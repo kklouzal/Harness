@@ -510,9 +510,11 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         }
     }
 
-    private static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true) =>
+    private static MemoryCuratorWorker SemanticWorker(Fixture fixture, HttpMessageHandler handler, bool tensorFold = true,
+        ChangeProposer changeProposer = MemoryCuratorChangeReview.DefaultProposer) =>
         MemoryWikiStorePostgreSqlTests.CreateWorker(fixture.Queue, fixture.Wiki, fixture.Owner, handler,
-            fixtureAnswersMeasurement: !tensorFold, providerType: tensorFold ? ProviderTypes.TensorFold : ProviderTypes.Vllm);
+            fixtureAnswersMeasurement: !tensorFold, providerType: tensorFold ? ProviderTypes.TensorFold : ProviderTypes.Vllm,
+            changeProposer: changeProposer);
 
     private static async Task<Guid> EnqueueSemanticSourceAsync(Fixture fixture, MemoryEditAction action, bool dream, string? contentOverride = null)
     {
@@ -551,7 +553,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             var schema = body.RootElement.GetProperty("response_format").GetProperty("json_schema");
             // Reviews always think; proposals think on TensorFold (this handler's native counts) in additions-only batches.
             var thinking = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
-            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() is "additions_only" or "change_review", thinking);
+            Assert.Equal(review || requireNativeCounts && source.RootElement.GetProperty("editMode").GetString() is "additions_only" or "change_review" or "change_edit", thinking);
             var budget = body.RootElement.TryGetProperty("thinking_budget", out var budgetValue) ? budgetValue.GetInt32() : (int?)null;
             if (review)
             {
@@ -561,7 +563,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             else
             {
                 Assert.Equal(thinking ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, 32768) : null, budget);
-                MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
+                // The two-step change review's locate step returns no outcomes.
+                if (schema.GetProperty("name").GetString() != "memory_curator_change_locate")
+                    MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
             }
             if (path == "/v1/tokenize")
             {

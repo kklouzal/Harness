@@ -16,7 +16,8 @@ internal sealed class MemoryCuratorWorker(
     IRuntimeSettingsAccessor? runtimeSettings = null,
     BackgroundProviderLoadGate? loadGate = null,
     OwnerWorkFence? ownerWork = null,
-    UserNotificationBroadcaster? notifications = null) : BackgroundService
+    UserNotificationBroadcaster? notifications = null,
+    ChangeProposer changeProposer = MemoryCuratorChangeReview.DefaultProposer) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -373,13 +374,14 @@ internal sealed class MemoryCuratorWorker(
         // The advertised context sets the attempt's thinking caps and admission, and it changes with TensorFold's profile, so
         // it is part of the key too. TensorFold reports no build identity; an upgrade at an unchanged context stays uncovered.
         var providerContext = wikiRevision is null ? null : await AdvertisedContextAsync(providerAdapters, provider, token);
-        // A change review starts from the pages the additive pass named, as they are now (E29).
+        // A change review starts from the pages the additive pass named, as they are now (E29); a nomination that conflicts
+        // only with a recall record names none (round 38).
         var conflictPages = new List<MemoryWikiStore.WikiPage>();
         if (mode == CuratorMode.Change)
         {
             foreach (var path in first.ConflictPaths)
                 if (await wikiStore.GetAsync(first.OwnerUserId, first.AgentId, path, token) is { } page) conflictPages.Add(page);
-            if (conflictPages.Count == 0)
+            if (conflictPages.Count == 0 && first.ConflictPaths.Count > 0)
                 return new([], [], [], [])
                 {
                     Requests = requests,
@@ -401,6 +403,11 @@ internal sealed class MemoryCuratorWorker(
         var context = SelectContextPages(relevant.Concat(recentPages).DistinctBy(page => page.Id).ToArray()).ToList();
         if (conflictPages.Any(page => context.All(item => item.PageId != page.Id)))
             throw new MemoryCurationDeferredException("A conflicting page does not fit the change review's bounded context; nothing was applied.");
+        // The change review addresses blocks: every supplied page as numbered blocks with their provenance (round 38).
+        var view = mode == CuratorMode.Change
+            ? new MemoryCuratorChangeReview.BlockView().Include(context,
+                await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, context.Select(page => page.PageId).ToArray(), token))
+            : null;
         IReadOnlyList<StoredMemorySearchResult> explicitMemories = [];
         IReadOnlyList<MemoryStore.MemoryRecallSource> sourceMemories = [];
         if (reconciliationQuery is not null)
@@ -439,6 +446,10 @@ internal sealed class MemoryCuratorWorker(
             }
         }
         var history = new List<HarnessMessage>();
+        var twoStep = mode == CuratorMode.Change && changeProposer == ChangeProposer.TwoStep;
+        // The two-step change review's located change, and the locate step's own correction (round 38 item 7).
+        MemoryCuratorChangeReview.Located? located = null;
+        var locateHistory = new List<HarnessMessage>();
         var repaired = false; var expanded = false; var duplicatesScanned = false;
         var semanticReviewRejected = false;
         while (true)
@@ -474,7 +485,7 @@ internal sealed class MemoryCuratorWorker(
                 directoryIsPartial = true,
                 remainingContextRequests = expanded ? 0 : 1,
                 remainingRepairs = repaired ? 0 : 1,
-                existingPages = context.Select(page => page.Payload),
+                existingPages = view is null ? context.Select(page => (object)page.Payload) : context.Select(view.Payload),
                 existingMemories = memories,
                 existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Markdown).Issues).Take(24)
             };
@@ -492,17 +503,55 @@ internal sealed class MemoryCuratorWorker(
                     && prior.Attempts.SequenceEqual(requests.Select(request => request.Attempts)))
                     throw new CuratorRepeatedFailureException(prior.Category, prior.Detail);
             }
-            var content = await CompleteAsync(providerAdapters, provider, source, token, history,
-                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
-                mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds,
-                promptCaching: runtimeSettings is null
-                    ? HarnessPromptCaching.NoReuse
-                    : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory));
+            var caching = runtimeSettings is null
+                ? HarnessPromptCaching.NoReuse
+                : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory);
+            string content;
+            if (!twoStep)
+                content = await CompleteAsync(providerAdapters, provider, source, token, history,
+                    allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                    mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
+                    blockIds: view?.Ids(context));
+            else
+            {
+                // Locate (again after a context expansion or a correction of the locate answer), then edit only what it
+                // located; a located change without new text or blocks needs no edit step.
+                if (located is null)
+                {
+                    var answer = await CompleteAsync(providerAdapters, provider, source, token, locateHistory,
+                        allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                        mode: mode, promptCaching: caching, instruction: MemoryCuratorChangeReview.LocatePrompt,
+                        schema: MemoryCompletionSchemas.ChangeLocate(view!.Ids(context)));
+                    if (input is not null) attempt.Input = input;
+                    try { located = MemoryCuratorChangeReview.ParseLocate(answer, view); }
+                    catch (Exception exception) when (!repaired && exception is WikiEditorialException or ProviderProtocolException)
+                    {
+                        repaired = true;
+                        locateHistory.Clear();
+                        locateHistory.Add(HarnessMessage.Assistant(answer));
+                        locateHistory.Add(HarnessMessage.User(JsonSerializer.Serialize(new
+                        {
+                            origin = "harness_curator_validation",
+                            applied = false,
+                            error = TextBounds.BoundDiagnostic(exception.Message, 3500),
+                            instruction = CorrectionInstruction
+                        })));
+                        continue;
+                    }
+                    history.Clear();
+                }
+                content = located.NeedsEdit
+                    ? await CompleteAsync(providerAdapters, provider, BuildEditSource(sourcePayload, located, context, view!), token, history,
+                        allowAdmissionShrink: false, completionTokens: CompletionReserve(requests, context), mode: mode,
+                        requestIds: admittedRequestIds, promptCaching: caching, instruction: MemoryCuratorChangeReview.EditPrompt,
+                        blockIds: located.Blocks.Order(StringComparer.Ordinal).ToArray(), addition: located.NewText)
+                    : MemoryCuratorChangeReview.DecisionWithoutEdit(located, first.Id, conflictPages.Select(page => page.Path).ToArray());
+            }
             if (input is not null) attempt.Input = input;
             try
             {
                 var proof = context.Select(page => new MemoryEditQueue.ContextPage(page.Path, page.PageId, page.PageUpdatedAt)).ToArray();
-                var parsed = ParseDecision(content, context, mode);
+                var parsed = ParseDecision(content, context, mode, view);
                 // A decision that also asks for pages whose complete bodies are already supplied asks for nothing: those
                 // ids are dropped and the decision stands (production 2026-11-12/13: gemma4 appended such an id to a
                 // complete decision, was told a context request holds only loadPageIds, and then asked for the
@@ -533,6 +582,8 @@ internal sealed class MemoryCuratorWorker(
                         loaded.Add(page);
                     }
                     context = ExpandContext(context, loaded);
+                    view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, loaded.Select(page => page.Id).ToArray(), token));
+                    located = null;
                     // The next source contains the expanded full-page view.
                     // Keep any earlier rejected proposal and its correction:
                     // history contains neither the old source nor this load
@@ -542,10 +593,14 @@ internal sealed class MemoryCuratorWorker(
                     continue;
                 }
                 if (mode == CuratorMode.Revision) parsed = parsed with { Outcomes = NormalizeRevisionOutcomes(requests, parsed.Outcomes) };
+                if (mode == CuratorMode.Change) parsed = MemoryCuratorChangeReview.DeriveOutcome(parsed);
                 MemoryWikiEditorial.ValidateSuppressions(requests, parsed.SuppressedMemoryIds, proofMemories);
-                MemoryWikiEditorial.ValidateOutcomes(requests, parsed, proof, mode);
+                MemoryWikiEditorial.ValidateOutcomes(requests, parsed, proof, mode, recallSupplied: memories.Count > 0);
                 if (mode == CuratorMode.Change)
-                    MemoryCuratorChangeReview.ValidateGates(first, parsed, parsed.Diffs, newerThanSources);
+                {
+                    if (twoStep && located!.NeedsEdit) MemoryCuratorChangeReview.ValidateLocated(parsed.Diffs, located);
+                    MemoryCuratorChangeReview.ValidateGates(first, parsed, parsed.Diffs, newerThanSources, view!, context);
+                }
                 await wikiStore.ValidateProposalAsync(first.OwnerUserId, first.AgentId, parsed.Operations,
                     requests.Any(request => request.Action == MemoryEditAction.Forget), token);
                 // Gate 4 (design 7.2): obsolete text removed here may also stand on other pages. They are named once, and
@@ -564,7 +619,17 @@ internal sealed class MemoryCuratorWorker(
                         {
                             expanded = true;
                             context = ExpandContext(context, unsupplied);
+                            view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, unsupplied.Select(page => page.Id).ToArray(), token));
                         }
+                        // The two-step edit may now also edit the blocks of those pages that hold the removed text.
+                        if (twoStep && located is not null)
+                            located = located with
+                            {
+                                Blocks = located.Blocks.Concat(MemoryCuratorChangeReview.BlocksContaining(view!,
+                                    context.Where(page => others.Any(other => other.Id == page.PageId)),
+                                    MemoryCuratorChangeReview.RemovedTexts(parsed.Diffs))).Take(MemoryCuratorChangeReview.MaxLocatedBlocks * 2)
+                                    .ToHashSet(StringComparer.Ordinal)
+                            };
                         history.Clear();
                         history.Add(HarnessMessage.Assistant(content));
                         history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
@@ -612,6 +677,21 @@ internal sealed class MemoryCuratorWorker(
             {
                 repaired = true;
                 history.Clear();
+                if (twoStep && located is { NeedsEdit: false })
+                {
+                    // The decision came from the locate answer alone: that step is corrected and run again.
+                    locateHistory.Clear();
+                    locateHistory.Add(HarnessMessage.Assistant(located.Raw));
+                    locateHistory.Add(HarnessMessage.User(JsonSerializer.Serialize(new
+                    {
+                        origin = "harness_curator_validation",
+                        applied = false,
+                        error = TextBounds.BoundDiagnostic(exception.Message, 3500),
+                        instruction = CorrectionInstruction
+                    })));
+                    located = null;
+                    continue;
+                }
                 history.Add(HarnessMessage.Assistant(content));
                 history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
                 {
@@ -712,7 +792,28 @@ internal sealed class MemoryCuratorWorker(
         }, SourceJson);
     }
 
-    // The change reviewer judges Core's diff of each model operation (design 8), never whole rewritten pages.
+    // The two-step edit step's input (round 38 item 7): the request and its evidence as the locate step saw them, and of
+    // the pages only the located blocks with their neighbours, the located change and the recall records.
+    internal static string BuildEditSource(object curatorSource, MemoryCuratorChangeReview.Located located,
+        IReadOnlyList<SelectedContextPage> context, MemoryCuratorChangeReview.BlockView view)
+    {
+        var source = JsonSerializer.SerializeToNode(curatorSource, SourceJson)!.AsObject();
+        source["editMode"] = "change_edit";
+        foreach (var name in new[] { "pageDirectory", "directoryIsPartial", "remainingContextRequests", "existingLint" }) source.Remove(name);
+        source["existingPages"] = JsonSerializer.SerializeToNode(context.Select(page => view.EditPayload(page, located.Blocks)).OfType<object>().ToArray(), SourceJson);
+        source["located"] = JsonSerializer.SerializeToNode(new
+        {
+            blocks = located.Blocks.Order(StringComparer.Ordinal).ToArray(),
+            newText = located.NewText,
+            deletePages = located.DeletePages,
+            suppressMemoryIds = located.SuppressMemoryIds,
+            reason = located.Reason
+        }, SourceJson);
+        return source.ToJsonString(SourceJson);
+    }
+
+    // The change reviewer judges Core's diff of each model operation (design 8), never whole rewritten pages; a block edit
+    // names the block and its provenance.
     internal static string BuildChangeReviewSource(object curatorSource, ParsedCuratorDecision proposal) =>
         JsonSerializer.Serialize(new
         {
@@ -724,6 +825,8 @@ internal sealed class MemoryCuratorWorker(
                 {
                     diff.Action,
                     diff.Path,
+                    diff.Block,
+                    source = diff.Origin,
                     diff.Title,
                     removed = diff.Removed,
                     added = diff.Added,
@@ -738,8 +841,9 @@ internal sealed class MemoryCuratorWorker(
     internal static string? BuildReconciliationQuery(
         IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests)
     {
+        // Nominations too (round 38): a withdrawal or correction of a fact only a recall record holds can reach its change review.
         var contents = requests
-            .Where(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget)
+            .Where(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget or MemoryEditAction.Nominate)
             .Select(request => request.Content)
             .ToArray();
         return BuildQuery(contents);
@@ -822,10 +926,11 @@ internal sealed class MemoryCuratorWorker(
         int completionTokens = MaxCompletionTokens,
         HarnessPromptCaching promptCaching = HarnessPromptCaching.NoReuse,
         CuratorMode mode = CuratorMode.Revision, IReadOnlyList<Guid>? requestIds = null,
-        IReadOnlyList<Guid>? needsChangeIds = null)
+        IReadOnlyList<Guid>? needsChangeIds = null, string? instruction = null, HarnessJsonSchema? schema = null,
+        IReadOnlyList<string>? blockIds = null, bool addition = true)
     {
         if (completionTokens is < 4096 or > MaxCompletionTokens) throw new ArgumentOutOfRangeException(nameof(completionTokens));
-        HarnessMessage[] messages = [HarnessMessage.Instruction(mode == CuratorMode.Change ? MemoryCuratorChangeReview.Prompt : SystemPrompt),
+        HarnessMessage[] messages = [HarnessMessage.Instruction(instruction ?? (mode == CuratorMode.Change ? MemoryCuratorChangeReview.Prompt : SystemPrompt)),
             HarnessMessage.User(source), .. (feedback ?? [])];
         if (HarnessTranscript.MeasureUtf8(messages) > HarnessProviderLimits.MaxAggregateContextContentBytes)
         {
@@ -863,7 +968,7 @@ internal sealed class MemoryCuratorWorker(
         int? thinkingBudget = provider.Type == ProviderTypes.TensorFold && mode != CuratorMode.Revision
             ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,
-            JsonSchema: MemoryCompletionSchemas.CuratorForRequests(mode, requestIds, needsChangeIds),
+            JsonSchema: schema ?? MemoryCompletionSchemas.CuratorForRequests(mode, requestIds, needsChangeIds, blockIds, addition),
             ThinkingTokenBudget: thinkingBudget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance);
         var allowance = ReasoningBudgetPolicy.CompletionAllowance(completionTokens, thinkingBudget);
         try
@@ -1079,14 +1184,15 @@ internal sealed class MemoryCuratorWorker(
     }
 
     internal static ParsedCuratorDecision ParseDecision(JsonElement root,
-        IReadOnlyList<SelectedContextPage>? context, CuratorMode mode)
+        IReadOnlyList<SelectedContextPage>? context, CuratorMode mode, MemoryCuratorChangeReview.BlockView? view = null)
     {
         if (mode != CuratorMode.Change) return ParseDecision(root, context, allowReplacement: mode == CuratorMode.Revision);
         MemoryWikiValidation.ValidateModelText(root);
         if (root.ValueKind != JsonValueKind.Object
             || !HasExactProperties(root, ["operations", "suppressMemoryIds", "outcomes", "loadPageIds"]))
             throw new ProviderProtocolException("Memory curator returned invalid operations.");
-        var (operations, diffs) = MemoryCuratorChangeReview.ParseOperations(root.GetProperty("operations"), context ?? []);
+        var (operations, diffs) = MemoryCuratorChangeReview.ParseOperations(root.GetProperty("operations"), context ?? [],
+            view ?? new MemoryCuratorChangeReview.BlockView().Include(context ?? [], new Dictionary<Guid, MemoryWikiProvenance.PageProvenance>()));
         return ParseTail(root, new ParsedCuratorDecision(operations, []) { Diffs = diffs });
     }
 
@@ -1301,7 +1407,7 @@ internal sealed class MemoryCuratorWorker(
         ParseDecision(json, context, allowReplacement ? CuratorMode.Revision : CuratorMode.AdditionsOnly);
 
     internal static ParsedCuratorDecision ParseDecision(string json,
-        IReadOnlyList<SelectedContextPage>? context, CuratorMode mode)
+        IReadOnlyList<SelectedContextPage>? context, CuratorMode mode, MemoryCuratorChangeReview.BlockView? view = null)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxResponseBytes)
             throw new ProviderProtocolException("Memory curator decision exceeded its size limit.");
@@ -1313,7 +1419,7 @@ internal sealed class MemoryCuratorWorker(
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 16
             });
-            return ParseDecision(decision.RootElement, context, mode);
+            return ParseDecision(decision.RootElement, context, mode, view);
         }
         catch (JsonException exception)
         {

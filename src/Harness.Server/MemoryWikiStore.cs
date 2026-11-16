@@ -168,6 +168,14 @@ internal sealed partial class MemoryWikiStore
         return page;
     }
 
+    // The block provenance of these pages' current bodies (MemoryWikiProvenance.LoadAsync), for the change review's view.
+    internal async Task<IReadOnlyDictionary<Guid, MemoryWikiProvenance.PageProvenance>> ProvenanceAsync(Guid ownerUserId, Guid agentId,
+        IReadOnlyCollection<Guid> pageIds, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        return await MemoryWikiProvenance.LoadAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, agentId, pageIds, cancellationToken);
+    }
+
     private static WikiPage ReadPage(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
         reader.GetDateTime(4), reader.GetDateTime(5), reader.GetInt64(6));
@@ -597,7 +605,8 @@ internal sealed partial class MemoryEditQueue
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
         if (outcomes is not null)
-            MemoryWikiEditorial.ValidateOutcomes(requests, new(operations, suppressedMemoryIds) { Outcomes = outcomes }, suppliedContext);
+            MemoryWikiEditorial.ValidateOutcomes(requests, new(operations, suppressedMemoryIds) { Outcomes = outcomes }, suppliedContext,
+                recallSupplied: suppliedMemories.Count > 0);
         if (suppliedContext.Select(page => page.Path).Distinct(StringComparer.Ordinal).Count() != suppliedContext.Count
             || suppliedContext.Select(page => page.Id).Distinct().Count() != suppliedContext.Count
             || suppliedMemories.Select(memory => memory.Id).Distinct().Count() != suppliedMemories.Count)
@@ -744,6 +753,12 @@ internal sealed partial class MemoryEditQueue
             if (matched != suppliedContext.Count) return false;
         }
 
+        // Block provenance (MemoryWikiProvenance): each changed page's blocks as they are now, under the locks taken above;
+        // its unchanged blocks keep their sources, and new or changed ones take the writer's.
+        var priorProvenance = await MemoryWikiProvenance.LoadAsync(connection, transaction, first.OwnerUserId, first.AgentId,
+            operations.Where(operation => operation.Action == CuratorPageAction.Upsert && operation.ExistingPageId.HasValue)
+                .Select(operation => operation.ExistingPageId!.Value).ToArray(), cancellationToken);
+        var writtenAt = DateTime.UtcNow;
         foreach (var operation in operations.OrderBy(operation => operation.Path, StringComparer.Ordinal))
         {
             // Row locks cannot protect a missing path: the editorial lock taken above (held by every
@@ -793,14 +808,14 @@ internal sealed partial class MemoryEditQueue
                   AND id = @existing_page_id AND updated_at = @existing_updated_at;
                 """ : validExisting ? """
                 UPDATE agent_memory_wiki_pages
-                SET title = @title, markdown = @markdown,
+                SET title = @title, markdown = @markdown, block_provenance = @provenance::jsonb,
                     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                 WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = @path
                   AND id = @existing_page_id AND updated_at = @existing_updated_at;
                 """ : """
                 INSERT INTO agent_memory_wiki_pages (
-                    id, owner_user_id, agent_id, path, title, markdown)
-                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @path, @title, @markdown)
+                    id, owner_user_id, agent_id, path, title, markdown, block_provenance)
+                VALUES (gen_random_uuid(), @owner_user_id, @agent_id, @path, @title, @markdown, @provenance::jsonb)
                 ON CONFLICT (owner_user_id, agent_id, path) DO NOTHING;
                 """;
             await using var write = new NpgsqlCommand(writeSql, connection, transaction);
@@ -811,6 +826,9 @@ internal sealed partial class MemoryEditQueue
             {
                 write.Parameters.AddWithValue("title", operation.Title!);
                 write.Parameters.AddWithValue("markdown", operation.Markdown!);
+                var prior = validExisting && priorProvenance.TryGetValue(operation.ExistingPageId!.Value, out var page) ? page.Pairs : [];
+                write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(MemoryWikiProvenance.Carry(prior, operation.Markdown!,
+                    MemoryWikiProvenance.BatchWriter(requests, outcomes, operation.Path, writtenAt))));
             }
             if (validExisting)
             {
@@ -863,10 +881,11 @@ internal sealed partial class MemoryEditQueue
         }
         foreach (var (id, outcome) in waiting)
         {
-            // Pending again without an attempt or a delay; the claim takes it alone as the ordered head (ClaimBatchAsync).
+            // Pending again without an attempt or a delay; the claim takes it alone as the ordered head (ClaimBatchAsync). A
+            // nomination that conflicts only with a recall record names no page (NULL).
             await using var wait = new NpgsqlCommand("""
                 UPDATE memory_write_candidates
-                SET status='pending', curation_stage='change', conflict_paths=@paths, locked_at=NULL, lease_id=NULL,
+                SET status='pending', curation_stage='change', conflict_paths=NULLIF(@paths, '{}'::text[]), locked_at=NULL, lease_id=NULL,
                     available_at=clock_timestamp(), last_error=NULL, updated_at=clock_timestamp()
                 WHERE id=@id AND status='processing' AND lease_id=@lease_id AND action='nominate';
                 """, connection, transaction);
