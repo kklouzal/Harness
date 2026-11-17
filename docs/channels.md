@@ -803,29 +803,8 @@ the speaker names they supplied are not shown, and the next transcript starts th
 history again. Context is ephemeral: room/session
 changes, loss of listening authority, account shutdown and server restart retire
 it. Late transcription results from a retired session cannot populate its
-replacement. This is recent speech context, not a permanent channel recording.
-
-**Speech audio.** Besides the transcripts, each speaker's utterance audio (the
-bridge's 16 kHz mono WAV of each utterance that produced a transcript) is kept in
-the server's memory for [`generate_audio`'s `speech:NAME` source](media.md#audio-sources),
-so the agent can make music from what someone just said. It is held for **5 minutes**
-from the end of each utterance and never written to disk, the database, a log or a
-transcript; the spooled WAV is still deleted after transcription as before. A
-speaker's audio is dropped as soon as they leave the room (a rejoin starts from
-nothing), and all of a room's audio is dropped with its context: a session or room
-change, a new binding route (another Administrator's binding, a reopened one), loss
-of listening authority, account shutdown and server restart. A room holds at most
-64 MiB of it (about 35 minutes of speech across its speakers); past that its oldest
-audio goes first. It is read only through the binding route it was captured for,
-by a run of the conversation bound to that room, by the speaker's visible name; it
-covers every participant whose speech becomes context, not only allowed users, and
-anyone who can address the agent can ask for it. Harness sends it nowhere except, on
-such a request, as the source of that one generation: decoded in memory (piped
-through ffmpeg, never a file) and uploaded to the music provider. The provider keeps
-its upload under its own policy, outside Harness's control: the GB10 Stable Audio
-server's Gradio stores uploads in its memory-backed `/tmp/gradio` and deletes them
-once they are a day old (checked hourly), and the clip made from it is kept like any
-generated clip. A server restart, a leave or the five minutes do not reach that copy.
+replacement. This is recent speech context, not retained raw audio or a permanent
+channel recording.
 
 Recent transcripts default to 30 minutes of retention, and departed participants
 default to 10 minutes. Separate deployment settings control these windows and

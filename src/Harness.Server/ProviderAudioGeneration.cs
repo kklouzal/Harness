@@ -176,8 +176,8 @@ internal static class GenerateAudioTool
     internal const string Name = "generate_audio";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "A new version, remix, cover or extension of existing audio (a clip, file, YouTube link, the song that just played, " +
-        "what someone said) needs source. Play a real sound only when the person asks to hear one, or a scene or game you are running reaches one: music (a " +
+        "A new version, remix, cover or extension of existing audio (a clip, file, YouTube link, the song that just played) " +
+        "needs source. Play a real sound only when the person asks to hear one, or a scene or game you are running reaches one: music (a " +
         "song, jingle, soundtrack, fanfare or lullaby), humming or whistling, a beat, ambience, or a sound effect or imitation, " +
         "e.g. 'it's too quiet in here, put something on', 'what does X sound like?', 'set the scene', the bard picks up her lute. " +
         "Everything else is words, never sound: jokes, puns, stories, poems, songs or tributes in your own words, praise, " +
@@ -233,8 +233,8 @@ internal static class GenerateAudioTool
                 {
                     type = "string",
                     maxLength = AudioSourceReference.MaxCharacters,
-                    description = "The existing audio: a workspace_path (whole), a YouTube link, played (song playing or just played; " +
-                        "played:2 before it) or speech:NAME (NAME's voice, last 5 min)."
+                    description = "The existing audio: a workspace_path (whole), a YouTube link or played (song playing or just played; " +
+                        "played:2 before it)."
                 },
                 strength = new
                 {

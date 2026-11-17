@@ -67,23 +67,6 @@ public sealed class AudioSourceTests : IDisposable
     }
 
     [Fact]
-    public async Task AWaveOnStandardInputDecodesWithoutAnyFile()
-    {
-        // As speech is decoded: a 16 kHz mono WAV in memory, piped to ffmpeg.
-        var pcm = new byte[16_000 * 2 * 3];
-        for (var index = 0; index < pcm.Length / 2; index++)
-            BitConverter.TryWriteBytes(pcm.AsSpan(index * 2), (short)(8_000 * Math.Sin(index * 2 * Math.PI * 440 / 16_000)));
-        var input = new byte[44 + pcm.Length];
-        AudioSourceResolver.WriteWaveHeader(input, 16_000, 1, (uint)pcm.Length);
-        pcm.CopyTo(input, 44);
-        var (wave, seconds) = await new AudioSourceResolver(Configuration()).DecodeAsync(null, input, 2,
-            TestContext.Current.CancellationToken);
-        Assert.Equal(2, seconds, 2);
-        Assert.Equal(44 + 2 * AudioSourceResolver.BytesPerSecond, wave.Length);
-        Assert.Equal(44_100, BitConverter.ToInt32(wave.Span[24..]));
-    }
-
-    [Fact]
     public async Task AVideosAudioIsUsedAndAFileWithoutAudioOrOutsideTheWorkspaceFailsClearly()
     {
         Tone(Path.Combine(Workspace, "clip.mp4"), 3, "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=3", "-map", "1:v", "-map", "0:a",

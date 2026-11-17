@@ -554,7 +554,6 @@ public sealed class StableAudioProviderTests
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","strength":0.4,"section_start":1,"section_end":2}""", "strength is for a variation")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played:11"}""", "played:N")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played:0"}""", "played:N")]
-    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"speech: [ ] "}""", "speaker's name")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":""}""", "source")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"a\nb"}""", "source")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","strength":"high"}""", "must be a number")]
@@ -585,7 +584,6 @@ public sealed class StableAudioProviderTests
     [InlineData("""{"source":"Played","strength":0}""", "Played", "played", 1, "variation")]
     [InlineData("""{"source":"last_clip"}""", "LastClip", "last_clip", 1, "variation")]
     [InlineData("""{"source":"played:3","section_start":0,"section_end":12}""", "Played", "played", 3, "section")]
-    [InlineData("""{"source":"speech:  Ann  Lee "}""", "Speech", "Ann Lee", 1, "variation")]
     [InlineData("""{"source":".harness/outbox/1b4e28ba-2fa1-11d2-883f-0016d3cca427/music.ogg","section_start":10,"section_end":12}""",
         "File", ".harness/outbox/1b4e28ba-2fa1-11d2-883f-0016d3cca427/music.ogg", 1, "section")]
     public void SourcesParseIntoTheirKindAndMode(string extra, string kind, string value, int number, string mode)
@@ -937,7 +935,7 @@ public sealed class StableAudioLiveTests
             await File.WriteAllBytesAsync(Path.Combine(directory, "original.ogg"), original.Content, token);
             var resolver = new AudioSourceResolver(new Microsoft.Extensions.Configuration.ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = "Host=unused" }).Build());
-            var (wave, sourceSeconds) = await resolver.DecodeAsync(Path.Combine(directory, "original.ogg"), null, 10, token);
+            var (wave, sourceSeconds) = await resolver.DecodeAsync(Path.Combine(directory, "original.ogg"), 10, token);
             Assert.Equal(6, sourceSeconds, 1);
             var source = new AudioSourceReference(AudioSourceKind.File, "music.ogg");
             foreach (var (label, request) in new (string, ProviderAudioGenerationRequest)[]
