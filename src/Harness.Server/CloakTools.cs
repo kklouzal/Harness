@@ -125,7 +125,7 @@ internal static class CloakTools
         "(default), next, now (replaces the current song); pause (keeps the place; a plain \"stop\" is " +
         "pause); resume; skip; clear (only when asked to clear or empty the queue); shuffle; volume (level " +
         "1-10, 10 is full track level, or change: 1 or 2 for a bit louder, -1 or -2 for a bit quieter); " +
-        "remove (track number from status); status (now playing, queue, volume, recent failures, recently played).\nAnswer in " +
+        "remove (track number from status); status (now and recently played, queue, volume, failures).\nAnswer in " +
         "one short sentence naming what you chose; never read links aloud.",
         JsonSerializer.SerializeToElement(new
         {
