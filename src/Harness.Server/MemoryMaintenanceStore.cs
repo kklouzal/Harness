@@ -659,9 +659,10 @@ internal sealed partial class MemoryMaintenanceStore
         int nextCharacterOffset,
         bool stageComplete,
         CancellationToken cancellationToken = default,
-        bool continueToSkillStage = false) =>
+        bool continueToSkillStage = false,
+        DreamSelfTuning.Attempt? attempt = null) =>
         RecordDreamChunkAsync(run, page, suppliedMessages, edits, nextItemCursor,
-            nextCharacterOffset, stageComplete, unprocessable: false, continueToSkillStage, cancellationToken);
+            nextCharacterOffset, stageComplete, unprocessable: false, continueToSkillStage, attempt, cancellationToken);
 
     // The single message at the cursor was reviewed, alone, and still drew no valid
     // decision. Its stage advances past it with an 'unprocessable' receipt, so the page
@@ -672,11 +673,12 @@ internal sealed partial class MemoryMaintenanceStore
         DreamPage page,
         DreamMessage suppliedMessage,
         CancellationToken cancellationToken = default,
-        bool continueToSkillStage = false)
+        bool continueToSkillStage = false,
+        DreamSelfTuning.Attempt? attempt = null)
     {
         var nextItemCursor = page.StageItemCursor + 1;
         return RecordDreamChunkAsync(run, page, [suppliedMessage], [], nextItemCursor, 0,
-            nextItemCursor == page.Messages.Count, unprocessable: true, continueToSkillStage, cancellationToken);
+            nextItemCursor == page.Messages.Count, unprocessable: true, continueToSkillStage, attempt, cancellationToken);
     }
 
     // Whether the conversation was idle for DreamIdlePeriod at the run's cutoff: no message and no run activity in that
@@ -780,7 +782,8 @@ internal sealed partial class MemoryMaintenanceStore
         int failedMessageCount,
         int budgetTokens,
         string error,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        DreamSelfTuning.Attempt? attempt = null)
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
             || page.ConversationId != run.ConversationId || failedMessageCount < 1 || budgetTokens < 1
@@ -838,8 +841,55 @@ internal sealed partial class MemoryMaintenanceStore
             record.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
             if (await record.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
+        if (attempt is not null)
+            await RecordDreamAttemptAsync(connection, transaction, run, page, retryUntilItem, DreamSelfTuning.Narrowed,
+                attempt, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    // One Dream chunk attempt (DreamSelfTuning), in the transition that settles it, with the retention bound.
+    private static async Task RecordDreamAttemptAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, MaintenanceRun run, DreamPage page, int endItem,
+        string outcome, DreamSelfTuning.Attempt attempt, CancellationToken cancellationToken)
+    {
+        await using var insert = new NpgsqlCommand(DreamSelfTuning.InsertSql, connection, transaction);
+        insert.Parameters.AddWithValue("id", run.Id);
+        insert.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        insert.Parameters.AddWithValue("agent_id", run.AgentId);
+        insert.Parameters.AddWithValue("attempt_page_id", page.Id);
+        insert.Parameters.AddWithValue("attempt_stage", (short)page.Stage);
+        insert.Parameters.AddWithValue("attempt_item_cursor", page.StageItemCursor);
+        insert.Parameters.AddWithValue("attempt_end_item", endItem);
+        insert.Parameters.AddWithValue("attempt_provider_id", attempt.ProviderId);
+        insert.Parameters.AddWithValue("attempt_model", attempt.Model);
+        insert.Parameters.AddWithValue("attempt_limit_source", attempt.LimitSource);
+        insert.Parameters.AddWithValue("attempt_source_tokens", attempt.SourceTokens);
+        insert.Parameters.AddWithValue("attempt_prompt_tokens", attempt.PromptTokens);
+        insert.Parameters.AddWithValue("attempt_outcome", outcome);
+        insert.Parameters.AddWithValue("attempt_rejection", (object?)attempt.Rejection ?? DBNull.Value);
+        insert.Parameters.AddWithValue("attempt_generations", (short)attempt.Generations);
+        insert.Parameters.AddWithValue("attempt_window", DreamSelfTuning.Window);
+        insert.Parameters.AddWithValue("attempt_row_cap", DreamSelfTuning.RowCap);
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // The start budget the owner's recorded attempts with this provider and model support for the page (DreamSelfTuning).
+    internal async Task<DreamSelfTuning.StartBudget> DreamStartBudgetAsync(
+        MaintenanceRun run, DreamPage page, Guid providerId, string model, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(DreamSelfTuning.EvidenceSql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("provider_id", providerId);
+        command.Parameters.AddWithValue("model", model);
+        command.Parameters.AddWithValue("window", DreamSelfTuning.Window);
+        var attempts = new List<DreamSelfTuning.Evidence>();
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+                attempts.Add(new(reader.GetGuid(0), reader.GetInt16(1), reader.GetInt32(2), reader.GetInt32(3),
+                    reader.GetInt32(4), reader.GetString(5), TimeSpan.FromSeconds(reader.GetDouble(6))));
+        return DreamSelfTuning.Evaluate(attempts, page.Id);
     }
 
     private async Task<bool> RecordDreamChunkAsync(
@@ -852,6 +902,7 @@ internal sealed partial class MemoryMaintenanceStore
         bool stageComplete,
         bool unprocessable,
         bool continueToSkillStage,
+        DreamSelfTuning.Attempt? attempt,
         CancellationToken cancellationToken)
     {
         if (unprocessable && (edits.Count != 0 || suppliedMessages.Count != 1
@@ -998,6 +1049,8 @@ internal sealed partial class MemoryMaintenanceStore
                     WHEN @unprocessable THEN @restart_tokens
                     WHEN stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
                         THEN stage_chunk_tokens
+                    -- No narrowed budget stays none (LEAST would turn NULL into @most_tokens).
+                    WHEN stage_chunk_tokens IS NULL THEN NULL
                     ELSE LEAST(stage_chunk_tokens::bigint * 2, @most_tokens)::integer END,
                 stage_retry_stage=CASE
                     WHEN NOT @stage_complete AND NOT @unprocessable
@@ -1058,6 +1111,9 @@ internal sealed partial class MemoryMaintenanceStore
             updateRun.Parameters.AddWithValue("unprocessable", unprocessable);
             if (await updateRun.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
+        if (attempt is not null)
+            await RecordDreamAttemptAsync(connection, transaction, run, page, nextItemCursor,
+                unprocessable ? DreamSelfTuning.Unprocessable : DreamSelfTuning.Accepted, attempt, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return true;
     }

@@ -2,7 +2,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-/// <summary>Shadow scoring's request construction and decisions (docs/channels.md "Shadow scoring").</summary>
+/// <summary>Audience scoring's request construction (docs/channels.md "Audience scoring").</summary>
 public sealed class ChannelAddresseeRequestsTests
 {
     private static readonly DateTime At = new(2026, 11, 14, 20, 0, 0, DateTimeKind.Utc);
@@ -58,36 +58,6 @@ public sealed class ChannelAddresseeRequestsTests
     {
         var request = ChannelAddresseeRequests.Build(Scene("ok", earlier: [new(At.AddSeconds(-5), "sam", "Nova, play jazz")]));
         Assert.Equal(["agent"], request.History.Single().To);
-    }
-
-    [Theory]
-    // Name present: called, or the model sure enough.
-    [InlineData("Nova, play jazz", 0.1, 0.0, 0.0, null, 0, "respond", "call", "respond")]
-    [InlineData("Nova did it", 0.95, 0.0, 0.0, null, 0, "respond", "call", "respond")]
-    [InlineData("tell Nova hi", 0.95, 0.0, 0.0, null, 0, "respond", "score", "respond")]
-    [InlineData("tell Nova hi", 0.5, 0.0, 0.0, null, 0, "ignore", "none", "respond")]
-    // No name: only a sure follow-up to the agent's reply to this speaker that ended at most 20 s before.
-    [InlineData("louder", 0.9995, 0.1, 0.1, "me", 20, "respond", "follow_up", "ignore")]
-    [InlineData("louder", 0.9995, 0.1, 0.1, "me", 21, "ignore", "none", "ignore")]
-    [InlineData("louder", 0.9995, 0.1, 0.1, "sam", 5, "ignore", "none", "ignore")]
-    [InlineData("louder", 0.998, 0.1, 0.1, "me", 5, "ignore", "none", "ignore")]
-    [InlineData("louder", 0.9995, 0.6, 0.1, "me", 5, "ignore", "none", "ignore")]
-    [InlineData("louder", 0.9995, 0.1, 0.6, "me", 5, "ignore", "none", "ignore")]
-    public void ShadowDecisionsFollowTheEvaluatedRule(string text, double agent, double unclear, double group, string? replyTo,
-        int secondsSinceReply, string shadow, string reason, string legacy)
-    {
-        var scene = Scene(text, reply: replyTo is null ? null : new(replyTo, At.AddSeconds(-secondsSinceReply)));
-        var decisions = ChannelAddresseeRequests.Decide(scene, new(false, "none"), new([agent, 0.0], unclear, group));
-        Assert.Equal((shadow, reason, legacy, "ignore", "none"),
-            (decisions.Shadow, decisions.ShadowReason, decisions.Legacy, decisions.Live, decisions.LiveReason));
-        Assert.Null(ChannelAddresseeRequests.Decide(scene, new(true, "always"), null).Shadow);
-        // What Harness answers for a reason other than the name passes under the shadow rule too, as under legacy.
-        foreach (var passed in new[] { "native", "always" })
-        {
-            var other = ChannelAddresseeRequests.Decide(scene, new(true, passed), new([agent, 0.0], unclear, group));
-            Assert.Equal(("respond", shadow == "respond" ? reason : passed), (other.Shadow, other.ShadowReason));
-        }
-        Assert.Equal("respond", ChannelAddresseeRequests.Decide(scene, new(true, "always"), null).Legacy);
     }
 
     [Fact]

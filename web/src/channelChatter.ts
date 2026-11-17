@@ -26,10 +26,6 @@ export type ChatterScore = {
   decisions: {
     live: ChatterDecision
     liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'none'
-    legacy: ChatterDecision
-    /** Null only with an `error`: no shadow decision without scores. */
-    shadow: ChatterDecision | null
-    shadowReason: 'call' | 'score' | 'follow_up' | 'native' | 'always' | 'none' | null
   }
   /** Where the people came from and how crowded the room was; null on scores recorded before it was kept (schema 37). */
   roster: ChatterRoster | null
@@ -68,7 +64,6 @@ export const CHATTER_MAX_HELD = 1_000
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
 const DECISIONS = ['respond', 'ignore'] as const
 const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'none'] as const
-const SHADOW_REASONS = ['call', 'score', 'follow_up', 'native', 'always', 'none'] as const
 const MAX_PEOPLE = 8
 const ROSTER_SOURCES = ['presence', 'recent_speakers', 'activity'] as const
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -102,15 +97,13 @@ function decodeScore(value: unknown): ChatterScore {
     || !measured(probability, value.agentProbability) || !measured(probability, value.unclear) || !measured(probability, value.toGroup)
     // No top without people: a failed score, or one whose people retention pruned with the event's text.
     || !(value.top === null ? failed || value.people.length === 0 : isRecord(value.top) && value.people.length > 0)
-    || !isOneOf(DECISIONS, d.live) || !isOneOf(LIVE_REASONS, d.liveReason) || !isOneOf(DECISIONS, d.legacy)
-    || !measured((shadow) => isOneOf(DECISIONS, shadow), d.shadow) || !measured((reason) => isOneOf(SHADOW_REASONS, reason), d.shadowReason))
+    || !isOneOf(DECISIONS, d.live) || !isOneOf(LIVE_REASONS, d.liveReason))
     throw new Error(INVALID)
   return {
     release: value.release, latencyMs: value.latencyMs as number | null, error: value.error,
     agentProbability: value.agentProbability as number | null, unclear: value.unclear as number | null, toGroup: value.toGroup as number | null,
     top: value.top === null ? null : decodePerson(value.top), people: value.people.map(decodePerson),
-    decisions: { live: d.live, liveReason: d.liveReason, legacy: d.legacy,
-      shadow: d.shadow as ChatterDecision | null, shadowReason: d.shadowReason as ChatterScore['decisions']['shadowReason'] },
+    decisions: { live: d.live, liveReason: d.liveReason },
     roster: decodeRoster(value.roster),
   }
 }
@@ -477,9 +470,6 @@ export function formatProbability(value: number): string {
 
 export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveReason'], string>> = {
   call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold', none: 'not addressed',
-}
-export const SHADOW_REASON_TEXT: Readonly<Record<NonNullable<ChatterScore['decisions']['shadowReason']>, string>> = {
-  call: 'name called', score: 'high score', follow_up: 'follow-up', native: 'mention or reply', always: 'always passes', none: 'no trigger',
 }
 
 export const ROSTER_SOURCE_TEXT: Readonly<Record<ChatterRoster['source'], string>> = {

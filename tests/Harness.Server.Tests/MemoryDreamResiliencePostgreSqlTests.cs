@@ -253,6 +253,16 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 // last message. The large message is never sent whole again.
                 Assert.Equal([9_200, 100, 4_600, 2_300, 2_300, 2_300, 2_200], sizes);
                 Assert.Equal(9, calls);
+                // Every attempt is recorded (DreamSelfTuning): its limit, measured size, outcome and generations.
+                Assert.Equal(
+                    [(DreamSelfTuning.ProviderLimit, 9_200, DreamSelfTuning.Narrowed, DreamSelfTuning.InvalidDecision, 2),
+                     (DreamSelfTuning.NarrowedLimit, 100, DreamSelfTuning.Accepted, null, 1),
+                     (DreamSelfTuning.NarrowedLimit, 4_600, DreamSelfTuning.Narrowed, DreamSelfTuning.InvalidDecision, 2),
+                     (DreamSelfTuning.NarrowedLimit, 2_300, DreamSelfTuning.Accepted, null, 1),
+                     (DreamSelfTuning.NarrowedLimit, 2_300, DreamSelfTuning.Accepted, null, 1),
+                     (DreamSelfTuning.NarrowedLimit, 2_300, DreamSelfTuning.Accepted, null, 1),
+                     (DreamSelfTuning.NarrowedLimit, 2_200, DreamSelfTuning.Accepted, (string?)null, 1)],
+                    await DreamAttemptsAsync(source.Owner));
                 Assert.Equal(source.Messages.Select(id => (id, "processed")), await StageReceiptsAsync(source.Owner, 1, source.Messages));
                 Assert.Equal((0, 3, 0), await DreamRunCountersAsync(source.Owner));
             }

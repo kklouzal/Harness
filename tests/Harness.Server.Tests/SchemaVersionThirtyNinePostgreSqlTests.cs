@@ -48,18 +48,20 @@ public sealed class SchemaVersionThirtyNinePostgreSqlTests
                     native_scope_id,native_conversation_id,channel_mode,require_agent_name,multi_user)
                 VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room','text',TRUE,TRUE);
             """, ("owner", owner), ("agent", agent), ("account", account), ("conversation", conversation), ("binding", binding));
+        // Below schema 46 a row also holds the legacy and shadow decisions (SchemaVersionFortySixPostgreSqlTests).
+        var (decisionColumns, decisionValues) = ("", "");
         async Task<Guid> EventAsync(string status, string disposition, string? live = null, string? reason = null)
         {
             var id = Guid.NewGuid();
-            await ExecuteAsync(cs, """
+            await ExecuteAsync(cs, $$"""
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
                         native_user_id,native_message_id,content,channel_mode,status,disposition,binding_id)
                     VALUES(@event,@owner,@account,@key,'message','group','room','u1',@key,'what time is it','text',@status,@disposition,@binding);
                 INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                        shadow_reason,history_lines,roster_source,present_count,active_speakers,crowded)
+                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,{{decisionColumns}}history_lines,roster_source,
+                        present_count,active_speakers,crowded)
                     SELECT @event,@owner,@binding,@conversation,'text',now(),'rc2.1',12.5,0.95,0.01,0.01,
-                        '[{"label":"Nova","isAgent":true,"probability":0.95}]','respond',@reason,'ignore','ignore','none',0,'activity',NULL,0,FALSE
+                        '[{"label":"Nova","isAgent":true,"probability":0.95}]','respond',@reason,{{decisionValues}}0,'activity',NULL,0,FALSE
                     WHERE @live;
                 """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", id),
                 ("key", id.ToString("N")), ("status", status), ("disposition", disposition), ("live", live is not null),
@@ -77,9 +79,10 @@ public sealed class SchemaVersionThirtyNinePostgreSqlTests
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => SetDetailAsync(admitted, "threshold"))).SqlState);
 
         // Down, twice (idempotent): version 38, the detail cleared and refused, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + RestoreSchemaThirtyEightSql);
         Assert.Equal(38, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        (decisionColumns, decisionValues) = ("legacy_decision,shadow_decision,shadow_reason,", "'ignore','ignore','none',");
         Assert.Equal("-", await Detail(admitted));
         Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => SetDetailAsync(admitted, "audience"))).SqlState);
         await using (var connection = new Npgsql.NpgsqlConnection(cs))

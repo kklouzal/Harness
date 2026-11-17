@@ -6,11 +6,11 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Shadow scoring of channel chatter (docs/channels.md "Shadow scoring", review/feature-audit-20261111/audience-r26-design.md):
+/// Audience scoring of channel chatter (docs/channels.md "Audience scoring", review/feature-audit-20261111/audience-r26-design.md):
 /// every inbound human message of a multi-user Cloak binding, admitted or left unaddressed, is scored by the Audience
-/// model after its admission decision and recorded in channel_addressee_scores with three decisions: live (what Harness
-/// did), legacy (the name-anywhere rule before round 26) and shadow (rules + model, "T4" of the evaluation). Nothing here
-/// changes what Harness does: it reads finished events and writes only its own rows.
+/// model and recorded in channel_addressee_scores with the live decision (what Harness did, and why). The background
+/// worker here scores what admission did not score live (ChannelAudienceAdmission): it reads decided events and writes
+/// only its own rows, never changing what Harness does. (The type names keep "Shadow" from when no score was acted on.)
 /// </summary>
 internal static class ChannelAddresseeScores
 {
@@ -22,7 +22,7 @@ internal static class ChannelAddresseeScores
                 CHECK (disposition_detail IS NULL OR disposition_detail IN ('name_mentioned'));
         EXCEPTION WHEN duplicate_object THEN NULL;
         END $disposition_detail$;
-        -- The binding's messages by time: shadow scoring reads a binding's recent speakers and lines.
+        -- The binding's messages by time: scoring reads a binding's recent speakers and lines.
         CREATE INDEX IF NOT EXISTS channel_inbound_events_binding_time_idx
             ON channel_inbound_events (binding_id, created_at) WHERE kind = 'message';
         CREATE INDEX IF NOT EXISTS channel_voice_outbox_binding_time_idx
@@ -44,19 +44,32 @@ internal static class ChannelAddresseeScores
             people jsonb CHECK (people IS NULL OR (jsonb_typeof(people) = 'array' AND jsonb_array_length(people) <= 8)),
             live_decision text NOT NULL CHECK (live_decision IN ('respond', 'ignore')),
             live_reason text NOT NULL CHECK (live_reason IN ('call', 'mention', 'native', 'always', 'none')),
-            legacy_decision text NOT NULL CHECK (legacy_decision IN ('respond', 'ignore')),
-            shadow_decision text CHECK (shadow_decision IS NULL OR shadow_decision IN ('respond', 'ignore')),
-            shadow_reason text CHECK (shadow_reason IS NULL OR shadow_reason IN ('call', 'score', 'follow_up', 'native', 'always', 'none')),
             history_lines smallint NOT NULL CHECK (history_lines BETWEEN 0 AND 4),
             error text CHECK (error IS NULL OR char_length(error) BETWEEN 1 AND 1000),
-            CHECK ((error IS NULL) = (shadow_decision IS NOT NULL AND shadow_reason IS NOT NULL AND agent_probability IS NOT NULL
+            -- Until schema 46 the table also held the legacy and shadow decisions (LiveOnlySql).
+            CONSTRAINT channel_addressee_scores_answer_check CHECK ((error IS NULL) = (agent_probability IS NOT NULL
                 AND unclear IS NOT NULL AND to_group IS NOT NULL AND latency_ms IS NOT NULL))
         );
         CREATE INDEX IF NOT EXISTS channel_addressee_scores_conversation_idx
             ON channel_addressee_scores (conversation_id, occurred_at, event_id);
         """;
 
-    // Schema 38: a score describes the event's stored text, so it follows that text (docs/channels.md "Shadow scoring").
+    // Schema 46: a row keeps only the live decision. The legacy (name-anywhere) and shadow ("T4") decisions were recorded
+    // beside it and never acted on; the Audience threshold (ChannelAudienceAdmission) is the model's live use. Dropping a
+    // column drops schema 35's error check, which named the shadow ones, so the check is added again without them (a
+    // fresh table has it already). Nothing re-adds the columns: schema 35's CREATE TABLE no longer names them, so a
+    // migration that runs every step again drops nothing a second time.
+    internal const string LiveOnlySql = """
+        ALTER TABLE channel_addressee_scores DROP COLUMN IF EXISTS legacy_decision, DROP COLUMN IF EXISTS shadow_decision,
+            DROP COLUMN IF EXISTS shadow_reason;
+        DO $addressee_error$ BEGIN
+            ALTER TABLE channel_addressee_scores ADD CONSTRAINT channel_addressee_scores_answer_check CHECK ((error IS NULL) = (
+                agent_probability IS NOT NULL AND unclear IS NOT NULL AND to_group IS NOT NULL AND latency_ms IS NOT NULL));
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $addressee_error$;
+        """;
+
+    // Schema 38: a score describes the event's stored text, so it follows that text (docs/channels.md "Audience scoring").
     // Every change of the text or of the turn revision fires it. The text replaced (an edit: the message is decided again,
     // ChannelMessageMutations, ChannelAddressedTurns.MutateUnaddressedAsync) or a new turn revision: the score was of the
     // old text and decision, so the row goes, and a new text is scored again, live or by the shadow worker. The text gone
@@ -141,9 +154,7 @@ internal sealed record ShadowScene(
 /// <summary>What Harness did with the message: its live decision, and which rule decided it.</summary>
 internal sealed record ShadowLive(bool Responded, string Reason);
 
-internal sealed record ShadowDecisions(string Live, string LiveReason, string Legacy, string? Shadow, string? ShadowReason);
-
-/// <summary>The request construction and decisions of shadow scoring, without storage (the design's "Request construction").</summary>
+/// <summary>The request construction of Audience scoring, without storage (the design's "Request construction").</summary>
 internal static class ChannelAddresseeRequests
 {
     internal const string AgentId = "agent";
@@ -161,9 +172,6 @@ internal static class ChannelAddresseeRequests
     internal const double RecentWeight = 0.7;
     internal static readonly TimeSpan VoiceHistoryWindow = TimeSpan.FromSeconds(120);
     internal static readonly TimeSpan TextHistoryWindow = TimeSpan.FromMinutes(10);
-    internal static readonly TimeSpan FollowUpWindow = TimeSpan.FromSeconds(20);
-    internal const double NamedThreshold = 0.9;
-    internal const double FollowUpThreshold = 0.999;
 
     internal static readonly AudienceFeature[] VoiceAgentFeatures =
     [
@@ -299,35 +307,6 @@ internal static class ChannelAddresseeRequests
         history.Reverse();
         return new(Clip(scene.Text), present, history);
     }
-
-    /// <summary>
-    /// The three decisions. Legacy: respond whenever the name is present (the rule before round 26) or Harness responded
-    /// anyway. Shadow ("T4"): with the name present, respond when it is called or P(agent) ≥ 0.9; without it, respond only
-    /// to a sure follow-up (P(agent) ≥ 0.999, neither unclear nor for the group, the agent's last reply went to this
-    /// speaker and ended at most 20 s before the line). The rule replaces only the name rule: a message Harness answered
-    /// for another reason (a bot mention or reply, "native"; a command, an answer, a binding without the requirement,
-    /// "always") passes under it too, as under legacy. Null shadow when there is no model answer.
-    /// </summary>
-    internal static ShadowDecisions Decide(ShadowScene scene, ShadowLive live, AudienceAnswer? answer)
-    {
-        var present = ChannelAgentNameMatcher.IsPresent(scene.Text, scene.AgentName);
-        var called = present && ChannelAgentNameMatcher.Classify(scene.Text, scene.AgentName) == ChannelNameUse.Called;
-        // Legacy did not know Audience: a message admitted only by the binding's Audience threshold stays as legacy read it.
-        var legacy = present || live.Responded && live.Reason != ChannelAudienceAdmission.LiveReason;
-        string? shadow = null, reason = null;
-        if (answer is not null)
-        {
-            var agent = answer.Probabilities[0];
-            (shadow, reason) = present
-                ? called ? ("respond", "call") : agent >= NamedThreshold ? ("respond", "score") : ("ignore", "none")
-                : agent >= FollowUpThreshold && answer.ToGroup < 0.5 && answer.Unclear < 0.5
-                    && scene.LastReply is { } reply && reply.TriggeredBy == scene.SpeakerNativeUserId
-                    && scene.At - reply.EndedAt <= FollowUpWindow
-                    ? ("respond", "follow_up") : ("ignore", "none");
-            if (shadow == "ignore" && live.Responded && live.Reason is "native" or "always") (shadow, reason) = ("respond", live.Reason);
-        }
-        return new(live.Responded ? "respond" : "ignore", live.Reason, legacy ? "respond" : "ignore", shadow, reason);
-    }
 }
 
 /// <summary>
@@ -435,7 +414,7 @@ internal sealed class ChannelAddresseeShadowWorker(
         if (_queue.Writer.TryWrite((ownerUserId, bindingId))) return;
         lock (_pending) _pending.Remove((ownerUserId, bindingId));
         if (Interlocked.Increment(ref _dropped) % 100 == 1 && logger.IsEnabled(LogLevel.Warning))
-            logger.LogWarning("The shadow scoring queue is full; binding {BindingId} waits for the next sweep ({Dropped} signals dropped)",
+            logger.LogWarning("The Audience scoring queue is full; binding {BindingId} waits for the next sweep ({Dropped} signals dropped)",
                 bindingId, Interlocked.Read(ref _dropped));
     }
 
@@ -500,7 +479,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
                     if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception, "Shadow scoring of binding {BindingId} failed; the next signal or sweep retries it", binding);
+                        logger.LogWarning(exception, "Audience scoring of binding {BindingId} failed; the next signal or sweep retries it", binding);
                 }
             }
         }
@@ -532,7 +511,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException or InvalidOperationException
                     && !cancellationToken.IsCancellationRequested)
                 {
-                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "The shadow scoring sweep failed");
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "The Audience scoring sweep failed");
                 }
             }
             while (await timer.WaitForNextTickAsync(cancellationToken));
@@ -606,13 +585,12 @@ internal sealed class ChannelAddresseeShadowWorker(
                         error = TextBounds.BoundDiagnostic($"inference_failed: {exception.GetType().Name}: {exception.Message}", 1_000);
                     }
                 }
-                var decisions = ChannelAddresseeRequests.Decide(scene, live, answer);
                 try
                 {
                     await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
                     // A message deleted or edited since it was read is not written (an edited one is read again next time).
                     if (!await InsertAsync(ownerDb.Connection, ownerUserId, bindingId, binding, item.Id, item.TurnRevision, item.ConversationId,
-                            item.At, scene, request, answer, latency, decisions, error, cancellationToken))
+                            item.At, scene, request, answer, latency, live, error, cancellationToken))
                         continue;
                     await ownerDb.CommitAsync(cancellationToken);
                 }
@@ -809,7 +787,7 @@ internal sealed class ChannelAddresseeShadowWorker(
     /// </summary>
     internal static async Task<bool> InsertAsync(NpgsqlConnection connection, Guid ownerUserId, Guid bindingId, Binding binding, Guid eventId,
         int turnRevision, Guid conversationId, DateTime at, ShadowScene scene, AudienceRequest request, AudienceAnswer? answer, double? latency,
-        ShadowDecisions decisions, string? error, CancellationToken cancellationToken)
+        ShadowLive live, string? error, CancellationToken cancellationToken)
     {
         string? people = null;
         if (answer is not null)
@@ -821,10 +799,10 @@ internal sealed class ChannelAddresseeShadowWorker(
             }));
         await using var command = new NpgsqlCommand("""
             INSERT INTO channel_addressee_scores (event_id, owner_user_id, binding_id, conversation_id, channel_mode, occurred_at,
-                release, latency_ms, agent_probability, unclear, to_group, people, live_decision, live_reason, legacy_decision,
-                shadow_decision, shadow_reason, history_lines, error, roster_source, present_count, active_speakers, crowded)
+                release, latency_ms, agent_probability, unclear, to_group, people, live_decision, live_reason, history_lines, error,
+                roster_source, present_count, active_speakers, crowded)
             SELECT @event, @owner, @binding, @conversation, @mode, @at, @release, @latency, @agent, @unclear, @group, @people::jsonb,
-                @live, @live_reason, @legacy, @shadow, @shadow_reason, @history, @error, @roster, @present, @speakers, @crowded
+                @live, @live_reason, @history, @error, @roster, @present, @speakers, @crowded
             FROM channel_inbound_events e
             WHERE e.id=@event AND e.owner_user_id=@owner AND e.content=@text AND e.turn_revision=@revision
             FOR SHARE OF e
@@ -832,10 +810,8 @@ internal sealed class ChannelAddresseeShadowWorker(
                 conversation_id=EXCLUDED.conversation_id, occurred_at=EXCLUDED.occurred_at, release=EXCLUDED.release,
                 latency_ms=EXCLUDED.latency_ms, agent_probability=EXCLUDED.agent_probability, unclear=EXCLUDED.unclear,
                 to_group=EXCLUDED.to_group, people=EXCLUDED.people, live_decision=EXCLUDED.live_decision,
-                live_reason=EXCLUDED.live_reason, legacy_decision=EXCLUDED.legacy_decision,
-                shadow_decision=EXCLUDED.shadow_decision, shadow_reason=EXCLUDED.shadow_reason,
-                history_lines=EXCLUDED.history_lines, error=EXCLUDED.error, roster_source=EXCLUDED.roster_source,
-                present_count=EXCLUDED.present_count, active_speakers=EXCLUDED.active_speakers, crowded=EXCLUDED.crowded
+                live_reason=EXCLUDED.live_reason, history_lines=EXCLUDED.history_lines, error=EXCLUDED.error,
+                roster_source=EXCLUDED.roster_source, present_count=EXCLUDED.present_count, active_speakers=EXCLUDED.active_speakers, crowded=EXCLUDED.crowded
             WHERE channel_addressee_scores.live_decision <> EXCLUDED.live_decision
                 OR (channel_addressee_scores.live_reason = 'audience') <> (EXCLUDED.live_reason = 'audience');
             """, connection);
@@ -853,11 +829,8 @@ internal sealed class ChannelAddresseeShadowWorker(
         command.Parameters.Add("unclear", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.Unclear;
         command.Parameters.Add("group", NpgsqlDbType.Double).Value = answer is null ? DBNull.Value : answer.ToGroup;
         command.Parameters.Add("people", NpgsqlDbType.Text).Value = (object?)people ?? DBNull.Value;
-        command.Parameters.AddWithValue("live", decisions.Live);
-        command.Parameters.AddWithValue("live_reason", decisions.LiveReason);
-        command.Parameters.AddWithValue("legacy", decisions.Legacy);
-        command.Parameters.Add("shadow", NpgsqlDbType.Text).Value = (object?)decisions.Shadow ?? DBNull.Value;
-        command.Parameters.Add("shadow_reason", NpgsqlDbType.Text).Value = (object?)decisions.ShadowReason ?? DBNull.Value;
+        command.Parameters.AddWithValue("live", live.Responded ? "respond" : "ignore");
+        command.Parameters.AddWithValue("live_reason", live.Reason);
         command.Parameters.AddWithValue("history", (short)request.History.Count);
         command.Parameters.Add("error", NpgsqlDbType.Text).Value = (object?)error ?? DBNull.Value;
         var crowd = scene.CrowdOrNone;

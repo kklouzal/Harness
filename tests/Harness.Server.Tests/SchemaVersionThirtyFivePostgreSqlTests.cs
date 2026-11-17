@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 35 (ChannelAddresseeScores.SchemaSql, docs/channels.md "Shadow scoring"): channel_addressee_scores, owner-scoped
+/// Schema 35 (ChannelAddresseeScores.SchemaSql, docs/channels.md "Audience scoring"): channel_addressee_scores, owner-scoped
 /// and removed with its inbound event, and channel_inbound_events.disposition_detail ("name_mentioned").
 /// RestoreSchemaThirtyFourSql is the release's down-SQL: it drops the table, the column and the two indexes and stamps
 /// version 34. It acts only while the table exists, so it composes with the earlier steps' down-SQL. Run the schema-34
@@ -47,10 +47,9 @@ public sealed class SchemaVersionThirtyFivePostgreSqlTests
                 VALUES(@event,@owner,@account,'k1','message','group','room','u1','m1','tell Nova hi','voice','ignored',
                     'agent_name_not_present','name_mentioned',@binding);
             INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                    shadow_reason,history_lines)
+                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines)
                 VALUES(@event,@owner,@binding,@conversation,'voice',now(),'rc2.1',12.5,0.4,0.1,0.05,
-                    '[{"label":"Nova","isAgent":true,"probability":0.4}]','ignore','mention','respond','ignore','none',0);
+                    '[{"label":"Nova","isAgent":true,"probability":0.4}]','ignore','mention',0);
             """, ("owner", owner), ("agent", agent), ("account", account), ("conversation", conversation), ("binding", binding),
             ("event", inbound));
         // A score without a model answer must say why; a detail is one of the known ones.
@@ -64,8 +63,8 @@ public sealed class SchemaVersionThirtyFivePostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores"));
 
         // Down, twice (idempotent): version 34, no table or column, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + SchemaVersionThirtySixPostgreSqlTests.RestoreSchemaThirtyFiveSql + RestoreSchemaThirtyFourSql);
         Assert.Equal(34, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('channel_addressee_scores') IS NOT NULL"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """

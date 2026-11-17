@@ -237,7 +237,7 @@ The name is decided when the message is first projected into model input (its ad
 
 A group text binding (a server text channel, a thread or a forum) can be set to **Only respond when mentioned or named** (API `requireAgentName`, the voice binding's **Only respond when agent name is spoken**; one setting of a server channel, kept when its format changes; a direct message cannot have it). It is for a channel where people also talk to each other.
 
-- **What addresses the agent.** A message that mentions the bot, replies to one of the bot's messages, or calls the agent by its current name (the voice rule, [below](#voice)): the name is present ("Dr Ada" names "Dr. Ada"; "renovation" does not name "Nova") and used as a call, as [Pipecat Audience](#shadow-scoring)'s rules (guide 0.3, `ChannelAgentNameMatcher.Classify`) read it: at the start ("Nova, play jazz", "Nova did it"), after a greeting or lead-in ("Hey Nova play jazz", "Excuse me Nova, …"), set off by commas, or at the end after a comma ("What do you think, Nova?"). A name the message only talks about is a mention and does not address the agent: "tell Nova to stop", "Nova's idea", "talking to Nova", and, since round 26, a name at the end without a comma ("play jazz Nova"). In voice, since round 35, a word the speech-to-text misheard for a one-word name of seven letters or more (at most two edits away, no more than two letters shorter, ending in the name's last two letters: "Gladia", "Laudia", "Baudia" for "Claudia", never "Claude") also calls the agent when it is used as a call; it is never a mention. Every such word in about 39,000 voice lines was the agent's name (review/feature-audit-20261111/audience-r35.md; only "Claudia" was measured, and shorter names, closer to common words, have no variants). Measured on 1,392 labelled production voice lines (review/feature-audit-20261111/audience-r26-design.md): precision of "should the agent respond" from 0.85 to 0.96, recall 0.75 to 0.74, false wakes from 0.17 to 0.04 an hour. A turn command (`/init`, a template), an answer to a question's control, and any message while a question is pending in the conversation always pass, as do control commands and answers to MCP requests and device confirmations, which never were turns. "While a question is pending" is checked whenever the message is decided: a message that waits for a busy conversation is decided again when it is next claimed (unless the active run takes it first as [steering](#inbound-text-threads-and-controls), which keeps the first decision), so once someone else's answer, the question's control or the owner in the web has answered or dismissed the question, a later message passes only if it addresses the agent itself, exactly as one that arrives after the answer. It is not lost: like any unaddressed message it is carried as context into the next addressed turn. On a multi-user binding with an [Audience threshold](#audience-threshold), a message the model gives to the agent at or above it addresses the agent too.
+- **What addresses the agent.** A message that mentions the bot, replies to one of the bot's messages, or calls the agent by its current name (the voice rule, [below](#voice)): the name is present ("Dr Ada" names "Dr. Ada"; "renovation" does not name "Nova") and used as a call, as [Pipecat Audience](#audience-scoring)'s rules (guide 0.3, `ChannelAgentNameMatcher.Classify`) read it: at the start ("Nova, play jazz", "Nova did it"), after a greeting or lead-in ("Hey Nova play jazz", "Excuse me Nova, …"), set off by commas, or at the end after a comma ("What do you think, Nova?"). A name the message only talks about is a mention and does not address the agent: "tell Nova to stop", "Nova's idea", "talking to Nova", and, since round 26, a name at the end without a comma ("play jazz Nova"). In voice, since round 35, a word the speech-to-text misheard for a one-word name of seven letters or more (at most two edits away, no more than two letters shorter, ending in the name's last two letters: "Gladia", "Laudia", "Baudia" for "Claudia", never "Claude") also calls the agent when it is used as a call; it is never a mention. Every such word in about 39,000 voice lines was the agent's name (review/feature-audit-20261111/audience-r35.md; only "Claudia" was measured, and shorter names, closer to common words, have no variants). Measured on 1,392 labelled production voice lines (review/feature-audit-20261111/audience-r26-design.md): precision of "should the agent respond" from 0.85 to 0.96, recall 0.75 to 0.74, false wakes from 0.17 to 0.04 an hour. A turn command (`/init`, a template), an answer to a question's control, and any message while a question is pending in the conversation always pass, as do control commands and answers to MCP requests and device confirmations, which never were turns. "While a question is pending" is checked whenever the message is decided: a message that waits for a busy conversation is decided again when it is next claimed (unless the active run takes it first as [steering](#inbound-text-threads-and-controls), which keeps the first decision), so once someone else's answer, the question's control or the owner in the web has answered or dismissed the question, a later message passes only if it addresses the agent itself, exactly as one that arrives after the answer. It is not lost: like any unaddressed message it is carried as context into the next addressed turn. On a multi-user binding with an [Audience threshold](#audience-threshold), a message the model gives to the agent at or above it addresses the agent too.
 - **What happens to the rest.** A message of an allowed user that does not address the agent starts no run, reads no memory, gets no reaction or reply, and is recorded `ignored` / `agent_name_not_present` with its text kept; when it named the agent without calling it, its disposition detail says so (`channel_inbound_events.disposition_detail = name_mentioned`, schema 35; the voice activity log's reason `name_mentioned`). A message that only the [Audience threshold](#audience-threshold) addresses has the detail `audience` (schema 39) once it is admitted, or while it waits to be. Messages of people who are not allowed are refused as before and never kept.
 - **Context.** The next message of that channel (or thread, or forum post) that does address the agent carries the unaddressed ones since the agent's last turn there, in one user message: a bracket line saying they were not addressed to the agent, the messages in the order sent in the [multi-user form](#multi-user-channels) (`[user: NAME]: …`, one prefix per run of one person, a blank line between parts, also when the binding is not a multi-user channel), a closing bracket line, then the addressed message as it would be without context. At most the newest **20** messages and **8 KiB** of them (`ChannelAddressedTurns`), no older than **24 hours**, and only messages that were skipped for the binding's current conversation (each is stamped with it, `channel_inbound_events.conversation_id`), so nothing reaches a conversation that replaced it: `/new`, **Start fresh**, a changed agent or project and a re-created binding all start clean; when older ones are left out the first line says how many. A message that alone does not fit ends the block shown by its start, with `[Harness shows only the first part of this message here.]`, instead of costing the turn all context. Each unaddressed message is carried once (`channel_inbound_events.context_event_id`); a re-admission after an edit carries the same ones. The two bracket lines are Harness's: the same words typed in a message lose their bracket, and prefix-like text is neutralized as in any multi-user message.
 - **Cost.** The block is part of the turn's user message, so it never changes the cached prompt prefix; it is uncached on its own turn and cached history afterwards. Measured on gemma4-26b (TensorFold, cold, `max_tokens: 1`): an addressed message alone 29 prompt tokens; with three short earlier messages 109 (the two bracket lines cost about 50); with the full block of 20 messages and 7.5 KiB, 1,620. [Active memory](memory.md#active-memory) searches with the addressed message only.
@@ -290,14 +290,13 @@ You are in a shared conversation where several people talk to you, sometimes at 
 - Use people's names when it helps, and never start your own reply with a prefix.
 ```
 
-### Shadow scoring
+### Audience scoring
 
-Every human message of a multi-user binding of a Cloak account (voice and text) is also scored, after its admission
-decision, by **Pipecat Audience** rc2.1 (Apache-2.0, base Ettin-32M, MIT; `src/Harness.Server/AudienceModel/NOTICE.md`),
+Every human message of a multi-user binding of a Cloak account (voice and text) is scored by **Pipecat Audience** rc2.1 (Apache-2.0, base Ettin-32M, MIT; `src/Harness.Server/AudienceModel/NOTICE.md`),
 an addressee model that reads the line, who might be addressed and the last few lines, and says how likely the line is
-for each of them, whether it is unclear and whether it is for the whole group. The scores change nothing: they are
-recorded so that the model's own share (not established beyond noise in the evaluation, because people had adapted to
-saying the name) can be measured on real use, and shown in the conversation as [channel chatter](#channel-chatter).
+for each of them, whether it is unclear and whether it is for the whole group. A binding's
+[Audience threshold](#audience-threshold) acts on the score before admission decides; every other score is recorded after
+the decision and changes nothing. Each is shown in the conversation as [channel chatter](#channel-chatter).
 
 - **Runtime.** In the server, on the CPU with ONNX Runtime 1.31.1 (`Microsoft.ML.OnnxRuntime`): the 16-bit graphs
   `encoder_fp16.onnx` and `head_fp16.onnx`, `tokenizer.json` and `config.json` (temperatures person 1.0, unclear 1.45,
@@ -313,7 +312,8 @@ saying the name) can be measured on real use, and shown in the conversation as [
   of a new person encodes their card too (about 30 to 90 ms). `Channels:Audience:Threads` (1 to 8, default 1) sets the
   intra-op threads, `Channels:Audience:ModelDirectory` the files' folder, `Channels:Audience:Enabled=false` turns
   scoring off.
-- **Never in the way.** Admission, and an edit of a message, only signal the binding (`ChannelAddresseeShadowWorker`);
+- **Never in the way.** Admission, and an edit of a message, only signal the binding (the background worker,
+  `ChannelAddresseeShadowWorker`);
   one background worker reads the binding's decided, unscored messages of the last day, and older ones edited in the
   last day (found by their applied edits, so the read stays bounded by the day's rows), and scores them oldest first,
   one at a time. The signal queue
@@ -332,17 +332,12 @@ saying the name) can be measured on real use, and shown in the conversation as [
   unaddressed messages (a line of someone not among the people is left out), to the agent when they called it by name,
   else to nobody known; the agent's replies (voice: those whose audio started before the line, played or still playing, by playback start; text: sent), each to the person whose message
   started its run (`runs.channel_origin_event_id`). Lines are cut to 400 characters. No spatial facts.
-- **Decisions** (`channel_addressee_scores`, schema 35, one row per scored event, owner-scoped and deleted with the
+- **The decision** (`channel_addressee_scores`, schema 35, one row per scored event, owner-scoped and deleted with the
   event): `live`, what Harness did (`respond` or `ignore`) and why: `call` (the name called), `native` (a bot mention or a
   reply to the bot), `audience` (the binding's [Audience threshold](#audience-threshold), schema 36), `always` (anything
   else that passes: a binding without the requirement, a command, an answer, a pending question), `mention` (named but
-  not called) or `none`; `legacy`, the name-anywhere rule before round 26 (a message only the threshold answered is
-  `ignore` there);
-  `shadow`, the evaluated rule "T4": with the name present, respond when it is called or P(agent) ≥ 0.9; without it,
-  only when P(agent) ≥ 0.999, neither unclear nor for the group (both < 0.5), and the agent's last reply went to this
-  speaker and ended at most 20 s before the line (voice: playback end, and a reply still playing counts as ending at the line; text: sent; text threshold untuned). The rule
-  replaces only the name rule, so what Harness answered for another reason passes under it too (`native`, `always`), as
-  under `legacy`. With the evaluation's own inputs this rule reproduces its T4 decisions on all 1,392 labelled lines. The row also keeps the
+  not called) or `none`. (Until schema 46 a row also recorded two decisions never acted on: `legacy`, the name-anywhere
+  rule before round 26, and `shadow`, the evaluation's rule "T4"; the threshold replaced them.) The row also keeps the
   release, latency, P(agent), unclear, to-group, each person's label and probability, and how many history lines were
   read, and (schema 37) where its people came from and how crowded the room was ([below](#audience-roster)). The
   people's labels are personal data like the text: whenever the event's text goes (a native delete, including one of an
@@ -374,7 +369,7 @@ people who were not in the voice channel: until then the people were the binding
   server's wall clock at the roster's arrival; the bridge runs on the same host, so they compare with `occurred_at` up to
   event delivery (milliseconds) and any wall-clock step. It is process-local, so it is empty after a server restart.
 - **Voice, presence not known** (`recent_speakers`): the server started after the line, the bridge was down, the bot was
-  not listening, or the line is older than the timeline (the shadow sweep scores lines up to a day old, and older ones edited since). Then the
+  not listening, or the line is older than the timeline (the background sweep scores lines up to a day old, and older ones edited since). Then the
   people are those who spoke in the binding in the **10 minutes** before the line, never the week's regulars. Only
   lines before the line count, so live and later scoring see the same people.
 - **Ranking in voice**, when more than 7 qualify. First, everyone who spoke in the **180 s** before the line, or whose
@@ -418,7 +413,7 @@ message anyway and the threshold does nothing.
 
 - **The rule.** A message that does not otherwise address the agent (no name call, bot mention or reply to the bot, and
   not a command, an answer or a message while a question is pending, which pass anyway) is scored before admission
-  decides, with the [shadow request](#shadow-scoring) (the same scene, people and history). It never addresses the
+  decides, with the [scoring request](#audience-scoring) (the same scene, people and history). It never addresses the
   agent when the room is [crowded](#audience-roster), or, in voice (the only mode measured), when the line speaks of
   the agent in the third person without a "you" (by the agent's [gender](api.md#agent-gender), set under Agents:
   Female "she", "her", "hers", "herself", the words round 35 measured, or Male "he", "him", "his", "himself", each as a
@@ -453,14 +448,14 @@ message anyway and the threshold does nothing.
   `busy: …`, `timeout: …`). A model that is not loaded starts loading in the background (about 0.4 s), so a following
   message can use it. No message is held or lost. With `Channels:Audience:Enabled=false` nothing is scored live.
 - **Never behind the backlog.** Live scoring calls the process's shared, thread-safe model on its own thread pool work
-  item. It does not use the shadow worker's queue, which runs one inference at a time, so a shadow backlog costs it at
+  item. It does not use the background worker's queue, which runs one inference at a time, so a backlog there costs it at
   most one concurrent inference's CPU. Voice coalescing decides a waiting utterance that does not call the agent only
   after its own score: on such a binding the head's scan stops there, and the utterance is scored when it is claimed
   itself. It then joins or supersedes the turn as coalescing allows.
 - **One score per message.** Admission writes the row with its decision (`respond` / `audience` or `always`, or
-  `ignore` with `mention` or `none`), with the legacy and shadow decisions as for every row; an `ignore` row only once
+  `ignore` with `mention` or `none`); an `ignore` row only once
   the message was actually recorded as unaddressed. A message that a pending question passes is `always` even when the
-  threshold would also have admitted it (legacy answered it too). The shadow worker skips a
+  threshold would also have admitted it. The background worker skips a
   message while it is being scored live and finds it scored afterwards. A message that waits (a busy conversation)
   keeps its first score and is not scored again. A recorded `audience` decision stands: a threshold changed while it
   waits does not turn it into an ignored message. A recorded `always` (it passed because a question was pending) is a
@@ -469,8 +464,8 @@ message anyway and the threshold does nothing.
   the same 500 ms; a scene that cannot be read leaves the message to the name rule) and the stored crowding, so a late
   second answer the model gives to the agent is still answered, and anything else is unaddressed. A row whose decision did not hold (`respond` for a message finally ignored, or `audience` for one
   admitted otherwise and the reverse, for example after the threshold was turned off while it waited) is rewritten by
-  the shadow worker from what the event records, so the row and the outcome agree. An edit (any binding, any state) removes the message's
-  score, because the message is decided again with its new text: that text is scored again, live or by the shadow worker,
+  the background worker from what the event records, so the row and the outcome agree. An edit (any binding, any state) removes the message's
+  score, because the message is decided again with its new text: that text is scored again, live or by the background worker,
   which the edit signals at once, however old the message (its scene is still read at the line's own time: the history
   and people before it, and in voice, since the presence timeline keeps only 2 hours, the recent speakers around it). Admission takes a
   live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
@@ -483,7 +478,7 @@ the model (dormant voice utterances and text messages) at their time, beside the
 every message, dormant or admitted (`GET /api/conversations/{id}/channel-chatter`, docs/api.md). Conversation lists
 mark such conversations (`channelChatter`), and the per-user event stream announces each new or changed item
 (`channel-chatter`), including the earlier messages an addressed message carried as context (dormant to carried),
-whether its row was written by the shadow worker or by live admission, for a message that waited, once it is admitted,
+whether its row was written by the background worker or by live admission, for a message that waited, once it is admitted,
 and for a native edit or delete of a message (its score retired or stripped of its labels; an edited one again when it
 is scored anew). The owner sees only their own conversations' chatter.
 

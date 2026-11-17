@@ -272,8 +272,15 @@ internal sealed class MemoryMaintenanceCoordinator(
         // (DreamSizing): the largest prefix whose counted prompt fits the limit, a narrowed budget included; a first
         // message over a narrowed budget is read in segments, unless it is no larger than MinSegmentTokens.
         var limits = await promptLimit.Value;
-        var limit = page.StageChunkTokens is int budget
-            ? (int)Math.Min(limits.Prompt, (long)limits.Empty + budget) : limits.Prompt;
+        // The self-tuned start budget (DreamSelfTuning) bounds every chunk, a narrowed one included (a narrowed budget
+        // regrows by doubling), except a fresh chunk that probes past it; a narrowed budget below it binds instead.
+        var start = await store.DreamStartBudgetAsync(run, page, provider.Id, provider.Model, cancellationToken);
+        int? sourceBudget = page.StageChunkTokens is null && start.Probe ? null : start.Tokens;
+        var limitSource = start.Tokens is null ? DreamSelfTuning.ProviderLimit
+            : sourceBudget is null ? DreamSelfTuning.ProbeLimit : DreamSelfTuning.AdaptiveLimit;
+        if (page.StageChunkTokens is int narrowed && narrowed <= (sourceBudget ?? int.MaxValue))
+            (sourceBudget, limitSource) = (narrowed, DreamSelfTuning.NarrowedLimit);
+        var limit = sourceBudget is int budget ? (int)Math.Min(limits.Prompt, (long)limits.Empty + budget) : limits.Prompt;
         // The exact counts admission took, by prefix length (a rejected chunk's measured size, without a recount).
         var counted = new Dictionary<int, int>();
         var count = await LargestDreamFittingPrefixAsync(provider, remaining, limit, cancellationToken, counted);
@@ -309,10 +316,18 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
 
         var source = SerializeDreamSource(admitted);
+        // The chunk's measured size (its admission prompt's exact count above an empty source's), before any generation:
+        // a rejected chunk narrows by it, and every attempt records it (DreamSelfTuning).
+        var promptTokens = counted.TryGetValue(admitted.Count, out var admittedTokens)
+            ? admittedTokens : await DreamAdmissionPromptTokensAsync(provider, source, cancellationToken);
+        var sourceTokens = Math.Max(0, promptTokens - limits.Empty);
         if (!await store.IsDreamPageCurrentAsync(run, page, cancellationToken))
             throw new DreamProjectionChangedException();
         VerifiedCompletion completion;
         IReadOnlyList<MemoryMaintenanceStore.DreamNomination> edits = [];
+        var trace = new DreamChunkTrace();
+        DreamSelfTuning.Attempt Attempt(string? rejection) =>
+            new(provider.Id, provider.Model, limitSource, sourceTokens, promptTokens, rejection, trace.Generations);
         try
         {
             if (page.Stage == DreamSkillStage.Stage)
@@ -320,7 +335,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 IReadOnlyList<DreamSkillStage.Signal> signals;
                 (completion, signals) = await DecideDreamChunkAsync(
                     run, page, provider, source, admitted, DreamSkillStage.Parse,
-                    DreamSkillStage.CorrectionInstruction, cancellationToken);
+                    DreamSkillStage.CorrectionInstruction, trace, cancellationToken);
                 // Flagged before the progress that certifies the chunk: a retried chunk flags again, which changes
                 // nothing for a window already marked (FlagWindowsAsync takes only skipped windows).
                 await FlagSkillWindowsAsync(run, signals, cancellationToken);
@@ -328,16 +343,19 @@ internal sealed class MemoryMaintenanceCoordinator(
             else
                 (completion, edits) = await DecideDreamChunkAsync(
                     run, page, provider, source, admitted, ParseDreamDecision,
-                    DreamCorrectionInstruction, cancellationToken);
+                    DreamCorrectionInstruction, trace, cancellationToken);
         }
         catch (ProviderProtocolException exception)
         {
             // This chunk drew no valid decision even after its correction. Narrow the rest of the stage to half its
             // measured source tokens (DreamSizing); a single message (or segment) no larger than MinSegmentTokens is
             // recorded as unprocessable so the page keeps moving. Neither publishes any edit.
-            var sourceTokens = counted.TryGetValue(admitted.Count, out var promptTokens)
-                ? Math.Max(0, promptTokens - limits.Empty)
-                : await DreamSourceTokensAsync(provider, source, limits.Empty, cancellationToken);
+            var rejection = trace.Rejection ?? exception switch
+            {
+                UnusableCompletionException { InnerException.Message: MemoryCuratorWorker.OutputLimitMessage } => DreamSelfTuning.OutputLimit,
+                UnusableCompletionException => DreamSelfTuning.UnusableCompletion,
+                _ => DreamSelfTuning.InvalidDecision
+            };
             if (DreamSizing.Narrows(admitted.Count, sourceTokens))
             {
                 if (logger.IsEnabled(LogLevel.Warning))
@@ -346,7 +364,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                         run.Id, admitted.Count, sourceTokens, MaintenanceFailureDiagnostics.Describe(exception));
                 await RequireTransitionAsync(store.NarrowDreamChunkAsync(
                     run, page, admitted.Count, DreamSizing.NarrowedBudget(sourceTokens), "dream_chunk_narrowed",
-                    cancellationToken), run.Id);
+                    cancellationToken, Attempt(rejection)), run.Id);
                 return new(run, false);
             }
             // Consecutive unprocessable messages point at the provider, not the content.
@@ -358,7 +376,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             var lastMessage = page.StageItemCursor + 1 == page.Messages.Count;
             await RequireTransitionAsync(store.RecordUnprocessableDreamMessageAsync(
                 run, page, admitted[0], cancellationToken,
-                continueToSkillStage: lastMessage && await ContinuesToSkillStageAsync(run, page, cancellationToken)), run.Id);
+                continueToSkillStage: lastMessage && await ContinuesToSkillStageAsync(run, page, cancellationToken),
+                attempt: Attempt(rejection)), run.Id);
             return new(run, false);
         }
         try
@@ -370,7 +389,8 @@ internal sealed class MemoryMaintenanceCoordinator(
                     nextItemCursor >= page.Messages.Count,
                     cancellationToken,
                     continueToSkillStage: nextItemCursor >= page.Messages.Count
-                        && await ContinuesToSkillStageAsync(run, page, cancellationToken)), run.Id);
+                        && await ContinuesToSkillStageAsync(run, page, cancellationToken),
+                    attempt: Attempt(null)), run.Id);
         }
         catch (DreamProjectionChangedException)
         {
@@ -391,9 +411,11 @@ internal sealed class MemoryMaintenanceCoordinator(
             IReadOnlyList<MemoryMaintenanceStore.DreamMessage> admitted,
             Func<string, IReadOnlyList<MemoryMaintenanceStore.DreamMessage>, T> parse,
             string correctionInstruction,
+            DreamChunkTrace trace,
             CancellationToken cancellationToken)
     {
         var options = DreamOptions(page.Stage);
+        trace.Generations = 1;
         var completion = await CompleteVerifiedAsync(
             run, provider, DreamMessages(page.Stage, source), MaxDreamCompletionTokens,
             options, cancellationToken);
@@ -414,6 +436,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 logger.LogInformation(
                     "Dream review for run {RunId} rejected a decision and requested its one correction: {FailureDiagnostic}",
                     run.Id, MaintenanceFailureDiagnostics.Describe(exception));
+            trace.Generations = 2;
             try
             {
                 completion = await CompleteVerifiedAsync(
@@ -429,7 +452,8 @@ internal sealed class MemoryMaintenanceCoordinator(
             }
             catch (CorrectionDoesNotFitException)
             {
-                // A near-full chunk has no room for its correction; the caller narrows it.
+                // A near-full chunk has no room for its correction (no generation was sent); the caller narrows it.
+                (trace.Generations, trace.Rejection) = (1, DreamSelfTuning.CorrectionDoesNotFit);
                 ExceptionDispatchInfo.Throw(exception);
             }
             // A second invalid decision narrows the chunk (the caller); never
@@ -1093,13 +1117,13 @@ internal sealed class MemoryMaintenanceCoordinator(
         return new(promptLimit, emptyPromptTokens);
     }
 
-    // A rejected chunk's measured size: its admission prompt's exact count above an empty source's.
-    private async Task<int> DreamSourceTokensAsync(
-        ProviderConfig provider, string source, int emptyPromptTokens, CancellationToken cancellationToken) =>
-        Math.Max(0, ProviderResultContract.ValidatePromptTokenCount(
+    // A chunk's admission prompt count, when admission did not already count that exact prefix.
+    private async Task<int> DreamAdmissionPromptTokensAsync(
+        ProviderConfig provider, string source, CancellationToken cancellationToken) =>
+        ProviderResultContract.ValidatePromptTokenCount(
             await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
                 .CountPlainPromptTokensAsync(provider, DreamAdmissionMessages(source), DreamAdmissionOptions,
-                    cancellationToken)) - emptyPromptTokens);
+                    cancellationToken));
 
 
     private async Task<IReadOnlyList<MemoryWikiStore.WikiPage>> LargestTokenBoundedPagePrefixAsync(
@@ -1829,6 +1853,13 @@ internal sealed class MemoryMaintenanceCoordinator(
         : ProviderProtocolException(inner.Message, inner)
     {
         internal MemoryMaintenanceStore.MaintenanceRun Run { get; } = run;
+    }
+
+    // What one Dream chunk decision spent and, when the correction could not run, why it was rejected (DreamSelfTuning).
+    private sealed class DreamChunkTrace
+    {
+        internal int Generations { get; set; }
+        internal string? Rejection { get; set; }
     }
 
     private sealed class CorrectionDoesNotFitException()

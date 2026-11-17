@@ -1,27 +1,17 @@
 import { memo, type ReactElement } from 'react'
 import {
-  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, SHADOW_REASON_TEXT, formatProbability, rosterText,
-  type ChannelChatterItem, type ChatterDecision, type ChatterPlacement, type ChatterScore, type ChatterView,
+  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, formatProbability, rosterText,
+  type ChannelChatterItem, type ChatterPlacement, type ChatterScore, type ChatterView,
 } from './channelChatter.ts'
 import { formatDateTime, formatTime } from './dateTime.ts'
 import type { TranscriptInterleave } from './transcriptView.ts'
 
-/** One decision of the three; a legacy or shadow decision that differs from what Harness did is marked. */
-function Decision({ name, decision, reason, differs }: { name: string; decision: ChatterDecision | null; reason: string | null; differs: boolean }) {
-  return <span className="chatter-decision" data-decision={decision ?? 'none'} data-differs={differs || undefined}>
-    {name}: {decision ?? 'none'}{reason ? <span className="chatter-decision-reason"> ({reason})</span> : null}
-    {differs && <span className="visually-hidden"> (differs from live)</span>}
-  </span>
-}
-
-/** How Audience scored one message: whom it was for and the three decisions, with every person's probability on expand. */
+/** How Audience scored one message: whom it was for and what Harness did, with every person's probability on expand. */
 export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { score: ChatterScore | null }) {
   if (score === null) return <p className="chatter-score chatter-score-none">Not scored</p>
   const { decisions } = score
-  const legacyDiffers = decisions.legacy !== decisions.live
-  const shadowDiffers = decisions.shadow !== null && decisions.shadow !== decisions.live
   const people = [...score.people].sort((left, right) => right.probability - left.probability)
-  return <details className="chatter-score" data-disagrees={legacyDiffers || shadowDiffers || undefined}>
+  return <details className="chatter-score">
     <summary>
       {score.error !== null && <span className="chatter-score-error">Scoring failed</span>}
       {score.top && <span className="chatter-score-top" title="Whom Audience thinks the message was addressed to">
@@ -30,10 +20,8 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
         agent {formatProbability(score.agentProbability)}</span>}
       {score.unclear !== null && <span title="Probability that the addressee is unclear">unclear {formatProbability(score.unclear)}</span>}
       {score.toGroup !== null && <span title="Probability that the message was addressed to the whole group">group {formatProbability(score.toGroup)}</span>}
-      <span className="chatter-decisions">
-        <Decision decision={decisions.live} differs={false} name="Live" reason={decisions.liveReason === 'audience' ? 'Audience' : null} />
-        <Decision decision={decisions.legacy} differs={legacyDiffers} name="Legacy" reason={null} />
-        <Decision decision={decisions.shadow} differs={shadowDiffers} name="Shadow" reason={null} />
+      <span className="chatter-decision" data-decision={decisions.live}>
+        Live: {decisions.live}{decisions.liveReason === 'audience' && <span className="chatter-decision-reason"> (Audience)</span>}
       </span>
       {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: its threshold does not admit such a message">crowded</span>}
     </summary>
@@ -48,8 +36,6 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
       </table>}
       <dl>
         <div><dt>Live</dt><dd>{decisions.live} ({LIVE_REASON_TEXT[decisions.liveReason]})</dd></div>
-        <div><dt>Legacy</dt><dd>{decisions.legacy} (name anywhere)</dd></div>
-        <div><dt>Shadow</dt><dd>{decisions.shadow ?? 'none'}{decisions.shadowReason ? ` (${SHADOW_REASON_TEXT[decisions.shadowReason]})` : ''}</dd></div>
         {score.roster !== null && <div><dt>Roster</dt><dd>{rosterText(score.roster)}</dd></div>}
         <div><dt>Latency</dt><dd>{score.latencyMs === null ? 'none' : `${score.latencyMs.toFixed(1)} ms`}</dd></div>
         <div><dt>Release</dt><dd>{score.release}</dd></div>

@@ -56,10 +56,9 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
                 VALUES(@event,@owner,@account,'k1','message','group','room','u1','m1','what time is it','voice','admitted',
                     'turn_admitted',@binding);
             INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                    shadow_reason,history_lines)
+                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines)
                 VALUES(@event,@owner,@binding,@conversation,'voice',now(),'rc2.1',12.5,0.99,0.01,0.01,
-                    '[{"label":"Nova","isAgent":true,"probability":0.99}]','respond','audience','ignore','ignore','none',0);
+                    '[{"label":"Nova","isAgent":true,"probability":0.99}]','respond','audience',0);
             """, ("owner", owner), ("agent", agent), ("account", account), ("conversation", conversation), ("binding", binding),
             ("event", inbound));
         // A threshold is a share in (0, 1] of a multi-user binding.
@@ -80,10 +79,9 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
                 VALUES(@event,@owner,@account,'k2','message','group','room','u1','m2','anyone around','voice','ignored',
                     'agent_name_not_present',@binding);
             INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                    shadow_reason,history_lines)
+                    latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines)
                 VALUES(@event,@owner,@binding,@conversation,'voice',now(),'rc2.1',12.5,0.2,0.01,0.01,
-                    '[{"label":"Nova","isAgent":true,"probability":0.2}]','ignore','none','ignore','ignore','none',0);
+                    '[{"label":"Nova","isAgent":true,"probability":0.2}]','ignore','none',0);
             UPDATE channel_inbound_events SET updated_at=clock_timestamp(), turn_revision=turn_revision WHERE id=@event;
             """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", edited));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@event", ("event", edited)));
@@ -94,8 +92,8 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
             "UPDATE channel_addressee_scores SET live_reason='other' WHERE event_id=@event", ("event", inbound)))).SqlState);
 
         // Down, twice (idempotent): version 35, no column, the row keeps schema 35's reason, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + SchemaVersionThirtySevenPostgreSqlTests.RestoreSchemaThirtySixSql + RestoreSchemaThirtyFiveSql);
         Assert.Equal(35, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """
             SELECT count(*) FROM pg_attribute WHERE attrelid='channel_bindings'::regclass AND attname='audience_threshold' AND NOT attisdropped

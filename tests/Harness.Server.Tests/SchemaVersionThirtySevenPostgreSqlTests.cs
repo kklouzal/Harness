@@ -56,10 +56,9 @@ public sealed class SchemaVersionThirtySevenPostgreSqlTests
                         native_user_id,native_message_id,content,channel_mode,status,disposition,binding_id)
                     VALUES(@event,@owner,@account,@key,'message','group','room','u1',@key,'hi','voice','admitted','turn_admitted',@binding);
                 INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                        shadow_reason,history_lines,roster_source,present_count,active_speakers,crowded)
+                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines,roster_source,present_count,active_speakers,crowded)
                     SELECT @event,@owner,@binding,@conversation,'voice',now(),'rc2.1',12.5,0.99,0.01,0.01,
-                        '[{"label":"Nova","isAgent":true,"probability":0.99}]','respond','call','respond','respond','call',0,{{roster}};
+                        '[{"label":"Nova","isAgent":true,"probability":0.99}]','respond','call',0,{{roster}};
                 """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", id),
                 ("key", id.ToString("N")));
             return id;
@@ -77,8 +76,8 @@ public sealed class SchemaVersionThirtySevenPostgreSqlTests
             Assert.Equal("23514", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => ScoreAsync(bad))).SqlState);
 
         // Down, twice (idempotent): version 36, no columns, the rows stay, and this build refuses the database.
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
-        await ExecuteAsync(cs, SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + SchemaVersionThirtyEightPostgreSqlTests.RestoreSchemaThirtySevenSql + RestoreSchemaThirtySixSql);
         Assert.Equal(36, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, """
             SELECT count(*) FROM pg_attribute WHERE attrelid='channel_addressee_scores'::regclass

@@ -115,8 +115,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Task<string> Disposition(Guid id) => ScalarAsync<string>(connectionString,
                     "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", id);
                 Task<string> Row(Guid id) => ScalarAsync<string>(connectionString, """
-                    SELECT concat_ws('/', live_decision, live_reason, legacy_decision, COALESCE(shadow_decision, '-'),
-                        COALESCE(split_part(error, ':', 1), '-'))
+                    SELECT concat_ws('/', live_decision, live_reason, COALESCE(split_part(error, ':', 1), '-'))
                     FROM channel_addressee_scores WHERE event_id=@id
                     """, id);
                 Task<long> Rows(Guid id) => ScalarAsync<long>(connectionString, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@id", id);
@@ -125,7 +124,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
                 var chatter = await SendAsync("one", "other", "anyone around?");
                 Assert.Equal("ignored/agent_name_not_present", await Disposition(chatter.Id));
-                Assert.Equal("ignore/none/ignore/ignore/-", await Row(chatter.Id));
+                Assert.Equal("ignore/none/-", await Row(chatter.Id));
                 Assert.Equal(1, model.Calls);
 
                 // The agent is the top person at or above the threshold: answered (reason "audience"), with the earlier
@@ -138,7 +137,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 };
                 var answered = await SendAsync("two", "allowed", "what time is it there?");
                 Assert.Equal("admitted/turn_admitted", await Disposition(answered.Id));
-                Assert.Equal("respond/audience/ignore/ignore/-", await Row(answered.Id));
+                Assert.Equal("respond/audience/-", await Row(answered.Id));
                 Assert.Equal(answered.Id, await ScalarAsync<Guid>(connectionString,
                     "SELECT context_event_id FROM channel_inbound_events WHERE id=@id", chatter.Id));
                 await CompleteRunAsync(connectionString,
@@ -149,7 +148,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 model.Respond = request => FakeAudienceModel.Answer(request, 0.95, 0.97);
                 var forDana = await SendAsync("three", "allowed", "did you see that?");
                 Assert.Equal("ignored/agent_name_not_present", await Disposition(forDana.Id));
-                Assert.Equal("ignore/none/ignore/ignore/-", await Row(forDana.Id));
+                Assert.Equal("ignore/none/-", await Row(forDana.Id));
 
                 // A name call needs no score: answered by the name rule, left to the shadow worker.
                 var calls = model.Calls;
@@ -165,10 +164,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 model.Respond = _ => throw new InvalidOperationException("broken graph");
                 var failed = await SendAsync("five", "allowed", "so what now");
                 Assert.Equal("ignored/agent_name_not_present", await Disposition(failed.Id));
-                Assert.Equal("ignore/none/ignore/-/inference_failed", await Row(failed.Id));
+                Assert.Equal("ignore/none/inference_failed", await Row(failed.Id));
                 model.UnavailableReason = "model_unavailable: the model is not loaded yet";
                 var unavailable = await SendAsync("six", "allowed", "hello?");
-                Assert.Equal("ignore/none/ignore/-/model_unavailable", await Row(unavailable.Id));
+                Assert.Equal("ignore/none/model_unavailable", await Row(unavailable.Id));
                 model.UnavailableReason = null;
                 model.Respond = request =>
                 {
@@ -179,13 +178,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var late = await SendAsync("seven", "allowed", "is it working");
                 Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"The late score held the message for {clock.Elapsed}.");
                 Assert.Equal("ignored/agent_name_not_present", await Disposition(late.Id));
-                Assert.Equal("ignore/none/ignore/-/timeout", await Row(late.Id));
+                Assert.Equal("ignore/none/timeout", await Row(late.Id));
 
                 // The shadow worker scores what live scoring left (the name call) and never the scored ones again.
                 await factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>().ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
                 Assert.Equal(1L, await Rows(named.Id));
-                Assert.Equal("respond/audience/ignore/ignore/-", await Row(answered.Id));
-                Assert.Equal("ignore/none/ignore/-/timeout", await Row(late.Id));
+                Assert.Equal("respond/audience/-", await Row(answered.Id));
+                Assert.Equal("ignore/none/timeout", await Row(late.Id));
 
                 // Without a threshold nothing is scored live: the name rule alone, as before.
                 await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=NULL WHERE id=@id", bindingId);
@@ -257,7 +256,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner.Id, CancellationToken.None);
                     var written = await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, owner.Id, bindingId,
                         new("text", "Nova", conversation.Id, null), stale.Id, revision, conversation.Id, scene.At, scene,
-                        ChannelAddresseeRequests.Build(scene), null, null, new("ignore", "none", "ignore", null, null), "empty_text",
+                        ChannelAddresseeRequests.Build(scene), null, null, new(false, "none"), "empty_text",
                         CancellationToken.None);
                     await ownerDb.CommitAsync(CancellationToken.None);
                     return written;
@@ -355,7 +354,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Task<string> Event(Guid id) => ScalarAsync<string>(connectionString,
                     "SELECT status || '/' || disposition || '/' || COALESCE(disposition_detail, '-') FROM channel_inbound_events WHERE id=@id", id);
                 Task<string> Row(Guid id) => ScalarAsync<string>(connectionString,
-                    "SELECT concat_ws('/', live_decision, live_reason, legacy_decision) FROM channel_addressee_scores WHERE event_id=@id", id);
+                    "SELECT concat_ws('/', live_decision, live_reason) FROM channel_addressee_scores WHERE event_id=@id", id);
 
                 // The agent asks a question, and its conversation is busy (an active run that is not the answer's).
                 var ask = await SendAsync("ask", "Nova, ask me something");
@@ -386,7 +385,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 model.Respond = request => FakeAudienceModel.Answer(request, 0.5, 0.1);
                 var late = await SendAsync("late", "sure, the blue one");
                 Assert.Equal("received/waiting_for_active_run/-", await Event(late.Id));
-                Assert.Equal("respond/always/respond", await Row(late.Id));
+                Assert.Equal("respond/always", await Row(late.Id));
                 var calls = model.Calls;
                 // Its next claim finds no question: decided again (the threshold from its stored score, not scored again),
                 // below the threshold it is unaddressed, and the shadow worker rewrites the row that no longer holds.
@@ -394,19 +393,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(calls, model.Calls);
                 Assert.Equal("ignored/agent_name_not_present/-", await Event(late.Id));
                 await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
-                Assert.Equal("ignore/none/ignore", await Row(late.Id));
+                Assert.Equal("ignore/none", await Row(late.Id));
 
                 // Above the threshold too: the pending question is its reason (legacy would also have answered it). Once the
                 // question is gone, the stored score admits it by the threshold, which its event records and its row then says.
                 await AskWhileBusyAsync();
                 model.Respond = request => FakeAudienceModel.Answer(request, 0.95, 0.1);
                 var second = await SendAsync("second", "or the green one maybe");
-                Assert.Equal("respond/always/respond", await Row(second.Id));
+                Assert.Equal("respond/always", await Row(second.Id));
                 await AnsweredElsewhereAsync(second.Id);
                 Assert.Equal(calls + 1, model.Calls);
                 Assert.Equal("admitted/turn_admitted/audience", await Event(second.Id));
                 await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
-                Assert.Equal("respond/audience/ignore", await Row(second.Id));
+                Assert.Equal("respond/audience", await Row(second.Id));
 
                 // Edited while its run is queued: still admitted (not decided again), so its new score keeps the reason.
                 await mutations.ReceiveAsync(account, new ChannelMessageMutationEnvelope(
@@ -414,12 +413,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("admitted/message_edited/audience", await Event(second.Id));
                 Assert.Equal(0L, await ScalarAsync<long>(connectionString, "SELECT count(*) FROM channel_addressee_scores WHERE event_id=@id", second.Id));
                 await shadow.ScoreBindingAsync(owner.Id, bindingId, CancellationToken.None);
-                Assert.Equal("respond/audience/ignore", await Row(second.Id));
+                Assert.Equal("respond/audience", await Row(second.Id));
 
                 // Admitted by the threshold alone while busy: the waiting event says so, so a boundary delivery keeps it.
                 var busy = await SendAsync("busy", "and what about the red one");
                 Assert.Equal("received/waiting_for_active_run/audience", await Event(busy.Id));
-                Assert.Equal("respond/audience/ignore", await Row(busy.Id));
+                Assert.Equal("respond/audience", await Row(busy.Id));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }

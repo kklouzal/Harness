@@ -1041,11 +1041,12 @@ internal sealed class MemoryCuratorWorker(
 
     // Shared by curation and Dream/consolidation maintenance. Each rejection
     // names its rule without quoting the completion, so it is safe to log.
+    internal const string OutputLimitMessage = "Memory provider exhausted its completion-token reserve before finishing the decision.";
+
     internal static string ReadCompletionContent(HarnessTextCompletion completion)
     {
         if (completion.FinishReason == HarnessFinishReason.OutputLimit)
-            throw new ProviderProtocolException(
-                "Memory provider exhausted its completion-token reserve before finishing the decision.");
+            throw new ProviderProtocolException(OutputLimitMessage);
         if (completion.FinishReason != HarnessFinishReason.Completed)
             throw new ProviderProtocolException("Memory provider completion did not finish normally.");
         if (string.IsNullOrWhiteSpace(completion.Content))

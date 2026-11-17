@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Shadow scoring of a multi-user Cloak binding's messages and the chatter view (GET /api/conversations/{id}/channel-chatter).
+// Audience scoring of a multi-user Cloak binding's messages and the chatter view (GET /api/conversations/{id}/channel-chatter).
 public sealed partial class ChannelTransportPostgreSqlTests
 {
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -90,14 +90,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(["dormant", "dormant", "admitted"], items.Select(item => item.GetProperty("state").GetString()));
                 Assert.Equal("lol", items[0].GetProperty("text").GetString());
                 var decisions = items.Select(item => item.GetProperty("score").GetProperty("decisions")).ToArray();
-                Assert.Equal([("ignore", "none", "ignore"), ("ignore", "mention", "respond"), ("respond", "call", "respond")],
-                    decisions.Select(d => (d.GetProperty("live").GetString(), d.GetProperty("liveReason").GetString(), d.GetProperty("legacy").GetString())));
+                Assert.Equal([("ignore", "none"), ("ignore", "mention"), ("respond", "call")],
+                    decisions.Select(d => (d.GetProperty("live").GetString(), d.GetProperty("liveReason").GetString())));
+                // Only the live decision: the recorded-only legacy and shadow decisions are gone (schema 46).
+                Assert.All(decisions, d => Assert.Equal(["live", "liveReason"], d.EnumerateObject().Select(property => property.Name)));
                 var score = items[2].GetProperty("score");
                 Assert.Equal(AudienceModel.Release, score.GetProperty("release").GetString());
                 if (AudienceModel.IsPresent(AudienceParityTests.ModelDirectory))
                 {
                     Assert.Equal(JsonValueKind.Null, score.GetProperty("error").ValueKind);
-                    Assert.Equal(("respond", "call"), (decisions[2].GetProperty("shadow").GetString(), decisions[2].GetProperty("shadowReason").GetString()));
                     // The agent first, then the other speakers of the week before the line; never the speaker.
                     Assert.Equal(["Runner"], score.GetProperty("people").EnumerateArray().Select(person => person.GetProperty("label").GetString()));
                     var people = items[0].GetProperty("score").GetProperty("people").EnumerateArray().ToArray();
@@ -110,7 +111,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 else
                 {
                     Assert.StartsWith("model_unavailable", score.GetProperty("error").GetString(), StringComparison.Ordinal);
-                    Assert.Equal(JsonValueKind.Null, decisions[2].GetProperty("shadow").ValueKind);
                     Assert.Empty(score.GetProperty("people").EnumerateArray());
                 }
 

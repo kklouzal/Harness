@@ -807,7 +807,7 @@ try {
     top: { label: 'Alice', isAgent: false, probability: 0.81 },
     people: [{ label: 'Fixture agent', isAgent: true, probability: 0.04 }, { label: 'Alice', isAgent: false, probability: 0.81 },
       { label: 'Carol', isAgent: false, probability: 0.15 }],
-    decisions: { live: 'ignore', liveReason: 'none', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' }, roster: null, ...overrides })
+    decisions: { live: 'ignore', liveReason: 'none' }, roster: null, ...overrides })
   const chatterItem = (n, occurredAt, overrides = {}) => ({ eventId: id('fffffff1', n), occurredAt, channelMode: 'voice', speaker: 'Bob',
     text: `Chatter ${n}`, state: 'dormant', messageId: null, score: chatterScore(), ...overrides })
   const chatterRoute = (items, reads) => (url) => {
@@ -832,10 +832,10 @@ try {
       chatterItem(2, at(2, 30), { state: 'carried', channelMode: 'text', speaker: 'Carol', text: 'The build is red again' }),
       chatterItem(3, at(3, 1), { state: 'admitted', messageId: userMessage(3).id, speaker: 'Alice', text: 'Question 3', score: chatterScore({
         agentProbability: 0.97, unclear: 0.02, toGroup: 0.01, top: { label: 'Fixture agent', isAgent: true, probability: 0.97 },
-        decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) }),
+        decisions: { live: 'respond', liveReason: 'call' } }) }),
       chatterItem(4, at(3, 40), { text: 'Fixture agent would know this', score: chatterScore({ agentProbability: 0.9995,
         top: { label: 'Fixture agent', isAgent: true, probability: 0.9995 },
-        decisions: { live: 'ignore', liveReason: 'mention', legacy: 'respond', shadow: 'respond', shadowReason: 'score' } }) }),
+        decisions: { live: 'ignore', liveReason: 'mention' } }) }),
       chatterItem(5, at(3, 45), { text: null, score: null }),
     ]
     const reads = []
@@ -870,20 +870,20 @@ try {
       assert.match(await carried.innerText(), /Carol[\s\S]*Carried into the next addressed turn[\s\S]*text/)
       assert.equal(await transcript.locator('article.chatter-bubble').filter({ hasText: 'Text no longer kept' }).locator('.chatter-score-none').innerText(), 'Not scored')
       const attached = page.getByRole('group', { name: 'Audience score of Alice' })
-      assert.match(await attached.innerText(), /For Fixture agent \(agent\) 97%[\s\S]*agent 97%[\s\S]*Live: respond[\s\S]*Shadow: respond/)
+      assert.match(await attached.innerText(), /For Fixture agent \(agent\) 97%[\s\S]*agent 97%[\s\S]*Live: respond/)
     })
 
-    await check('chatter: the score line shows whom it was for and the decisions, marks a disagreement, and opens by keyboard', async () => {
+    await check('chatter: the score line shows whom it was for and what Harness did, and opens by keyboard', async () => {
       const line = transcript.locator('article.chatter-bubble').filter({ hasText: 'Fixture agent would know this' }).locator('details.chatter-score')
       const summary = line.locator('summary')
       assert.match(await summary.innerText(), /For Fixture agent \(agent\) 99\.9%[\s\S]*agent 99\.9%[\s\S]*unclear 10%[\s\S]*group 60%/)
-      assert.equal(await line.getAttribute('data-disagrees'), 'true')
-      assert.deepEqual(await line.locator('.chatter-decision[data-differs]').allTextContents(), ['Legacy: respond (differs from live)', 'Shadow: respond (differs from live)'])
+      assert.deepEqual(await line.locator('.chatter-decision').allTextContents(), ['Live: ignore'])
+      assert.doesNotMatch(await summary.innerText(), /Legacy|Shadow/)
       await summary.focus()
       await page.keyboard.press('Enter')
       assert.equal(await line.evaluate((element) => element.open), true)
       const details = await line.locator('.chatter-score-details').innerText()
-      for (const expected of [/Alice\s+81%/, /Carol\s+15%/, /Fixture agent \(agent\)\s+4%/, /Live\s+ignore \(name only mentioned\)/, /Shadow\s+respond \(high score\)/,
+      for (const expected of [/Alice\s+81%/, /Carol\s+15%/, /Fixture agent \(agent\)\s+4%/, /Live\s+ignore \(name only mentioned\)/,
         /Latency\s+12\.3 ms/, /Release\s+rc2\.1/]) assert.match(details, expected)
       // Highest probability first.
       assert.deepEqual(await line.locator('tbody th').allInnerTexts(), ['Alice', 'Carol', 'Fixture agent (agent)'])
