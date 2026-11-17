@@ -36,7 +36,7 @@ public sealed class ToolAdvertisingTests
             ("skill_save", "asks to make or save a skill", "{\"note\":\"Restore a minified bundle's source: extract, format, diff against the original.\"}"),
             ("memory_search", "past decisions", "{\"query\":\"Preferred test deployment environment\"}"),
             ("memory_get", "verify an edit receipt", "{\"id\":\"memory:" + id + "\"}"),
-            ("memory_list", "without a query", "{}"),
+            ("memory_list", "no query needed", "{}"),
             ("memory_edit", "future tasks", "{\"action\":\"remember\",\"content\":\"The user prefers isolated test databases.\"}"),
             ("cron_list", "schedules", "{}"),
             ("cron_edit", "recurring work", "{\"action\":\"create\",\"prompt\":\"Perform the requested daily report.\",\"interval_seconds\":86400}"),

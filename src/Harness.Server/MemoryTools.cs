@@ -133,7 +133,8 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "Find recent memory IDs/curation state without a query. No model call; memory_get reads full content.",
+        "List the most recently saved memories, newest first, with IDs and curation state; no query needed " +
+        "(\"what have you saved lately?\", \"your last 5 memories\"). No model call; memory_get reads full content.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
