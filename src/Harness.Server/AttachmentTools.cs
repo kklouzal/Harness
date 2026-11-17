@@ -279,17 +279,15 @@ internal sealed class AssistantAttachmentService(
         ProviderAudioGenerationRequest arguments, CancellationToken cancellationToken)
     {
         if (audio is null) throw new InvalidOperationException("Audio generation is unavailable for this run.");
-        ProviderAudioGenerationContract.Validate(arguments);
+        arguments = ProviderAudioGenerationContract.Validate(arguments);
         ResolvedAudioSource? source = null;
         if (arguments.Source is not null)
         {
             if (audioSources is null) throw new InvalidOperationException("Audio sources are unavailable for this run.");
             source = await audioSources.ResolveAsync(claim, workspace, arguments, cancellationToken);
         }
-        ProviderGeneratedAudio clip;
-        using (source)
-            (clip, _) = await audio.GenerateAsync(claim.OwnerUserId,
-                arguments with { SourceWavePath = source?.WavePath }, cancellationToken);
+        var (clip, _) = await audio.GenerateAsync(claim.OwnerUserId, arguments with { SourceWave = source?.Wave },
+            cancellationToken);
         var kind = ProviderAudioGenerationContract.Name(arguments.Kind);
         // A remade clip also names its source and how it was remade; the source's audio never enters the receipt.
         object generation = source is null

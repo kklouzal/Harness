@@ -86,29 +86,18 @@ internal sealed record AudioSourceReference(AudioSourceKind Kind, string Value, 
 internal sealed class AudioSourceException(string message) : Exception(message + " No audio was generated.");
 
 /// <summary>
-/// A source decoded to what the Stable Audio servers take (44.1 kHz stereo 16-bit WAV, at most the clip's length), in
-/// a private directory that disposing deletes. <see cref="Receipt"/> names the source for the tool result, never audio.
+/// A source decoded to what the Stable Audio servers take (a 44.1 kHz stereo 16-bit WAV, at most the clip's length), held
+/// in memory only. <see cref="Receipt"/> names the source for the tool result, never audio.
 /// </summary>
-internal sealed class ResolvedAudioSource(string directory, string wavePath, double seconds, Dictionary<string, object?> receipt)
-    : IDisposable
-{
-    internal string WavePath => wavePath;
-    internal double Seconds => seconds;
-    internal Dictionary<string, object?> Receipt => receipt;
-
-    public void Dispose()
-    {
-        try { Directory.Delete(directory, recursive: true); }
-        catch (DirectoryNotFoundException) { /* Already gone. */ }
-    }
-}
+internal sealed record ResolvedAudioSource(ReadOnlyMemory<byte> Wave, double Seconds, Dictionary<string, object?> Receipt);
 
 /// <summary>
-/// Resolves generate_audio's source to a WAV file (docs/media.md#audio-sources). A workspace file is copied, a link or
-/// a played track is downloaded by audio-source.mjs (the bridge's own /play rule and downloader, run as a process), and
-/// recent speech is read from the live voice context's memory; ffmpeg then decodes it to the servers' format, cut to the
-/// clip's length. Everything lives in a private directory under the server's temporary directory (memory-backed in the
-/// deployment) and is deleted when the generation ends. At most two sources are resolved at once.
+/// Resolves generate_audio's source to a WAV in memory (docs/media.md#audio-sources). A workspace file is copied, and a
+/// link or a played track downloaded by audio-source.mjs (the bridge's own /play rule and downloader, run as a process),
+/// into a private directory under the server's temporary directory (memory-backed in the deployment) that is deleted as
+/// soon as the source is decoded; recent speech is read from the live voice context's memory and never touches a file
+/// (owner rule: speech audio stays in memory). ffmpeg decodes either, from the file or from its standard input, to the
+/// servers' format cut to the clip's length, on its standard output. At most two sources are resolved at once.
 /// </summary>
 internal sealed class AudioSourceResolver(
     IConfiguration configuration,
@@ -124,7 +113,7 @@ internal sealed class AudioSourceResolver(
     // Download: voice-music.mjs (10 minutes, plus a playlist read for a playlist link); decoding: 2 minutes.
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(13);
     private static readonly TimeSpan DecodeTimeout = TimeSpan.FromMinutes(2);
-    private const int MaxFetcherOutputCharacters = 16 * 1024;
+    private const int MaxFetcherOutputBytes = 16 * 1024;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -137,14 +126,17 @@ internal sealed class AudioSourceResolver(
     {
         var source = request.Source ?? throw new ArgumentException("The request has no source.", nameof(request));
         await _gate.WaitAsync(cancellationToken);
-        var directory = Path.Combine(Path.GetTempPath(), "harness-audio-source", Guid.NewGuid().ToString("N"));
+        // Speech needs no directory: it never touches a file.
+        var directory = source.Kind == AudioSourceKind.Speech ? null
+            : Path.Combine(Path.GetTempPath(), "harness-audio-source", Guid.NewGuid().ToString("N"));
         try
         {
-            if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+            if (directory is null) { }
+            else if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
             else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             var receipt = new Dictionary<string, object?> { ["kind"] = source.KindName, ["reference"] = source.Text };
-            var input = Path.Combine(directory, "input");
-            var fromEnd = false;
+            var input = directory is null ? null : Path.Combine(directory, "input");
+            byte[]? speech = null;
             switch (source.Kind)
             {
                 case AudioSourceKind.LastClip:
@@ -153,36 +145,32 @@ internal sealed class AudioSourceResolver(
                         ? await ReadLastClipAsync(claim, cancellationToken)
                         : await ResolveFileNameAsync(claim, workspace, source.Value, cancellationToken);
                     if (path != source.Value) receipt["workspace_path"] = path;
-                    await CopyWorkspaceFileAsync(workspace, path, input, cancellationToken);
+                    await CopyWorkspaceFileAsync(workspace, path, input!, cancellationToken);
                     break;
                 case AudioSourceKind.Link:
-                    input = await FetchAsync(directory, "link", source.Value, receipt, cancellationToken);
+                    input = await FetchAsync(directory!, "link", source.Value, receipt, cancellationToken);
                     break;
                 case AudioSourceKind.Played:
                     var videoId = await ReadPlayedAsync(claim, source.Number, receipt, cancellationToken);
-                    input = await FetchAsync(directory, "video", videoId, receipt, cancellationToken);
+                    input = await FetchAsync(directory!, "video", videoId, receipt, cancellationToken);
                     break;
                 default:
-                    await WriteSpeechAsync(claim, source.Value, input, request.DurationSeconds, receipt, cancellationToken);
-                    fromEnd = true;
+                    speech = await ReadSpeechAsync(claim, source.Value, request.DurationSeconds, receipt, cancellationToken);
                     break;
             }
-            var wave = Path.Combine(directory, "source.wav");
-            var seconds = await DecodeAsync(input, wave, request.DurationSeconds, cancellationToken);
-            File.Delete(input);
-            Fit(request, seconds, fromEnd);
+            var (wave, seconds) = await DecodeAsync(input, speech, request.DurationSeconds, cancellationToken);
+            Fit(request, seconds, speech is not null);
             receipt["seconds_used"] = Math.Round(seconds, 3);
-            return new(directory, wave, seconds, receipt);
-        }
-        catch
-        {
-            try { Directory.Delete(directory, recursive: true); }
-            catch (DirectoryNotFoundException) { /* Never created. */ }
-            throw;
+            return new(wave, seconds, receipt);
         }
         finally
         {
-            _gate.Release();
+            try
+            {
+                if (directory is not null) Directory.Delete(directory, recursive: true);
+            }
+            catch (DirectoryNotFoundException) { /* Never created. */ }
+            finally { _gate.Release(); }
         }
     }
 
@@ -200,7 +188,7 @@ internal sealed class AudioSourceResolver(
         {
             if (seconds < request.DurationSeconds - tolerance)
                 throw new AudioSourceException($"{what} only {have} s long: ask for duration_seconds {have} or less, or keep it " +
-                    $"and continue it with section_start {have} and section_end equal to duration_seconds.");
+                    $"and continue it from section_start {have}.");
             return;
         }
         if (seconds < start - tolerance)
@@ -296,8 +284,10 @@ internal sealed class AudioSourceResolver(
         foreach (var argument in new[] { script, directory, kind, value }) start.ArgumentList.Add(argument);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(FetchTimeout);
-        var (exit, output, _) = await RunAsync(start, MaxFetcherOutputCharacters, timeout.Token, cancellationToken,
+        using var stdout = new MemoryStream();
+        var (exit, _, _) = await RunAsync(start, null, stdout, MaxFetcherOutputBytes, timeout.Token, cancellationToken,
             "The download took too long.");
+        var output = System.Text.Encoding.UTF8.GetString(stdout.GetBuffer(), 0, (int)stdout.Length);
         var line = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
         JsonDocument document;
         try { document = JsonDocument.Parse(line ?? "", new JsonDocumentOptions { MaxDepth = 4 }); }
@@ -357,8 +347,8 @@ internal sealed class AudioSourceResolver(
         return videoId;
     }
 
-    // The newest `seconds` of the speaker's retained utterances, joined in order, as one WAV.
-    private async Task WriteSpeechAsync(RunWorker.RunClaim claim, string name, string destination, double seconds,
+    // The newest `seconds` of the speaker's retained utterances, joined in order, as one WAV in memory.
+    private async Task<byte[]> ReadSpeechAsync(RunWorker.RunClaim claim, string name, double seconds,
         Dictionary<string, object?> receipt, CancellationToken cancellationToken)
     {
         if (voice is null || !await ChannelOwners.IsEligibleAsync(_connectionString, claim.OwnerUserId, cancellationToken))
@@ -397,29 +387,36 @@ internal sealed class AudioSourceResolver(
         pieces.Reverse();
         var skip = Math.Max(0, total - limit);
         var length = total - skip;
-        var header = new byte[44];
-        "RIFF"u8.CopyTo(header);
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4), (uint)(36 + length));
-        "WAVEfmt "u8.CopyTo(header.AsSpan(8));
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(16), 16);
-        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(20), 1);
-        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(22), (ushort)found.Channels);
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(24), (uint)found.SampleRate);
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(28), (uint)(found.SampleRate * frame));
-        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(32), (ushort)frame);
-        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(34), 16);
-        "data"u8.CopyTo(header.AsSpan(36));
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(40), (uint)length);
-        await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920,
-            FileOptions.Asynchronous);
-        await output.WriteAsync(header, cancellationToken);
+        var wave = new byte[44 + length];
+        WriteWaveHeader(wave, found.SampleRate, found.Channels, (uint)length);
+        var at = 44;
         foreach (var piece in pieces)
         {
             var offset = (int)Math.Min(skip, piece.Length);
             skip -= offset;
-            await output.WriteAsync(piece.AsMemory(offset), cancellationToken);
+            piece.AsSpan(offset).CopyTo(wave.AsSpan(at));
+            at += piece.Length - offset;
         }
         receipt["speaker"] = found.Name;
+        return wave;
+    }
+
+    // The canonical 44-byte header of a 16-bit PCM WAV.
+    internal static void WriteWaveHeader(Span<byte> header, int sampleRate, int channels, uint dataLength)
+    {
+        var frame = 2 * channels;
+        "RIFF"u8.CopyTo(header);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[4..], 36 + dataLength);
+        "WAVEfmt "u8.CopyTo(header[8..]);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[16..], 16);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[20..], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[22..], (ushort)channels);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[24..], (uint)sampleRate);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[28..], (uint)(sampleRate * frame));
+        BinaryPrimitives.WriteUInt16LittleEndian(header[32..], (ushort)frame);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[34..], 16);
+        "data"u8.CopyTo(header[36..]);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[40..], dataLength);
     }
 
     internal sealed record VoiceRoute(Guid AccountId, Guid StateNamespace, ChannelVoiceTarget Target, ChannelVoiceContextRoute Route);
@@ -450,51 +447,54 @@ internal sealed class AudioSourceResolver(
     }
 
     /// <summary>
-    /// Decodes the first <paramref name="seconds"/> of any audio (or video's first audio stream) ffmpeg reads into a
-    /// 44.1 kHz stereo 16-bit WAV, and returns its length. Only the file protocol is allowed, so a playlist or
-    /// reference file cannot make ffmpeg open anything else.
+    /// Decodes the first <paramref name="seconds"/> of any audio (or video's first audio stream) ffmpeg reads, from the file
+    /// <paramref name="input"/> or else from <paramref name="pipe"/> on its standard input, into a 44.1 kHz stereo 16-bit
+    /// WAV in memory read from its standard output, and returns it with its length. Only the input's own protocol is
+    /// allowed (file, or pipe), so a playlist or reference file cannot make ffmpeg open anything else.
     /// </summary>
-    internal async Task<double> DecodeAsync(string input, string output, double seconds, CancellationToken cancellationToken)
+    internal async Task<(ReadOnlyMemory<byte> Wave, double Seconds)> DecodeAsync(string? input, byte[]? pipe, double seconds,
+        CancellationToken cancellationToken)
     {
+        if ((input is null) == (pipe is null)) throw new ArgumentException("Decode reads either a file or its standard input.");
         var start = new ProcessStartInfo(FfmpegExecutable)
         {
             UseShellExecute = false,
+            RedirectStandardInput = pipe is not null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true
         };
-        foreach (var argument in new[] { "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", input,
-            "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", seconds.ToString("0.###", CultureInfo.InvariantCulture),
+        foreach (var argument in new[] { "-v", "error", "-protocol_whitelist", pipe is null ? "file" : "pipe", "-i",
+            input ?? "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", seconds.ToString("0.###", CultureInfo.InvariantCulture),
             "-ac", Channels.ToString(CultureInfo.InvariantCulture), "-ar", SampleRate.ToString(CultureInfo.InvariantCulture),
-            "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", "-f", "wav", output })
+            "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1" })
             start.ArgumentList.Add(argument);
+        if (pipe is null) start.ArgumentList.Insert(2, "-nostdin");
+        // The PCM, behind room for its header; one second over the cut is a bound ffmpeg never reaches.
+        var bound = 44 + (long)Math.Ceiling(seconds * SampleRate) * 2 * Channels + BytesPerSecond;
+        using var output = new MemoryStream(checked((int)bound));
+        output.Write(new byte[44]);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(DecodeTimeout);
-        var (exit, _, errors) = await RunAsync(start, 0, timeout.Token, cancellationToken, "Decoding the source took too long.");
+        var (exit, overflow, errors) = await RunAsync(start, pipe, output, (int)bound, timeout.Token, cancellationToken,
+            "Decoding the source took too long.");
         if (exit != 0)
             throw new AudioSourceException("The source has no audio ffmpeg can read" +
                 (errors.Length > 0 ? ": " + TextBounds.BoundDiagnostic(errors.Trim().Split('\n')[^1], 200) : "") + ".");
-        var header = new byte[44];
-        long length;
-        await using (var file = new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            length = file.Length;
-            if (await file.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken) != 44)
-                throw new AudioSourceException("The source has no audio.");
-        }
-        var data = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(40));
-        if (!header.AsSpan().StartsWith("RIFF"u8) || !header.AsSpan(36, 4).SequenceEqual("data"u8)
-            || BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(22)) != Channels
-            || BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(24)) != SampleRate || data != length - 44)
-            throw new InvalidOperationException("Harness could not decode the source: ffmpeg wrote an unexpected WAV.");
+        var data = output.Length - 44;
+        if (overflow || data % (2 * Channels) != 0)
+            throw new InvalidOperationException("Harness could not decode the source: ffmpeg wrote unexpected PCM.");
         if (data == 0) throw new AudioSourceException("The source has no audio.");
-        return (double)data / BytesPerSecond;
+        var wave = output.GetBuffer().AsMemory(0, (int)output.Length);
+        WriteWaveHeader(wave.Span, SampleRate, Channels, (uint)data);
+        return (wave, (double)data / BytesPerSecond);
     }
 
-    // Runs a child to its end: exit code, bounded standard output and the tail of standard error. Cancellation or the
-    // deadline kills the process tree and waits for it.
-    private static async Task<(int Exit, string Output, string Errors)> RunAsync(ProcessStartInfo start, int maxOutput,
-        CancellationToken deadline, CancellationToken cancellationToken, string timeoutMessage)
+    // Runs a child to its end: exit code, its standard output copied into output up to maxOutput bytes (overflow says
+    // whether it wrote more), and the tail of standard error; input, when given, is written to its standard input.
+    // Cancellation or the deadline kills the process tree and waits for it.
+    private static async Task<(int Exit, bool Overflow, string Errors)> RunAsync(ProcessStartInfo start, byte[]? input,
+        Stream output, int maxOutput, CancellationToken deadline, CancellationToken cancellationToken, string timeoutMessage)
     {
         using var process = new Process { StartInfo = start };
         try
@@ -505,8 +505,9 @@ internal sealed class AudioSourceResolver(
         {
             throw new InvalidOperationException($"Harness could not start {Path.GetFileName(start.FileName)}: {exception.Message}", exception);
         }
-        var output = ReadBoundedAsync(process.StandardOutput, maxOutput);
-        var errors = ReadBoundedAsync(process.StandardError, 4096, tail: true);
+        var writing = input is null ? Task.CompletedTask : WriteInputAsync(process.StandardInput.BaseStream, input, deadline);
+        var reading = CopyBoundedAsync(process.StandardOutput.BaseStream, output, maxOutput);
+        var errors = ReadTailAsync(process.StandardError, 4096);
         try
         {
             await process.WaitForExitAsync(deadline);
@@ -516,25 +517,45 @@ internal sealed class AudioSourceResolver(
             try { process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) { /* It exited concurrently. */ }
             await process.WaitForExitAsync(CancellationToken.None);
-            await Task.WhenAll(output, errors);
+            await Task.WhenAll(writing, reading, errors);
             cancellationToken.ThrowIfCancellationRequested();
             throw new AudioSourceException(timeoutMessage);
         }
-        return (process.ExitCode, await output, await errors);
+        await writing;
+        return (process.ExitCode, await reading, await errors);
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maximum, bool tail = false)
+    // A child that stops reading (it failed, or needs no more) ends the write; its exit code tells what happened.
+    private static async Task WriteInputAsync(Stream stdin, byte[] input, CancellationToken deadline)
+    {
+        try
+        {
+            await using (stdin) await stdin.WriteAsync(input, deadline);
+        }
+        catch (Exception exception) when (exception is IOException or OperationCanceledException or ObjectDisposedException) { }
+    }
+
+    private static async Task<bool> CopyBoundedAsync(Stream source, Stream destination, int maximum)
+    {
+        var buffer = new byte[81_920];
+        var overflow = false;
+        while (await source.ReadAsync(buffer) is var read and > 0)
+        {
+            var keep = (int)Math.Min(read, Math.Max(0, maximum - destination.Length));
+            if (keep < read) overflow = true;
+            if (keep > 0) destination.Write(buffer, 0, keep);
+        }
+        return overflow;
+    }
+
+    private static async Task<string> ReadTailAsync(StreamReader reader, int maximum)
     {
         var buffer = new char[4096];
         var text = new System.Text.StringBuilder();
         while (await reader.ReadAsync(buffer) is var read and > 0)
         {
             text.Append(buffer, 0, read);
-            if (text.Length > maximum)
-            {
-                if (tail) text.Remove(0, text.Length - maximum);
-                else text.Length = maximum;
-            }
+            if (text.Length > maximum) text.Remove(0, text.Length - maximum);
         }
         return text.ToString();
     }

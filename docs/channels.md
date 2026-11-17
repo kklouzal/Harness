@@ -819,9 +819,13 @@ of listening authority, account shutdown and server restart. A room holds at mos
 audio goes first. It is read only through the binding route it was captured for,
 by a run of the conversation bound to that room, by the speaker's visible name; it
 covers every participant whose speech becomes context, not only allowed users, and
-anyone who can address the agent can ask for it. It is never sent anywhere except,
-on such a request, as the source of that one generation (decoded, uploaded to the
-music provider and deleted with the call).
+anyone who can address the agent can ask for it. Harness sends it nowhere except, on
+such a request, as the source of that one generation: decoded in memory (piped
+through ffmpeg, never a file) and uploaded to the music provider. The provider keeps
+its upload under its own policy, outside Harness's control: the GB10 Stable Audio
+server's Gradio stores uploads in its memory-backed `/tmp/gradio` and deletes them
+once they are a day old (checked hourly), and the clip made from it is kept like any
+generated clip. A server restart, a leave or the five minutes do not reach that copy.
 
 Recent transcripts default to 30 minutes of retention, and departed participants
 default to 10 minutes. Separate deployment settings control these windows and

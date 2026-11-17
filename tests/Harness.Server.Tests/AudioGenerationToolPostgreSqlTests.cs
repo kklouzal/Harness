@@ -231,12 +231,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(2, source.GetProperty("seconds_used").GetDouble(), 2);
             Assert.False(await reader.ReadAsync());
 
-            // The provider was asked once, with 2 s of 44.1 kHz stereo 16-bit WAV, and that file is gone.
+            // The provider was asked once, with 2 s of 44.1 kHz stereo 16-bit WAV.
             var request = Assert.Single(capability.Requests);
             Assert.Equal(("variation", 0.3), (request.Mode, request.Strength));
             Assert.Equal(new AudioSourceReference(AudioSourceKind.File, "earlier.ogg"), request.Source);
             Assert.InRange(Assert.Single(capability.Sources).Length - 44 - 2 * AudioSourceResolver.BytesPerSecond, -4096, 4096);
-            Assert.False(File.Exists(request.SourceWavePath));
 
             // A bare file name that is not at the workspace root names the conversation's newest attachment of that name:
             // here the clip just made (its stand-in bytes are not audio, so it is found, then refused as unreadable).

@@ -15,12 +15,12 @@ internal enum AudioGenerationKind
 /// With a <see cref="Source"/> the clip starts from that audio (docs/media.md#audio-sources): a variation of it at
 /// <see cref="Strength"/> (the server's 0.65 when null), or, with a section, the source with
 /// <see cref="SectionStart"/>–<see cref="SectionEnd"/> seconds generated anew (a section past the source's end extends
-/// it). <see cref="SourceWavePath"/> is the decoded source the provider uploads, set by Harness once it is resolved.
+/// it). <see cref="SourceWave"/> is the decoded source WAV (in memory) the provider uploads, set by Harness once it is resolved.
 /// </summary>
 internal sealed record ProviderAudioGenerationRequest(
     string Prompt, AudioGenerationKind Kind, double DurationSeconds, long? Seed = null,
     string? NegativePrompt = null, double Guidance = 1, AudioSourceReference? Source = null, double? Strength = null,
-    double? SectionStart = null, double? SectionEnd = null, string? SourceWavePath = null)
+    double? SectionStart = null, double? SectionEnd = null, ReadOnlyMemory<byte>? SourceWave = null)
 {
     internal const double DefaultStrength = 0.65;
 
@@ -93,13 +93,17 @@ internal static class ProviderAudioGenerationContract
         {
             if (request.Strength is not null || request.SectionStart is not null || request.SectionEnd is not null)
                 throw new ArgumentException("strength, section_start and section_end need a source.");
-            if (request.SourceWavePath is not null) throw new ArgumentException("A source file needs a source.");
+            if (request.SourceWave is not null) throw new ArgumentException("Source audio needs a source.");
             return request;
         }
         if (request.Strength is { } strength && (!double.IsFinite(strength) || strength is < 0 or > 1))
             throw new ArgumentException("strength must be from 0 to 1.");
-        if ((request.SectionStart is null) != (request.SectionEnd is null))
-            throw new ArgumentException("section_start and section_end go together.");
+        if (request.SectionStart is null && request.SectionEnd is not null)
+            throw new ArgumentException("section_end needs section_start.");
+        // A section given only its start runs to the clip's end: "continue it from section_start" (gemma4 leaves
+        // section_end out when it extends a clip, round 46).
+        if (request.SectionStart is not null && request.SectionEnd is null)
+            request = request with { SectionEnd = request.DurationSeconds };
         if (request.SectionStart is { } start)
         {
             if (request.Strength is not null)
@@ -141,7 +145,7 @@ internal sealed class ProviderAudioGenerationService(
         Guid ownerUserId, ProviderAudioGenerationRequest request, CancellationToken cancellationToken)
     {
         if (ownerUserId == Guid.Empty) throw new ArgumentException("Owner user ID is required.", nameof(ownerUserId));
-        ProviderAudioGenerationContract.Validate(request);
+        request = ProviderAudioGenerationContract.Validate(request);
         var provider = await ResolveAsync(ownerUserId, request.Kind, cancellationToken);
         var audio = ProviderAudioGenerationContract.Validate(
             await adapters.ResolveCapability<IProviderAudioGenerationCapability>(provider.Type)
@@ -243,7 +247,7 @@ internal static class GenerateAudioTool
                 {
                     type = "number",
                     minimum = 0,
-                    description = "With section_end: remake just these seconds; past the source's end extends it."
+                    description = "Remake from here to section_end (default: end); past source's end extends it."
                 },
                 section_end = new { type = "number", minimum = 0 }
             },
@@ -321,13 +325,12 @@ internal static class GenerateAudioTool
             var request = new ProviderAudioGenerationRequest(prompt!,
                 kindName == "music" ? AudioGenerationKind.Music : AudioGenerationKind.SoundEffect,
                 duration, seed, negativePrompt, guidance, source, strength, sectionStart, sectionEnd);
-            try { ProviderAudioGenerationContract.Validate(request); }
+            try { arguments = ProviderAudioGenerationContract.Validate(request); }
             catch (ArgumentException exception)
             {
                 error = exception.Message;
                 return false;
             }
-            arguments = request;
             return true;
         }
     }

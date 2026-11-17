@@ -158,17 +158,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 var token = TestContext.Current.CancellationToken;
 
-                using (var played = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("played:2", 2), token))
-                {
-                    var call = Assert.Single(transport.MusicCalls);
-                    Assert.Equal(("played", 2, owner.Id.ToString("N")), (call.Arguments.MusicAction, call.Arguments.Number, call.RequesterTag));
-                    Assert.Equal(["channel"], call.Rooms);
-                    Assert.Equal((account, "server"), (call.AccountId, call.ScopeId));
-                    Assert.Equal("played:2", played.Receipt["reference"]);
-                    Assert.Equal("Never Gonna", played.Receipt["title"]);
-                    Assert.Equal("Kyle", played.Receipt["requested_by"]);
-                    Assert.Equal(2, played.Seconds, 2);
-                }
+                var played = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("played:2", 2), token);
+                var call = Assert.Single(transport.MusicCalls);
+                Assert.Equal(("played", 2, owner.Id.ToString("N")), (call.Arguments.MusicAction, call.Arguments.Number, call.RequesterTag));
+                Assert.Equal(["channel"], call.Rooms);
+                Assert.Equal((account, "server"), (call.AccountId, call.ScopeId));
+                Assert.Equal("played:2", played.Receipt["reference"]);
+                Assert.Equal("Never Gonna", played.Receipt["title"]);
+                Assert.Equal("Kyle", played.Receipt["requested_by"]);
+                Assert.Equal(2, played.Seconds, 2);
                 // A conversation without a voice binding has no played track or speech.
                 Assert.Contains("voice channel", (await Assert.ThrowsAsync<AudioSourceException>(() =>
                     resolver.ResolveAsync(Claim(web.Id), "/tmp", Request("played", 2), token))).Message);
@@ -188,12 +186,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     Assert.True(store.TryCapture(context, utterance, out var captured));
                     Assert.True(store.Append(context, captured!, utterance, "words", new(binding, generation), ChannelVoiceContextTests.Wave(seconds)));
                 }
-                using (var speech = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:kyle", 2), token))
-                {
-                    Assert.Equal(2, speech.Seconds, 2);
-                    Assert.Equal("Kyle", speech.Receipt["speaker"]);
-                    Assert.Equal("speech:kyle", speech.Receipt["reference"]);
-                }
+                var speech = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:kyle", 2), token);
+                Assert.Equal(2, speech.Seconds, 2);
+                Assert.Equal("Kyle", speech.Receipt["speaker"]);
+                Assert.Equal("speech:kyle", speech.Receipt["reference"]);
                 // All of Kyle's 2.5 s is shorter than a 4 s variation: what would fit is said.
                 Assert.Contains("only 2.5 s long", (await Assert.ThrowsAsync<AudioSourceException>(() =>
                     resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:Kyle", 4), token))).Message);

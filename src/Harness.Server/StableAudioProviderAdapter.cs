@@ -182,14 +182,14 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
     internal async Task<ProviderGeneratedAudio> GenerateAsync(ProviderConfig provider, StableAudioServer server,
         ProviderAudioGenerationRequest input, CancellationToken cancellationToken)
     {
-        ProviderAudioGenerationContract.Validate(input);
+        input = ProviderAudioGenerationContract.Validate(input);
         if (server == StableAudioServer.SoundEffects && input.Kind != AudioGenerationKind.SoundEffect)
             throw new ProviderUnavailableException("This provider makes sound effects only; no audio was generated.");
         // Small-SFX's generate endpoint takes a prompt, a length and a seed only.
         if (server == StableAudioServer.SoundEffects && input.Source is not null)
             throw new ProviderUnavailableException("The sound-effect provider cannot start from a source; no audio was generated. " +
                 "Use kind music, or set a Stable Audio music provider as the sound-effect default.");
-        if (input.Source is not null && input.SourceWavePath is null)
+        if (input.Source is not null && input.SourceWave is null)
             throw new InvalidOperationException("The audio source has not been resolved.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
@@ -211,7 +211,7 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         var endpoint = await ReadEndpointAsync(provider, server, token);
         var sessionHash = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
         using var client = httpClientFactory.CreateClient(HttpClientName);
-        var uploaded = input.SourceWavePath is { } source ? await UploadAsync(client, provider, endpoint, source, token) : null;
+        var uploaded = input.SourceWave is { } source ? await UploadAsync(client, provider, endpoint, source, token) : null;
         using var join = Request(provider, HttpMethod.Post, endpoint.Url("queue/join"));
         join.Content = JsonContent.Create(new
         {
@@ -385,12 +385,11 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
     // Gradio's upload route, as gradio_client 2.0.3 uses it: one multipart "files" part; the answer is the list of the
     // server's paths for the parts. The server's own limit (its /config max_file_size, 300 MiB) is far above a source,
     // which Harness cuts to the clip's length (380 s of 44.1 kHz stereo 16-bit is 67 MB).
-    private async Task<string> UploadAsync(HttpClient client, ProviderConfig provider, GradioEndpoint endpoint, string path,
-        CancellationToken token)
+    private async Task<string> UploadAsync(HttpClient client, ProviderConfig provider, GradioEndpoint endpoint,
+        ReadOnlyMemory<byte> wave, CancellationToken token)
     {
         using var request = Request(provider, HttpMethod.Post, endpoint.Url("upload"));
-        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81_920, FileOptions.Asynchronous);
-        var part = new StreamContent(file);
+        var part = new ReadOnlyMemoryContent(wave);
         part.Headers.ContentType = new("audio/wav");
         request.Content = new MultipartFormDataContent { { part, "files", "source.wav" } };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);

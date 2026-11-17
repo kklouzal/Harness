@@ -492,6 +492,36 @@ public sealed class ChannelVoiceContextTests
     }
 
     [Fact]
+    public void SpeechAudioLeavesMemoryAtItsExpiryInAQuietRoomAndALateUtteranceOfSomeoneWhoLeftKeepsNone()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(30));
+        using var store = new ChannelVoiceContextStore(Settings(), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice", "bob"));
+        var timer = Assert.Single(clock.Timers);
+        Assert.Null(timer.Due);
+        var late = Utterance(session, "bob", "b1", 20);
+        Assert.True(store.TryCapture(account, late, out var bobToken));
+        var said = Utterance(session, "alice", "a1", 10);
+        Assert.True(store.TryCapture(account, said, out var aliceToken));
+        Assert.True(store.Append(account, aliceToken!, said, "words", Route, Wave(1)));
+        // Armed for alice's utterance: five minutes after it ended (second 11).
+        Assert.Equal(Epoch.AddSeconds(11) + ChannelVoiceContextStore.SpeechAudioRetention, timer.Due!.Value.UtcDateTime);
+
+        // Bob leaves before his utterance is transcribed: its transcript is kept, its audio is not, so a rejoin has none.
+        store.Observe(account, 1, session, Session("alice"));
+        Assert.True(store.Append(account, bobToken!, late, "words", Route, Wave(1)));
+        store.Observe(account, 1, session, Session("alice", "bob"));
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "bob label")!.Pcm);
+
+        // Nothing else happens in the room; the timer alone drops alice's audio when it expires and arms for nothing.
+        clock.Advance(ChannelVoiceContextStore.SpeechAudioRetention);
+        Assert.Null(timer.Due);
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "alice label")!.Pcm);
+    }
+
+    [Fact]
     public void ARoomKeepsAtMostItsSpeechBudgetDroppingTheOldestAudioFirst()
     {
         var clock = new ManualClock(Epoch.AddSeconds(100));
@@ -518,7 +548,44 @@ public sealed class ChannelVoiceContextTests
     private sealed class ManualClock(DateTime utc) : TimeProvider
     {
         private DateTimeOffset _now = new(utc);
+        internal List<ManualTimer> Timers { get; } = [];
         public override DateTimeOffset GetUtcNow() => _now;
-        internal void Advance(TimeSpan duration) => _now += duration;
+
+        // Timers fire, in due order, as the clock passes their due time.
+        internal void Advance(TimeSpan duration)
+        {
+            var end = _now + duration;
+            while (Timers.Where(timer => timer.Due is { } due && due <= end).MinBy(timer => timer.Due) is { } next)
+            {
+                _now = next.Due!.Value;
+                next.Due = null;
+                next.Callback(next.State);
+            }
+            _now = end;
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            Timers.Add(timer);
+            return timer;
+        }
+    }
+
+    private sealed class ManualTimer(ManualClock clock, TimerCallback callback, object? state) : ITimer
+    {
+        internal DateTimeOffset? Due { get; set; }
+        internal TimerCallback Callback => callback;
+        internal object? State => state;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            Due = dueTime == Timeout.InfiniteTimeSpan ? null : clock.GetUtcNow() + dueTime;
+            return true;
+        }
+
+        public void Dispose() => Due = null;
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
     }
 }

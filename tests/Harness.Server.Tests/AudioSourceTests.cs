@@ -42,27 +42,45 @@ public sealed class AudioSourceTests : IDisposable
     }
 
     [Fact]
-    public async Task AWorkspaceClipIsDecodedToTheServersWaveCutToTheClipsLengthAndRemovedWithItsDirectory()
+    public async Task AWorkspaceClipIsDecodedToTheServersWaveInMemoryCutToTheClipsLengthAndItsCopyIsRemoved()
     {
         Directory.CreateDirectory(Path.Combine(Workspace, ".harness/outbox/a"));
         Tone(Path.Combine(Workspace, ".harness/outbox/a/music.ogg"), 8, "-c:a", "libopus", "-b:a", "128k");
         var resolver = new AudioSourceResolver(Configuration());
-        string directory;
-        using (var resolved = await resolver.ResolveAsync(Claim(), Workspace, Request(5, ".harness/outbox/a/music.ogg"),
-            TestContext.Current.CancellationToken))
-        {
-            Assert.Equal(5, resolved.Seconds, 2);
-            var wave = await File.ReadAllBytesAsync(resolved.WavePath, TestContext.Current.CancellationToken);
-            // 44.1 kHz stereo 16-bit PCM, a 44-byte header and nothing else.
-            Assert.InRange(wave.Length - 44 - 5 * AudioSourceResolver.BytesPerSecond, -4 * 1024, 4 * 1024);
-            Assert.Equal(44_100, BitConverter.ToInt32(wave, 24));
-            Assert.Equal(2, BitConverter.ToInt16(wave, 22));
-            Assert.Equal("file", resolved.Receipt["kind"]);
-            Assert.Equal(".harness/outbox/a/music.ogg", resolved.Receipt["reference"]);
-            directory = Path.GetDirectoryName(resolved.WavePath)!;
-            Assert.Equal(["source.wav"], Directory.GetFiles(directory).Select(Path.GetFileName));
-        }
-        Assert.False(Directory.Exists(directory));
+        var scratch = Path.Combine(Path.GetTempPath(), "harness-audio-source");
+        var before = Directory.Exists(scratch) ? Directory.GetDirectories(scratch).ToHashSet() : [];
+        var resolved = await resolver.ResolveAsync(Claim(), Workspace, Request(5, ".harness/outbox/a/music.ogg"),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(5, resolved.Seconds, 2);
+        var wave = resolved.Wave.ToArray();
+        // 44.1 kHz stereo 16-bit PCM, a canonical 44-byte header whose sizes match, and nothing else.
+        Assert.InRange(wave.Length - 44 - 5 * AudioSourceResolver.BytesPerSecond, -4 * 1024, 4 * 1024);
+        Assert.Equal("RIFF"u8.ToArray(), wave[..4]);
+        Assert.Equal(wave.Length - 8, BitConverter.ToInt32(wave, 4));
+        Assert.Equal(44_100, BitConverter.ToInt32(wave, 24));
+        Assert.Equal(2, BitConverter.ToInt16(wave, 22));
+        Assert.Equal(wave.Length - 44, BitConverter.ToInt32(wave, 40));
+        Assert.Equal("file", resolved.Receipt["kind"]);
+        Assert.Equal(".harness/outbox/a/music.ogg", resolved.Receipt["reference"]);
+        // The workspace copy's private directory is gone once the source is decoded.
+        Assert.Equal(before, (Directory.Exists(scratch) ? Directory.GetDirectories(scratch) : []).ToHashSet());
+    }
+
+    [Fact]
+    public async Task AWaveOnStandardInputDecodesWithoutAnyFile()
+    {
+        // As speech is decoded: a 16 kHz mono WAV in memory, piped to ffmpeg.
+        var pcm = new byte[16_000 * 2 * 3];
+        for (var index = 0; index < pcm.Length / 2; index++)
+            BitConverter.TryWriteBytes(pcm.AsSpan(index * 2), (short)(8_000 * Math.Sin(index * 2 * Math.PI * 440 / 16_000)));
+        var input = new byte[44 + pcm.Length];
+        AudioSourceResolver.WriteWaveHeader(input, 16_000, 1, (uint)pcm.Length);
+        pcm.CopyTo(input, 44);
+        var (wave, seconds) = await new AudioSourceResolver(Configuration()).DecodeAsync(null, input, 2,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(2, seconds, 2);
+        Assert.Equal(44 + 2 * AudioSourceResolver.BytesPerSecond, wave.Length);
+        Assert.Equal(44_100, BitConverter.ToInt32(wave.Span[24..]));
     }
 
     [Fact]
@@ -71,8 +89,7 @@ public sealed class AudioSourceTests : IDisposable
         Tone(Path.Combine(Workspace, "clip.mp4"), 3, "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=3", "-map", "1:v", "-map", "0:a",
             "-c:v", "libx264", "-c:a", "aac", "-shortest");
         var resolver = new AudioSourceResolver(Configuration());
-        using (var resolved = await resolver.ResolveAsync(Claim(), Workspace, Request(2, "clip.mp4"), TestContext.Current.CancellationToken))
-            Assert.Equal(2, resolved.Seconds, 2);
+        Assert.Equal(2, (await resolver.ResolveAsync(Claim(), Workspace, Request(2, "clip.mp4"), TestContext.Current.CancellationToken)).Seconds, 2);
         await File.WriteAllTextAsync(Path.Combine(Workspace, "notes.txt"), "not audio", TestContext.Current.CancellationToken);
         var error = await Assert.ThrowsAsync<AudioSourceException>(() =>
             resolver.ResolveAsync(Claim(), Workspace, Request(2, "notes.txt"), TestContext.Current.CancellationToken));
@@ -86,7 +103,7 @@ public sealed class AudioSourceTests : IDisposable
 
     [Theory]
     // A variation remakes the whole clip, so the source must be as long.
-    [InlineData(10, null, null, 6, "only 6 s long: ask for duration_seconds 6 or less, or keep it and continue it with section_start 6")]
+    [InlineData(10, null, null, 6, "only 6 s long: ask for duration_seconds 6 or less, or keep it and continue it from section_start 6.")]
     // A section keeps the source before it and, unless it runs to the clip's end, after it.
     [InlineData(10, 7.0, 10.0, 6, "cannot start at 7 s: use section_start 6 or less")]
     [InlineData(10, 2.0, 5.0, 6, "cannot fill the clip after the section")]
@@ -123,14 +140,12 @@ public sealed class AudioSourceTests : IDisposable
         var settings = new CloakAdapterSettings(Configuration(("Channels:Cloak:NodeExecutablePath", "node"),
             ("Channels:Cloak:BridgeScriptPath", Path.Combine(adapter, "bridge.mjs"))));
         var resolver = new AudioSourceResolver(Configuration(), settings);
-        using (var resolved = await resolver.ResolveAsync(Claim(), Workspace, Request(3, "https://youtu.be/dQw4w9WgXcQ"),
-            TestContext.Current.CancellationToken))
-        {
-            Assert.Equal(3, resolved.Seconds, 2);
-            Assert.Equal("link", resolved.Receipt["kind"]);
-            Assert.Equal("Title of link https://youtu.be/dQw4w9WgXcQ", resolved.Receipt["title"]);
-            Assert.Equal("https://www.youtube.com/watch?v=dQw4w9WgXcQ", resolved.Receipt["url"]);
-        }
+        var resolved = await resolver.ResolveAsync(Claim(), Workspace, Request(3, "https://youtu.be/dQw4w9WgXcQ"),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(3, resolved.Seconds, 2);
+        Assert.Equal("link", resolved.Receipt["kind"]);
+        Assert.Equal("Title of link https://youtu.be/dQw4w9WgXcQ", resolved.Receipt["title"]);
+        Assert.Equal("https://www.youtube.com/watch?v=dQw4w9WgXcQ", resolved.Receipt["url"]);
         var failed = await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(Claim(), Workspace,
             Request(3, "https://youtu.be/fail"), TestContext.Current.CancellationToken));
         Assert.Equal("The download failed: Video unavailable. No audio was generated.", failed.Message);

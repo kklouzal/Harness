@@ -72,6 +72,35 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         _maxCharacters = Setting(configuration, "MaxTranscriptCharactersPerChannel", 1_000_000, 1, 10_000_000);
         _maxParticipants = Setting(configuration, "MaxRetainedParticipants", 10_000, 1, ChannelVoiceContract.MaxParticipants);
         Presence = new(clock);
+        _speechExpiry = clock.CreateTimer(_ => ExpireSpeechAudio(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    }
+
+    // Speech audio leaves memory when its five minutes end even in a room where nothing else happens (no utterance,
+    // roster change or read would prune it): this timer is armed for the earliest retained utterance's expiry.
+    private readonly ITimer _speechExpiry;
+
+    private void ExpireSpeechAudio()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var now = _clock.GetUtcNow().UtcDateTime;
+            foreach (var context in _accounts.Values) Prune(context, now);
+            ArmSpeechExpiry(now);
+        }
+    }
+
+    // Under _gate: the timer fires at the earliest retained utterance's expiry, or never when none is held.
+    private void ArmSpeechExpiry(DateTime now)
+    {
+        var earliest = long.MaxValue;
+        foreach (var context in _accounts.Values)
+            if (context.SpeechBytes > 0)
+                foreach (var participant in context.Participants.Values)
+                    if (participant.Speech.Count > 0)
+                        earliest = Math.Min(earliest, participant.Speech[0].EndedAt.Ticks + SpeechAudioRetention.Ticks);
+        _speechExpiry.Change(earliest == long.MaxValue ? Timeout.InfiniteTimeSpan
+            : TimeSpan.FromTicks(Math.Max(0, earliest - now.Ticks)), Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>The rooms' presence over time, from the rosters this store accepts (Audience's roster: ChannelAddresseeShadow).</summary>
@@ -265,7 +294,8 @@ internal sealed class ChannelVoiceContextStore : IDisposable
             while (history.Count - removeCount > _maxTranscripts || context.Characters > _maxCharacters)
                 ForgetTranscript(context, history[removeCount++]);
             if (removeCount > 0) history.RemoveRange(0, removeCount);
-            if (wave is not null && TryReadPcm(wave, out var sampleRate, out var channels, out var pcm)
+            // A speaker who has left keeps no audio, even from an utterance transcribed after they left.
+            if (wave is not null && participant.LeftAt is null && TryReadPcm(wave, out var sampleRate, out var channels, out var pcm)
                 && end.Ticks + SpeechAudioRetention.Ticks > now.Ticks)
             {
                 var speech = participant.Speech;
@@ -281,6 +311,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                     context.SpeechBytes -= oldest.Speech[0].Pcm.Length;
                     oldest.Speech.RemoveAt(0);
                 }
+                ArmSpeechExpiry(now);
             }
             return true;
         }
@@ -424,6 +455,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _speechExpiry.Dispose();
             retired = _accounts.Values.ToArray();
             _accounts.Clear();
         }
