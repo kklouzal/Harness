@@ -247,7 +247,7 @@ internal static class GenerateAudioTool
                 {
                     type = "number",
                     minimum = 0,
-                    description = "Remake from here to section_end (default: end); past source's end extends it."
+                    description = "With section_end: remake just these seconds; past the source's end extends it."
                 },
                 section_end = new { type = "number", minimum = 0 }
             },
