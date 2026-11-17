@@ -291,14 +291,20 @@ internal sealed class AssistantAttachmentService(
             (clip, _) = await audio.GenerateAsync(claim.OwnerUserId,
                 arguments with { SourceWavePath = source?.WavePath }, cancellationToken);
         var kind = ProviderAudioGenerationContract.Name(arguments.Kind);
+        // A remade clip also names its source and how it was remade; the source's audio never enters the receipt.
         object generation = source is null
             ? new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed }
-            : new
-            {
-                kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
-                strength = arguments.SectionStart is null ? arguments.Strength ?? ProviderAudioGenerationRequest.DefaultStrength : (double?)null,
-                section_start = arguments.SectionStart, section_end = arguments.SectionEnd, source = source.Receipt
-            };
+            : arguments.SectionStart is null
+                ? new
+                {
+                    kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
+                    strength = arguments.Strength ?? ProviderAudioGenerationRequest.DefaultStrength, source = source.Receipt
+                }
+                : new
+                {
+                    kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
+                    section_start = arguments.SectionStart, section_end = arguments.SectionEnd, source = source.Receipt
+                };
         return await PersistAsync(claim, agentId, toolExecutionId, workspace, GenerateAudioTool.Name,
             (arguments.Kind == AudioGenerationKind.Music ? "music" : "sound-effect") + ".ogg", clip.MediaType, clip.Content,
             cancellationToken, extra: new()

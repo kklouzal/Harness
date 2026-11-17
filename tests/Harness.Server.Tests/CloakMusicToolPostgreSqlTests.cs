@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -101,6 +102,110 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Contains("not in a voice channel", refused.Message);
             }
             finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        }
+
+        // generate_audio's played and speech sources read the conversation's own voice room: the bridge's record of the
+        // tracks that played there, and the speech held in memory for the binding's route (docs/media.md#audio-sources).
+        [PostgreSqlFact]
+        public async Task PlayedAndSpeechSourcesResolveThroughTheConversationsVoiceBinding()
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var config = PostgresTestSupport.Configuration(cs, $"audio-source-{Guid.NewGuid():N}", "Audio source");
+            var owner = await TestDatabase.InitializeAsync(config);
+            var root = Path.Combine(Path.GetTempPath(), $"harness-audio-source-pg-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(root);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var voice = await PostgresTestSupport.CreateConversation(client);
+                var web = await PostgresTestSupport.CreateConversation(client);
+                var account = Guid.NewGuid(); var binding = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, account, binding, voice.AgentId, voice.Id, channelMode: "voice");
+                await ApplyFullVisibilityForFixtureAsync(cs, owner.Id, account, null, true, null, DateTime.UtcNow.AddMinutes(1));
+                var generation = await ScalarAsync<long>(cs, "SELECT route_generation FROM channel_bindings WHERE owner_user_id=@id", owner.Id);
+
+                // A stand-in for audio-source.mjs that copies a tone where the real one downloads, naming what it fetched.
+                var adapter = Path.Combine(root, "CloakAdapter");
+                Directory.CreateDirectory(adapter);
+                var tone = Path.Combine(root, "tone.wav");
+                using (var ffmpeg = System.Diagnostics.Process.Start("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=3", tone]))
+                    await ffmpeg.WaitForExitAsync(TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(adapter, "audio-source.mjs"), $$"""
+                    import { copyFileSync } from 'node:fs'
+                    const [directory, kind, value] = process.argv.slice(2)
+                    copyFileSync({{JsonSerializer.Serialize(tone)}}, `${directory}/x.wav`)
+                    console.log(JSON.stringify({ path: `${directory}/x.wav`, title: `${kind} ${value}`, duration: 3, videoId: value }))
+                    """, TestContext.Current.CancellationToken);
+                var settings = new CloakAdapterSettings(new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?> { ["Channels:Cloak:BridgeScriptPath"] = Path.Combine(adapter, "bridge.mjs") })
+                    .Build());
+                var transport = new ControlledCloakMediaTransport
+                {
+                    MusicResult = JsonSerializer.SerializeToElement(new
+                    {
+                        video_id = "dQw4w9WgXcQ", title = "Never Gonna", url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ", requested_by = "Kyle"
+                    })
+                };
+                var store = new ChannelVoiceContextStore(config);
+                var resolver = new AudioSourceResolver(config, settings, transport, store);
+                RunWorker.RunClaim Claim(Guid conversation) => new(Guid.NewGuid(), owner.Id, conversation, Guid.NewGuid(), "provider", "test",
+                    null, "model", null, TimeSpan.FromSeconds(30), AgentId: voice.AgentId);
+                ProviderAudioGenerationRequest Request(string source, double seconds)
+                {
+                    Assert.True(AudioSourceReference.TryParse(source, out var reference, out var error), error);
+                    return new("Remake", AudioGenerationKind.Music, seconds, Source: reference);
+                }
+                var token = TestContext.Current.CancellationToken;
+
+                using (var played = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("played:2", 2), token))
+                {
+                    var call = Assert.Single(transport.MusicCalls);
+                    Assert.Equal(("played", 2, owner.Id.ToString("N")), (call.Arguments.MusicAction, call.Arguments.Number, call.RequesterTag));
+                    Assert.Equal(["channel"], call.Rooms);
+                    Assert.Equal((account, "server"), (call.AccountId, call.ScopeId));
+                    Assert.Equal("played:2", played.Receipt["reference"]);
+                    Assert.Equal("Never Gonna", played.Receipt["title"]);
+                    Assert.Equal("Kyle", played.Receipt["requested_by"]);
+                    Assert.Equal(2, played.Seconds, 2);
+                }
+                // A conversation without a voice binding has no played track or speech.
+                Assert.Contains("voice channel", (await Assert.ThrowsAsync<AudioSourceException>(() =>
+                    resolver.ResolveAsync(Claim(web.Id), "/tmp", Request("played", 2), token))).Message);
+                Assert.Contains("voice channel", (await Assert.ThrowsAsync<AudioSourceException>(() =>
+                    resolver.ResolveAsync(Claim(web.Id), "/tmp", Request("speech:Kyle", 2), token))).Message);
+
+                // Two utterances of Kyle's, held for the binding's route: the newest seconds of them, in order.
+                var context = new ChannelAccountContext(account, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var session = Guid.NewGuid();
+                var now = DateTime.UtcNow;
+                store.Observe(context, 1, session, new("connected", "server", "channel", now.AddMinutes(-1),
+                    [new("kyle", false, false, false, false, false), new("ann", false, false, false, false, false)], true, "duplexReady", true, true));
+                foreach (var (user, key, seconds, end) in new[] { ("kyle", "k1", 1.5, -20), ("kyle", "k2", 1.0, -5), ("ann", "a1", 1.0, -3) })
+                {
+                    var utterance = new CloakVoiceUtterance(key, key, "server", "channel", user, user == "kyle" ? "Kyle" : "Ann", "/unused.wav",
+                        "audio/wav", now.AddSeconds(end), session, now.AddSeconds(end - seconds), now.AddSeconds(end));
+                    Assert.True(store.TryCapture(context, utterance, out var captured));
+                    Assert.True(store.Append(context, captured!, utterance, "words", new(binding, generation), ChannelVoiceContextTests.Wave(seconds)));
+                }
+                using (var speech = await resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:kyle", 2), token))
+                {
+                    Assert.Equal(2, speech.Seconds, 2);
+                    Assert.Equal("Kyle", speech.Receipt["speaker"]);
+                    Assert.Equal("speech:kyle", speech.Receipt["reference"]);
+                }
+                // All of Kyle's 2.5 s is shorter than a 4 s variation: what would fit is said.
+                Assert.Contains("only 2.5 s long", (await Assert.ThrowsAsync<AudioSourceException>(() =>
+                    resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:Kyle", 4), token))).Message);
+                var nobody = await Assert.ThrowsAsync<AudioSourceException>(() =>
+                    resolver.ResolveAsync(Claim(voice.Id), "/tmp", Request("speech:Carol", 2), token));
+                Assert.Contains("Speech is held for: Ann, Kyle.", nobody.Message);
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
+                await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+            }
         }
     }
 }

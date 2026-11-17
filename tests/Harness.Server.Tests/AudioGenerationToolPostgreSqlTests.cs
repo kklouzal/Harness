@@ -162,6 +162,97 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // A call with a workspace clip as its source: the source is decoded for the provider, the receipt names it (never its
+    // audio), and the temporary WAV is gone afterwards. A source that cannot be read asks the provider nothing.
+    private static async Task VerifyAudioSourceAsync()
+    {
+        var fixture = await CreateFixture();
+        var providerId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        try
+        {
+            var capability = new StableAudioProviderTests.RecordingAudioPlugin("test-audio-generation",
+                ProviderCapabilities.MusicGeneration | ProviderCapabilities.SoundEffectGeneration);
+            var provider = new ProviderConfig(providerId, null, "Audio", capability.Descriptor.Type,
+                new Uri("http://audio.invalid/"), "stable-audio-3-medium", TimeSpan.FromSeconds(10), true, 0);
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
+                VALUES (@id, NULL, 'Audio test', 'test-audio-generation', 'http://audio.invalid/', 'stable-audio-3-medium', 10, TRUE, 900);
+                UPDATE provider_defaults SET default_music_generation_provider_id=@id WHERE owner_user_id IS NULL;
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("id", providerId);
+                await insert.ExecuteNonQueryAsync();
+            }
+            var registry = new StaticAudioRegistry(provider);
+            var adapters = new ProviderAdapterCatalog([capability]);
+            var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
+            var service = new AssistantAttachmentService(configuration, new ProviderSpeechService(registry, adapters),
+                audio: new ProviderAudioGenerationService(registry, adapters), audioSources: new AudioSourceResolver(configuration));
+            var workspace = Workspace(fixture);
+            using (var ffmpeg = System.Diagnostics.Process.Start("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=3",
+                "-c:a", "libopus", Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "earlier.ogg")]))
+                await ffmpeg.WaitForExitAsync();
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+            {
+                1 => Sse(HttpStatusCode.OK, ToolStream("from-missing", GenerateAudioTool.Name,
+                    """{"prompt":"Music box","kind":"music","duration_seconds":2,"source":"missing.ogg"}""")),
+                2 => Sse(HttpStatusCode.OK, ToolStream("from-earlier", GenerateAudioTool.Name,
+                    """{"prompt":"Music box","kind":"music","duration_seconds":2,"source":"earlier.ogg","strength":0.3}""")),
+                _ => Sse(HttpStatusCode.OK, TextStream("Again, softer."))
+            })));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspace, client, claim, providerContextService: CreateProviderContextService(), assistantAttachments: service);
+
+            await using var command = new NpgsqlCommand("""
+                SELECT tool.status, tool.provider_result_content FROM tool_executions tool
+                WHERE tool.run_id=@run AND tool.provider_tool_name='generate_audio' ORDER BY tool.run_sequence;
+                """, connection);
+            command.Parameters.AddWithValue("run", fixture.RunId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.NotEqual("succeeded", reader.GetString(0));
+            Assert.Contains("could not be read", reader.GetString(1));
+            Assert.Contains("No audio was generated.", reader.GetString(1));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("succeeded", reader.GetString(0));
+            using var result = JsonDocument.Parse(reader.GetString(1));
+            var generation = result.RootElement.GetProperty("generation");
+            Assert.Equal("variation", generation.GetProperty("mode").GetString());
+            Assert.Equal(0.3, generation.GetProperty("strength").GetDouble());
+            Assert.False(generation.TryGetProperty("section_start", out _));
+            var source = generation.GetProperty("source");
+            Assert.Equal("file", source.GetProperty("kind").GetString());
+            Assert.Equal("earlier.ogg", source.GetProperty("reference").GetString());
+            Assert.Equal(2, source.GetProperty("seconds_used").GetDouble(), 2);
+            Assert.False(await reader.ReadAsync());
+
+            // The provider was asked once, with 2 s of 44.1 kHz stereo 16-bit WAV, and that file is gone.
+            var request = Assert.Single(capability.Requests);
+            Assert.Equal(("variation", 0.3), (request.Mode, request.Strength));
+            Assert.Equal(new AudioSourceReference(AudioSourceKind.File, "earlier.ogg"), request.Source);
+            Assert.InRange(Assert.Single(capability.Sources).Length - 44 - 2 * AudioSourceResolver.BytesPerSecond, -4096, 4096);
+            Assert.False(File.Exists(request.SourceWavePath));
+        }
+        finally
+        {
+            await using (var clear = new NpgsqlCommand("""
+                UPDATE provider_defaults SET default_music_generation_provider_id=NULL
+                WHERE owner_user_id IS NULL AND default_music_generation_provider_id=@id;
+                DELETE FROM providers WHERE id=@id;
+                """, connection))
+            {
+                clear.Parameters.AddWithValue("id", providerId);
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+                await clear.ExecuteNonQueryAsync();
+            }
+        }
+    }
+
     private sealed class StaticAudioRegistry(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid owner, Guid id, CancellationToken token) => Task.FromResult<ProviderConfig?>(null);
@@ -178,5 +269,8 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         [PostgreSqlFact]
         public Task AudioGenerationWithoutAnAudioDefaultIsNotOffered() => VerifyAudioGenerationAsync(false);
+
+        [PostgreSqlFact]
+        public Task AudioGenerationFromAWorkspaceClipDecodesItForTheProviderAndNamesItInTheReceipt() => VerifyAudioSourceAsync();
     }
 }

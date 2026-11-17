@@ -23,12 +23,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal readonly List<(Guid AccountId, string ScopeId, IReadOnlyList<string> Rooms, string RequesterTag,
             CloakToolArguments Arguments, string? Requester)> MusicCalls = [];
         internal Exception? MusicFailure;
+        internal JsonElement? MusicResult;
         public Task<JsonElement> MusicAsync(Guid accountId, string scopeId, IReadOnlyList<string> conversationIds, string requesterTag,
             CloakToolArguments arguments, string? requester, CancellationToken cancellationToken)
         {
             MusicCalls.Add((accountId, scopeId, conversationIds, requesterTag, arguments, requester));
             return MusicFailure is null
-                ? Task.FromResult(JsonSerializer.SerializeToElement(new { message = "Queued." }))
+                ? Task.FromResult(MusicResult ?? JsonSerializer.SerializeToElement(new { message = "Queued." }))
                 : Task.FromException<JsonElement>(MusicFailure);
         }
         public Task<CloakMediaUserResult> LookupMediaUserAsync(Guid accountId, ChannelVoiceTarget target, string query, CancellationToken cancellationToken) =>

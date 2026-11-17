@@ -705,10 +705,13 @@ public sealed class StableAudioProviderTests
     {
         internal double? Duration { get; set; }
         internal List<ProviderAudioGenerationRequest> Requests { get; } = [];
+        internal List<byte[]> Sources { get; } = [];
         public ProviderPluginDescriptor Descriptor { get; } = new(type, type, capabilities, []);
         public Task<ProviderGeneratedAudio> GenerateAsync(ProviderConfig provider, ProviderAudioGenerationRequest request, CancellationToken cancellationToken)
         {
             Requests.Add(request);
+            // The decoded source as the provider gets it, read while the call runs (Harness deletes it afterwards).
+            if (request.SourceWavePath is { } source) Sources.Add(File.ReadAllBytes(source));
             return Task.FromResult(new ProviderGeneratedAudio([.. "OggS"u8, 0, 2, 0, 0], "audio/ogg", Duration ?? request.DurationSeconds, 7));
         }
     }
