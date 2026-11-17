@@ -246,6 +246,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
                 new("Again", AudioGenerationKind.Music, 2, Source: bare), CancellationToken.None));
             Assert.StartsWith("The source has no audio ffmpeg can read", named.Message);
+            // last_clip is the conversation's newest generate_audio clip, the same one.
+            Assert.True(AudioSourceReference.TryParse("last_clip", out var last, out _));
+            Assert.StartsWith("The source has no audio ffmpeg can read", (await Assert.ThrowsAsync<AudioSourceException>(() =>
+                resolver.ResolveAsync(claim, workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
+                    new("Again", AudioGenerationKind.Music, 2, Source: last), CancellationToken.None))).Message);
             Assert.True(AudioSourceReference.TryParse("other.ogg", out var unknown, out _));
             Assert.Contains("could not be read", (await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(claim,
                 workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),

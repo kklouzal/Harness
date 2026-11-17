@@ -229,8 +229,8 @@ internal static class GenerateAudioTool
                 {
                     type = "string",
                     maxLength = AudioSourceReference.MaxCharacters,
-                    description = "The existing audio: a workspace_path (whole), a YouTube link, played (song playing or just played; " +
-                        "played:2 before it) or speech:NAME (NAME's voice, last 5 min)."
+                    description = "Existing audio: last_clip (newest clip), a workspace_path, a YouTube link, played (song just played; " +
+                        "played:2 one before) or speech:NAME (NAME's voice, last 5 min)."
                 },
                 strength = new
                 {

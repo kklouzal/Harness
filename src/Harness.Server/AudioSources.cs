@@ -7,6 +7,7 @@ using Npgsql;
 /// <summary>Where a generation's source audio comes from (docs/media.md#audio-sources).</summary>
 internal enum AudioSourceKind
 {
+    LastClip,
     File,
     Link,
     Played,
@@ -14,7 +15,8 @@ internal enum AudioSourceKind
 }
 
 /// <summary>
-/// generate_audio's <c>source</c> as the agent wrote it: a workspace path, an http(s) link (accepted exactly when Cloak's
+/// generate_audio's <c>source</c> as the agent wrote it: <c>last_clip</c> (the conversation's newest generate_audio clip:
+/// no path to copy, which gemma4 got wrong in round 46), a workspace path, an http(s) link (accepted exactly when Cloak's
 /// <c>/play</c> would play it), <c>played</c> or <c>played:N</c> (a track the bot played in this conversation's voice
 /// room, newest first), or <c>speech:NAME</c> (that speaker's last five minutes of utterances in the room).
 /// </summary>
@@ -33,6 +35,7 @@ internal sealed record AudioSourceReference(AudioSourceKind Kind, string Value, 
 
     internal string KindName => Kind switch
     {
+        AudioSourceKind.LastClip => "last_clip",
         AudioSourceKind.File => "file",
         AudioSourceKind.Link => "link",
         AudioSourceKind.Played => "played",
@@ -50,6 +53,8 @@ internal sealed record AudioSourceReference(AudioSourceKind Kind, string Value, 
         }
         if (text.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             reference = new(AudioSourceKind.Link, text);
+        else if (text.Equals("last_clip", StringComparison.OrdinalIgnoreCase))
+            reference = new(AudioSourceKind.LastClip, "last_clip");
         else if (text.Equals("played", StringComparison.OrdinalIgnoreCase))
             reference = new(AudioSourceKind.Played, "played");
         else if (text.StartsWith("played:", StringComparison.OrdinalIgnoreCase))
@@ -142,8 +147,11 @@ internal sealed class AudioSourceResolver(
             var fromEnd = false;
             switch (source.Kind)
             {
+                case AudioSourceKind.LastClip:
                 case AudioSourceKind.File:
-                    var path = await ResolveFileNameAsync(claim, workspace, source.Value, cancellationToken);
+                    var path = source.Kind == AudioSourceKind.LastClip
+                        ? await ReadLastClipAsync(claim, cancellationToken)
+                        : await ResolveFileNameAsync(claim, workspace, source.Value, cancellationToken);
                     if (path != source.Value) receipt["workspace_path"] = path;
                     await CopyWorkspaceFileAsync(workspace, path, input, cancellationToken);
                     break;
@@ -201,6 +209,23 @@ internal sealed class AudioSourceResolver(
         if (request.SectionEnd < request.DurationSeconds - tolerance && seconds < request.DurationSeconds - tolerance)
             throw new AudioSourceException($"{what} only {have} s long, so it cannot fill the clip after the section: end " +
                 $"the section at duration_seconds, or ask for duration_seconds {have} or less.");
+    }
+
+    // The conversation's newest generate_audio clip (its outbox copy): "a new version of that track".
+    private async Task<string> ReadLastClipAsync(RunWorker.RunClaim claim, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($$"""
+            SELECT a.workspace_relative_path FROM message_attachments a
+            JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
+            WHERE a.owner_user_id=@owner AND a.conversation_id=@conversation AND a.kind='audio'
+              AND t.provider_tool_name='{{GenerateAudioTool.Name}}'
+            ORDER BY a.created_at DESC, a.id DESC LIMIT 1
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string
+            ?? throw new AudioSourceException("No clip has been made in this conversation yet.");
     }
 
     /// <summary>

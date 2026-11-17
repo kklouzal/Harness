@@ -585,6 +585,7 @@ public sealed class StableAudioProviderTests
     [Theory]
     [InlineData("""{"source":"https://youtu.be/dQw4w9WgXcQ"}""", "Link", "https://youtu.be/dQw4w9WgXcQ", 1, "variation")]
     [InlineData("""{"source":"Played","strength":0}""", "Played", "played", 1, "variation")]
+    [InlineData("""{"source":"last_clip"}""", "LastClip", "last_clip", 1, "variation")]
     [InlineData("""{"source":"played:3","section_start":0,"section_end":12}""", "Played", "played", 3, "section")]
     [InlineData("""{"source":"speech:  Ann  Lee "}""", "Speech", "Ann Lee", 1, "variation")]
     [InlineData("""{"source":".harness/outbox/1b4e28ba-2fa1-11d2-883f-0016d3cca427/music.ogg","section_start":10,"section_end":12}""",
