@@ -237,6 +237,19 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(new AudioSourceReference(AudioSourceKind.File, "earlier.ogg"), request.Source);
             Assert.InRange(Assert.Single(capability.Sources).Length - 44 - 2 * AudioSourceResolver.BytesPerSecond, -4096, 4096);
             Assert.False(File.Exists(request.SourceWavePath));
+
+            // A bare file name that is not at the workspace root names the conversation's newest attachment of that name:
+            // here the clip just made (its stand-in bytes are not audio, so it is found, then refused as unreadable).
+            Assert.True(AudioSourceReference.TryParse("music.ogg", out var bare, out _));
+            var resolver = new AudioSourceResolver(configuration);
+            var named = await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(claim,
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
+                new("Again", AudioGenerationKind.Music, 2, Source: bare), CancellationToken.None));
+            Assert.StartsWith("The source has no audio ffmpeg can read", named.Message);
+            Assert.True(AudioSourceReference.TryParse("other.ogg", out var unknown, out _));
+            Assert.Contains("could not be read", (await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(claim,
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
+                new("Again", AudioGenerationKind.Music, 2, Source: unknown), CancellationToken.None))).Message);
         }
         finally
         {
