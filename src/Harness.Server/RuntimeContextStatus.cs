@@ -231,14 +231,14 @@ internal sealed class RuntimeContextStatusService(
     // its own line when there are no tools.
     internal static string ToolUseNudge(IReadOnlyList<HarnessToolDefinition>? tools, bool multiUserChannel = false)
     {
-        var rule = multiUserChannel ? " " + MultiUserChannel.FrameRule : "";
-        if (tools is null || tools.Count == 0) return rule.Length == 0 ? "" : rule[1..] + "\n";
+        if (tools is null || tools.Count == 0) return multiUserChannel ? MultiUserChannel.FrameRule + "\n" : "";
         var areas = ToolAreas.Where(area => area.Tools.Any(name => tools.Any(tool => tool.Name == name)))
             .Select(area => area.Area).ToArray();
         return "Tools come first: if a tool can do or answer the next message" +
             (areas.Length == 0 ? "" : $" ({string.Join(", ", areas)})") +
             ", call it now, before any reply text, and answer from its result. " +
-            "Never claim an action, lookup or result you did not get from a tool this turn." + rule + "\n";
+            "Never claim an action, lookup or result you did not get from a tool this turn." +
+            (multiUserChannel ? " " + MultiUserChannel.FrameRule : "") + "\n";
     }
 
     private readonly record struct ProviderIdentity(
