@@ -71,6 +71,7 @@ public sealed class ToolSchemaParityTests
             """{"action":"start","command":"python3 -i","rows":40,"columns":120,"wait_seconds":5}""",
             $$"""{"action":"interact","session_id":"{{Id}}","input":"q","raw":true}""",
             $$"""{"action":"interact","session_id":"{{Id}}","input_hex":"03"}""",
+            $$"""{"action":"interact","session_id":"{{Id}}","input":"git chec","keys":["tab","enter"]}""",
             $$"""{"action":"close","session_id":"{{Id}}"}"""
         ],
         ["exec_status"] = [$$"""{"job_id":"{{Id}}","wait_seconds":30,"wait_until":"started","tail_bytes":1024}"""],

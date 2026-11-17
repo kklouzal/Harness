@@ -11,12 +11,12 @@ internal static class WebFetchTool
     internal const int MaximumUrlLength = 2048;
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
-        "Read one public web page or document by URL: documentation, articles, READMEs, API references, " +
-        "changelogs or a web_search result. Call it whenever someone gives a link to read, check or " +
-        "summarize, instead of answering from memory. HTML returns as markdown; text, markdown and JSON as " +
-        "text, in pages of about 32 KiB (continue with start=next_start). Not for JavaScript-rendered or " +
-        "interactive pages (use playwright_page), binaries/PDFs/images (use exec with curl -o into the " +
-        "workspace) or finding pages (use web_search). Private and local network addresses are refused.",
+        "Read a web page or document at a URL: articles, documentation, READMEs, API specs, changelogs or a " +
+        "web_search result. Whenever the user gives a link to read, check, summarize or ask about, call it " +
+        "first, not web_search or the browser, and do not answer from memory. HTML returns as markdown; text, " +
+        "markdown and JSON as text, in pages of about 32 KiB (continue with start=next_start). Not for " +
+        "interactive pages or logins (use playwright_page), binaries/PDFs/images (use exec with curl -o into " +
+        "the workspace) or finding pages (use web_search). Private and local network addresses are refused.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
