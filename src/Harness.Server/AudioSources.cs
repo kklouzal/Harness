@@ -143,7 +143,9 @@ internal sealed class AudioSourceResolver(
             switch (source.Kind)
             {
                 case AudioSourceKind.File:
-                    await CopyWorkspaceFileAsync(workspace, source.Value, input, cancellationToken);
+                    var path = await ResolveFileNameAsync(claim, workspace, source.Value, cancellationToken);
+                    if (path != source.Value) receipt["workspace_path"] = path;
+                    await CopyWorkspaceFileAsync(workspace, path, input, cancellationToken);
                     break;
                 case AudioSourceKind.Link:
                     input = await FetchAsync(directory, "link", source.Value, receipt, cancellationToken);
@@ -199,6 +201,27 @@ internal sealed class AudioSourceResolver(
         if (request.SectionEnd < request.DurationSeconds - tolerance && seconds < request.DurationSeconds - tolerance)
             throw new AudioSourceException($"{what} only {have} s long, so it cannot fill the clip after the section: end " +
                 $"the section at duration_seconds, or ask for duration_seconds {have} or less.");
+    }
+
+    /// <summary>
+    /// A bare file name that is not a file at the workspace's root names the conversation's newest attachment of that
+    /// name (an upload, a channel file or a tool's file such as generate_audio's music.ogg): the model often gives a
+    /// receipt's file_name instead of its workspace_path (GB10 gemma4, round 46). Anything else is the path as given.
+    /// </summary>
+    private async Task<string> ResolveFileNameAsync(RunWorker.RunClaim claim, string workspace, string value,
+        CancellationToken cancellationToken)
+    {
+        if (value.Contains('/') || value.Contains('\\') || File.Exists(Path.Combine(workspace, value))) return value;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT workspace_relative_path FROM message_attachments
+            WHERE owner_user_id=@owner AND conversation_id=@conversation AND original_file_name=@name
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("name", value);
+        return await command.ExecuteScalarAsync(cancellationToken) as string ?? value;
     }
 
     private static async Task CopyWorkspaceFileAsync(string workspace, string requested, string destination,

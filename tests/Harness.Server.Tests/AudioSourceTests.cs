@@ -79,7 +79,7 @@ public sealed class AudioSourceTests : IDisposable
         Assert.StartsWith("The source has no audio ffmpeg can read", error.Message);
         Assert.EndsWith("No audio was generated.", error.Message);
         await Assert.ThrowsAsync<AudioSourceException>(() =>
-            resolver.ResolveAsync(Claim(), Workspace, Request(2, "missing.ogg"), TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(Claim(), Workspace, Request(2, "audio/missing.ogg"), TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<AudioSourceException>(() =>
             resolver.ResolveAsync(Claim(), Workspace, Request(2, "../outside.ogg"), TestContext.Current.CancellationToken));
     }

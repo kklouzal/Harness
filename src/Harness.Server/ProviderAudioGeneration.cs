@@ -172,14 +172,14 @@ internal static class GenerateAudioTool
     internal const string Name = "generate_audio";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Play a real sound only when the person asks to hear one, or a scene or game you are running reaches one: music (a " +
+        "A new version, remix, cover or extension of existing audio (a clip, file, YouTube link, the song that just played, " +
+        "what someone said) needs source. Play a real sound only when the person asks to hear one, or a scene or game you are running reaches one: music (a " +
         "song, jingle, soundtrack, fanfare or lullaby), humming or whistling, a beat, ambience, or a sound effect or imitation, " +
         "e.g. 'it's too quiet in here, put something on', 'what does X sound like?', 'set the scene', the bard picks up her lute. " +
         "Everything else is words, never sound: jokes, puns, stories, poems, songs or tributes in your own words, praise, " +
         "speech, recommendations, describing a sound, figures of speech. When in doubt, use words. The clip plays exactly where " +
         "you call this, in chat and voice: write up to the moment, call it where the sound belongs, then carry on; never " +
-        "announce, point to or describe it. To remake audio (a clip, file, link, the song just played, someone's voice), " +
-        "pass source. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to minutes; cancelled work may run; no blind retry.",
+        "announce, point to or describe it. Instrumental, no lyrics. Takes seconds to minutes; cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -229,8 +229,8 @@ internal static class GenerateAudioTool
                 {
                     type = "string",
                     maxLength = AudioSourceReference.MaxCharacters,
-                    description = "Audio to remake: a workspace path, a YouTube link, played (the song playing or just played in " +
-                        "voice; played:2 before it) or speech:NAME (NAME's voice, last 5 min)."
+                    description = "The existing audio: a workspace_path (whole), a YouTube link, played (song playing or just played; " +
+                        "played:2 before it) or speech:NAME (NAME's voice, last 5 min)."
                 },
                 strength = new
                 {

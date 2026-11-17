@@ -619,8 +619,8 @@ public sealed class StableAudioProviderTests
                      "beat", "imitation", "too quiet", "what does X sound like?", "set the scene", "picks up her lute",
                      "Everything else is words, never sound", "jokes, puns, stories, poems", "figures of speech",
                      "When in doubt, use words", "plays exactly where you call this, in chat and voice",
-                     "call it where the sound belongs, then carry on", "never announce, point to or describe it", "1–380 s",
-                     "1–30 s", "no lyrics", "seconds to minutes", "cancelled work may run", "no blind retry" })
+                     "call it where the sound belongs, then carry on", "never announce, point to or describe it",
+                     "existing audio", "needs source", "no lyrics", "seconds to minutes", "cancelled work may run", "no blind retry" })
             Assert.Contains(hint, description);
     }
 
