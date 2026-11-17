@@ -16,6 +16,16 @@ internal static class ExecInteractiveTool
     internal const int MaxResultOutputBytes = 32 * 1024;
     internal const int MaxSessionOutputBytes = 1024 * 1024;
     internal const int MaxTotalSessions = 32;
+    // Named keys (the bytes an xterm sends). gemma4 (thinking off) wrote "^C", "Ctrl-C" or a literal "\x03" into input
+    // for every key press and never used input_hex; with a key-name parameter it named the keys (tool tuning group 2,
+    // review/tool-tuning-20261117/ledger.md: key requests 7/13 against 0/13).
+    internal static readonly string[] KeyNames = ["ctrl-c", "ctrl-d", "enter", "tab", "escape", "up", "down", "left", "right"];
+    internal static readonly IReadOnlyDictionary<string, byte[]> KeyBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+    {
+        ["ctrl-c"] = [0x03], ["ctrl-d"] = [0x04], ["enter"] = [0x0d], ["tab"] = [0x09], ["escape"] = [0x1b],
+        ["up"] = [0x1b, 0x5b, 0x41], ["down"] = [0x1b, 0x5b, 0x42], ["left"] = [0x1b, 0x5b, 0x44], ["right"] = [0x1b, 0x5b, 0x43]
+    };
+
     internal static readonly TimeSpan InputObservationQuietPeriod = TimeSpan.FromMilliseconds(250);
     internal static readonly TimeSpan MaxSessionLifetime = TimeSpan.FromHours(1);
 
@@ -26,7 +36,7 @@ internal static class ExecInteractiveTool
         new Dictionary<string, string>(StringComparer.Ordinal) { ["session"] = "session_id" };
 
     private static readonly string[] Properties =
-        ["action", "command", "session_id", "input", "input_hex", "raw", "wait_seconds", "rows", "columns"];
+        ["action", "command", "session_id", "input", "input_hex", "raw", "wait_seconds", "rows", "columns", "keys"];
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
@@ -69,7 +79,7 @@ internal static class ExecInteractiveTool
                     minLength = 2,
                     maxLength = MaxInputHexCharacters,
                     pattern = "^[0-9A-Fa-f]+$",
-                    description = "Exact hex bytes; do not combine with input/raw. CR 0d; LF 0a; Ctrl-C 03; Ctrl-D 04; Tab 09; Up 1b5b41."
+                    description = "Exact hex bytes for other keys/bytes; not with input, raw or keys."
                 },
                 raw = new
                 {
@@ -100,6 +110,12 @@ internal static class ExecInteractiveTool
                     maximum = MaximumDimension,
                     @default = DefaultColumns,
                     description = "Initial or updated columns."
+                },
+                keys = new
+                {
+                    type = "array",
+                    items = new { type = "string", @enum = KeyNames },
+                    description = "Keys pressed after input, in order; with keys, input gets no added LF."
                 }
             },
             required = new[] { "action" },
@@ -136,6 +152,7 @@ internal static class ExecInteractiveTool
             string? input = null;
             string? inputHex = null;
             var raw = false;
+            List<string>? keys = null;
             var waitSeconds = DefaultWaitSeconds;
             int? rows = null;
             int? columns = null;
@@ -178,6 +195,17 @@ internal static class ExecInteractiveTool
                         if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                             return Invalid("Interactive exec argument 'raw' must be a boolean.");
                         raw = property.Value.GetBoolean();
+                        break;
+                    case "keys":
+                        if (property.Value.ValueKind != JsonValueKind.Array)
+                            return Invalid("Interactive exec argument 'keys' must be an array of key names.");
+                        keys = [];
+                        foreach (var item in property.Value.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.String || !KeyBytes.ContainsKey(item.GetString()!))
+                                return Invalid($"Interactive exec argument 'keys' takes only these names: {string.Join(", ", KeyNames)}.");
+                            keys.Add(item.GetString()!);
+                        }
                         break;
                     case "wait_seconds":
                         if (property.Value.ValueKind != JsonValueKind.Number
@@ -223,14 +251,16 @@ internal static class ExecInteractiveTool
                 return Invalid("Interactive exec arguments 'input' and 'input_hex' are mutually exclusive.");
             if (seen.Contains("raw") && seen.Contains("input_hex"))
                 return Invalid("Interactive exec arguments 'raw' and 'input_hex' are mutually exclusive.");
+            if (seen.Contains("keys") && seen.Contains("input_hex"))
+                return Invalid("Interactive exec arguments 'keys' and 'input_hex' are mutually exclusive; put every byte in input_hex.");
 
             if (action == "start")
             {
                 if (command is null)
                     return Invalid("Interactive exec action 'start' requires 'command'.");
                 if (sessionId is not null || seen.Contains("input") || seen.Contains("input_hex")
-                                          || seen.Contains("raw"))
-                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', 'input_hex', or 'raw'.");
+                                          || seen.Contains("raw") || seen.Contains("keys"))
+                    return Invalid("Interactive exec action 'start' does not accept 'session_id', 'input', 'input_hex', 'raw', or 'keys'.");
             }
             else
             {
@@ -239,15 +269,28 @@ internal static class ExecInteractiveTool
             }
 
             if (action == "close" && (seen.Contains("input") || seen.Contains("input_hex")
-                                      || seen.Contains("raw")
+                                      || seen.Contains("raw") || seen.Contains("keys")
                                       || rows is not null || columns is not null
                                       || seen.Contains("wait_seconds")))
-                return Invalid("Interactive exec action 'close' does not accept 'input', 'input_hex', 'raw', 'rows', 'columns', or 'wait_seconds'.");
+                return Invalid("Interactive exec action 'close' does not accept 'input', 'input_hex', 'raw', 'keys', 'rows', 'columns', or 'wait_seconds'.");
 
             if (seen.Contains("raw") && string.IsNullOrEmpty(input))
                 return Invalid("Interactive exec argument 'raw' requires nonempty 'input'; omit 'raw' when polling.");
 
             if (input?.Length == 0) input = null;
+
+            // Keys follow the input text as exact bytes (no added LF), so the runtimes and the node protocol see one
+            // input_hex payload. An empty array presses nothing.
+            if (keys is { Count: > 0 })
+            {
+                var bytes = new List<byte>(input is null ? [] : Encoding.UTF8.GetBytes(input));
+                foreach (var key in keys) bytes.AddRange(KeyBytes[key]);
+                if (bytes.Count > MaxInputBytes)
+                    return Invalid($"Interactive exec arguments 'input' and 'keys' must contain at most {MaxInputBytes} bytes together.");
+                inputHex = Convert.ToHexString(bytes.ToArray());
+                input = null;
+                raw = false;
+            }
 
             arguments = new Arguments(
                 action,

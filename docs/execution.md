@@ -319,7 +319,7 @@ Completion wakes contain bounded status metadata rather than entire logs. `steer
 
 `exec_interactive` starts, interacts with, resizes, or closes a **run-scoped** PTY. Defaults are 40 rows × 120 columns and `xterm-256color`. The per-run session limit defaults to three, configurable 1–8; the process-wide cap is 32. Sessions have a one-hour maximum and are closed when the run or execution container ends.
 
-Text input normally submits a line, adding a newline only when no terminal newline/carriage return was provided. `raw: true` sends the decoded string without that insertion. Mutually exclusive `input_hex` sends exact bytes such as `03` for Ctrl-C or `1b5b41` for Up Arrow; it is not decoded as text escapes a second time.
+Text input normally submits a line, adding a newline only when no terminal newline/carriage return was provided. `raw: true` sends the decoded string without that insertion. Mutually exclusive `input_hex` sends exact bytes such as `03` for Ctrl-C or `1b5b41` for Up Arrow; it is not decoded as text escapes a second time. `keys` names keys pressed after the input text (`ctrl-c`, `ctrl-d`, `enter` (CR), `tab`, `escape`, `up`, `down`, `left`, `right`); with keys the text gets no added newline, and the parser sends text and keys as one exact-byte payload, so `keys` cannot be combined with `input_hex`. gemma4 (thinking off) names keys reliably but did not use `input_hex` for them.
 
 Input is bounded to 16 KiB per action; result text to 32 KiB; retained output to 1 MiB; dimensions to 500 × 500; waits to 30 seconds. Input-bearing calls coalesce output until a 250 ms quiet period, termination or wait expiry rather than attempting shell-specific prompt detection. An incomplete UTF-8 suffix must not cause a zero-wait busy loop.
 

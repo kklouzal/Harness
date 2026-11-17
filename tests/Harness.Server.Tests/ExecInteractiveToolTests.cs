@@ -705,8 +705,10 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal(ExecInteractiveTool.MaxInputHexCharacters,
             schema.GetProperty("properties").GetProperty("input_hex")
                 .GetProperty("maxLength").GetInt32());
-        Assert.Contains("Ctrl-C 03", schema.GetProperty("properties")
-            .GetProperty("input_hex").GetProperty("description").GetString(),
+        Assert.Equal(ExecInteractiveTool.KeyNames, schema.GetProperty("properties").GetProperty("keys")
+            .GetProperty("items").GetProperty("enum").EnumerateArray().Select(item => item.GetString()!).ToArray());
+        Assert.Contains("no added LF", schema.GetProperty("properties")
+            .GetProperty("keys").GetProperty("description").GetString(),
             StringComparison.Ordinal);
         Assert.Contains("Adds LF", schema.GetProperty("properties")
             .GetProperty("input").GetProperty("description").GetString(),
@@ -811,6 +813,55 @@ public sealed class ExecInteractiveToolTests
             Assert.False(ExecInteractiveTool.TryParseArguments(json, out _, out error));
             Assert.False(string.IsNullOrWhiteSpace(error));
         }
+    }
+
+    [Fact]
+    public void KeysFollowInputAsExactBytesWithoutAnAddedLineFeed()
+    {
+        Assert.Equal(ExecInteractiveTool.KeyNames.Order(), ExecInteractiveTool.KeyBytes.Keys.Order());
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","keys":["ctrl-c"]}""", out var interrupt, out var error), error);
+        Assert.Equal("03", interrupt!.InputHex);
+        Assert.Null(interrupt.Input);
+
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"git chec","keys":["tab"]}""", out var completion, out error), error);
+        Assert.Equal(Convert.ToHexString("git chec"u8.ToArray()) + "09", completion!.InputHex);
+        Assert.Null(completion.Input);
+        Assert.False(completion.Raw);
+
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"","keys":["up","enter","escape","down","left","right","ctrl-d"]}""",
+            out var sequence, out error), error);
+        Assert.Equal("1B5B410D1B1B5B421B5B441B5B4304", sequence!.InputHex);
+
+        Assert.True(ExecInteractiveTool.TryParseArguments(
+            """{"action":"interact","input":"pwd","keys":[]}""", out var none, out error), error);
+        Assert.Equal("pwd", none!.Input);
+        Assert.Null(none.InputHex);
+
+        foreach (var json in new[]
+                 {
+                     """{"action":"interact","keys":["Ctrl-C"]}""",
+                     """{"action":"interact","keys":"ctrl-c"}""",
+                     """{"action":"interact","keys":[3]}""",
+                     """{"action":"interact","keys":["tab"],"input_hex":"09"}""",
+                     """{"action":"start","command":"bash","keys":["enter"]}""",
+                     """{"action":"close","keys":["ctrl-c"]}"""
+                 })
+        {
+            Assert.False(ExecInteractiveTool.TryParseArguments(json, out _, out error), json);
+            Assert.False(string.IsNullOrWhiteSpace(error));
+        }
+
+        var tooLong = JsonSerializer.Serialize(new
+        {
+            action = "interact",
+            input = new string('x', ExecInteractiveTool.MaxInputBytes),
+            keys = new[] { "enter" }
+        });
+        Assert.False(ExecInteractiveTool.TryParseArguments(tooLong, out _, out error));
+        Assert.Contains("at most", error, StringComparison.Ordinal);
     }
 
     [Fact]
