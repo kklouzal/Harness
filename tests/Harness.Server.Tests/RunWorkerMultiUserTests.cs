@@ -1,4 +1,3 @@
-using System.Net;
 using Npgsql;
 using Xunit;
 
@@ -129,38 +128,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.False(await MultiUserChannel.LoadAsync(connection, null, fixture.UserId, child, null, token));
                 }
                 await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, childRun, "Fixture child is not executed.");
-            }
-            finally
-            {
-                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            }
-        }
-
-        // A reply that opens by repeating its speaker's prefixed message is stored, and so delivered and replayed,
-        // without the echo (ChannelSenderLabel.WithoutEcho); the same reply outside a multi-user run is left alone.
-        [PostgreSqlTheory]
-        [InlineData(true, "Not much.")]
-        [InlineData(false, "[user: Sam]: Second user\n\nNot much.")]
-        public async Task AMultiUserReplyIsStoredWithoutItsSpeakerEcho(bool multiUser, string stored)
-        {
-            var fixture = await CreateFixture();
-            try
-            {
-                await ExecuteMultiUserSqlAsync(fixture,
-                    "UPDATE messages SET content='[user: Sam]: ' || content WHERE conversation_id=@conversation AND role='user'");
-                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
-                    Sse(HttpStatusCode.OK, MarkupStream("[user: Sam]: Second", " user\n\nNot much.")))));
-                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-                var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
-                // The run's own decision, as a multi-user binding makes it at claim (MultiUserChannel.LoadAsync).
-                await ExecuteMultiUserSqlAsync(fixture,
-                    $"UPDATE runs SET multi_user_channel={(multiUser ? "TRUE" : "FALSE")} WHERE id=@run", ("run", claim.Id));
-
-                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label);
-
-                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
-                Assert.Equal(stored, Assert.Single(await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId)));
             }
             finally
             {

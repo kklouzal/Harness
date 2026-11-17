@@ -1545,15 +1545,6 @@ internal sealed class RunWorker(
                 turn.ProviderMetrics, providerLabel, cancellationToken);
             NotifySubagentParent(deltaBroadcaster, claim);
             LogProviderTurn(logger, claim.Id, turn);
-            // A multi-user reply that opens by repeating its speaker's prefixed message keeps only its own words
-            // (ChannelSenderLabel.WithoutEcho), before anything reads or saves it.
-            if (context.MultiUserChannel && ChannelSenderLabel.WithoutEcho(turn.AssistantContent,
-                    messages.Where(message => message.Kind == HarnessMessageKind.User).Select(message => message.Content),
-                    turn.ToolCalls.Count > 0) is { } unechoed)
-            {
-                LogSpeakerEchoRemoved(logger, claim, runSequence, turn.AssistantContent!.Length - unechoed.Length);
-                turn = turn with { AssistantContent = unechoed.Length == 0 ? null : unechoed };
-            }
             // A model can sample its end token inside its reasoning: finish_reason stop
             // with reasoning only. Retry that turn once with another sampling seed, since a
             // prompt-seeded provider (TensorFold) would repeat the identical reply. The
@@ -3337,15 +3328,6 @@ internal sealed class RunWorker(
             claim.Id, runSequence, ProviderTransientRetry.Describe(decision.Failure), exception.GetType().Name,
             decision.Attempt, ProviderTransientRetry.MaxRetries, (long)decision.Delay.TotalMilliseconds,
             decision.Failure.RetryAfter is { } retryAfter ? $" (provider Retry-After {(long)retryAfter.TotalSeconds} s)" : "");
-    }
-
-    // Sizes and identifiers only: what people said stays out of logs.
-    private static void LogSpeakerEchoRemoved(ILogger<RunWorker>? logger, RunClaim claim, int runSequence, int removedCharacters)
-    {
-        if (logger is null || !logger.IsEnabled(LogLevel.Information)) return;
-        logger.LogInformation(
-            "Run {RunId} provider turn at run sequence {RunSequence} began with a speaker prefix; removed {RemovedCharacters} leading characters",
-            claim.Id, runSequence, removedCharacters);
     }
 
     // Sizes and identifiers only: the reasoning text stays out of logs.
@@ -6039,7 +6021,7 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext, multiUserChannel);
+            agentSystemPrompt, omitNext);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7421,9 +7403,7 @@ internal sealed class RunWorker(
         // The agent's own prompt (agents.system_prompt) the system instruction was built from.
         string AgentSystemPrompt,
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
-        bool OmitCompactedPayloads = false,
-        // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
-        bool MultiUserChannel = false)
+        bool OmitCompactedPayloads = false)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>

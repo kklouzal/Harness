@@ -138,49 +138,6 @@ internal static partial class ChannelSenderLabel
     [GeneratedRegex(@"\[(?=\s*user\s*:[^\]\r\n]{0,200}\]\s*:)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PrefixOpening();
 
-    /// <summary>
-    /// A multi-user reply without the speaker prefixes it starts with
-    /// (docs/channels.md#multi-user-channels, "Echoed prefixes"); null when it starts with none.
-    /// In a fresh conversation gemma4 sometimes opens its reply by repeating the message it
-    /// answers, prefix included (<c>[user: Sam]: what's up\n\nNot much.</c>), which no prompt
-    /// wording measured stopped. A leading prefixed line whose words were said in
-    /// <paramref name="inputs"/> (ignoring case and white space) is dropped whole, and so are the
-    /// prefixed lines after it; at the first prefixed line with words nobody said, only its prefix
-    /// is dropped and the rest of the reply is kept as written. When the echo is all there is, a
-    /// reply that <paramref name="callsTools"/> becomes empty (its calls are the answer); one
-    /// without calls keeps the words after its first prefix, so it is never lost.
-    /// </summary>
-    internal static string? WithoutEcho(string? reply, IEnumerable<string?> inputs, bool callsTools)
-    {
-        if (reply is null || LeadingPrefix().Match(reply) is not { Success: true } first) return null;
-        string? said = null;
-        var text = reply;
-        while (LeadingPrefix().Match(text) is { Success: true } prefix)
-        {
-            var start = prefix.Index + prefix.Length;
-            var end = text.IndexOf('\n', start);
-            if (end < 0) end = text.Length;
-            said ??= Comparable(string.Join("\n", inputs));
-            var words = Comparable(text[start..end]);
-            if (words.Length == 0 || !said.Contains(words, StringComparison.Ordinal))
-            {
-                text = text[start..];
-                break;
-            }
-            text = text[end..];
-        }
-        text = text.TrimStart();
-        return text.Length > 0 || callsTools ? text : reply[(first.Index + first.Length)..].Trim();
-    }
-
-    // Lower case, white space collapsed to one space, trimmed.
-    private static string Comparable(string text) =>
-        string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
-
-    // A prefix at the start of the reply, or of a line after earlier echoed lines, as models write it.
-    [GeneratedRegex(@"^\s*\[\s*user\s*:[^\]\r\n]{0,200}\]\s*:[ \t]*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex LeadingPrefix();
-
     // Invisible in a prefix skeleton: a format character (zero-width, bidi controls, tags) or any other
     // Default_Ignorable_Code_Point (Unicode 18.0 DerivedCoreProperties.txt): the combining grapheme
     // joiner, Hangul fillers, Khmer inherent vowels, Mongolian and other variation selectors, and the
