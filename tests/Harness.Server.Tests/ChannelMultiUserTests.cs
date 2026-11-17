@@ -264,4 +264,31 @@ public sealed class ChannelMultiUserTests
         Assert.Equal(text, ChannelInboundContent.Project(text, ChannelSenderLabel.Unlabelled, null, null, null, null));
         Assert.Equal(text, ChannelInboundContent.Project(text, null, null, null, null, null));
     }
+
+    // Replies as gemma4 wrote them in fresh multi-user contexts (review/tool-tuning-20261117 bank).
+    [Theory]
+    [InlineData("[user: Sam]: what's your favorite color\n\nDeep indigo.", false, "Deep indigo.")]
+    // Several echoed turns, and an echo that differs only in case and spacing.
+    [InlineData("[user: Sam]: Is anyone sharing?\n[user: Sam]: cool  LOOK at it\n\nAnn is sharing her screen.", false, "Ann is sharing her screen.")]
+    // The words after a prefix are the model's own: only the prefix goes.
+    [InlineData("[user: Kyle]: Hey! Watch it, Ann.", false, "Hey! Watch it, Ann.")]
+    [InlineData("[user: Sam]: what's your favorite color\n[user: Ann]: Mine is red.\n\nNice.", false, "Mine is red.\n\nNice.")]
+    // Nothing but the echo: a reply with tool calls is empty; one without keeps the words.
+    [InlineData("[user: Sam]: claudia skip this song\n\n", true, "")]
+    [InlineData("  [ USER: Sam ]:   claudia skip this song", false, "claudia skip this song")]
+    public void AReplyLosesTheSpeakerPrefixesItStartsWith(string reply, bool callsTools, string expected)
+    {
+        string[] inputs = ["[user: Sam]: what's your favorite color", "[user: Sam]: Is anyone sharing?",
+            "[user: Sam]: Cool look at it", "[user: Sam]: claudia skip this song"];
+        Assert.Equal(expected, ChannelSenderLabel.WithoutEcho(reply, inputs, callsTools));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Deep indigo.")]
+    // A prefix that does not open the reply is the model's own text.
+    [InlineData("Sam asked: [user: Sam]: what's your favorite color")]
+    [InlineData("items[user:] is empty")]
+    public void AReplyThatDoesNotStartWithAPrefixIsUnchanged(string? reply) =>
+        Assert.Null(ChannelSenderLabel.WithoutEcho(reply, ["[user: Sam]: what's your favorite color"], false));
 }
