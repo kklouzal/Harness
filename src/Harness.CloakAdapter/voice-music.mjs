@@ -29,6 +29,9 @@ const MUSIC_LOOKUPS_MAX = 2
 const MUSIC_SEARCH_TIMEOUT_MS = 60_000
 // Recent tracks that could not play, kept for the agent's status (cloak_music).
 const MUSIC_FAILURES_KEPT = 5
+// Recently started tracks (metadata only, the file is deleted after play), kept in memory so the agent
+// can name them and generate_audio can download "the song that just played" again by its id.
+export const MUSIC_PLAYED_KEPT = 10
 // Title lookups for /play tracks in flight at once (see createOEmbedDescriber).
 const MUSIC_DESCRIBE_MAX = 4
 // Failure notices one playlist posts before it skips its unplayable tracks quietly.
@@ -115,6 +118,17 @@ export function youtubeLink(text) {
   if (playlistId !== null && host !== 'youtu.be' && !['watch', 'playlist'].includes(segments[0]))
     playlistId = null
   return videoId === null && playlistId === null ? null : { videoId, playlistId }
+}
+
+// The one video a link names as /play takes it: the link's video, else the first song of its playlist.
+// Resolves { videoId, title } (title null when only the link was read). generate_audio's link sources
+// use this same rule (audio-source.mjs), so a link works there exactly when /play would play it.
+export async function playLinkVideo(text, listPlaylist, signal) {
+  const link = youtubeLink(text)
+  if (!link) throw new Error('That is not a YouTube or YouTube Music link.')
+  if (link.videoId !== null) return { videoId: link.videoId, title: null }
+  const [first] = (await listPlaylist(link.playlistId, 1, signal)).tracks
+  return { videoId: first.videoId, title: first.title }
 }
 
 // 3 dB a step: 10 is the track's own level, 1 is 27 dB below it.
@@ -622,7 +636,7 @@ export function createVoiceMix(music) {
 }
 
 // One queue for the server whose voice channel the bot is in. Dependencies:
-// - media(): { serverId, player, current(), queuedMs(), takeQueuedMs() } while voice media is ready,
+// - media(): { serverId, channelId, player, current(), queuedMs(), takeQueuedMs() } while voice media is ready,
 //   else null. queuedMs() is the duration of the PCM still queued in the native source;
 //   takeQueuedMs() drops it and returns that duration.
 // - download(videoId, signal), decode(path, offsetSeconds, gain) and
@@ -645,6 +659,9 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     failures.unshift({ title: item.title, url: musicWatchUrl(item.videoId), reason: String(reason?.message ?? reason).slice(0, 200) })
     failures.length = Math.min(failures.length, MUSIC_FAILURES_KEPT)
   }
+  // Tracks that started playing, newest first: { serverId, channelId, videoId, title, duration,
+  // requester, requesterTag }. Metadata only; lost on restart.
+  const played = []
   // The server this queue, its pending lookups and its pause belong to.
   let owner = null
   let paused = false
@@ -813,6 +830,9 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       if (!item.announced) {
         item.announced = true
         say(item, `Now playing: ${file.title}`)
+        played.unshift({ serverId: item.serverId, channelId: session.channelId ?? null, videoId: item.videoId,
+          title: item.title, duration: item.duration, requester: item.requester, requesterTag: item.requesterTag ?? null })
+        played.length = Math.min(played.length, MUSIC_PLAYED_KEPT)
       }
       pumpingPlayer = session.player
       pumping = play(item, file, session)
@@ -983,6 +1003,12 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     },
     // Recent tracks that could not play ({ title, url, reason }, newest first) for this server.
     recentFailures(serverId) { return owner === serverId ? failures.map(failure => ({ ...failure })) : [] },
+    // Tracks that started playing in this server, newest first (the playing one first while it plays):
+    // { channelId, videoId, title, url, duration, requester, requesterTag }.
+    recentlyPlayed(serverId) {
+      return played.filter(entry => entry.serverId === serverId).map(({ serverId: _, ...entry }) =>
+        ({ ...entry, url: musicWatchUrl(entry.videoId) }))
+    },
     // The upcoming tracks in order (#2 onward), for /queue.
     upcoming(serverId) { return owner === serverId ? queue.map(describeItem) : [] },
     // Removes the track at place `number` (#1 is the current track, so 2 or more). Resolves the

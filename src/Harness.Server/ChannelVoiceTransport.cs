@@ -349,6 +349,16 @@ internal sealed class ChannelVoiceIngressWorker(
         return true;
     }
 
+    // The spooled WAV, while it is still this worker's; a larger file than an utterance can be is not kept.
+    private static async Task<byte[]?> ReadSpeechAudioAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.Asynchronous);
+        if (file.Length > ChannelVoiceContextStore.MaxSpeechAudioFileBytes) return null;
+        var bytes = new byte[file.Length];
+        await file.ReadExactlyAsync(bytes, cancellationToken);
+        return bytes;
+    }
+
     // The bridge names a speaker only from its own cache; fill a nameless utterance from the names Harness
     // already stored for that user (ChannelKnownNames). A failed lookup keeps the utterance nameless.
     private async Task<ChannelVoiceIngressItem> WithKnownNamesAsync(ChannelVoiceIngressItem item, Guid owner,
@@ -427,7 +437,9 @@ internal sealed class ChannelVoiceIngressWorker(
             if (transcription.Text.Length > 0)
             {
                 var utterance = (await WithKnownNamesAsync(item, roomOwner, requestToken)).Utterance;
-                contexts.Append(item.Account, item.Context!, utterance, transcription.Text, authority.ContextRoute!);
+                // The utterance's audio stays in memory only, five minutes, for generate_audio's speech source.
+                contexts.Append(item.Account, item.Context!, utterance, transcription.Text, authority.ContextRoute!,
+                    await ReadSpeechAudioAsync(path, requestToken));
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
                         utterance.EventKey, "message", "group",

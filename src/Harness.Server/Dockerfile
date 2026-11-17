@@ -55,6 +55,7 @@ COPY src/Harness.CloakAdapter/visible-names.mjs ./visible-names.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
 COPY src/Harness.CloakAdapter/voice-music.mjs ./voice-music.mjs
+COPY src/Harness.CloakAdapter/audio-source.mjs ./audio-source.mjs
 COPY src/Harness.CloakAdapter/voice-turn.mjs ./voice-turn.mjs
 COPY src/Harness.CloakAdapter/voice-turn-features.mjs ./voice-turn-features.mjs
 COPY src/Harness.CloakAdapter/voice-turn-worker.mjs ./voice-turn-worker.mjs

@@ -413,6 +413,108 @@ public sealed class ChannelVoiceContextTests
         Assert.Equal(1, departed.EvictedTranscripts);
     }
 
+    // The bridge's pcm16Wave: a 44-byte header and 16 kHz mono 16-bit samples, each sample's value its index.
+    internal static byte[] Wave(double seconds, int sampleRate = 16_000, short fill = 0)
+    {
+        var samples = (int)(seconds * sampleRate);
+        var wave = new byte[44 + samples * 2];
+        "RIFF"u8.CopyTo(wave);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(4), (uint)(36 + samples * 2));
+        "WAVEfmt "u8.CopyTo(wave.AsSpan(8));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(16), 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(20), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(22), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(24), (uint)sampleRate);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(28), (uint)sampleRate * 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(32), 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(34), 16);
+        "data"u8.CopyTo(wave.AsSpan(36));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(40), (uint)samples * 2);
+        for (var index = 0; index < samples; index++)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(wave.AsSpan(44 + index * 2), fill);
+        return wave;
+    }
+
+    [Fact]
+    public void EachSpeakersUtteranceAudioIsKeptFiveMinutesInMemoryAndDroppedWhenTheyLeave()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(30));
+        using var store = new ChannelVoiceContextStore(Settings(), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice", "bob"));
+        void Say(string user, string key, int second, byte[]? wave)
+        {
+            var utterance = Utterance(session, user, key, second);
+            Assert.True(store.TryCapture(account, utterance, out var token));
+            Assert.True(store.Append(account, token!, utterance, "words", Route, wave));
+        }
+        Say("alice", "a1", 0, Wave(1, fill: 1));
+        Say("alice", "a2", 10, Wave(2, fill: 2));
+        Say("bob", "b1", 5, Wave(1, fill: 3));
+        // A file that is not the bridge's canonical PCM WAV is not kept; its transcript still is.
+        var odd = Wave(1);
+        odd[34] = 8;
+        Say("bob", "b2", 6, odd);
+        Say("bob", "b3", 7, null);
+
+        // Found by the visible name as the prefix shows it, case ignored; oldest first.
+        var alice = store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "ALICE LABEL")!;
+        Assert.Equal("alice label", alice.Name);
+        Assert.Equal((16_000, 1), (alice.SampleRate, alice.Channels));
+        Assert.Equal([32_000, 64_000], alice.Pcm!.Select(pcm => pcm.Length));
+        Assert.Equal(2, alice.Pcm![1][0]);
+        Assert.Single(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "bob label")!.Pcm!);
+        var unknown = store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "carol")!;
+        Assert.Null(unknown.Pcm);
+        Assert.Equal(["alice label", "bob label"], unknown.Speakers);
+        // Another route (another owner's binding, a reopened one) reads none; another account or room reads nothing.
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route with { Generation = 2 }, "alice label")!.Pcm);
+        Assert.Null(store.ReadSpeechAudio(account.Id, Guid.NewGuid(), Room, Route, "alice label"));
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, new("scope", "other"), Route, "alice label"));
+
+        // Five minutes after an utterance ends, its audio is gone; the later one stays until its own five minutes.
+        clock.Advance(TimeSpan.FromMinutes(5).Subtract(TimeSpan.FromSeconds(28)));
+        Assert.Equal([64_000], store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "alice label")!.Pcm!.Select(pcm => pcm.Length));
+        Assert.NotNull(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "bob label")!.Pcm);
+
+        // Leaving the room drops the speaker's audio at once (the transcript follows the departed-participant rule).
+        store.Observe(account, 1, session, Session("alice"));
+        var gone = store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "bob label")!;
+        Assert.Null(gone.Pcm);
+        Assert.Equal(["alice label"], gone.Speakers);
+        Assert.NotEmpty(store.Read(account, Room, Route)!.Participants.Single(p => p.NativeUserId == "bob").Transcripts);
+        // Rejoining starts from nothing.
+        store.Observe(account, 1, session, Session("alice", "bob"));
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "bob label")!.Pcm);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        Assert.Null(store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "alice label")!.Pcm);
+    }
+
+    [Fact]
+    public void ARoomKeepsAtMostItsSpeechBudgetDroppingTheOldestAudioFirst()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(100));
+        using var store = new ChannelVoiceContextStore(Settings(), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice", "bob"));
+        // 60 s utterances (1.92 MB each): 35 of them pass the room's 64 MiB.
+        var wave = Wave(60);
+        for (var index = 0; index < 36; index++)
+        {
+            var utterance = Utterance(session, index % 2 == 0 ? "alice" : "bob", $"u{index}", index);
+            Assert.True(store.TryCapture(account, utterance, out var token));
+            Assert.True(store.Append(account, token!, utterance, "words", Route, wave));
+        }
+        var held = new[] { "alice label", "bob label" }
+            .Sum(name => store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, name)!.Pcm!.Sum(pcm => (long)pcm.Length));
+        Assert.True(held <= ChannelVoiceContextStore.MaxSpeechAudioBytesPerRoom);
+        Assert.Equal(34, (int)(held / (wave.Length - 44)));
+        // The two oldest (u0 alice, u1 bob) went: alice keeps 17, bob 17.
+        Assert.Equal(17, store.ReadSpeechAudio(account.Id, account.StateNamespace, Room, Route, "alice label")!.Pcm!.Count);
+    }
+
     private sealed class ManualClock(DateTime utc) : TimeProvider
     {
         private DateTimeOffset _now = new(utc);

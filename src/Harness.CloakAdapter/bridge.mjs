@@ -14,7 +14,7 @@ import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { TURN_MAXIMUM_SILENCE_MS, TURN_MINIMUM_SILENCE_MS, TURN_MINIMUM_SPEECH_MS, TURN_RETAINED_SILENCE_MS, VOICE_TURN_MODES, VoiceTurnModels } from './voice-turn.mjs'
 import { TURN_WINDOW_SAMPLES } from './voice-turn-features.mjs'
-import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, createYtDlpSearch, firstPlayable, formatMusicTime, formatNowPlaying, formatQueue, musicPlaylistUrl, musicWatchUrl, youtubeLink, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
+import { MUSIC_PLAYED_KEPT, MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, createYtDlpSearch, firstPlayable, formatMusicTime, formatNowPlaying, formatQueue, musicPlaylistUrl, musicWatchUrl, youtubeLink, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
@@ -5935,7 +5935,7 @@ function currentMusicMedia() {
   if (!session || !owner || !connection || !current
       || normalizedCloakId(current.serverId) !== normalizedCloakId(connection.serverId)
       || !voiceMediaReadiness(session, voiceReceiveError, voiceCaptureRoom).mediaReady) return null
-  return { serverId: normalizedCloakId(connection.serverId), player: session.player,
+  return { serverId: normalizedCloakId(connection.serverId), channelId: normalizedCloakId(connection.channelId), player: session.player,
     current: () => voiceMedia === session && session.isClosed !== true,
     takeQueuedMs: () => owner.takeQueuedMs(), queuedMs: () => owner.queuedMs() }
 }
@@ -6079,7 +6079,8 @@ async function queueMusic(music, { serverId, videoId = null, playlistId = null, 
 }
 
 const MUSIC_TOOL_MAX_ROOMS = 100
-const MUSIC_TOOL_ACTIONS = new Set(['search', 'play', 'playlist', 'pause', 'resume', 'skip', 'clear', 'shuffle', 'volume', 'remove', 'status'])
+// played is Core's own (generate_audio's "played" source), never one of the agent's cloak_music actions.
+const MUSIC_TOOL_ACTIONS = new Set(['search', 'play', 'playlist', 'pause', 'resume', 'skip', 'clear', 'shuffle', 'volume', 'remove', 'status', 'played'])
 
 // The agent's cloak_music tool (Core's CloakToolService validates and authorizes it first). The
 // result is data for the agent: what happened in a sentence, and the music's state afterwards.
@@ -6097,16 +6098,19 @@ export function validateMusicToolCommand(command) {
       || !optionalString('query', 200) || !optionalString('url', 2_048) || !optionalString('requester', 64)
       || command.when != null && !['now', 'next', 'last'].includes(command.when)
       || command.kind != null && !['song', 'playlist'].includes(command.kind)
-      || !optionalInteger('level', 1, 10) || !optionalInteger('change', -9, 9) || !optionalInteger('number', 2, 10_000))
+      || !optionalInteger('level', 1, 10) || !optionalInteger('change', -9, 9)
+      || !(command.action === 'played' ? Number.isSafeInteger(command.number) && command.number >= 1 && command.number <= MUSIC_PLAYED_KEPT
+        : optionalInteger('number', 2, 10_000)))
     throw new Error('Invalid Cloak music command.')
   return command
 }
 
 // The bot's one voice session is the connection's, shared by every owner with a binding in the
 // server: the agent acts only while the bot is in a room its conversation is bound to (search
-// touches no room and is always allowed). Null when it may act, else why not.
+// touches no room and is always allowed, and played reads a track that played in one of those rooms,
+// wherever the bot is now). Null when it may act, else why not.
 export function musicRoomRefusal(connection, command) {
-  if (command.action === 'search') return null
+  if (command.action === 'search' || command.action === 'played') return null
   const serverId = normalizedCloakId(command.scopeId)
   if (!connection || normalizedCloakId(connection.serverId) !== serverId
       || !command.conversationIds.some(id => normalizedCloakId(id) === normalizedCloakId(connection.channelId)))
@@ -6116,13 +6120,21 @@ export function musicRoomRefusal(connection, command) {
 
 // A track another owner's agent queued keeps its title but not who asked: that name came from that
 // owner's private channel history. Names of native /play commands are the server's own.
-export function musicState(music, volumes, serverId, detailed, requesterTag) {
+const musicRequester = (track, requesterTag) => track.requester && (track.requesterTag == null || track.requesterTag === requesterTag)
+  ? { requested_by: track.requester } : {}
+
+// The tracks that started playing in the conversation's rooms (conversationIds), newest first: number 1
+// is the song playing now or the one that just played. generate_audio names them "played" and "played:N".
+export function recentlyPlayedInRooms(music, serverId, conversationIds) {
+  const rooms = new Set(conversationIds.map(normalizedCloakId))
+  return music.recentlyPlayed(serverId).filter(track => track.channelId !== null && rooms.has(track.channelId))
+}
+
+export function musicState(music, volumes, serverId, detailed, requesterTag, conversationIds = []) {
   const now = music.nowPlaying(serverId)
   const upcoming = music.upcoming(serverId)
   const describe = (track, number) => ({ number, title: track.title ?? track.url,
-    ...(track.duration ? { length: formatMusicTime(track.duration) } : {}),
-    ...(track.requester && (track.requesterTag == null || track.requesterTag === requesterTag)
-      ? { requested_by: track.requester } : {}) })
+    ...(track.duration ? { length: formatMusicTime(track.duration) } : {}), ...musicRequester(track, requesterTag) })
   return {
     now_playing: now === null ? null : { ...describe(now, 1), state: now.state, position: formatMusicTime(now.elapsed) },
     volume: volumes.get(serverId),
@@ -6130,6 +6142,7 @@ export function musicState(music, volumes, serverId, detailed, requesterTag) {
     ...(detailed ? {
       upcoming: upcoming.slice(0, 20).map((track, index) => describe(track, index + 2)),
       recent_failures: music.recentFailures(serverId).map(failure => ({ title: failure.title ?? failure.url, reason: failure.reason })),
+      recently_played: recentlyPlayedInRooms(music, serverId, conversationIds).map((track, index) => describe(track, index + 1)),
     } : {}),
   }
 }
@@ -6183,6 +6196,16 @@ async function handleMusicTool(command) {
   const action = command.action
   const refusal = musicRoomRefusal(client?.voiceConnection(), command)
   if (refusal !== null) throw new Error(refusal)
+  if (action === 'played') {
+    // Core resolves generate_audio's "played:N" here and downloads the video again itself (audio-source.mjs).
+    const recent = recentlyPlayedInRooms(music, serverId, command.conversationIds)
+    const track = recent[command.number - 1]
+    if (!track) throw new Error(recent.length === 0
+      ? 'Nothing has played in this voice channel since the bot started.'
+      : `Only ${recent.length} track${recent.length === 1 ? ' has' : 's have'} played here recently; played:${command.number} does not exist.`)
+    return { video_id: track.videoId, title: track.title ?? track.url, url: track.url,
+      ...(track.duration ? { length: formatMusicTime(track.duration) } : {}), ...musicRequester(track, requesterTag) }
+  }
   // Tracks the agent queues have no message to answer: the agent speaks the outcome itself, and
   // a later failure is reported in status (recent_failures).
   const reply = () => {}
@@ -6238,7 +6261,7 @@ async function handleMusicTool(command) {
       message = `Volume set to ${level}/10 for now; it could not be saved and resets when the bot restarts.`
     }
   } else message = 'Current music status.'
-  return { message, ...musicState(music, volumes, serverId, action === 'status', requesterTag) }
+  return { message, ...musicState(music, volumes, serverId, action === 'status', requesterTag, command.conversationIds) }
 }
 
 async function startMusic(config) {

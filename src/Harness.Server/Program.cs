@@ -190,6 +190,7 @@ builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();
 builder.Services.AddSingleton<ProviderImageGenerationService>();
 builder.Services.AddSingleton<ProviderAudioGenerationService>();
+builder.Services.AddSingleton<AudioSourceResolver>();
 builder.Services.AddSingleton<AssistantAttachmentService>();
 builder.Services.AddSingleton(sp => new ChannelAdapterCatalog(sp.GetServices<IChannelPlugin>()));
 builder.Services.AddSingleton<ChannelPluginDescriptorCatalog>();

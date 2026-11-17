@@ -1,17 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
-  MUSIC_MAX_BYTES, MUSIC_MAX_SECONDS, MUSIC_QUEUE_MAX, MUSIC_VOLUME_DEFAULT,
+  MUSIC_MAX_BYTES, MUSIC_MAX_SECONDS, MUSIC_PLAYED_KEPT, MUSIC_QUEUE_MAX, MUSIC_VOLUME_DEFAULT,
   createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createVoiceMix, createYtDlpDownloader, createYtDlpSearch, firstPlayable,
   formatMusicTime, formatNowPlaying, formatQueue,
-  createYtDlpPlaylistReader, downloadFailureText, musicGain, parseMusicCommand, prepareMusicDirectory, youtubeLink,
+  createYtDlpPlaylistReader, downloadFailureText, musicGain, musicWatchUrl, parseMusicCommand, playLinkVideo, prepareMusicDirectory, youtubeLink,
 } from './voice-music.mjs'
+import { fetchAudioSource } from './audio-source.mjs'
 import { referenceVoiceMix } from './test-fixtures/voice-mix-reference.mjs'
 import { MUSIC_HELP, runMusicCommand } from './bridge.mjs'
 
@@ -343,7 +344,7 @@ function harness({ mediaWaitMs = 200, resumeGraceMs = 30, replyContinuesMs = 300
   const decoders = []
   const errors = []
   const music = createMusicPlayer({
-    media: () => state.ready ? { serverId: state.serverId, player, current: () => true,
+    media: () => state.ready ? { serverId: state.serverId, channelId: state.channelId ?? 'room1', player, current: () => true,
       takeQueuedMs: () => { const queued = state.queuedMs; state.queuedMs = 0; return queued } } : null,
     download(videoId, signal) {
       let entry
@@ -1433,6 +1434,76 @@ test('recent failures remember the last few tracks that could not play, and a cl
   h.enqueue('bbbbbbbbbbb')
   assert.deepEqual(h.music.recentFailures('s1'), [])
   await h.music.close()
+})
+
+test('tracks that started playing are remembered newest first, bounded, with their room and requester', async () => {
+  const h = harness()
+  const ids = Array.from({ length: 12 }, (_, index) => `p${String(index).padStart(10, '0')}`)
+  h.music.enqueue({ serverId: 's1', tracks: [{ videoId: ids[0], title: 'First' }], requester: 'Ann', requesterTag: 'owner-a', reply: () => {} })
+  await until(() => h.downloads.has(ids[0]), 'first download')
+  h.downloads.get(ids[0]).finish('First')
+  await until(() => h.player.active, 'first plays')
+  // The playing track is already the latest.
+  assert.deepEqual(h.music.recentlyPlayed('s1'), [{ channelId: 'room1', videoId: ids[0], title: 'First', url: musicWatchUrl(ids[0]),
+    duration: null, requester: 'Ann', requesterTag: 'owner-a' }])
+  assert.deepEqual(h.music.recentlyPlayed('s2'), [])
+  h.finishTrack()
+  for (const [index, id] of ids.slice(1).entries()) {
+    h.state.channelId = index % 2 === 0 ? 'room2' : 'room1'
+    h.enqueue(id)
+    await until(() => h.downloads.has(id), `download ${id}`)
+    h.downloads.get(id).finish()
+    await until(() => h.player.active, `${id} plays`)
+    h.finishTrack()
+  }
+  await until(() => h.music.recentlyPlayed('s1')[0]?.videoId === ids[11], 'last remembered')
+  // Ten are kept, each with the room it played in.
+  const played = h.music.recentlyPlayed('s1')
+  assert.equal(played.length, MUSIC_PLAYED_KEPT)
+  assert.deepEqual(played.map(track => track.videoId), ids.slice(2).reverse())
+  assert.deepEqual(played.slice(0, 2).map(track => track.channelId), ['room2', 'room1'])
+  // A cleared queue keeps its history: the tracks did play.
+  h.music.clear('s1')
+  assert.equal(h.music.recentlyPlayed('s1').length, MUSIC_PLAYED_KEPT)
+  await h.music.close()
+})
+
+test('a link names the one video /play would play: its video, else its playlist first song', async () => {
+  const lists = []
+  const listPlaylist = async (playlistId, limit) => { lists.push([playlistId, limit]); return { tracks: [{ videoId: 'firstsong01', title: 'First song' }] } }
+  assert.deepEqual(await playLinkVideo('https://youtu.be/dQw4w9WgXcQ?list=PL1', listPlaylist), { videoId: 'dQw4w9WgXcQ', title: null })
+  assert.deepEqual(await playLinkVideo('<https://music.youtube.com/playlist?list=PLabc>', listPlaylist),
+    { videoId: 'firstsong01', title: 'First song' })
+  assert.deepEqual(lists, [['PLabc', 1]])
+  for (const text of ['https://example.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/channel/UC1', 'not a link'])
+    await assert.rejects(playLinkVideo(text, listPlaylist), /not a YouTube or YouTube Music link/)
+})
+
+test('audio-source downloads the linked or named video with the /play downloader and reports its file', async () => {
+  const downloads = []
+  const download = async videoId => { downloads.push(videoId); return { path: `/tmp/x/${videoId}.webm`, title: 'Downloaded', duration: 61 } }
+  const listPlaylist = async () => ({ tracks: [{ videoId: 'firstsong01', title: 'Listed' }] })
+  assert.deepEqual(await fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', download, listPlaylist }),
+    { path: '/tmp/x/dQw4w9WgXcQ.webm', title: 'Downloaded', duration: 61, videoId: 'dQw4w9WgXcQ' })
+  assert.equal((await fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://www.youtube.com/playlist?list=PL1', download, listPlaylist })).videoId,
+    'firstsong01')
+  assert.equal((await fetchAudioSource({ directory: '/tmp/x', kind: 'video', value: 'abcdefghijk', download, listPlaylist })).videoId, 'abcdefghijk')
+  assert.deepEqual(downloads, ['dQw4w9WgXcQ', 'firstsong01', 'abcdefghijk'])
+  await assert.rejects(fetchAudioSource({ directory: 'relative', kind: 'video', value: 'abcdefghijk', download, listPlaylist }), /absolute/)
+  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'other', value: 'abcdefghijk', download, listPlaylist }), /Unknown/)
+  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://vimeo.com/1', download, listPlaylist }), /not a YouTube/)
+  // The real downloader refuses an id that is not a video id before running anything.
+  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'video', value: '../etc', listPlaylist }), /not a YouTube video link/)
+})
+
+test('audio-source run as a process prints one JSON line and exits 1 on failure', async () => {
+  const child = spawn(process.execPath, [new URL('./audio-source.mjs', import.meta.url).pathname, '/tmp', 'link', 'https://example.com/'],
+    { stdio: ['ignore', 'pipe', 'pipe'] })
+  let output = ''
+  child.stdout.on('data', chunk => { output += chunk })
+  const [code] = await once(child, 'close')
+  assert.equal(code, 1)
+  assert.deepEqual(JSON.parse(output), { error: 'That is not a YouTube or YouTube Music link.' })
 })
 
 test('skipping a real ffmpeg track under the mix settles it and plays the next track', { skip: !hasFfmpeg, timeout: 30_000 }, async (t) => {

@@ -185,6 +185,12 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         ProviderAudioGenerationContract.Validate(input);
         if (server == StableAudioServer.SoundEffects && input.Kind != AudioGenerationKind.SoundEffect)
             throw new ProviderUnavailableException("This provider makes sound effects only; no audio was generated.");
+        // Small-SFX's generate endpoint takes a prompt, a length and a seed only.
+        if (server == StableAudioServer.SoundEffects && input.Source is not null)
+            throw new ProviderUnavailableException("The sound-effect provider cannot start from a source; no audio was generated. " +
+                "Use kind music, or set a Stable Audio music provider as the sound-effect default.");
+        if (input.Source is not null && input.SourceWavePath is null)
+            throw new InvalidOperationException("The audio source has not been resolved.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         var token = timeout.Token;
@@ -205,10 +211,11 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         var endpoint = await ReadEndpointAsync(provider, server, token);
         var sessionHash = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
         using var client = httpClientFactory.CreateClient(HttpClientName);
+        var uploaded = input.SourceWavePath is { } source ? await UploadAsync(client, provider, endpoint, source, token) : null;
         using var join = Request(provider, HttpMethod.Post, endpoint.Url("queue/join"));
         join.Content = JsonContent.Create(new
         {
-            data = Inputs(server, input),
+            data = Inputs(server, input, uploaded),
             event_data = (object?)null,
             fn_index = endpoint.FunctionIndex,
             trigger_id = (object?)null,
@@ -375,14 +382,40 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         }
     }
 
-    internal static object?[] Inputs(StableAudioServer server, ProviderAudioGenerationRequest input)
+    // Gradio's upload route, as gradio_client 2.0.3 uses it: one multipart "files" part; the answer is the list of the
+    // server's paths for the parts. The server's own limit (its /config max_file_size, 300 MiB) is far above a source,
+    // which Harness cuts to the clip's length (380 s of 44.1 kHz stereo 16-bit is 67 MB).
+    private async Task<string> UploadAsync(HttpClient client, ProviderConfig provider, GradioEndpoint endpoint, string path,
+        CancellationToken token)
+    {
+        using var request = Request(provider, HttpMethod.Post, endpoint.Url("upload"));
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81_920, FileOptions.Asynchronous);
+        var part = new StreamContent(file);
+        part.Headers.ContentType = new("audio/wav");
+        request.Content = new MultipartFormDataContent { { part, "files", "source.wav" } };
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (!response.IsSuccessStatusCode)
+            throw new ProviderUnavailableException($"Audio provider refused the source upload with HTTP {(int)response.StatusCode}; no audio was generated."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
+        using var document = await ReadJsonAsync(response, MaxSmallResponseBytes, token);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() != 1 || root[0].ValueKind != JsonValueKind.String
+            || !ValidFilePath(root[0].GetString()!))
+            throw new ProviderProtocolException("Audio provider returned an invalid upload path.");
+        return root[0].GetString()!;
+    }
+
+    internal static object?[] Inputs(StableAudioServer server, ProviderAudioGenerationRequest input, string? uploadedSource = null)
     {
         var seed = input.Seed ?? -1;
-        return server == StableAudioServer.Music
-            // prompt, duration, seed, steps (the recommended 8), guidance, negative text, mode, source WAV, variation
-            // strength and section start/end (unused by "New music").
-            ? [input.Prompt, input.DurationSeconds, seed, 8, input.Guidance, input.NegativePrompt ?? "", "New music", null, 0.65, 10, 20]
-            : [input.Prompt, input.DurationSeconds, seed];
+        if (server != StableAudioServer.Music) return [input.Prompt, input.DurationSeconds, seed];
+        // prompt, duration, seed, steps (the recommended 8), guidance, negative text, mode, source WAV, variation
+        // strength and section start/end (the server's defaults where the mode does not use them).
+        var mode = input.Mode switch { "variation" => "Variation", "section" => "Replace or extend a section", _ => "New music" };
+        object? file = uploadedSource is null ? null
+            : new Dictionary<string, object> { ["path"] = uploadedSource, ["orig_name"] = "source.wav", ["meta"] = new Dictionary<string, string> { ["_type"] = "gradio.FileData" } };
+        return [input.Prompt, input.DurationSeconds, seed, 8, input.Guidance, input.NegativePrompt ?? "", mode, file,
+            input.Strength ?? ProviderAudioGenerationRequest.DefaultStrength, input.SectionStart ?? 10, input.SectionEnd ?? 20];
     }
 
     internal sealed record GradioEndpoint(Uri BaseUrl, string ApiPrefix, int FunctionIndex)

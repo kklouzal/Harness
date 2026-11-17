@@ -5592,11 +5592,13 @@ test('the agent music command is validated again at the bridge boundary', () => 
     { ...base, action: 'remove', number: 4 },
     { ...base, action: 'status' },
     { ...base, action: 'search', query: 'chill jazz', kind: 'playlist' },
+    { ...base, action: 'played', number: 1 }, { ...base, action: 'played', number: 10 },
   ]) assert.equal(validateMusicToolCommand(command), command)
   for (const command of [
     null, { ...base, action: 'stop' }, { ...base, action: 'play', when: 'soon' }, { ...base, operationId: '' , action: 'skip' },
     { ...base, scopeId: null, action: 'skip' }, { ...base, action: 'volume', level: 11 }, { ...base, action: 'volume', change: 1.5 },
     { ...base, action: 'remove', number: 1 }, { ...base, action: 'play', query: 'x'.repeat(201) },
+    { ...base, action: 'played' }, { ...base, action: 'played', number: 0 }, { ...base, action: 'played', number: 11 },
     { ...base, action: 'play', query: 'a', requester: 'x'.repeat(65) },
     { ...base, action: 'search', query: 'a', kind: 'album' },
     { ...base, action: 'status', conversationIds: undefined }, { ...base, action: 'status', conversationIds: [] },
@@ -5618,8 +5620,9 @@ test('the agent controls music only in a room its conversation is bound to, with
     assert.match(musicRoomRefusal({ serverId: 'server2', channelId: 'room-a' }, command(action)), refused)
     assert.match(musicRoomRefusal(null, command(action)), refused)
   }
-  // A search touches no room.
+  // A search touches no room; played reads a track that played in one of the conversation's rooms, wherever the bot is now.
   assert.equal(musicRoomRefusal(null, command('search')), null)
+  assert.equal(musicRoomRefusal(null, command('played')), null)
 })
 
 test('music status names only the requesters of the calling owner and of native commands', () => {
@@ -5629,13 +5632,18 @@ test('music status names only the requesters of the calling owner and of native 
     nowPlaying: () => ({ ...track('current', 'Bob', 'owner-b'), elapsed: 5, state: 'playing' }),
     upcoming: () => [track('mine', 'Ann', 'owner-a'), track('native', 'Cat', null), track('theirs', 'Bob', 'owner-b')],
     recentFailures: () => [],
+    recentlyPlayed: () => [{ ...track('earlier mine', 'Ann', 'owner-a'), channelId: 'rooma' },
+      { ...track('elsewhere', 'Dan', null), channelId: 'roomb' }, { ...track('earlier theirs', 'Bob', 'owner-b'), channelId: 'rooma' }],
   }
-  const state = musicState(music, { get: () => 6 }, 'server', true, 'owner-a')
+  const state = musicState(music, { get: () => 6 }, 'server', true, 'owner-a', ['Room-A'])
   assert.equal(state.now_playing.title, 'current')
   assert.equal(state.now_playing.requested_by, undefined)
   assert.deepEqual(state.upcoming.map(item => [item.title, item.requested_by ?? null]),
     [['mine', 'Ann'], ['native', 'Cat'], ['theirs', null]])
-  assert.doesNotMatch(JSON.stringify(state), /Bob|owner-/)
+  // Recently played lists only the tracks that played in the conversation's own rooms, numbered as played:N.
+  assert.deepEqual(state.recently_played, [{ number: 1, title: 'earlier mine', length: '1:00', requested_by: 'Ann' },
+    { number: 2, title: 'earlier theirs', length: '1:00' }])
+  assert.doesNotMatch(JSON.stringify(state), /Bob|owner-|elsewhere/)
 })
 
 test('search candidates list YouTube Music songs with their artist, then playable YouTube videos', () => {

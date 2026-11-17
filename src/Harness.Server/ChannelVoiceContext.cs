@@ -15,6 +15,13 @@ internal sealed record ChannelVoiceContextParticipant(
 /// <summary>The binding route a room's live speech was captured for: only that route reads it back (spec 11.2).</summary>
 internal sealed record ChannelVoiceContextRoute(Guid BindingId, long Generation);
 
+/// <summary>
+/// One speaker's retained utterance audio (docs/channels.md#live-voice-context): 16-bit PCM pieces, oldest first, all in
+/// one format. Null <see cref="Pcm"/> with the names of the speakers whose audio is retained when the name matched none.
+/// </summary>
+internal sealed record ChannelVoiceSpeechAudio(string? Name, int SampleRate, int Channels, IReadOnlyList<byte[]>? Pcm,
+    IReadOnlyList<string> Speakers, bool Ambiguous = false);
+
 internal sealed record ChannelVoiceContextSnapshot(
     Guid SessionId, string ScopeId, string ConversationId, DateTime JoinedAt,
     DateTime ObservedAt, IReadOnlyList<ChannelVoiceContextParticipant> Participants,
@@ -41,6 +48,14 @@ internal sealed class ChannelVoiceContextStore : IDisposable
     private readonly int _maxCharacters;
     private readonly int _maxParticipants;
     private const int MaxAccounts = 16; // Same bound as managed native accounts.
+    // Each speaker's utterance audio is kept in memory for generate_audio's speech sources (owner decision, r46): five
+    // minutes from the end of each utterance, never written anywhere, dropped when the speaker leaves the room, when
+    // the room's route or session changes, and on restart. A room keeps at most 64 MiB (about 35 minutes of the
+    // bridge's 16 kHz mono speech); past that its oldest audio goes first.
+    internal static readonly TimeSpan SpeechAudioRetention = TimeSpan.FromMinutes(5);
+    internal const long MaxSpeechAudioBytesPerRoom = 64L * 1024 * 1024;
+    // The bridge's utterances are at most 60 s of 16 kHz mono 16-bit PCM (about 1.9 MB); a larger file is not kept.
+    internal const int MaxSpeechAudioFileBytes = 8 * 1024 * 1024;
     private static readonly IComparer<ChannelVoiceTranscript> TranscriptOrder =
         Comparer<ChannelVoiceTranscript>.Create(Compare);
 
@@ -117,6 +132,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                     if (!present.Contains(participant.State.NativeUserId) && participant.LeftAt is null)
                     {
                         participant.LeftAt = now;
+                        ForgetSpeechAudio(context, participant);
                         context.NextExpiryTicks = Math.Min(context.NextExpiryTicks, now.Ticks + _departedTicks);
                     }
                 foreach (var participant in participants)
@@ -202,8 +218,10 @@ internal sealed class ChannelVoiceContextStore : IDisposable
 
     // The ingress worker supplies immutable text already validated by
     // ProviderSpeechContract. This store owns retention and session admission.
+    // wave: the utterance's WAV as the bridge wrote it, kept as the speaker's recent audio when it is the bridge's
+    // canonical 16-bit PCM WAV (null keeps none).
     internal bool Append(ChannelAccountContext account, ChannelVoiceContextToken token,
-        CloakVoiceUtterance utterance, string text, ChannelVoiceContextRoute route)
+        CloakVoiceUtterance utterance, string text, ChannelVoiceContextRoute route, byte[]? wave = null)
     {
         lock (_gate)
         {
@@ -247,8 +265,75 @@ internal sealed class ChannelVoiceContextStore : IDisposable
             while (history.Count - removeCount > _maxTranscripts || context.Characters > _maxCharacters)
                 ForgetTranscript(context, history[removeCount++]);
             if (removeCount > 0) history.RemoveRange(0, removeCount);
+            if (wave is not null && TryReadPcm(wave, out var sampleRate, out var channels, out var pcm)
+                && end.Ticks + SpeechAudioRetention.Ticks > now.Ticks)
+            {
+                var speech = participant.Speech;
+                var audio = new SpeechAudio(pcm, sampleRate, channels, end);
+                var index = speech.FindLastIndex(item => item.EndedAt <= end) + 1;
+                speech.Insert(index, audio);
+                context.SpeechBytes += pcm.Length;
+                context.NextExpiryTicks = Math.Min(context.NextExpiryTicks, end.Ticks + SpeechAudioRetention.Ticks);
+                while (context.SpeechBytes > MaxSpeechAudioBytesPerRoom)
+                {
+                    var oldest = context.Participants.Values.Where(item => item.Speech.Count > 0)
+                        .MinBy(item => item.Speech[0].EndedAt)!;
+                    context.SpeechBytes -= oldest.Speech[0].Pcm.Length;
+                    oldest.Speech.RemoveAt(0);
+                }
+            }
             return true;
         }
+    }
+
+    /// <summary>
+    /// The retained utterance audio of the connected speaker whose visible name is <paramref name="name"/> (as the
+    /// [user: NAME] prefix shows it, case ignored), for the route it was captured for; another route reads none.
+    /// </summary>
+    internal ChannelVoiceSpeechAudio? ReadSpeechAudio(Guid accountId, Guid stateNamespace, ChannelVoiceTarget target,
+        ChannelVoiceContextRoute route, string name)
+    {
+        lock (_gate)
+        {
+            if (!_accounts.TryGetValue(accountId, out var context) || context.Account.StateNamespace != stateNamespace
+                || context.Session.ScopeId != target.ScopeId || context.Session.ConversationId != target.ConversationId)
+                return null;
+            Prune(context, _clock.GetUtcNow().UtcDateTime);
+            if (context.Route != route) return new(null, 0, 0, null, []);
+            var speaking = context.Participants.Values
+                .Where(item => item.LeftAt is null && item.Speech.Count > 0 && ChannelSenderLabel.Sanitize(item.DisplayName) is not null)
+                .ToArray();
+            var wanted = ChannelSenderLabel.Sanitize(name);
+            var matches = speaking.Where(item => string.Equals(ChannelSenderLabel.Sanitize(item.DisplayName), wanted,
+                StringComparison.OrdinalIgnoreCase)).ToArray();
+            var speakers = speaking.Select(item => ChannelSenderLabel.Sanitize(item.DisplayName)!)
+                .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (matches.Length != 1) return new(null, 0, 0, null, speakers, Ambiguous: matches.Length > 1);
+            var newest = matches[0].Speech[^1];
+            return new(ChannelSenderLabel.Sanitize(matches[0].DisplayName), newest.SampleRate, newest.Channels,
+                matches[0].Speech.Where(item => item.SampleRate == newest.SampleRate && item.Channels == newest.Channels)
+                    .Select(item => item.Pcm).ToArray(), speakers);
+        }
+    }
+
+    // The bridge's canonical utterance WAV (pcm16Wave): a 44-byte header, then 16-bit PCM, 1–2 channels at 8–192 kHz.
+    internal static bool TryReadPcm(byte[] wave, out int sampleRate, out int channels, out byte[] pcm)
+    {
+        sampleRate = channels = 0;
+        pcm = [];
+        var span = wave.AsSpan();
+        if (span.Length <= 44 || span.Length > MaxSpeechAudioFileBytes || !span.StartsWith("RIFF"u8)
+            || !span[8..16].SequenceEqual("WAVEfmt "u8) || !span[36..40].SequenceEqual("data"u8)) return false;
+        var formatLength = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span[16..]);
+        var format = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span[20..]);
+        channels = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span[22..]);
+        sampleRate = (int)Math.Min(int.MaxValue, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span[24..]));
+        var bits = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span[34..]);
+        var length = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span[40..]);
+        if (formatLength != 16 || format != 1 || bits != 16 || channels is < 1 or > 2 || sampleRate is < 8_000 or > 192_000
+            || length != span.Length - 44 || length % (2 * channels) != 0) return false;
+        pcm = span[44..].ToArray();
+        return true;
     }
 
     // Another route's reader sees the room's live roster, never the speech, names or counts captured for a route
@@ -388,7 +473,20 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                 nextExpiryTicks = Math.Min(nextExpiryTicks, expiryTicks);
         }
         if (expiredParticipants is not null)
-            foreach (var id in expiredParticipants) context.Participants.Remove(id);
+            foreach (var id in expiredParticipants)
+            {
+                ForgetSpeechAudio(context, context.Participants[id]);
+                context.Participants.Remove(id);
+            }
+        foreach (var participant in context.Participants.Values)
+        {
+            var speech = participant.Speech;
+            var expired = 0;
+            while (expired < speech.Count && speech[expired].EndedAt.Ticks + SpeechAudioRetention.Ticks <= nowTicks)
+                context.SpeechBytes -= speech[expired++].Pcm.Length;
+            if (expired > 0) speech.RemoveRange(0, expired);
+            if (speech.Count > 0) nextExpiryTicks = Math.Min(nextExpiryTicks, speech[0].EndedAt.Ticks + SpeechAudioRetention.Ticks);
+        }
 
         // Start order does not imply end order for overlapping speech. Inspect
         // all entries only when an expiry is due, and compact survivors once.
@@ -425,9 +523,21 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         context.Characters = 0;
         context.Evicted = 0;
         context.Rejected = 0;
-        foreach (var participant in context.Participants.Values) participant.DisplayName = null;
+        foreach (var participant in context.Participants.Values)
+        {
+            participant.DisplayName = null;
+            ForgetSpeechAudio(context, participant);
+        }
         context.Route = route;
     }
+
+    private static void ForgetSpeechAudio(Context context, Participant participant)
+    {
+        foreach (var audio in participant.Speech) context.SpeechBytes -= audio.Pcm.Length;
+        participant.Speech.Clear();
+    }
+
+    private sealed record SpeechAudio(byte[] Pcm, int SampleRate, int Channels, DateTime EndedAt);
 
     private static void ForgetTranscript(Context context, ChannelVoiceTranscript transcript)
     {
@@ -444,6 +554,8 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         internal readonly DateTime FirstSeenAt = now;
         internal DateTime LastSeenAt = now;
         internal DateTime? LeftAt;
+        // Utterance audio by end time, oldest first (see SpeechAudioRetention).
+        internal readonly List<SpeechAudio> Speech = [];
     }
 
     private sealed class Context(ChannelAccountContext account, long revision, Guid sessionId, ChannelVoiceSession session, DateTime now)
@@ -462,6 +574,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         internal long Evicted;
         internal long Rejected;
         internal int Characters;
+        internal long SpeechBytes;
         // A conservative lower bound for every retained departure/transcript
         // expiry. Rejoin/capacity removal may leave it early; a due prune makes
         // it exact again. DateTime ticks plus at most one day fit in Int64 even

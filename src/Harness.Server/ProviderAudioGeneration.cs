@@ -12,10 +12,21 @@ internal enum AudioGenerationKind
 /// <summary>
 /// One audio clip to generate. <see cref="Guidance"/> and <see cref="NegativePrompt"/> are music-only controls: a negative
 /// prompt needs guidance above 1, the servers' own rule. A null <see cref="Seed"/> asks the server for a random one.
+/// With a <see cref="Source"/> the clip starts from that audio (docs/media.md#audio-sources): a variation of it at
+/// <see cref="Strength"/> (the server's 0.65 when null), or, with a section, the source with
+/// <see cref="SectionStart"/>–<see cref="SectionEnd"/> seconds generated anew (a section past the source's end extends
+/// it). <see cref="SourceWavePath"/> is the decoded source the provider uploads, set by Harness once it is resolved.
 /// </summary>
 internal sealed record ProviderAudioGenerationRequest(
     string Prompt, AudioGenerationKind Kind, double DurationSeconds, long? Seed = null,
-    string? NegativePrompt = null, double Guidance = 1);
+    string? NegativePrompt = null, double Guidance = 1, AudioSourceReference? Source = null, double? Strength = null,
+    double? SectionStart = null, double? SectionEnd = null, string? SourceWavePath = null)
+{
+    internal const double DefaultStrength = 0.65;
+
+    /// <summary>What the server is asked for: new audio, a variation of the source, or a section of it made anew.</summary>
+    internal string Mode => Source is null ? "new" : SectionStart is null ? "variation" : "section";
+}
 
 /// <summary>A validated, encoded clip (Ogg Opus) with its measured duration and the seed the server reported, if any.</summary>
 internal sealed record ProviderGeneratedAudio(byte[] Content, string MediaType, double DurationSeconds, long? Seed);
@@ -38,6 +49,8 @@ internal static class ProviderAudioGenerationContract
     internal const double MinGuidance = 1;
     internal const double MaxGuidance = 8;
     internal const string MediaType = "audio/ogg";
+    // The time a source WAV may differ from what is needed and still count as covering it (one encoder frame and change).
+    internal const double SourceToleranceSeconds = 0.1;
     // A stored clip fits one Cloak file attachment, so the same bytes reach the web, a Cloak text channel and a voice
     // channel. Ogg Opus at 128 kb/s keeps a 380 s clip near 6 MB (review/whole-audit-20261106/audiogen.md).
     internal const int MaxClipBytes = (int)CloakOutboundAttachmentLimits.MaxFileBytes;
@@ -75,6 +88,25 @@ internal static class ProviderAudioGenerationContract
                 throw new ArgumentException($"negative_prompt must contain 1–{MaxPromptCharacters} Unicode characters.");
             if (request.Guidance <= MinGuidance)
                 throw new ArgumentException("negative_prompt needs guidance above 1 (for example 3).");
+        }
+        if (request.Source is null)
+        {
+            if (request.Strength is not null || request.SectionStart is not null || request.SectionEnd is not null)
+                throw new ArgumentException("strength, section_start and section_end need a source.");
+            if (request.SourceWavePath is not null) throw new ArgumentException("A source file needs a source.");
+            return request;
+        }
+        if (request.Strength is { } strength && (!double.IsFinite(strength) || strength is < 0 or > 1))
+            throw new ArgumentException("strength must be from 0 to 1.");
+        if ((request.SectionStart is null) != (request.SectionEnd is null))
+            throw new ArgumentException("section_start and section_end go together.");
+        if (request.SectionStart is { } start)
+        {
+            if (request.Strength is not null)
+                throw new ArgumentException("strength is for a variation; a section (section_start, section_end) is made anew.");
+            var end = request.SectionEnd!.Value;
+            if (!double.IsFinite(start) || !double.IsFinite(end) || start < 0 || end > request.DurationSeconds || start >= end)
+                throw new ArgumentException("The section must satisfy 0 <= section_start < section_end <= duration_seconds.");
         }
         return request;
     }
@@ -146,8 +178,8 @@ internal static class GenerateAudioTool
         "Everything else is words, never sound: jokes, puns, stories, poems, songs or tributes in your own words, praise, " +
         "speech, recommendations, describing a sound, figures of speech. When in doubt, use words. The clip plays exactly where " +
         "you call this, in chat and voice: write up to the moment, call it where the sound belongs, then carry on; never " +
-        "announce, point to or describe it. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to " +
-        "minutes; cancelled work may run; no blind retry.",
+        "announce, point to or describe it. To remake audio (a clip, file, link, the song just played, someone's voice), " +
+        "pass source. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to minutes; cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -192,7 +224,28 @@ internal static class GenerateAudioTool
                     minimum = ProviderAudioGenerationContract.MinGuidance,
                     maximum = ProviderAudioGenerationContract.MaxGuidance,
                     description = "Music only: prompt adherence, default 1 (recommended); 3–5 with negative_prompt."
-                }
+                },
+                source = new
+                {
+                    type = "string",
+                    maxLength = AudioSourceReference.MaxCharacters,
+                    description = "Audio to remake: a workspace path, a YouTube link, played (the song playing or just played in " +
+                        "voice; played:2 before it) or speech:NAME (NAME's voice, last 5 min)."
+                },
+                strength = new
+                {
+                    type = "number",
+                    minimum = 0,
+                    maximum = 1,
+                    description = "Variation distance from source, default 0.65."
+                },
+                section_start = new
+                {
+                    type = "number",
+                    minimum = 0,
+                    description = "With section_end: remake just these seconds; past the source's end extends it."
+                },
+                section_end = new { type = "number", minimum = 0 }
             },
             required = new[] { "prompt", "kind", "duration_seconds" },
             additionalProperties = false
@@ -210,9 +263,11 @@ internal static class GenerateAudioTool
     {
         arguments = null;
         if (!AttachmentToolJson.TryParseObject(json, Name,
-                ["prompt", "kind", "duration_seconds", "seed", "negative_prompt", "guidance"], out var document, out error))
+                ["prompt", "kind", "duration_seconds", "seed", "negative_prompt", "guidance", "source", "strength", "section_start",
+                    "section_end"], out var document, out error))
         {
-            error += " No audio was generated. Use prompt, kind and duration_seconds (all required); optional: seed, negative_prompt, guidance.";
+            error += " No audio was generated. Use prompt, kind and duration_seconds (all required); optional: seed, " +
+                "negative_prompt, guidance, source, strength, section_start, section_end.";
             return false;
         }
         using (document)
@@ -253,9 +308,19 @@ internal static class GenerateAudioTool
                 error = $"{Name} argument 'guidance' must be a number.";
                 return false;
             }
+            AudioSourceReference? source = null;
+            if (root.TryGetProperty("source", out _))
+            {
+                if (!AttachmentToolJson.TryRequiredString(root, Name, "source", AudioSourceReference.MaxCharacters, true,
+                        out var sourceText, out error)) return false;
+                if (!AudioSourceReference.TryParse(sourceText!, out source, out error)) return false;
+            }
+            if (!TryOptionalNumber(root, "strength", out var strength, out error)
+                || !TryOptionalNumber(root, "section_start", out var sectionStart, out error)
+                || !TryOptionalNumber(root, "section_end", out var sectionEnd, out error)) return false;
             var request = new ProviderAudioGenerationRequest(prompt!,
                 kindName == "music" ? AudioGenerationKind.Music : AudioGenerationKind.SoundEffect,
-                duration, seed, negativePrompt, guidance);
+                duration, seed, negativePrompt, guidance, source, strength, sectionStart, sectionEnd);
             try { ProviderAudioGenerationContract.Validate(request); }
             catch (ArgumentException exception)
             {
@@ -265,6 +330,20 @@ internal static class GenerateAudioTool
             arguments = request;
             return true;
         }
+    }
+
+    private static bool TryOptionalNumber(JsonElement root, string name, out double? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (!root.TryGetProperty(name, out var element)) return true;
+        if (element.ValueKind != JsonValueKind.Number || !element.TryGetDouble(out var number))
+        {
+            error = $"{Name} argument '{name}' must be a number.";
+            return false;
+        }
+        value = number;
+        return true;
     }
 
     /// <summary>The seconds as the receipt and the provider see them: invariant, without trailing zeros.</summary>

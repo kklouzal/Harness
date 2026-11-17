@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -61,6 +62,48 @@ public sealed class StableAudioProviderTests
         Assert.Empty(server.Cancels);
         // ffmpeg decodes what it encoded at the requested length.
         Assert.Equal(2, GeneratedAudioTestSupport.DecodedSeconds(audio.Content), 1);
+    }
+
+    [Fact]
+    public async Task ASourceIsUploadedFirstAndPassedAsGradioFileDataWithItsMode()
+    {
+        var source = Path.Combine(Path.GetTempPath(), $"harness-source-{Guid.NewGuid():N}.wav");
+        await File.WriteAllBytesAsync(source, Wave(4, sampleRate: 44_100, channels: 2), TestContext.Current.CancellationToken);
+        try
+        {
+            var reference = new AudioSourceReference(AudioSourceKind.File, "music.ogg");
+            foreach (var (request, mode, tail) in new (ProviderAudioGenerationRequest, string, string)[]
+            {
+                (new("Music box", AudioGenerationKind.Music, 4, Seed: 3, Source: reference, SourceWavePath: source), "Variation", "0.65,10,20"),
+                (new("Music box", AudioGenerationKind.Music, 4, Seed: 3, Source: reference, Strength: 0.3, SourceWavePath: source), "Variation", "0.3,10,20"),
+                (new("Music box", AudioGenerationKind.Music, 4, Seed: 3, Source: reference, SectionStart: 1.5, SectionEnd: 4, SourceWavePath: source),
+                    "Replace or extend a section", "0.65,1.5,4"),
+            })
+            {
+                var server = new FakeGradio(MusicConfig, Wave(4, sampleRate: 44_100, channels: 2));
+                server.Events = id => [Completed(id, FileData(WavPath), null, "Seed: 3")];
+                await server.Transport.GenerateAsync(Provider(), StableAudioServer.Music, request, TestContext.Current.CancellationToken);
+                var upload = Assert.Single(server.Uploads);
+                Assert.Equal(new FileInfo(source).Length, upload.Length);
+                Assert.Equal($$$"""["Music box",4,3,8,1,"",{{{JsonSerializer.Serialize(mode)}}},{"path":"/tmp/gradio/abc/source.wav","orig_name":"source.wav","meta":{"_type":"gradio.FileData"}},{{{tail}}}]""",
+                    Assert.Single(server.Joins)["data"]!.ToJsonString());
+            }
+            // The sound-effect server takes no source; nothing is sent to it.
+            var effects = new FakeGradio(SoundEffectConfig, Wave(1));
+            var refused = await Assert.ThrowsAsync<ProviderUnavailableException>(() => effects.Transport.GenerateAsync(Provider(),
+                StableAudioServer.SoundEffects, new("Thud", AudioGenerationKind.SoundEffect, 1, Source: reference, SourceWavePath: source),
+                TestContext.Current.CancellationToken));
+            Assert.Contains("cannot start from a source", refused.Message);
+            Assert.Empty(effects.Uploads);
+            Assert.Empty(effects.Joins);
+            // A refused upload queues nothing.
+            var failing = new FakeGradio(MusicConfig, Wave(4)) { UploadStatus = HttpStatusCode.RequestEntityTooLarge };
+            var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => failing.Transport.GenerateAsync(Provider(), StableAudioServer.Music,
+                new("Music box", AudioGenerationKind.Music, 4, Source: reference, SourceWavePath: source), TestContext.Current.CancellationToken));
+            Assert.Contains("source upload with HTTP 413", error.Message);
+            Assert.Empty(failing.Joins);
+        }
+        finally { File.Delete(source); }
     }
 
     [Fact]
@@ -504,6 +547,19 @@ public sealed class StableAudioProviderTests
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":"10"}""", "duration_seconds")]
     [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"steps":8}""", "unsupported property")]
     [InlineData("""{"prompt":" ","kind":"music","duration_seconds":10}""", "prompt")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"strength":0.5}""", "need a source")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"section_start":1,"section_end":2}""", "need a source")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","strength":1.5}""", "strength must be from 0 to 1")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","section_start":1}""", "go together")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","section_start":4,"section_end":4}""", "section_start < section_end")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","section_start":4,"section_end":11}""", "<= duration_seconds")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","strength":0.4,"section_start":1,"section_end":2}""", "strength is for a variation")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played:11"}""", "played:N")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played:0"}""", "played:N")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"speech: [ ] "}""", "speaker's name")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":""}""", "source")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"a\nb"}""", "source")]
+    [InlineData("""{"prompt":"Theme","kind":"music","duration_seconds":10,"source":"played","strength":"high"}""", "must be a number")]
     public void InvalidArgumentsAreRefusedWithAnActionableMessage(string json, string expected)
     {
         Assert.False(GenerateAudioTool.TryParseArguments(json, out var arguments, out var error));
@@ -523,6 +579,23 @@ public sealed class StableAudioProviderTests
         Assert.True(GenerateAudioTool.TryParseArguments(
             """{"prompt":"Theme","kind":"music","duration_seconds":12.5,"negative_prompt":"vocals","guidance":3}""", out var guided, out _));
         Assert.Equal(new ProviderAudioGenerationRequest("Theme", AudioGenerationKind.Music, 12.5, null, "vocals", 3), guided);
+        Assert.Equal("new", guided!.Mode);
+    }
+
+    [Theory]
+    [InlineData("""{"source":"https://youtu.be/dQw4w9WgXcQ"}""", "Link", "https://youtu.be/dQw4w9WgXcQ", 1, "variation")]
+    [InlineData("""{"source":"Played","strength":0}""", "Played", "played", 1, "variation")]
+    [InlineData("""{"source":"played:3","section_start":0,"section_end":12}""", "Played", "played", 3, "section")]
+    [InlineData("""{"source":"speech:  Ann  Lee "}""", "Speech", "Ann Lee", 1, "variation")]
+    [InlineData("""{"source":".harness/outbox/1b4e28ba-2fa1-11d2-883f-0016d3cca427/music.ogg","section_start":10,"section_end":12}""",
+        "File", ".harness/outbox/1b4e28ba-2fa1-11d2-883f-0016d3cca427/music.ogg", 1, "section")]
+    public void SourcesParseIntoTheirKindAndMode(string extra, string kind, string value, int number, string mode)
+    {
+        var json = """{"prompt":"Theme","kind":"music","duration_seconds":12,""" + extra[1..];
+        Assert.True(GenerateAudioTool.TryParseArguments(json, out var request, out var error), error);
+        Assert.Equal(new AudioSourceReference(Enum.Parse<AudioSourceKind>(kind), value, number), request!.Source);
+        Assert.Equal(mode, request.Mode);
+        Assert.Null(request.SourceWavePath);
     }
 
     [Fact]
@@ -668,6 +741,8 @@ public sealed class StableAudioProviderTests
         internal List<JsonObject> Cancels { get; } = [];
         internal List<string> Downloads { get; } = [];
         internal List<string> Foreign { get; } = [];
+        internal List<byte[]> Uploads { get; } = [];
+        internal HttpStatusCode UploadStatus { get; init; } = HttpStatusCode.OK;
         internal string EventId { get; } = Guid.NewGuid().ToString("N");
         internal HttpStatusCode JoinStatus { get; init; } = HttpStatusCode.OK;
         internal long? DeclaredFileLength { get; init; }
@@ -704,6 +779,18 @@ public sealed class StableAudioProviderTests
                 var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
                 response.Content.Headers.ContentType = new("text/event-stream");
                 return response;
+            }
+            if (path == "/gradio_api/upload" && request.Method == HttpMethod.Post)
+            {
+                // gradio_client's upload: one multipart part named "files" carrying the file.
+                var part = Assert.Single(Assert.IsType<MultipartFormDataContent>(request.Content));
+                Assert.Equal("multipart/form-data", request.Content!.Headers.ContentType!.MediaType);
+                Assert.Equal("files", part.Headers.ContentDisposition!.Name!.Trim('"'));
+                Assert.Equal("source.wav", part.Headers.ContentDisposition.FileName!.Trim('"'));
+                var bytes = await part.ReadAsByteArrayAsync(cancellationToken);
+                lock (Uploads) Uploads.Add(bytes);
+                if (UploadStatus != HttpStatusCode.OK) return new(UploadStatus);
+                return Json("""["/tmp/gradio/abc/source.wav"]""");
             }
             if (path == "/gradio_api/cancel" && request.Method == HttpMethod.Post)
             {
@@ -818,6 +905,65 @@ public sealed class StableAudioLiveTests
     [LiveStableAudioFact]
     public Task ALiveMusicServerGeneratesAShortSoundEffectThroughTheProvider() =>
         GenerateAsync("Wooden door creaks open slowly, then a soft thud", AudioGenerationKind.SoundEffect, 2);
+
+    // A clip made from an earlier clip, as generate_audio's source does it: the clip is decoded to the servers' WAV and
+    // uploaded, then remade as a variation and continued past its end with a section (docs/media.md#audio-sources).
+    [LiveStableAudioFact]
+    public async Task ALiveMusicServerRemakesAndExtendsASourceClip()
+    {
+        var (adapter, config, services) = Live();
+        await using var _ = services;
+        var token = TestContext.Current.CancellationToken;
+        var original = await adapter.GenerateAsync(config, new("TrackType: Music, VocalType: Instrumental. Calm solo piano, slow, 70 BPM",
+            AudioGenerationKind.Music, 6, Seed: 7), token);
+        var directory = Path.Combine(Path.GetTempPath(), $"harness-live-source-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            await File.WriteAllBytesAsync(Path.Combine(directory, "original.ogg"), original.Content, token);
+            var resolver = new AudioSourceResolver(new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = "Host=unused" }).Build());
+            var wave = Path.Combine(directory, "source.wav");
+            var sourceSeconds = await resolver.DecodeAsync(Path.Combine(directory, "original.ogg"), wave, 10, token);
+            Assert.Equal(6, sourceSeconds, 1);
+            var source = new AudioSourceReference(AudioSourceKind.File, "music.ogg");
+            foreach (var (label, request) in new (string, ProviderAudioGenerationRequest)[]
+            {
+                ("variation", new("TrackType: Music, VocalType: Instrumental. The same melody on a music box", AudioGenerationKind.Music, 6,
+                    Seed: 7, Source: source, Strength: 0.5, SourceWavePath: wave)),
+                ("section", new("TrackType: Music, VocalType: Instrumental. Calm solo piano, slow, 70 BPM, gentle ending", AudioGenerationKind.Music, 10,
+                    Seed: 7, Source: source, SectionStart: 6, SectionEnd: 10, SourceWavePath: wave))
+            })
+            {
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                var audio = await adapter.GenerateAsync(config, request, token);
+                TestContext.Current.SendDiagnosticMessage(
+                    $"Live {label}: {audio.Content.Length} bytes, {audio.DurationSeconds:0.###} s, seed {audio.Seed}, " +
+                    $"{System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:0.0} s end to end.");
+                Assert.Equal(request.DurationSeconds, audio.DurationSeconds, 2);
+                if (Environment.GetEnvironmentVariable("HARNESS_LIVE_STABLE_AUDIO_KEEP") is { Length: > 0 } keep)
+                {
+                    await File.WriteAllBytesAsync(Path.Combine(keep, "original.ogg"), original.Content, token);
+                    await File.WriteAllBytesAsync(Path.Combine(keep, label + ".ogg"), audio.Content, token);
+                }
+            }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private static (StableAudioMusicProviderAdapter Adapter, ProviderConfig Config, Microsoft.Extensions.DependencyInjection.ServiceProvider Services) Live()
+    {
+        var url = new Uri(Environment.GetEnvironmentVariable("HARNESS_LIVE_STABLE_AUDIO_URL")!);
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<IProviderCredentialSource>(services, NoProviderCredentials.Instance);
+        Microsoft.Extensions.DependencyInjection.LoggingServiceCollectionExtensions.AddLogging(services);
+        services.AddProviderHttpClients();
+        var provider = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);
+        var factory = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<IHttpClientFactory>(provider);
+        var adapter = new StableAudioMusicProviderAdapter(new GradioAudioTransport(factory, NullLogger<GradioAudioTransport>.Instance));
+        return (adapter, new ProviderConfig(Guid.NewGuid(), null, "Live music", ProviderTypes.StableAudioMusic, url, "stable-audio-3-medium",
+            TimeSpan.FromSeconds(300), true, 0), provider);
+    }
 
     private static async Task GenerateAsync(string prompt, AudioGenerationKind kind, int seconds)
     {

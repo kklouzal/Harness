@@ -126,7 +126,8 @@ internal sealed class AssistantAttachmentService(
     ProviderSpeechService speech,
     ProviderImageGenerationService? images = null,
     MediaMemoryGate? memory = null,
-    ProviderAudioGenerationService? audio = null)
+    ProviderAudioGenerationService? audio = null,
+    AudioSourceResolver? audioSources = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -278,13 +279,31 @@ internal sealed class AssistantAttachmentService(
         ProviderAudioGenerationRequest arguments, CancellationToken cancellationToken)
     {
         if (audio is null) throw new InvalidOperationException("Audio generation is unavailable for this run.");
-        var (clip, _) = await audio.GenerateAsync(claim.OwnerUserId, arguments, cancellationToken);
+        ProviderAudioGenerationContract.Validate(arguments);
+        ResolvedAudioSource? source = null;
+        if (arguments.Source is not null)
+        {
+            if (audioSources is null) throw new InvalidOperationException("Audio sources are unavailable for this run.");
+            source = await audioSources.ResolveAsync(claim, workspace, arguments, cancellationToken);
+        }
+        ProviderGeneratedAudio clip;
+        using (source)
+            (clip, _) = await audio.GenerateAsync(claim.OwnerUserId,
+                arguments with { SourceWavePath = source?.WavePath }, cancellationToken);
         var kind = ProviderAudioGenerationContract.Name(arguments.Kind);
+        object generation = source is null
+            ? new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed }
+            : new
+            {
+                kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
+                strength = arguments.SectionStart is null ? arguments.Strength ?? ProviderAudioGenerationRequest.DefaultStrength : (double?)null,
+                section_start = arguments.SectionStart, section_end = arguments.SectionEnd, source = source.Receipt
+            };
         return await PersistAsync(claim, agentId, toolExecutionId, workspace, GenerateAudioTool.Name,
             (arguments.Kind == AudioGenerationKind.Music ? "music" : "sound-effect") + ".ogg", clip.MediaType, clip.Content,
             cancellationToken, extra: new()
             {
-                ["generation"] = new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed },
+                ["generation"] = generation,
                 ["delivery"] = "here",
                 ["playback"] = "It has just played for the listener, right after what you wrote before this call (you have not heard it). They already have that text: write only what comes next, as if the sound just happened; never refer to, announce or describe it."
             });
