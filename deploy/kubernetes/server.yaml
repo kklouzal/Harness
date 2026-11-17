@@ -366,8 +366,8 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
             failureThreshold: 3
-          # The Audience model of shadow scoring adds about 270 MB once loaded (measured in-process: 215 MB loaded,
-          # about 50 MB more once scoring; docs/channels.md "Shadow scoring"), hence 512 Mi more than before.
+          # The Audience model adds about 270 MB once loaded (measured in-process: 215 MB loaded,
+          # about 50 MB more once scoring; docs/channels.md "Audience scoring"), hence 512 Mi more than before.
           resources:
             requests:
               cpu: 500m

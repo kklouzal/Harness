@@ -25,7 +25,7 @@
     <PackageReference Include="MailKit" Version="4.17.0" />
     <!-- SSH client for registered SSH hosts (docs/design/ssh-implementation.md): SshService.cs and SshKeys.cs only. MIT. -->
     <PackageReference Include="SSH.NET" Version="2026.0.0" />
-    <!-- The Audience addressee model on CPU (docs/channels.md "Shadow scoring"): Audience/AudienceModel.cs only. MIT.
+    <!-- The Audience addressee model on CPU (docs/channels.md "Audience scoring"): Audience/AudienceModel.cs only. MIT.
          The same release as the Cloak adapter's onnxruntime-node. -->
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.31.1" />
     <!-- MimeKit's floor has published advisories; the patched servicing release. -->

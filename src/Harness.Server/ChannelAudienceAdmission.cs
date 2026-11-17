@@ -76,8 +76,8 @@ internal sealed class AudienceLiveModel(AudienceModelHost models, ILogger<Audien
 /// multi-user group binding with "Only respond when named", a message that does not otherwise address the agent (no name
 /// call, bot mention or reply to the bot) is scored by the Audience model before admission decides, and it addresses the
 /// agent when the agent is the model's top person with a probability at or above the threshold (live reason
-/// <see cref="LiveReason"/>). The score is the shadow worker's (<see cref="ChannelAddresseeShadowWorker"/>): the same scene,
-/// request and decisions, written to the same row, so the worker does not score that message again.
+/// <see cref="LiveReason"/>). The score is the background worker's (<see cref="ChannelAddresseeShadowWorker"/>): the same
+/// scene and request, with the live decision written to the same row, so the worker does not score that message again.
 /// <para>
 /// Bounded: the scene read and the model together get <see cref="Timeout"/>; a model that is not loaded, busy (at most
 /// <see cref="MaxInferences"/> live inferences, a timed-out one included until it ends), failing or late leaves the
@@ -375,12 +375,11 @@ internal sealed class ChannelAudienceAdmission(
             if (!Registered || Scene is null || Request is null || Interlocked.Exchange(ref _recorded, 1) == 1) return;
             var live = new ShadowLive(responded,
                 responded ? detail == LiveReason ? LiveReason : "always" : detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none");
-            var decisions = ChannelAddresseeRequests.Decide(Scene, live, Answer);
             try
             {
                 await using var ownerDb = await OwnerDb.ScopeAsync(Owner._connectionString, Receipt.OwnerUserId, cancellationToken);
                 if (!await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
-                        Receipt.TurnRevision, Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, decisions, Error,
+                        Receipt.TurnRevision, Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, live, Error,
                         cancellationToken))
                     return;
                 await ownerDb.CommitAsync(cancellationToken);
@@ -388,7 +387,7 @@ internal sealed class ChannelAudienceAdmission(
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
             {
                 if (Owner._logger.IsEnabled(LogLevel.Warning))
-                    Owner._logger.LogWarning(exception, "The live Audience score of channel event {EventId} was not saved; shadow scoring retries it",
+                    Owner._logger.LogWarning(exception, "The live Audience score of channel event {EventId} was not saved; background scoring retries it",
                         Receipt.Id);
                 return;
             }

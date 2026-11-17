@@ -11,7 +11,7 @@ const score = (overrides: Record<string, unknown> = {}) => ({
   release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.97, unclear: 0.02, toGroup: 0.01,
   top: { label: 'Claudia', isAgent: true, probability: 0.97 },
   people: [{ label: 'Claudia', isAgent: true, probability: 0.97 }, { label: 'Bob', isAgent: false, probability: 0.03 }],
-  decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' },
+  decisions: { live: 'respond', liveReason: 'call' },
   roster: { source: 'presence', present: 3, speakers: 1, crowded: false }, ...overrides,
 })
 const wire = (n: number, overrides: Record<string, unknown> = {}) => ({
@@ -30,10 +30,10 @@ test('a page decodes its items in time order', () => {
   // Pruned text, and a failed score without the model's values.
   const failed = decodeChannelChatterPage({ items: [wire(4, { text: null, score: score({ error: 'model failed to load', latencyMs: null,
     agentProbability: null, unclear: null, toGroup: null, top: null, people: [],
-    decisions: { live: 'ignore', liveReason: 'none', legacy: 'ignore', shadow: null, shadowReason: null } }) })], hasMoreBefore: false }).items[0]!
+    decisions: { live: 'ignore', liveReason: 'none' } }) })], hasMoreBefore: false }).items[0]!
   assert.equal(failed.text, null)
   assert.equal(failed.score!.error, 'model failed to load')
-  assert.equal(failed.score!.decisions.shadow, null)
+  assert.deepEqual(failed.score!.decisions, { live: 'ignore', liveReason: 'none' })
   // Pruned: the text and the people's names are gone, the numbers and decisions stay (the server's shape).
   const pruned = decodeChannelChatterPage({ items: [wire(5, { text: null, score: score({ top: null, people: [] }) })], hasMoreBefore: false }).items[0]!
   assert.equal(pruned.score!.top, null)
@@ -58,9 +58,9 @@ test('a malformed page is a read failure, never an empty or partial list', () =>
     { items: [wire(1, { score: score({ release: '' }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ people: Array.from({ length: 9 }, () => ({ label: 'x', isAgent: false, probability: 0.1 })) }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ people: [{ label: 'x', isAgent: 'no', probability: 0.1 }] }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'maybe', liveReason: 'call', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'call', legacy: 'respond', shadow: null, shadowReason: null } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'guess', legacy: 'respond', shadow: 'respond', shadowReason: 'call' } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ decisions: { live: 'maybe', liveReason: 'call' } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ decisions: { live: 'respond' } }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'guess' } }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ roster: undefined }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ roster: { source: 'guess', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
     { items: [wire(1, { score: score({ roster: { source: 'presence', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
@@ -343,7 +343,7 @@ test('a disposed runner publishes nothing more', async () => {
 
 test('a message the Audience threshold admitted decodes with its live reason and label', () => {
   const admitted = item(6, { state: 'admitted', messageId: 'm6', score: score({
-    decisions: { live: 'respond', liveReason: 'audience', legacy: 'ignore', shadow: 'ignore', shadowReason: 'none' } }) })
+    decisions: { live: 'respond', liveReason: 'audience' } }) })
   assert.equal(admitted.score!.decisions.liveReason, 'audience')
   assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
 })

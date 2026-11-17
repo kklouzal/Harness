@@ -450,7 +450,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .
 COPY --from=bash-parser /opt/harness-bash-parser/libharness_bash.so /app/libharness_bash.so
-# The Audience addressee model for shadow scoring (docs/channels.md "Shadow scoring"; AudienceModel/NOTICE.md), pinned by
+# The Audience addressee model for Audience scoring (docs/channels.md "Audience scoring"; AudienceModel/NOTICE.md), pinned by
 # revision and SHA-256 (the release's MANIFEST.json); scripts/fetch-audience-model fetches the same files for local runs.
 ADD --chmod=0644 --checksum=sha256:9d71e550b8e497ed1c96dd6992f5133dc2f244fa708367cc5d024478a11ef7e2 \
     https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/encoder_fp16.onnx \

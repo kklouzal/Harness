@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 38 (ChannelAddresseeScores.RetireSql, docs/channels.md "Shadow scoring"): a score follows its event's text. A new
+/// Schema 38 (ChannelAddresseeScores.RetireSql, docs/channels.md "Audience scoring"): a score follows its event's text. A new
 /// text or turn revision removes the row; the text gone (a delete, its deletion marker, or payload pruning) nulls the people's labels and keeps
 /// the numbers; rows of messages deleted before schema 38 lose their labels in the migration. RestoreSchemaThirtySevenSql is
 /// the release's down-SQL: it restores schema 36's trigger (a new turn revision only) and stamps version 37; labels already
@@ -61,11 +61,10 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
                         native_user_id,native_message_id,content,channel_mode,status,disposition,binding_id)
                     VALUES(@event,@owner,@account,@key,'message','group','room','u1',@key,@text,'text','ignored','agent_name_not_present',@binding);
                 INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,legacy_decision,shadow_decision,
-                        shadow_reason,history_lines,roster_source,present_count,active_speakers,crowded)
+                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines,roster_source,present_count,active_speakers,crowded)
                     VALUES(@event,@owner,@binding,@conversation,'text',now(),'rc2.1',12.5,0.2,0.01,0.01,
                         '[{"label":"Nova","isAgent":true,"probability":0.2},{"label":"Dana","isAgent":false,"probability":0.7}]',
-                        'ignore','none','ignore','ignore','none',0,'activity',NULL,1,FALSE);
+                        'ignore','none',0,'activity',NULL,1,FALSE);
                 """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", id),
                 ("key", id.ToString("N")), ("text", text));
             return id;
@@ -96,8 +95,8 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
 
         // Down, twice (idempotent): version 37, schema 36's trigger, and this build refuses the database. A delete then
         // keeps the labels, as schema 37 did, and an edit (a new turn revision) still removes the row.
-        await ExecuteAsync(cs, SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
-        await ExecuteAsync(cs, SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
+        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
         Assert.Equal(37, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("numbers/0.2", await State(deleted));
         var deletedBefore = await ScoredAsync("anyone around");

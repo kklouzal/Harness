@@ -62,41 +62,6 @@ public sealed class AudiencePrivateParityTests
     }
 
     /// <summary>
-    /// The evaluation's "T4" decisions, reproduced by shadow scoring's rule (ChannelAddresseeRequests.Decide) on the C#
-    /// model's answers: HARNESS_AUDIENCE_PRIVATE_T4 names a JSON-lines file of the evaluated items (idx, seconds since
-    /// the agent's last reply and whether it was to this speaker, the evaluation's decision), beside the parity dump.
-    /// </summary>
-    [Fact]
-    public void ShadowDecisionsReproduceTheEvaluation()
-    {
-        var parity = Environment.GetEnvironmentVariable("HARNESS_AUDIENCE_PRIVATE_PARITY");
-        var t4 = Environment.GetEnvironmentVariable("HARNESS_AUDIENCE_PRIVATE_T4");
-        Assert.SkipWhen(string.IsNullOrEmpty(parity) || string.IsNullOrEmpty(t4), "Set HARNESS_AUDIENCE_PRIVATE_PARITY and _T4 to run it.");
-        Assert.SkipWhen(!AudienceModel.IsPresent(AudienceParityTests.ModelDirectory), "Run scripts/fetch-audience-model.");
-        using var model = AudienceModel.Load(AudienceParityTests.ModelDirectory, 1);
-        var items = File.ReadLines(t4!).Select(line => JsonDocument.Parse(line).RootElement).ToDictionary(item => item.GetProperty("idx").GetInt32());
-        var at = new DateTime(2026, 11, 14, 0, 0, 0, DateTimeKind.Utc);
-        int compared = 0, same = 0, respond = 0;
-        foreach (var text in File.ReadLines(parity!))
-        {
-            using var document = JsonDocument.Parse(text);
-            var row = document.RootElement;
-            if (!items.TryGetValue(row.GetProperty("idx").GetInt32(), out var item)) continue;
-            var request = AudienceParityTests.Request(row.GetProperty("request"));
-            var seconds = item.GetProperty("dtc").GetDouble();
-            var reply = seconds > 1e6 ? null : new ShadowReply(item.GetProperty("toMe").GetBoolean() ? "me" : "someone else", at.AddSeconds(-seconds));
-            var scene = new ShadowScene("voice", "Claudia", "me", row.GetProperty("raw").GetString()!, at, [], [], reply);
-            var decisions = ChannelAddresseeRequests.Decide(scene, new(false, "none"), model.Answer(request));
-            compared++;
-            if ((decisions.Shadow == "respond") == item.GetProperty("t4").GetBoolean()) same++;
-            if (decisions.Shadow == "respond") respond++;
-        }
-        File.WriteAllText(t4 + ".summary.txt", $"items {items.Count}\ncompared {compared}\nsame decision {same}\nrespond {respond}\n");
-        Assert.Equal(items.Count, compared);
-        Assert.Equal(compared, same);
-    }
-
-    /// <summary>
     /// Round 35 (review/feature-audit-20261111/audience-r35.md): the threshold rule (ChannelAudienceAdmission.Admits) and the
     /// speech-variant name call reproduce the evaluation's decisions. HARNESS_AUDIENCE_PRIVATE_R35 names its JSON-lines dump
     /// (per line: text, P(agent), whether the agent was top, crowded, the last reply relative to the line, the lines since it
