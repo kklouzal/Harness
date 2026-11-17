@@ -143,7 +143,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     MusicResult = JsonSerializer.SerializeToElement(new
                     {
-                        video_id = "dQw4w9WgXcQ", title = "Never Gonna", url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ", requested_by = "Kyle"
+                        video_id = "dQw4w9WgXcQ",
+                        title = "Never Gonna",
+                        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                        requested_by = "Kyle"
                     })
                 };
                 var resolver = new AudioSourceResolver(config, settings, transport);

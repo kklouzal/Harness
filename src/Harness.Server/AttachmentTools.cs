@@ -295,13 +295,22 @@ internal sealed class AssistantAttachmentService(
             : arguments.SectionStart is null
                 ? new
                 {
-                    kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
-                    strength = arguments.Strength ?? ProviderAudioGenerationRequest.DefaultStrength, source = source.Receipt
+                    kind,
+                    duration_seconds = Math.Round(clip.DurationSeconds, 3),
+                    seed = clip.Seed,
+                    mode = arguments.Mode,
+                    strength = arguments.Strength ?? ProviderAudioGenerationRequest.DefaultStrength,
+                    source = source.Receipt
                 }
                 : new
                 {
-                    kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed, mode = arguments.Mode,
-                    section_start = arguments.SectionStart, section_end = arguments.SectionEnd, source = source.Receipt
+                    kind,
+                    duration_seconds = Math.Round(clip.DurationSeconds, 3),
+                    seed = clip.Seed,
+                    mode = arguments.Mode,
+                    section_start = arguments.SectionStart,
+                    section_end = arguments.SectionEnd,
+                    source = source.Receipt
                 };
         return await PersistAsync(claim, agentId, toolExecutionId, workspace, GenerateAudioTool.Name,
             (arguments.Kind == AudioGenerationKind.Music ? "music" : "sound-effect") + ".ogg", clip.MediaType, clip.Content,
