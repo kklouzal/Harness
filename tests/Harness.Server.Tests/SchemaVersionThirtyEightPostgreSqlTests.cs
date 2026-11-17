@@ -53,18 +53,21 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
                     native_scope_id,native_conversation_id,channel_mode,require_agent_name,multi_user)
                 VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room','text',TRUE,TRUE);
             """, ("owner", owner), ("agent", agent), ("account", account), ("conversation", conversation), ("binding", binding));
+        // Below schema 46 a row also holds the legacy and shadow decisions (SchemaVersionFortySixPostgreSqlTests).
+        var (decisionColumns, decisionValues) = ("", "");
         async Task<Guid> ScoredAsync(string text)
         {
             var id = Guid.NewGuid();
-            await ExecuteAsync(cs, """
+            await ExecuteAsync(cs, $$"""
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,
                         native_user_id,native_message_id,content,channel_mode,status,disposition,binding_id)
                     VALUES(@event,@owner,@account,@key,'message','group','room','u1',@key,@text,'text','ignored','agent_name_not_present',@binding);
                 INSERT INTO channel_addressee_scores(event_id,owner_user_id,binding_id,conversation_id,channel_mode,occurred_at,release,
-                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,history_lines,roster_source,present_count,active_speakers,crowded)
+                        latency_ms,agent_probability,unclear,to_group,people,live_decision,live_reason,{{decisionColumns}}history_lines,roster_source,
+                        present_count,active_speakers,crowded)
                     VALUES(@event,@owner,@binding,@conversation,'text',now(),'rc2.1',12.5,0.2,0.01,0.01,
                         '[{"label":"Nova","isAgent":true,"probability":0.2},{"label":"Dana","isAgent":false,"probability":0.7}]',
-                        'ignore','none',0,'activity',NULL,1,FALSE);
+                        'ignore','none',{{decisionValues}}0,'activity',NULL,1,FALSE);
                 """, ("owner", owner), ("account", account), ("conversation", conversation), ("binding", binding), ("event", id),
                 ("key", id.ToString("N")), ("text", text));
             return id;
@@ -98,6 +101,7 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
         await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
         await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + SchemaVersionFortyThreePostgreSqlTests.RestoreSchemaFortyTwoSql + SchemaVersionFortyTwoPostgreSqlTests.RestoreSchemaFortyOneSql + SchemaVersionFortyOnePostgreSqlTests.RestoreSchemaFortySql + SchemaVersionFortyPostgreSqlTests.RestoreSchemaThirtyNineSql + SchemaVersionThirtyNinePostgreSqlTests.RestoreSchemaThirtyEightSql + RestoreSchemaThirtySevenSql);
         Assert.Equal(37, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        (decisionColumns, decisionValues) = ("legacy_decision,shadow_decision,shadow_reason,", "'ignore','ignore','none',");
         Assert.Equal("numbers/0.2", await State(deleted));
         var deletedBefore = await ScoredAsync("anyone around");
         await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content=NULL WHERE id=@event", ("event", deletedBefore));
