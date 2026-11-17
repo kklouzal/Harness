@@ -20,12 +20,12 @@ internal sealed class RuntimeContextStatusService(
 
     internal async Task<string> CreateAsync(
         Guid ownerUserId, int promptTokens, int contextMaximum,
-        CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null)
+        CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null, bool multiUserChannel = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Passive: reports what a running Pod says, and starting one for a status line would defeat idle stop.
         var runtime = ownerRuntimes?.TryRunning(ownerUserId);
-        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools);
+        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel);
         Task<ExecutionResourceBudget> snapshot;
         lock (budgetGate)
         {
@@ -42,7 +42,7 @@ internal sealed class RuntimeContextStatusService(
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
-        return Create(promptTokens, contextMaximum, budget, tools);
+        return Create(promptTokens, contextMaximum, budget, tools, multiUserChannel);
     }
 
     private async Task<ExecutionResourceBudget> ReadBudgetAsync(IExecRuntime execRuntime)
@@ -128,7 +128,8 @@ internal sealed class RuntimeContextStatusService(
         int promptTokens,
         int contextMaximum,
         ExecutionResourceBudget? executionBudget = null,
-        IReadOnlyList<HarnessToolDefinition>? tools = null)
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        bool multiUserChannel = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
@@ -145,7 +146,7 @@ internal sealed class RuntimeContextStatusService(
             $"Context utilization: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%)\n" +
-            ToolUseNudge(tools) +
+            ToolUseNudge(tools, multiUserChannel) +
             "[/Harness context status]";
     }
 
@@ -226,15 +227,18 @@ internal sealed class RuntimeContextStatusService(
         ("music", ["cloak_music"]),
     ];
 
-    internal static string ToolUseNudge(IReadOnlyList<HarnessToolDefinition>? tools)
+    // A multi-user run's line ends with MultiUserChannel.FrameRule, the turn-level half of the prompt block's last rule; on
+    // its own line when there are no tools.
+    internal static string ToolUseNudge(IReadOnlyList<HarnessToolDefinition>? tools, bool multiUserChannel = false)
     {
-        if (tools is null || tools.Count == 0) return "";
+        var rule = multiUserChannel ? " " + MultiUserChannel.FrameRule : "";
+        if (tools is null || tools.Count == 0) return rule.Length == 0 ? "" : rule[1..] + "\n";
         var areas = ToolAreas.Where(area => area.Tools.Any(name => tools.Any(tool => tool.Name == name)))
             .Select(area => area.Area).ToArray();
         return "Tools come first: if a tool can do or answer the next message" +
             (areas.Length == 0 ? "" : $" ({string.Join(", ", areas)})") +
             ", call it now, before any reply text, and answer from its result. " +
-            "Never claim an action, lookup or result you did not get from a tool this turn.\n";
+            "Never claim an action, lookup or result you did not get from a tool this turn." + rule + "\n";
     }
 
     private readonly record struct ProviderIdentity(

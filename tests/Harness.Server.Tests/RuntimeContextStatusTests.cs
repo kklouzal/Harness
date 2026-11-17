@@ -631,6 +631,45 @@ public sealed class RuntimeContextStatusTests
         Assert.DoesNotContain("Tools come first", status.Create(1_000, 262_144));
     }
 
+    // A multi-user run's tool line ends with the rule against echoing the speaker's prefixed message; every other run's
+    // frame is unchanged byte for byte.
+    [Fact]
+    public void AMultiUserRunsToolLineEndsWithTheNoEchoRule()
+    {
+        var tools = HarnessToolCatalog.ForConversation(false, true, cloakVoice: true);
+        var plain = RuntimeContextStatusService.ToolUseNudge(tools);
+        Assert.Equal(plain, RuntimeContextStatusService.ToolUseNudge(tools, multiUserChannel: false));
+        Assert.Equal(plain[..^1] + " Write only your own reply: never repeat the message or its [user: NAME]: prefix. " +
+            "To \"[user: Sam]: hi\" reply \"Hey Sam!\", not \"[user: Sam]: hi\".\n",
+            RuntimeContextStatusService.ToolUseNudge(tools, multiUserChannel: true));
+        Assert.Equal(MultiUserChannel.FrameRule + "\n", RuntimeContextStatusService.ToolUseNudge([], multiUserChannel: true));
+        var status = new RuntimeContextStatusService();
+        Assert.EndsWith(MultiUserChannel.FrameRule + "\n[/Harness context status]",
+            status.Create(1_000, 262_144, tools: tools, multiUserChannel: true));
+    }
+
+    [Fact]
+    public async Task AMultiUserRunRecordsTheNoEchoRuleInItsStatus()
+    {
+        var input = Guid.NewGuid();
+        var recorded = new List<string>();
+        var sink = new RuntimeStatusSink(TestWorkspaces.Owner, input, false, (_, content, _) =>
+        {
+            recorded.Add(content);
+            return Task.FromResult(true);
+        }, multiUserChannel: true);
+        var messages = new List<HarnessMessage> { HarnessMessage.Instruction("policy"), HarnessMessage.User("[user: Sam]: hi").WithSource(input) };
+
+        var prepared = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, new RecordingMetrics(),
+            new StaticRuntimeSettingsAccessor(50), new RuntimeContextStatusService(), new RecordingCapability(_ => Task.FromResult(true)),
+            CancellationToken.None, statusSink: sink);
+
+        var frame = Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
+        Assert.Contains(MultiUserChannel.FrameRule, frame.Content, StringComparison.Ordinal);
+        Assert.Equal(frame.Content, Assert.Single(recorded));
+    }
+
     private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => utcNow;

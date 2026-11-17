@@ -134,5 +134,37 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
             }
         }
+
+        // A multi-user run's status frame carries the no-echo rule; the same run outside multi-user mode does not.
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AMultiUserRunsStatusFrameCarriesTheNoEchoRule(bool multiUser)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var observed = new List<HarnessTurnRequest>();
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                // The run's own decision, as a multi-user binding makes it at claim (MultiUserChannel.LoadAsync).
+                await ExecuteMultiUserSqlAsync(fixture,
+                    $"UPDATE runs SET multi_user_channel={(multiUser ? "TRUE" : "FALSE")} WHERE id=@run", ("run", claim.Id));
+
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: StatusRunExecutor(observed), providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                    providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
+                    runtimeContextStatusService: new RuntimeContextStatusService(),
+                    providerRuntimeSystemMessage: new RuntimeStatusCapability(true));
+
+                var frame = Assert.Single(observed[0].Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction
+                    && message.Content!.Contains(StatusMarker, StringComparison.Ordinal));
+                Assert.Equal(multiUser, frame.Content!.Contains(MultiUserChannel.FrameRule, StringComparison.Ordinal));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
     }
 }

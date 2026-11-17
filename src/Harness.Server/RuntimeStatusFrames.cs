@@ -280,8 +280,11 @@ internal static class RuntimeStatusFrames
 internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, bool recorded,
     Func<bool, string, CancellationToken, Task<bool>> record,
     Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
-    Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null)
+    Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false)
 {
+    /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
+    internal bool MultiUserChannel { get; } = multiUserChannel;
+
     /// <summary>The run's team lines for its new status (none outside a team).</summary>
     internal Task<SubagentStore.TeamStatus?> ReadTeamAsync(CancellationToken cancellationToken) =>
         team is null ? Task.FromResult<SubagentStore.TeamStatus?>(null) : team(cancellationToken);

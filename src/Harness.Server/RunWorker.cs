@@ -5590,7 +5590,7 @@ internal sealed class RunWorker(
                 provider, providerRuntimeSystemMessage, cancellationToken);
             var status = await runtimeContextStatusService.CreateAsync(
                 statusSink.OwnerUserId, promptTokenCount, contextMaximum, cancellationToken,
-                providerRuntimeSystemMessage.RuntimeSystemMessageTools);
+                providerRuntimeSystemMessage.RuntimeSystemMessageTools, statusSink.MultiUserChannel);
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (RuntimeStatusFrames.TryProject(
@@ -6021,7 +6021,7 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext);
+            agentSystemPrompt, omitNext, multiUserChannel);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7403,14 +7403,16 @@ internal sealed class RunWorker(
         // The agent's own prompt (agents.system_prompt) the system instruction was built from.
         string AgentSystemPrompt,
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
-        bool OmitCompactedPayloads = false)
+        bool OmitCompactedPayloads = false,
+        // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
+        bool MultiUserChannel = false)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, token),
-                (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token));
+                (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

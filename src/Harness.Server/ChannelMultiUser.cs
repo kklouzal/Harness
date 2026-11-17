@@ -225,6 +225,17 @@ internal static class MultiUserChannel
 {
     internal const string BlockOpen = "[Harness multi-user channel]";
 
+    /// <summary>
+    /// Appended to a multi-user run's status-frame tool line (RuntimeContextStatusService.ToolUseNudge), the system text
+    /// nearest the reply. In a fresh conversation gemma4 (thinking off) sometimes opens its reply by repeating the message
+    /// it answers, prefix included; the prompt block's own rule alone did not stop it. Measured on all 287 fresh
+    /// multi-user requests of the tool-tuning bank (review/prefix-echo-20261117/ledger.md): echoes fell from 27 to 11
+    /// (voice 21 to 9, text 6 to 2) and tool cases passed 230 against 218. Wordings without the example, placed in the
+    /// block, on a line of their own or with another prefix format did less; do not change it without measuring again.
+    /// </summary>
+    internal const string FrameRule = "Write only your own reply: never repeat the message or its [user: NAME]: prefix. " +
+        "To \"[user: Sam]: hi\" reply \"Hey Sam!\", not \"[user: Sam]: hi\".";
+
     // Owner-approved text (docs/channels.md#multi-user-channels). It also explains the combined
     // voice turns of ChannelVoiceCoalescing, and relies on ChannelSenderLabel.Neutralize: no
     // prefix-like text ever reaches the model inside what someone said.
