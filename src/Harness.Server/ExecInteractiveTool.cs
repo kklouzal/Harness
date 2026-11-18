@@ -22,8 +22,15 @@ internal static class ExecInteractiveTool
     internal static readonly string[] KeyNames = ["ctrl-c", "ctrl-d", "enter", "tab", "escape", "up", "down", "left", "right"];
     internal static readonly IReadOnlyDictionary<string, byte[]> KeyBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal)
     {
-        ["ctrl-c"] = [0x03], ["ctrl-d"] = [0x04], ["enter"] = [0x0d], ["tab"] = [0x09], ["escape"] = [0x1b],
-        ["up"] = [0x1b, 0x5b, 0x41], ["down"] = [0x1b, 0x5b, 0x42], ["left"] = [0x1b, 0x5b, 0x44], ["right"] = [0x1b, 0x5b, 0x43]
+        ["ctrl-c"] = [0x03],
+        ["ctrl-d"] = [0x04],
+        ["enter"] = [0x0d],
+        ["tab"] = [0x09],
+        ["escape"] = [0x1b],
+        ["up"] = [0x1b, 0x5b, 0x41],
+        ["down"] = [0x1b, 0x5b, 0x42],
+        ["left"] = [0x1b, 0x5b, 0x44],
+        ["right"] = [0x1b, 0x5b, 0x43]
     };
 
     internal static readonly TimeSpan InputObservationQuietPeriod = TimeSpan.FromMilliseconds(250);

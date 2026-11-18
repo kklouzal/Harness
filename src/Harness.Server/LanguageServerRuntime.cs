@@ -633,15 +633,14 @@ internal static class LanguageProcess
         deadline.CancelAfter(timeout);
         try
         {
-            if (stdin is not null)
+            try
             {
-                try
-                {
+                if (stdin is not null)
                     await process.StandardInput.BaseStream.WriteAsync(LanguagePackText.StrictUtf8.GetBytes(stdin), deadline.Token);
-                }
-                catch (IOException) { /* The process exited before reading its input; its exit status reports why. */ }
+                // Closing flushes the writer, which also meets the broken pipe of an early exit.
+                process.StandardInput.Close();
             }
-            process.StandardInput.Close();
+            catch (IOException) { /* The process exited before reading its input; its exit status reports why. */ }
             await process.WaitForExitAsync(deadline.Token);
             await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None);
         }
