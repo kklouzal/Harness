@@ -854,14 +854,18 @@ public sealed class ExecInteractiveToolTests
             Assert.False(string.IsNullOrWhiteSpace(error));
         }
 
-        var tooLong = JsonSerializer.Serialize(new
+        // The bound covers the text and the key bytes together: text that fits with its line feed overflows with a
+        // three-byte key, and fits with a one-byte key.
+        string WithKey(string key) => JsonSerializer.Serialize(new
         {
             action = "interact",
-            input = new string('x', ExecInteractiveTool.MaxInputBytes),
-            keys = new[] { "enter" }
+            input = new string('x', ExecInteractiveTool.MaxInputBytes - 1),
+            keys = new[] { key }
         });
-        Assert.False(ExecInteractiveTool.TryParseArguments(tooLong, out _, out error));
-        Assert.Contains("at most", error, StringComparison.Ordinal);
+        Assert.False(ExecInteractiveTool.TryParseArguments(WithKey("up"), out _, out error));
+        Assert.Contains("'input' and 'keys' must contain at most", error, StringComparison.Ordinal);
+        Assert.True(ExecInteractiveTool.TryParseArguments(WithKey("enter"), out var full, out error), error);
+        Assert.Equal(ExecInteractiveTool.MaxInputHexCharacters, full!.InputHex!.Length);
     }
 
     [Fact]

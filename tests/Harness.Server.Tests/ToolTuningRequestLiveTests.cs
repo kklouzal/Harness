@@ -13,8 +13,9 @@ namespace Harness.Server.Tests;
 // ToolUseNudge for that catalogue) as a persisted system-role frame before each user input, and then sends one reference
 // exchange through OpenAiChatTransport with production's TensorFold configuration. A handler captures the
 // /v1/chat/completions body (it is never forwarded); model-profile discovery reaches the real server, so the thinking
-// control is the one the server's profile selects for effort "off" (the Claudia voice binding's; the campaign runs thinking off). The Python runner (review/tool-tuning-20261117/tools/tt.py) builds
-// case requests from these templates and checks it reproduces each captured reference body byte for byte.
+// control is the one the server's profile selects for effort "off" (the Claudia voice binding's; the campaign runs thinking
+// off). The Python runner (review/tool-tuning-20261117/tools/tt.py) builds case requests from these templates and checks it
+// reproduces each captured reference body byte for byte.
 // Env: HARNESS_TEST_TT_OUTPUT (directory), HARNESS_TEST_TENSORFOLD_BASE_URL, HARNESS_TEST_TENSORFOLD_MODEL and optionally
 // HARNESS_TEST_TT_PERSONAS (directory of <persona>.txt agent prompts;
 // a missing file falls back to "You are a helpful assistant.", the prompt of production's Assistant agents).
@@ -152,7 +153,7 @@ public sealed class ToolTuningRequestLiveTests
                 messages, 4096, "auto", tools, _ => ValueTask.CompletedTask, _ => ValueTask.CompletedTask, _ => ValueTask.CompletedTask,
                 _ => { }, token, OpenAiChatTelemetryDialect.TensorFold, null, default, -1, "thinking_budget", "off"));
             Assert.NotNull(capture.Body);
-                        var template = new JsonObject
+            var template = new JsonObject
             {
                 ["surface"] = surface.Name,
                 ["persona"] = surface.Persona,
