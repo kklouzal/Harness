@@ -276,6 +276,9 @@ public sealed class SubagentToolsTests
     [InlineData("subagent", "{\"handles\":\"capital-1\"}", "status")]
     [InlineData("team", "{\"to\":\"parent\",\"message\":\"Which?\"}", "send")]
     [InlineData("team", "{\"for\":\"all\"}", "wait")]
+    [InlineData("team", "{\"to\":\"#3\"}", "board")] // A thread read: to alone is not a wait, though a wait takes to.
+    [InlineData("team", "{\"to\":\"a-1,b-2\",\"for\":\"any\"}", "wait")]
+    [InlineData("subagent", "{\"handles\":\"a-1\",\"timeout\":5}", "wait")]
     public void AnOmittedActionIsInferredOnlyWhenUnambiguous(string tool, string json, string action)
     {
         Assert.True(SubagentTools.TryParseArguments(tool, json, out var args, out var error), error);

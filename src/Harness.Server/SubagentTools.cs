@@ -198,10 +198,10 @@ internal static partial class SubagentTools
         var present = root.EnumerateObject().Where(property => property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null)
             .Select(property => property.Name).ToArray();
         if (present.Length == 0) return null;
-        // The subagent tool's handles alone mean status (as before it also sent and waited): a send or post needs message, a
-        // wait for or timeout.
-        string[] candidates = name == TeamName ? [Send, Board, Wait] : present.Contains("message") ? [Send, Board]
-            : present.Any(property => property is "for" or "timeout") ? [Wait] : [Create, Status];
+        // A wait needs for or timeout: recipients alone stay a send or post on team (as before a wait took to) and a status on
+        // subagent. A send or post on subagent needs message.
+        string[] candidates = present.Any(property => property is "for" or "timeout") ? [Wait]
+            : name == TeamName || present.Contains("message") ? [Send, Board] : [Create, Status];
         var matches = candidates.Where(action => present.All(property => Applicable(name, action).Contains(property, StringComparer.Ordinal))).ToArray();
         // Recipients and message fit both send and board: a post number (#n) means the board, anything else a send.
         if (matches is [Send, Board])
@@ -265,7 +265,7 @@ internal static partial class SubagentTools
                     if (to is not null && error is not null && error.StartsWith("This action requires message", StringComparison.Ordinal))
                         error = $"{name} send needs message, the text to deliver; nothing was sent. Call it as " +
                             JsonSerializer.Serialize(new Dictionary<string, string>
-                                { ["action"] = Send, [recipients] = string.Join(",", to), ["message"] = "..." }) + ".";
+                            { ["action"] = Send, [recipients] = string.Join(",", to), ["message"] = "..." }) + ".";
                     return false;
                 }
                 if (!TryWake(root, out var wake, out error)) return false;

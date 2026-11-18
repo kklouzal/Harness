@@ -1638,7 +1638,7 @@ internal sealed class SubagentStore(
     }
 
     // The members a Harness-written receipt names: handles (create's handle, status's members, cancel/retire's keys, send's
-    // sent) or, in a schema-10 receipt, subagent ids.
+    // sent, a named wait's of) or, in a schema-10 receipt, subagent ids.
     private static void ReceiptReferences(string receipt, List<Guid> ids, List<string> handles)
     {
         JsonDocument document;
@@ -1663,7 +1663,7 @@ internal sealed class SubagentStore(
                 {
                     case "handle": Handle(property.Value); break;
                     case "subagent_id": Id(property.Value); break;
-                    case "sent" when property.Value.ValueKind == JsonValueKind.Array:
+                    case "sent" or "of" when property.Value.ValueKind == JsonValueKind.Array:
                         foreach (var item in property.Value.EnumerateArray()) Handle(item);
                         break;
                     case "members" or "subagents" when property.Value.ValueKind == JsonValueKind.Array:

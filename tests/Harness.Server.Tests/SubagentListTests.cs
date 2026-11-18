@@ -249,6 +249,10 @@ public sealed partial class SubagentStoreTests
             Assert.Equal([finished.Handle], await Linked(tool: retire));
             Assert.Empty(await Linked(tool: Guid.NewGuid()));
             Assert.Empty(await Linked(subagent: Guid.NewGuid().ToString()));
+            // A wait links the members it named (its of).
+            var wait = await f.ProviderTool(SubagentTools.SubagentName);
+            await f.Store.WaitAsync(f.Parent, wait, new(SubagentTools.Wait, Handles: [running.Handle], WaitForAll: true), f.Token);
+            Assert.Equal([running.Handle], await Linked(tool: wait));
 
             // Owner scoping and the rewind mask.
             Assert.Null(await f.Store.ReadLinkedAsync(Guid.NewGuid(), f.Parent.ConversationId, finished.Handle, null, f.Token));

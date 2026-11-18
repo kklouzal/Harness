@@ -150,6 +150,22 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A named member that reported while its parent was still running (the report not yet delivered) is still waited for:
+    // the wait is accepted and its report wakes the parent once the run ends.
+    [PostgreSqlFact]
+    public async Task AWaitNamingAMemberWhoseReportIsPendingIsAccepted()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create("Quick part");
+            await f.Complete(child, "Quick done.");
+            await f.Wait(f.Parent, true, null, child.Handle);
+            Assert.Equal(1L, await f.Scalar("SELECT cardinality(members)::bigint FROM team_waits WHERE conversation_id=@conversation"));
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            Assert.Equal(1L, await f.AutonomousWakes(f.Parent.ConversationId));
+        });
+    }
+
     [PostgreSqlFact]
     public async Task AWaitNamingAnUnknownOrFinishedMemberIsRefused()
     {

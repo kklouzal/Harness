@@ -1011,7 +1011,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           </details>
           {/* Outside the collapsible rows, so a collapsed group still offers its children. */}
           {subagentLinks && regularTools.some(isLinkedSubagentTool) && <div className="subagent-links">
-            {regularTools.filter(isLinkedSubagentTool).map(tool => <SubagentLink key={tool.id} label={subagentLinkLabel(tool.providerToolName)}
+            {regularTools.filter(isLinkedSubagentTool).map(tool => <SubagentLink key={tool.id} label={subagentLinkLabel(tool)}
               links={subagentLinks} selector={{ toolExecutionId: tool.id }} />)}
           </div>}
         </article>
@@ -1036,14 +1036,19 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   )
 })
 
-// A team row links members only when it sent to some, and a subagent row unless it waited (a wait names none; a root sends,
-// posts and waits with subagent); its receipt is its output when loaded.
+// A row links the members its receipt names (SubagentStore.ReceiptReferences), its output when loaded: a send's sent, a
+// wait's of when it named members; a board post or read and an unnamed wait name none. A root sends, posts and waits with
+// subagent, a member with team (whose other receipts name none).
+const isWaitReceipt = (stdout: string) => stdout.startsWith('{"status":"waiting"')
 const isLinkedSubagentTool = (tool: ToolExecution) => tool.status === 'succeeded' && isSubagentTool(tool.providerToolName)
-  && (tool.stdout === undefined || (tool.providerToolName === 'team' ? tool.stdout.includes('"sent"')
-    : !tool.stdout.startsWith('{"status":"waiting"')))
-const subagentLinkLabel = (name: string | null) => name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
-  : name === 'team' ? 'Open messaged subagents' : name === 'subagent_wait' ? 'Open awaited subagents'
-    : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
+  && (tool.stdout === undefined || (isWaitReceipt(tool.stdout) ? tool.stdout.includes('"of":')
+    : tool.providerToolName === 'team' ? tool.stdout.includes('"sent"')
+      : !tool.stdout.startsWith('{"posted"') && !tool.stdout.startsWith('{"posts"')))
+const subagentLinkLabel = ({ providerToolName: name, stdout }: ToolExecution) =>
+  (stdout !== undefined && isWaitReceipt(stdout)) || name === 'subagent_wait' ? 'Open awaited subagents'
+    : name === 'team' || stdout?.startsWith('{"sent"') ? 'Open messaged subagents'
+      : name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
+        : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
 
 export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
