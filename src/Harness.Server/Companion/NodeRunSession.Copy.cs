@@ -95,7 +95,10 @@ internal sealed partial class NodeRunSession
     // file too large to hash on refusal, where to read it. The device's digest is only quoted once it is a well-formed one.
     internal static NodeReceipt UploadRefusal(NodeCopyPlan plan, CompanionCallOutcome outcome, NodeReceipt receipt)
     {
-        if (plan.ExpectedSha256 is not null || outcome.Error?.Code != CompanionProtocol.Errors.FileChanged) return receipt;
+        // file_changed without expected_sha256 is also a dangling symbolic link, which no digest replaces; a companion
+        // without current_sha256 is told apart by its create-only message (files.rs check_preconditions).
+        if (plan.ExpectedSha256 is not null || outcome.Error?.Code != CompanionProtocol.Errors.FileChanged
+            || outcome.Error.CurrentSha256 is null && !outcome.Error.Message.EndsWith(" already exists.", StringComparison.Ordinal)) return receipt;
         var digest = outcome.Error.CurrentSha256;
         var hint = digest is { Length: 64 } && digest.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f')
             ? $" Nothing was copied. Pass expected_sha256 {digest} to replace it."

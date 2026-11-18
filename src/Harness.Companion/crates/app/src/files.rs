@@ -14,7 +14,8 @@ use std::time::Instant;
 pub const READ_MAX_BYTES: usize = FILE_READ_BYTES_MAX as usize;
 /// Largest `file.write` body the control-message limit allows after base64.
 pub const WRITE_MAX_BYTES: usize = FILE_WRITE_BYTES_MAX as usize;
-/// `file.read` digests the whole file up to this size; above it `sha256` is empty.
+/// `file.read` digests the whole file up to this size, above it `sha256` is empty; a create-only refusal's
+/// `current_sha256` has the same bound.
 pub const DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const LIST_DEFAULT: i32 = 1000;
 const SEARCH_DEFAULT: i32 = 200;
@@ -108,6 +109,17 @@ pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
         String::new()
     };
     Ok(ReadResult { path: params.path.clone(), data_b64: STANDARD.encode(&data), offset, size: size as i64, sha256 })
+}
+
+/// The SHA-256 of a regular file of at most `max` bytes, read through one handle, otherwise None.
+fn digest_within(path: &Path, max: u64) -> std::io::Result<Option<String>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max {
+        return Ok(None);
+    }
+    let (size, digest) = crate::artifacts::digest_reader(&mut file.take(max + 1))?;
+    Ok((size <= max).then_some(digest))
 }
 
 /// The whole file when it holds at most `max` bytes, otherwise None. The bound applies to what is read
@@ -289,18 +301,17 @@ pub fn write_target(path: &Path) -> Result<PathBuf, CallError> {
     }
 }
 
-/// The largest existing file whose digest a create-only refusal reports.
-const REFUSAL_DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
 pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: bool) -> Result<(), CallError> {
     if create_only && std::fs::symlink_metadata(path).is_ok() {
         // A regular file's digest lets the caller replace it in one retry (expected_sha256), as Harness's own refusal
-        // does. Hashing is unrequested work on a refusal, so a large file is left for the caller to hash on purpose.
+        // does. Hashing is unrequested work on a refusal, so it stops at DIGEST_MAX_BYTES, as file.read's digest does:
+        // the bound holds through the open handle, so a file that grows or is swapped after the size check is not read
+        // past it (checking the path first keeps a FIFO from being opened). A file changed after this is still protected:
+        // the retry's expected_sha256 is compared with the file then.
         let current = std::fs::metadata(path)
             .ok()
-            .filter(|metadata| metadata.is_file() && metadata.len() <= REFUSAL_DIGEST_MAX_BYTES)
-            .and_then(|_| crate::artifacts::digest_file(path).ok())
-            .map(|(_, digest)| digest);
+            .filter(|metadata| metadata.is_file() && metadata.len() <= DIGEST_MAX_BYTES)
+            .and_then(|_| digest_within(path, DIGEST_MAX_BYTES).ok().flatten());
         return Err(CallError {
             current_sha256: current,
             ..CallError::new(codes::FILE_CHANGED, format!("{} already exists.", path.display()))

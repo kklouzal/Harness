@@ -12,6 +12,13 @@ internal static class DesktopActionAliases
 {
     private static readonly HashSet<string> KeyOps = new(StringComparer.Ordinal) { "key_chord", "key_down", "key_up", "hold" };
 
+    // The fields each mapped op reads on the device (desktop_ops.rs validate_batch). The device ignores any other field
+    // of an action, so a spelling that carries one (a position to type at, modifiers or a duration on a pressed key)
+    // could mean more than the op it maps to does, and is not mapped.
+    private static readonly HashSet<string> TextFields = new(StringComparer.Ordinal) { "op", "text", "method" };
+    private static readonly HashSet<string> ClickFields = new(StringComparer.Ordinal) { "op", "x", "y", "count", "button", "modifiers" };
+    private static readonly HashSet<string> PressFields = new(StringComparer.Ordinal) { "op", "key", "keys" };
+
     internal sealed record Outcome(string ArgumentsJson, IReadOnlyList<string> Corrections, string? Error);
 
     internal static Outcome Apply(string argumentsJson)
@@ -30,7 +37,7 @@ internal static class DesktopActionAliases
             {
                 // "type" is a text method, so the model writes it as the op; only text makes it typing.
                 case "type":
-                    if (action["text"] is not JsonValue || action.ContainsKey("keys") || action.ContainsKey("key"))
+                    if (action["text"] is not JsonValue text || !text.TryGetValue<string>(out _) || !Only(action, TextFields))
                         return Refused(argumentsJson, $"{at} op 'type' is not an action: type text with op 'text' and text, or press keys with op 'key_chord' and keys.");
                     action["op"] = "text";
                     corrections.Add($"{at} op 'text' (not 'type')");
@@ -41,6 +48,8 @@ internal static class DesktopActionAliases
                     }
                     break;
                 case "double_click":
+                    if (!Only(action, ClickFields))
+                        return Refused(argumentsJson, $"{at} op 'double_click' is not an action: send op 'click' with count 2 and only a click's fields.");
                     if (action["count"] is { } count && !(count is JsonValue value && value.TryGetValue<int>(out var clicks) && clicks == 2))
                         return Refused(argumentsJson, $"{at} op 'double_click' is not an action and its count is not 2: send op 'click' with count.");
                     action["op"] = "click";
@@ -48,7 +57,7 @@ internal static class DesktopActionAliases
                     corrections.Add($"{at} op 'click' with count 2 (not 'double_click')");
                     break;
                 case "press":
-                    if (SingleKey(action) is not { } key)
+                    if (!Only(action, PressFields) || SingleKey(action) is not { } key)
                         return Refused(argumentsJson, $"{at} op 'press' is not an action: send op 'key_chord' with keys (pressed together), one action per key for a sequence, or op 'text' for text.");
                     action.Remove("key");
                     action["op"] = "key_chord";
@@ -56,8 +65,10 @@ internal static class DesktopActionAliases
                     corrections.Add($"{at} op 'key_chord' with keys [\"{TextBounds.BoundDiagnostic(key, 40)}\"] (not 'press')");
                     break;
                 default:
-                    // A key op given one key as "key" rather than the keys array.
+                    // A key op given one key as "key" rather than the keys array, beside nothing but op (and a hold's
+                    // duration); with any other field the key op would ignore, the parser refuses the unknown "key".
                     if (KeyOps.Contains(op) && !action.ContainsKey("keys") && action["key"] is JsonValue single
+                        && action.All(field => field.Key is "op" or "key" || (op == "hold" && field.Key == "duration_ms"))
                         && single.TryGetValue<string>(out var named) && named.Length > 0)
                     {
                         action.Remove("key");
@@ -70,14 +81,14 @@ internal static class DesktopActionAliases
         return corrections.Count == 0 ? new(argumentsJson, [], null) : new(root.ToJsonString(ModelInputJson.Options), corrections, null);
     }
 
-    // One key, as "key" or a one-element "keys", and nothing else that would make it text or several keys.
+    private static bool Only(JsonObject action, HashSet<string> fields) => action.All(field => fields.Contains(field.Key));
+
+    // One key, as "key" or a one-element "keys".
     private static string? SingleKey(JsonObject action)
     {
-        if (action.ContainsKey("text")) return null;
-        var hasKey = action["key"] is JsonValue keyValue && keyValue.TryGetValue<string>(out _);
-        var hasKeys = action["keys"] is JsonArray;
-        if (hasKey == hasKeys) return null;
-        if (hasKey) return action["key"]!.GetValue<string>() is { Length: > 0 } key ? key : null;
+        var hasKey = action.ContainsKey("key");
+        if (hasKey == action.ContainsKey("keys")) return null;
+        if (hasKey) return action["key"] is JsonValue value && value.TryGetValue<string>(out var key) && key.Length > 0 ? key : null;
         return action["keys"] is JsonArray { Count: 1 } keys && keys[0] is JsonValue only && only.TryGetValue<string>(out var name) && name.Length > 0
             ? name : null;
     }

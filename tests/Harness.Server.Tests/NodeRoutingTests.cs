@@ -129,6 +129,9 @@ public sealed class NodeRoutingTests
         var stale = Refusal(new("file_changed", "/home/sam/notes.md changed: its SHA-256 is " + digest + ".", false, false), plan with { ExpectedSha256 = new string('b', 64) });
         Assert.Equal("Node laptop: /home/sam/notes.md changed: its SHA-256 is " + digest + ".", stale.Error);
         Assert.Equal("Node laptop: disk", Refusal(new("file_io_error", "disk", false, false), plan).Error);
+        // A dangling symbolic link is file_changed too, and no digest replaces it.
+        const string dangling = "/home/sam/notes.md is a symbolic link to something that does not exist.";
+        Assert.Equal("Node laptop: " + dangling, Refusal(new("file_changed", dangling, false, false), plan).Error);
     }
 
     [Fact]

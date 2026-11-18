@@ -47,6 +47,13 @@ public sealed class ToolCallNormalizerTests
     [InlineData("""{"actions":[{"op":"press","keys":["CTRL","S"]}]}""", "op 'key_chord' with keys")]
     [InlineData("""{"actions":[{"op":"press","text":"hi"}]}""", "op 'text'")]
     [InlineData("""{"actions":[{"op":"click","x":1,"y":1},{"op":"press","key":"a","keys":["b"]}]}""", "actions[1]")]
+    // A field the mapped op would ignore could change what is meant: Ctrl+S, a position to type at, a held key.
+    [InlineData("""{"actions":[{"op":"press","key":"s","modifiers":["CTRL"]}]}""", "op 'key_chord' with keys")]
+    [InlineData("""{"actions":[{"op":"press","key":"a","duration_ms":500}]}""", "op 'key_chord' with keys")]
+    [InlineData("""{"actions":[{"op":"type","text":"hi","x":5,"y":6}]}""", "op 'text'")]
+    [InlineData("""{"actions":[{"op":"type","text":7}]}""", "op 'text'")]
+    [InlineData("""{"actions":[{"op":"double_click","x":1,"y":1,"text":"a"}]}""", "op 'click' with count 2")]
+    [InlineData("""{"actions":[{"op":"press","key":7,"keys":["F5"]}]}""", "op 'key_chord' with keys")]
     public void AmbiguousDesktopActionSpellingsAreRefusedNamingTheOp(string received, string named)
     {
         var result = Normalize(NodeTools.DesktopActName, received);
@@ -64,6 +71,11 @@ public sealed class ToolCallNormalizerTests
         Assert.Null(result.Error);
         Assert.Empty(result.Corrections);
         Assert.Equal(valid, result.ArgumentsJson);
+        // A key op's "key" beside a field the op ignores is left for the parser to refuse.
+        const string chord = """{"actions":[{"op":"key_chord","key":"s","modifiers":["CTRL"]}]}""";
+        var unmapped = Normalize(NodeTools.DesktopActName, chord);
+        Assert.Empty(unmapped.Corrections);
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<NodeRunSession.DesktopActArguments>(unmapped.ArgumentsJson, NodeToolJson.Strict));
         // Other tools never get these mappings.
         Assert.Empty(Normalize(ExecTool.Name, """{"command":"true"}""").Corrections);
     }
