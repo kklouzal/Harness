@@ -454,7 +454,9 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(ActiveMemoryService.Block("Pets › Neo: Neo the beagle was born on 2019-04-02 in Lyon."),
             await scene.DeliverAsync("When was Neo the beagle born in Lyon?"));
         Assert.InRange(watch.Elapsed, ActiveMemoryService.TextBudget, ActiveMemoryService.TextBudget + TimeSpan.FromSeconds(1));
-        Assert.InRange(summaryBudget, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(1_250));
+        // The summary gets what the 1.8 s embedding left of the 3 s budget (at most 1.2 s), plus scheduling slack: a loaded
+        // full suite overran a 50 ms margin. Separate per-stage budgets, the regression guarded here, would give it far more.
+        Assert.InRange(summaryBudget, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(1_700));
 
         // A budget spent entirely on the embedding is an unavailable embedding: no note, the run goes on.
         scene.Services.Embedding.Delay = TimeSpan.FromSeconds(30);
