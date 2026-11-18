@@ -225,7 +225,8 @@ public sealed class NodeRoutingTests
     {
         var known = new HashSet<string>(HarnessToolCatalog.All.Select(tool => tool.Name)
             .Concat(GitTools.Definitions.Select(tool => tool.Name)).Concat(CloakTools.Definitions.Select(tool => tool.Name))
-            .Concat(CloakTools.VoiceDefinitions.Select(tool => tool.Name)).Concat(LanguageTools.Definitions.Select(tool => tool.Name)));
+            .Concat(CloakTools.VoiceDefinitions.Select(tool => tool.Name)).Concat(LanguageTools.Definitions.Select(tool => tool.Name))
+            .Append(SubagentTools.TeamName)); // team is a member's tool (ChildTools), outside the root catalog
         // ssh, generate_audio and ebay_search are the other tools outside those catalogs: ssh's Plan-mode rule is per action
         // (below); generate_audio (offered while an audio default is set) and ebay_search (while an eBay keyset is enabled)
         // touch no device or file, so Plan mode allows them.

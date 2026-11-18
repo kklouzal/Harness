@@ -125,7 +125,8 @@ public sealed class SshToolTests
     [Fact]
     public void BindingToolCatalogCoversEveryKnownTool()
     {
-        var known = HarnessToolCatalog.KnownTools.Select(tool => tool.Name).ToHashSet();
+        // Every known tool but team: a channel conversation is a root, and team is a member's tool.
+        var known = HarnessToolCatalog.KnownTools.Select(tool => tool.Name).Where(name => name != SubagentTools.TeamName).ToHashSet();
         Assert.Equal(known.Order(), ChannelToolSwitches.Names.Order());
         Assert.All(ChannelToolSwitches.Catalog, entry => Assert.False(string.IsNullOrWhiteSpace(entry.Label)));
     }
