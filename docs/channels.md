@@ -56,7 +56,7 @@ not connected, and with the account's current warning (for example a reply that 
 
 ### Tools per binding
 
-The binding form's **Tools** section lists every built-in tool, grouped, with a checkbox each. All are on for a new binding. An Administrator switches individual tools off for that binding, for example `exec`, `ssh` or the device tools on a voice channel that other people talk to. Harness stores the tools that are off (`disabledTools`), so a tool added in a later release starts on.
+The binding form's **Tools** section lists every built-in tool, grouped, with a checkbox each. All are on for a new binding. An Administrator switches individual tools off for that binding, for example `exec`, `ssh` or the device tools on a voice channel that other people talk to. Harness stores the tools that are off (`disabledTools`), so a tool added in a later release starts on. Delegation is one switch, `subagent`: a channel's conversation is a root, which delegates, messages and waits with it; `team` is its members' tool and is not listed.
 
 A run takes the binding's set when it is claimed (`runs.disabled_tools`), as it takes its node selection, so a change applies from the next run. A sub-conversation takes its binding's set, and a subagent child takes its parent run's set, so delegating cannot reach a switched-off tool. A [multi-user](#multi-user-channels) binding that does not allow memory lookups adds the memory retrieval tools to the set its runs take. Those tools are left out of the catalog and are also refused at dispatch (`policy: "channel_tools"`), because a model can name a tool it was not offered. MCP tools are not in this list: the bound conversation's MCP selection controls them. The groups and labels come from `GET /api/channel-bindings/tools`.
 

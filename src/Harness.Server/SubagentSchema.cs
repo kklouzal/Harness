@@ -331,4 +331,13 @@ internal static class SubagentSchema
             FROM routed WHERE wake.id = routed.id AND NOT routed.retired)
         DELETE FROM conversation_wakes wake USING routed WHERE wake.id = routed.id AND routed.retired;
         """;
+
+    /// <summary>
+    /// Schema 47 (tool-tuning group 7): a wait may name the members it waits for (team_waits.members, their team_members
+    /// ids; null: every child). ConversationWakeStore.AutonomousWakeSql holds reports while a named member is outstanding.
+    /// Applied after the schema-46 step; idempotent.
+    /// </summary>
+    internal const string WaitMembersSql = """
+        ALTER TABLE team_waits ADD COLUMN IF NOT EXISTS members uuid[];
+        """;
 }

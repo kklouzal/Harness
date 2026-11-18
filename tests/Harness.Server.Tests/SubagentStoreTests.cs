@@ -521,8 +521,9 @@ public sealed partial class SubagentStoreTests
         internal async Task<string> Send(RunWorker.RunClaim sender, string to, string message, bool wake = true) =>
             await store.SendAsync(sender, await Tool(sender, "team"), new(SubagentTools.Send, Handles: to.Split(','), Message: message, Wake: wake), token);
 
-        internal async Task<string> Wait(RunWorker.RunClaim waiter, bool all = false, int? timeout = null) =>
-            await store.WaitAsync(waiter, await Tool(waiter, "team"), new(SubagentTools.Wait, WaitForAll: all, TimeoutMinutes: timeout), token);
+        internal async Task<string> Wait(RunWorker.RunClaim waiter, bool all = false, int? timeout = null, params string[] handles) =>
+            await store.WaitAsync(waiter, await Tool(waiter, "team"), new(SubagentTools.Wait, Handles: handles.Length == 0 ? null : handles,
+                WaitForAll: all, TimeoutMinutes: timeout), token);
 
         internal async Task<JsonElement> Status(params string[] handles)
         {

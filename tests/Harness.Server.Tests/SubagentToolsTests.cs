@@ -58,6 +58,9 @@ public sealed class SubagentToolsTests
         Assert.Contains("8000", SubagentTools.SystemPrompt);
         Assert.Contains("Do not delegate", SubagentTools.SystemPrompt);
         Assert.Contains("ask your parent (to: parent)", SubagentTools.SystemPrompt);
+        // A channel conversation is a root: its tool switches offer subagent, not team, which only members have.
+        Assert.Contains(SubagentTools.SubagentName, ChannelToolSwitches.Names);
+        Assert.DoesNotContain(SubagentTools.TeamName, ChannelToolSwitches.Names);
     }
 
     // The schema-10 catalogue's four delegation tools, frozen: the per-call budget the team tools must not exceed
@@ -311,17 +314,38 @@ public sealed class SubagentToolsTests
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
             "{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\"}", out _, out error));
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
-            "{\"action\":\"wait\",\"handles\":\"a-1\"}", out _, out error));
-        Assert.Equal("handles does not apply to subagent wait, which takes for, timeout.", error);
+            "{\"action\":\"wait\",\"handles\":\"children\"}", out _, out error));
+        Assert.Equal("\"children\" is not a handle.", error);
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
             "{\"action\":\"status\",\"message\":\"x\"}", out _, out error));
+    }
+
+    // A wait naming handles waits for those members: all of them by default, or the first with for: any (group 7).
+    [Theory]
+    [InlineData("subagent", "{\"action\":\"wait\",\"handles\":\"a-1, b-2\"}", true)]
+    [InlineData("subagent", "{\"handles\":\"a-1\",\"for\":\"any\"}", false)]
+    [InlineData("subagent", "{\"action\":\"wait\",\"handles\":\"a-1\",\"for\":\"all\",\"timeout\":5}", true)]
+    [InlineData("team", "{\"action\":\"wait\",\"to\":\"a-1,b-2\"}", true)]
+    [InlineData("team", "{\"to\":\"a-1\",\"for\":\"any\"}", false)]
+    public void AWaitMayNameTheMembersItWaitsFor(string tool, string json, bool all)
+    {
+        Assert.True(SubagentTools.TryParseArguments(tool, json, out var args, out var error), error);
+        Assert.Equal(SubagentTools.Wait, args!.Action);
+        Assert.Equal(all, args.WaitForAll);
+        Assert.Contains("a-1", args.Handles!);
+        // Without for or timeout, handles alone are still a status.
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"handles\":\"a-1\"}", out args, out error), error);
+        Assert.Equal(SubagentTools.Status, args!.Action);
     }
 
     [Fact]
     public void AnOffActionPropertyNamesWhatTheActionTakes()
     {
-        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"parent\"}", out _, out var error));
-        Assert.Equal("to does not apply to team wait, which takes for, timeout.", error);
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"message\":\"x\"}", out _, out var error));
+        Assert.Equal("message does not apply to team wait, which takes to, for, timeout.", error);
+        // A wait names members only: parent is no member to wait for.
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"parent\"}", out _, out error));
+        Assert.Equal("\"parent\" is not a handle.", error);
         // The one accepted slip: a wait written with to: any|all (seen on GB10) means for.
         Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"all\"}", out var all, out error), error);
         Assert.True(all!.WaitForAll);

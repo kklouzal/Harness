@@ -100,7 +100,8 @@ internal sealed class ConversationWakeStore(
     // retirement is under way: the jobs it cancels end silently), and only while its parent has a free active-children
     // slot and its team a free active-members slot (SubagentStore.AdmitActivationAsync rechecks under the team lock).
     // Retired members never hold a slot (SubagentStore.OccupiesSlotSql), so the counts skip them. A pending team.wait(for:
-    // all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent one activation. A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
+    // all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent one activation; a
+    // wait naming members holds them while any named member is outstanding (for: any: holds only the others' reports). A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
     // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too.
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
@@ -127,9 +128,12 @@ internal sealed class ConversationWakeStore(
                 < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
         AND (wake.kind = 'timer'
          OR (wake.kind = 'subagent' AND NOT EXISTS (
-             SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id AND held_wait.mode='all'
+             SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id
+               AND (held_wait.mode='all' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source
+                   WHERE held_source.id=wake.source_id AND held_source.member_id=ANY(held_wait.members))))
                AND EXISTS (SELECT 1 FROM team_members held_child
                    WHERE held_child.parent_conversation_id=wake.conversation_id AND held_child.retired_at IS NULL
+                     AND (held_wait.members IS NULL OR held_child.id=ANY(held_wait.members))
                      AND (EXISTS (SELECT 1 FROM subagent_tasks held_task
                               WHERE held_task.member_id=held_child.id AND held_task.reported_at IS NULL)
                           OR EXISTS (SELECT 1 FROM conversation_wakes held_message

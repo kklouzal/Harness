@@ -20,7 +20,7 @@ names the cost it avoids.
 | `subagent_tasks` | activation (one run of a member, keyed by the run id) | as in schema 10: parent run and scope (the authority), settlement, cleanup error, cancellation reason, summary, `reported_at`; plus `member_id` and `ended_waiting` |
 | `team_messages` | message, written once | team, sender conversation, `reply_to` (release 2), body |
 | `team_message_deliveries` | recipient of a message | recipient conversation, **authority run**, `wake` |
-| `team_waits` | pending `team wait` | waiting run, receipt, mode `any`/`all`, timeout |
+| `team_waits` | pending `team wait` | waiting run, receipt, mode `any`/`all`, named members (schema 47), timeout |
 | `team_board_reads` | agent (conversation) | the highest board post already digested in its status or read with `team board` (release 2) |
 | `team_notices` | Harness notice (release 4) | recipient conversation, **authority run**, `wake` (an expiry reminder wakes; a parked-branch notice does not) |
 | `subagent_settings` | instance | the ten limits (plan section 5) and a revision |
@@ -81,7 +81,9 @@ context (never the system prompt or tool list), so provider prefix caches keep h
 
 Two tools, fixed per role: `subagent` (the root, and members created below the depth limit) and `team` (every member:
 `send`, `board`, `wait`). The root's `subagent` also takes `send`, `board` and `wait` (with `handles` for `to`), and the
-root has no `team` (tool-tuning group 7: gemma4 confused the pair); a delegating member has both. Their schemas are static: the
+root has no `team` (tool-tuning group 7: gemma4 confused the pair); a delegating member has both. A wait may name the
+members it waits for (`team_waits.members`, schema 47); the report hold in `ConversationWakeStore.AutonomousWakeSql`
+then looks only at those. Their schemas are static: the
 reasoning effort is a validated string, not a per-provider enum (deviation D3 in the implementation record), so the
 catalogue, its continuation fingerprint and context counting stay identical everywhere and cache-stable. Members lose
 `yield_until` and `ask_user`, and `subagent` unless they may delegate. The member system block is one constant text per

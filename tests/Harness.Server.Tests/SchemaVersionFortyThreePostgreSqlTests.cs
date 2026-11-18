@@ -41,8 +41,8 @@ public sealed class SchemaVersionFortyThreePostgreSqlTests
             INSERT INTO agent_memory_wiki_pages(id,owner_user_id,agent_id,path,title,markdown,block_provenance)
                 VALUES(@page,@owner,@agent,'pets','Pets','Neo is a beagle.','{"md":"x","b":[]}');
             """, ("owner", owner), ("agent", agent), ("page", page));
-        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + RestoreSchemaFortyTwoSql);
-        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + RestoreSchemaFortyTwoSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + RestoreSchemaFortyTwoSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + SchemaVersionFortyFivePostgreSqlTests.RestoreSchemaFortyFourSql + SchemaVersionFortyFourPostgreSqlTests.RestoreSchemaFortyThreeSql + RestoreSchemaFortyTwoSql);
         Assert.Equal(42, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.False(await ScalarAsync<bool>(cs, """
             SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='agent_memory_wiki_pages'::regclass AND attname='block_provenance' AND NOT attisdropped)

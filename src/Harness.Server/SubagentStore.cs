@@ -1353,15 +1353,47 @@ internal sealed class SubagentStore(
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, waiter, token);
         var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
+        var member = waiter.ParentConversationId is not null;
+        // A root messages and waits with subagent (it has no team tool); a member with team.
+        var tool = member ? SubagentTools.TeamName : SubagentTools.SubagentName;
+        // A wait naming handles waits for those members only (all of them, or the first with for: any); each must be one of
+        // the waiter's own live members, whose reports are the ones it receives.
+        Guid[]? named = null;
+        if (arguments.Handles is { Count: > 0 } handles)
+        {
+            var found = new Dictionary<string, (Guid Id, bool Retired)>(StringComparer.Ordinal);
+            await using (var lookup = new NpgsqlCommand("""
+                SELECT m.handle,m.id,m.retired_at IS NOT NULL FROM team_members m
+                WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation AND m.handle=ANY(@handles);
+                """, connection, transaction))
+            {
+                AddParent(lookup, waiter);
+                lookup.Parameters.AddWithValue("handles", handles.ToArray());
+                await using var reader = await lookup.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) found[reader.GetString(0)] = (reader.GetGuid(1), reader.GetBoolean(2));
+            }
+            foreach (var handle in handles)
+            {
+                if (!found.TryGetValue(handle, out var item))
+                    throw new InvalidOperationException($"{handle} is not one of your subagents; nothing to wait for. {tool} wait names " +
+                        "members you created.");
+                if (item.Retired)
+                    throw new InvalidOperationException($"{handle} has retired; its report was delivered. Nothing was waited for.");
+            }
+            named = handles.Select(handle => found[handle].Id).ToArray();
+        }
         bool steered, outstanding, children, exchanged;
         string[] waitingOnMe;
         // exchanged: in this run the agent sent a message or post (it may await the answer), or was given a message other
         // than its task (one that may announce another to come).
         await using (var check = new NpgsqlCommand($"""
             SELECT EXISTS(SELECT 1 FROM conversation_wakes WHERE steering_run_id=@run),
-                EXISTS(SELECT 1 FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {OutstandingSql("m")}),
-                EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.conversation_id=@conversation AND w.kind IN ('subagent','agent_message')
-                    AND w.delivered_at IS NULL),
+                EXISTS(SELECT 1 FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL
+                    AND (@named::uuid[] IS NULL OR m.id=ANY(@named)) AND {OutstandingSql("m")}),
+                EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.conversation_id=@conversation AND w.delivered_at IS NULL
+                    AND (w.kind='subagent' AND (@named::uuid[] IS NULL OR EXISTS(SELECT 1 FROM subagent_tasks pending_report
+                            WHERE pending_report.id=w.source_id AND pending_report.member_id=ANY(@named)))
+                        OR w.kind='agent_message')),
                 {WaitingOnSql("@conversation")},
                 EXISTS(SELECT 1 FROM team_messages sent JOIN runs sending ON sending.id=@run
                     WHERE sent.sender_conversation_id=@conversation AND sent.created_at>=sending.created_at)
@@ -1373,15 +1405,13 @@ internal sealed class SubagentStore(
             """, connection, transaction))
         {
             AddParent(check, waiter);
+            check.Parameters.Add(new NpgsqlParameter("named", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = (object?)named ?? DBNull.Value });
             await using var reader = await check.ExecuteReaderAsync(token);
             await reader.ReadAsync(token);
             (steered, children, outstanding, waitingOnMe, exchanged) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2),
                 reader.GetFieldValue<string[]>(3), reader.GetBoolean(4));
             outstanding |= children;
         }
-        var member = waiter.ParentConversationId is not null;
-        // A root messages and waits with subagent (it has no team tool); a member with team.
-        var tool = member ? SubagentTools.TeamName : SubagentTools.SubagentName;
         if (steered)
             throw new InvalidOperationException("Events were steered into this run. Process them and finish normally; " +
                 $"reports and messages will still resume you. Do not call {tool} wait again in this run.");
@@ -1389,6 +1419,9 @@ internal sealed class SubagentStore(
         // after it has ended, so ending with its report loses nothing (measured on gemma4: it then reports, or asks first). A
         // wait given its own timeout is deliberate (a sibling's board post is never pushed, so its timeout is how a member
         // waits for one) and stands.
+        if (named is not null && !outstanding)
+            throw new InvalidOperationException($"Nothing to wait for: {string.Join(", ", arguments.Handles!)} reported already; " +
+                "their reports are in your context (subagent status shows them again).");
         if (!outstanding && (!member || (!exchanged && arguments.TimeoutMinutes is null)))
             throw new InvalidOperationException(waitingOnMe.Length > 0
                 ? $"Nothing to wait for: {string.Join(", ", waitingOnMe)} wait for your reply. Answer with {tool} send."
@@ -1400,10 +1433,11 @@ internal sealed class SubagentStore(
         int? minutes = arguments.TimeoutMinutes is { } requested ? Math.Min(requested, settings.WaitTimeoutMinutes)
             : member ? settings.WaitTimeoutMinutes : null;
         await using (var insert = new NpgsqlCommand("""
-            INSERT INTO team_waits(conversation_id,owner_user_id,run_id,tool_execution_id,mode,timeout_at,on_children)
-            VALUES(@conversation,@owner,@run,@tool,@mode,clock_timestamp()+make_interval(mins => @minutes),@children)
+            INSERT INTO team_waits(conversation_id,owner_user_id,run_id,tool_execution_id,mode,timeout_at,on_children,members)
+            VALUES(@conversation,@owner,@run,@tool,@mode,clock_timestamp()+make_interval(mins => @minutes),@children,@named)
             ON CONFLICT (conversation_id) DO UPDATE SET run_id=EXCLUDED.run_id,tool_execution_id=EXCLUDED.tool_execution_id,
-                mode=EXCLUDED.mode,timeout_at=EXCLUDED.timeout_at,on_children=EXCLUDED.on_children,created_at=clock_timestamp();
+                mode=EXCLUDED.mode,timeout_at=EXCLUDED.timeout_at,on_children=EXCLUDED.on_children,members=EXCLUDED.members,
+                created_at=clock_timestamp();
             INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,channel_origin_event_id)
             SELECT gen_random_uuid(),@owner,@conversation,r.execution_scope_id,'team_wait',@tool,@content,
                 clock_timestamp()+make_interval(mins => @minutes),r.channel_origin_event_id
@@ -1415,6 +1449,7 @@ internal sealed class SubagentStore(
             AddParent(insert, waiter);
             insert.Parameters.AddWithValue("tool", toolId);
             insert.Parameters.AddWithValue("mode", arguments.WaitForAll ? "all" : "any");
+            insert.Parameters.Add(new NpgsqlParameter("named", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = (object?)named ?? DBNull.Value });
             // Waiting on its own children keeps a member outstanding for its parent (OutstandingSql).
             insert.Parameters.AddWithValue("children", children);
             insert.Parameters.AddWithValue("minutes", NpgsqlDbType.Integer, (object?)minutes ?? DBNull.Value);
@@ -1423,7 +1458,13 @@ internal sealed class SubagentStore(
                 : $"[Harness team wait] Timed out after {minutes} min. Check subagent status or continue.");
             await insert.ExecuteNonQueryAsync(token);
         }
-        var content = JsonSerializer.Serialize(new { status = "waiting", @for = arguments.WaitForAll ? "all" : "any", timeout_min = minutes });
+        var content = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["status"] = "waiting",
+            ["for"] = arguments.WaitForAll ? "all" : "any",
+            ["of"] = arguments.Handles is { Count: > 0 } ? arguments.Handles : null,
+            ["timeout_min"] = minutes,
+        }.Where(entry => entry.Value is not null || entry.Key == "timeout_min").ToDictionary());
         // ReserveSteeringAsync and boundary delivery see this run's wait and deliver nothing more into it.
         await CompleteToolAsync(connection, transaction, waiter, toolId, content, token);
         await transaction.CommitAsync(token);

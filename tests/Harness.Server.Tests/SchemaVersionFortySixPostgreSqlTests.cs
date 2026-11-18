@@ -102,8 +102,8 @@ public sealed class SchemaVersionFortySixPostgreSqlTests
         // Down, twice (idempotent): version 45, the columns back with legacy filled and shadow set on every answered row
         // (null only with an error), schema 35's error check in place of schema 46's, and a schema-45 write (all three named)
         // works; this build refuses the database.
-        await ExecuteAsync(cs, RestoreSchemaFortyFiveSql);
-        await ExecuteAsync(cs, RestoreSchemaFortyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + RestoreSchemaFortyFiveSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + RestoreSchemaFortyFiveSql);
         Assert.Equal(45, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("legacy_decision,shadow_decision,shadow_reason", await ScalarAsync<string>(cs, ColumnsSql));
         Assert.Equal("respond/ignore/none,ignore/ignore/none,ignore/-/-", await ScalarAsync<string>(cs, """

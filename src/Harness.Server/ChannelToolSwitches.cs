@@ -114,7 +114,8 @@ internal static class ChannelToolSwitches
             (SshTool.Name, "Devices", "SSH hosts"),
         ];
         var all = entries.ToList();
-        foreach (var name in SubagentTools.ToolDefinitions.Select(tool => tool.Name)) all.Add((name, "Subagents", Humanize(name)));
+        // A channel's conversation is a root: subagent alone delegates, messages and waits there (team is a member's tool).
+        all.Add((SubagentTools.SubagentName, "Subagents", Humanize(SubagentTools.SubagentName)));
         foreach (var tool in NodeTools.DeviceDefinitions) all.Add((tool.Name, "Devices", Humanize(tool.Name)));
         foreach (var tool in CloakTools.Definitions.Concat(CloakTools.VoiceDefinitions)) all.Add((tool.Name, "Cloak", Humanize(tool.Name)));
         foreach (var tool in GitTools.Definitions) all.Add((tool.Name, "Coding", Humanize(tool.Name)));

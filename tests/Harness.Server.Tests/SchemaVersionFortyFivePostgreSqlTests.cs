@@ -52,8 +52,8 @@ public sealed class SchemaVersionFortyFivePostgreSqlTests
         await ExecuteAsync(cs, string.Format(insertSql, 3, "accepted", "NULL"), ids);
 
         // Down, twice (idempotent): version 44, the attempts gone, and this build refuses it.
-        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + RestoreSchemaFortyFourSql);
-        await ExecuteAsync(cs, SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + RestoreSchemaFortyFourSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + RestoreSchemaFortyFourSql);
+        await ExecuteAsync(cs, SchemaVersionFortySevenPostgreSqlTests.RestoreSchemaFortySixSql + SchemaVersionFortySixPostgreSqlTests.RestoreSchemaFortyFiveSql + RestoreSchemaFortyFourSql);
         Assert.Equal(44, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('memory_dream_attempts') IS NOT NULL"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))

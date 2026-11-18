@@ -112,6 +112,61 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A wait naming members (group 7: "tell me when both are done") holds every report until the named ones have reported;
+    // the others' reports come with them.
+    [PostgreSqlFact]
+    public async Task AWaitNamingMembersHoldsReportsUntilThoseHaveReported()
+    {
+        await WithStore(async f =>
+        {
+            var first = await f.Create("First part");
+            var second = await f.Create("Second part");
+            var third = await f.Create("Third part");
+            using (var receipt = JsonDocument.Parse(await f.Wait(f.Parent, true, null, first.Handle, second.Handle)))
+                Assert.Equal($"[\"{first.Handle}\",\"{second.Handle}\"]", receipt.RootElement.GetProperty("of").GetRawText());
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            await f.Complete(third, "Third done.");
+            await f.Complete(first, "First done.");
+            Assert.Equal(0L, await f.AutonomousWakes(f.Parent.ConversationId));
+            await f.Complete(second, "Second done.");
+            Assert.Equal(3L, await f.AutonomousWakes(f.Parent.ConversationId));
+        });
+    }
+
+    // for: any over named members wakes on the first named report, not on another member's.
+    [PostgreSqlFact]
+    public async Task AWaitForAnyNamedMemberIgnoresTheOthersReports()
+    {
+        await WithStore(async f =>
+        {
+            var named = await f.Create("Named part");
+            var other = await f.Create("Other part");
+            await f.Wait(f.Parent, false, null, named.Handle);
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            await f.Complete(other, "Other done.");
+            Assert.Equal(0L, await f.AutonomousWakes(f.Parent.ConversationId));
+            await f.Complete(named, "Named done.");
+            Assert.Equal(2L, await f.AutonomousWakes(f.Parent.ConversationId));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task AWaitNamingAnUnknownOrFinishedMemberIsRefused()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create("Only part");
+            var unknown = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Wait(f.Parent, true, null, "elsewhere-9"));
+            Assert.StartsWith("elsewhere-9 is not one of your subagents", unknown.Message, StringComparison.Ordinal);
+            await f.Complete(child, "Done.");
+            await f.NextParentRun(); // The report was delivered.
+            await f.Execute("UPDATE conversation_wakes SET delivered_at=clock_timestamp(),delivery_kind='observed',delivered_run_id=@run " +
+                "WHERE conversation_id=@conversation AND kind='subagent'");
+            var done = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Wait(f.Parent, true, null, child.Handle));
+            Assert.StartsWith($"Nothing to wait for: {child.Handle} reported already", done.Message, StringComparison.Ordinal);
+        });
+    }
+
     [PostgreSqlFact]
     public async Task WaitForAnyWakesOnTheFirstReport()
     {

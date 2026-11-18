@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 46;
+    internal const int SchemaVersion = 47;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3915,6 +3915,9 @@ internal sealed class DatabaseInitializer(
         // Schema 46: a chatter score keeps only the live decision (ChannelAddresseeScores.LiveOnlySql), after schema 45's step.
         await using (var liveOnlyScores = new NpgsqlCommand(ChannelAddresseeScores.LiveOnlySql, connection, transaction))
             await liveOnlyScores.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 47: a team wait may name the members it waits for (SubagentSchema.WaitMembersSql), after schema 46's step.
+        await using (var waitMembers = new NpgsqlCommand(SubagentSchema.WaitMembersSql, connection, transaction))
+            await waitMembers.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -95,7 +95,8 @@ internal static partial class SubagentTools
         "returns a handle (queued past the active limit). status: how they are doing, with reports. send: message to handles " +
         "or children (new instructions, or more work, which resumes a finished helper); wakes it unless wake is false. " +
         "cancel stops and retire ends helpers, by handles. board: post message to the team; without message, read it. " +
-        "wait: final call; resumes you on the next report (for any) or all reports (for all), or after timeout minutes. " +
+        "wait: final call; resumes you on the next report (for any) or all reports (for all; with handles, theirs), or after " +
+        "timeout minutes. " +
         "Reports arrive by themselves; verify them.",
         SubagentInput, RequiresStrictArguments: false);
 
@@ -114,7 +115,7 @@ internal static partial class SubagentTools
         "send message to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
         "false; needs no reply. board: post message to all (to: #n replies to post n, telling its author); without " +
         "message, read new posts or thread #n. wait: final call; resumes you on a message, the next report (for any) or " +
-        "all reports (for all), or after timeout minutes.",
+        "all reports (for all; with to handles, theirs), or after timeout minutes.",
         TeamInput, RequiresStrictArguments: false);
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions = [SubagentDefinition, TeamDefinition];
@@ -139,7 +140,7 @@ internal static partial class SubagentTools
         [Retire] = ["handles", "discard_unmerged"],
         [Send] = ["to", "message", "wake"],
         [Board] = ["to", "message", "wake", "reply_to"],
-        [Wait] = ["for", "timeout"],
+        [Wait] = ["to", "for", "timeout"],
     };
 
     [GeneratedRegex("^[a-z][a-z0-9-]{0,22}[0-9]$")]
@@ -171,14 +172,13 @@ internal static partial class SubagentTools
             var root = document.RootElement;
             var action = root.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String
                 ? actionValue.GetString() : InferredAction(name, root);
-            // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting. The one
-            // exception is a wait written with to (handles): any|all, a frequent slip (measured on GB10) whose meaning is unambiguous.
+            // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting.
             if (action is not null && ActionProperties.ContainsKey(action))
             {
                 var applicable = Applicable(name, action).ToArray();
                 foreach (var property in root.EnumerateObject())
                     if (property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null
-                        && !applicable.Contains(property.Name, StringComparer.Ordinal) && !WaitTarget(name, action, root, property))
+                        && !applicable.Contains(property.Name, StringComparer.Ordinal))
                     {
                         error = $"{property.Name} does not apply to {name} {action}, which takes {string.Join(", ", applicable)}.";
                         return false;
@@ -190,10 +190,6 @@ internal static partial class SubagentTools
         }
     }
 
-    private static bool WaitTarget(string name, string action, JsonElement root, JsonProperty property) =>
-        action == Wait && !root.TryGetProperty("for", out _) && property.Name == Recipients(name)
-        && property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() is "any" or "all";
-
     // A call without an action whose other properties belong to exactly one action means that action (a model often leaves
     // it out): running it saves the retry, a full provider call. Anything else still needs the action.
     private static string? InferredAction(string name, JsonElement root)
@@ -201,8 +197,10 @@ internal static partial class SubagentTools
         var present = root.EnumerateObject().Where(property => property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null)
             .Select(property => property.Name).ToArray();
         if (present.Length == 0) return null;
-        // The subagent tool's handles alone mean status (as before it also sent): a send or post needs message.
-        string[] candidates = name == TeamName ? [Send, Board, Wait] : present.Contains("message") ? [Send, Board] : [Create, Status, Wait];
+        // The subagent tool's handles alone mean status (as before it also sent and waited): a send or post needs message, a
+        // wait for or timeout.
+        string[] candidates = name == TeamName ? [Send, Board, Wait] : present.Contains("message") ? [Send, Board]
+            : present.Any(property => property is "for" or "timeout") ? [Wait] : [Create, Status];
         var matches = candidates.Where(action => present.All(property => Applicable(name, action).Contains(property, StringComparer.Ordinal))).ToArray();
         // Recipients and message fit both send and board: a post number (#n) means the board, anything else a send.
         if (matches is [Send, Board])
@@ -307,9 +305,13 @@ internal static partial class SubagentTools
                 arguments = new(Board, Message: post, Wake: replyWake, ReplyTo: replyTo);
                 return true;
             case Wait:
-                var all = !root.TryGetProperty("for", out var forValue) && root.TryGetProperty(recipients, out var toValue)
-                    && toValue.ValueKind == JsonValueKind.String && toValue.GetString() == "all";
-                if (forValue.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+                // A wait naming handles waits for those members: all of them, or the first to report with for: any. Without
+                // handles it waits for every child (for: all) or the next report. to (handles): any|all without for is a
+                // frequent slip (measured on GB10) meaning for.
+                var all = false;
+                IReadOnlyList<string>? waitFor = null;
+                var hasFor = root.TryGetProperty("for", out var forValue) && forValue.ValueKind != JsonValueKind.Null;
+                if (hasFor)
                 {
                     if (forValue.ValueKind != JsonValueKind.String || forValue.GetString() is not ("any" or "all"))
                     {
@@ -317,6 +319,14 @@ internal static partial class SubagentTools
                         return false;
                     }
                     all = forValue.GetString() == "all";
+                }
+                if (!hasFor && root.TryGetProperty(recipients, out var slip) && slip.ValueKind == JsonValueKind.String
+                    && slip.GetString() is "any" or "all")
+                    all = slip.GetString() == "all";
+                else
+                {
+                    if (!TryAddresses(root, recipients, false, false, out waitFor, out error)) return false;
+                    if (waitFor is not null && !hasFor) all = true;
                 }
                 int? timeout = null;
                 if (root.TryGetProperty("timeout", out var timeoutValue) && timeoutValue.ValueKind != JsonValueKind.Null)
@@ -328,7 +338,7 @@ internal static partial class SubagentTools
                     }
                     timeout = minutes;
                 }
-                arguments = new(Wait, WaitForAll: all, TimeoutMinutes: timeout);
+                arguments = new(Wait, Handles: waitFor, WaitForAll: all, TimeoutMinutes: timeout);
                 error = null;
                 return true;
             default:
