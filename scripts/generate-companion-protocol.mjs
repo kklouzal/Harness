@@ -35,8 +35,14 @@ const rsType = raw => {
   if (list) type = `Vec<${type}>`;
   return optional ? `Option<${type}>` : type;
 };
-const csRecord = (name, fields) => `internal sealed record ${name}(\n` + Object.entries(fields).map(([field, raw]) =>
-  `    [property: JsonPropertyName("${field}")] ${csType(raw)} ${pascal(field)}`).join(',\n') + ');\n';
+// Trailing optional fields default to null, so an additive field (optional, appended) needs no change where the record is built.
+const csRecord = (name, fields) => {
+  const entries = Object.entries(fields);
+  let tail = entries.length;
+  while (tail > 0 && parse(entries[tail - 1][1]).optional) tail--;
+  return `internal sealed record ${name}(\n` + entries.map(([field, raw], index) =>
+    `    [property: JsonPropertyName("${field}")] ${csType(raw)} ${pascal(field)}${index >= tail ? ' = null' : ''}`).join(',\n') + ');\n';
+};
 const rsKeywords = new Set(['type', 'override', 'ref', 'match']);
 const rsStruct = (name, fields) => '#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n' + `pub struct ${name} {\n`
   + Object.entries(fields).map(([field, raw]) => {

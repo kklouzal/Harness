@@ -182,8 +182,8 @@ internal static class CompanionProtocol
 }
 
 internal sealed record CompanionOrigin(
-    [property: JsonPropertyName("agent")] string? Agent,
-    [property: JsonPropertyName("conversation")] string? Conversation);
+    [property: JsonPropertyName("agent")] string? Agent = null,
+    [property: JsonPropertyName("conversation")] string? Conversation = null);
 
 internal sealed record CompanionShell(
     [property: JsonPropertyName("name")] string Name,
@@ -191,8 +191,8 @@ internal sealed record CompanionShell(
 
 internal sealed record CompanionDesktopReadiness(
     [property: JsonPropertyName("ready")] bool Ready,
-    [property: JsonPropertyName("backend")] string? Backend,
-    [property: JsonPropertyName("reason")] string? Reason);
+    [property: JsonPropertyName("backend")] string? Backend = null,
+    [property: JsonPropertyName("reason")] string? Reason = null);
 
 internal sealed record CompanionServerCertSeen(
     [property: JsonPropertyName("serial")] string Serial,
@@ -200,14 +200,14 @@ internal sealed record CompanionServerCertSeen(
 
 internal sealed record CompanionUpdateState(
     [property: JsonPropertyName("state")] string State,
-    [property: JsonPropertyName("version")] string? Version,
-    [property: JsonPropertyName("error")] string? Error);
+    [property: JsonPropertyName("version")] string? Version = null,
+    [property: JsonPropertyName("error")] string? Error = null);
 
 internal sealed record CompanionTrustState(
     [property: JsonPropertyName("generation")] long Generation,
-    [property: JsonPropertyName("successor_root_installed")] long? SuccessorRootInstalled,
-    [property: JsonPropertyName("successor_credential_in_use")] long? SuccessorCredentialInUse,
-    [property: JsonPropertyName("error")] string? Error);
+    [property: JsonPropertyName("successor_root_installed")] long? SuccessorRootInstalled = null,
+    [property: JsonPropertyName("successor_credential_in_use")] long? SuccessorCredentialInUse = null,
+    [property: JsonPropertyName("error")] string? Error = null);
 
 internal sealed record CompanionUpdateOffer(
     [property: JsonPropertyName("version")] string Version,
@@ -219,7 +219,8 @@ internal sealed record CompanionErrorBody(
     [property: JsonPropertyName("code")] string Code,
     [property: JsonPropertyName("message")] string Message,
     [property: JsonPropertyName("may_have_executed")] bool MayHaveExecuted,
-    [property: JsonPropertyName("retryable")] bool Retryable);
+    [property: JsonPropertyName("retryable")] bool Retryable,
+    [property: JsonPropertyName("current_sha256")] string? CurrentSha256 = null);
 
 internal sealed record CompanionDisplay(
     [property: JsonPropertyName("id")] string Id,
@@ -250,14 +251,14 @@ internal sealed record CompanionSessionParams(
 
 internal sealed record CompanionCaptureParams(
     [property: JsonPropertyName("desktop_session_id")] string DesktopSessionId,
-    [property: JsonPropertyName("display_id")] string? DisplayId,
-    [property: JsonPropertyName("crop_x")] int? CropX,
-    [property: JsonPropertyName("crop_y")] int? CropY,
-    [property: JsonPropertyName("crop_width")] int? CropWidth,
-    [property: JsonPropertyName("crop_height")] int? CropHeight,
-    [property: JsonPropertyName("max_width")] int? MaxWidth,
-    [property: JsonPropertyName("max_height")] int? MaxHeight,
-    [property: JsonPropertyName("max_bytes")] long? MaxBytes);
+    [property: JsonPropertyName("display_id")] string? DisplayId = null,
+    [property: JsonPropertyName("crop_x")] int? CropX = null,
+    [property: JsonPropertyName("crop_y")] int? CropY = null,
+    [property: JsonPropertyName("crop_width")] int? CropWidth = null,
+    [property: JsonPropertyName("crop_height")] int? CropHeight = null,
+    [property: JsonPropertyName("max_width")] int? MaxWidth = null,
+    [property: JsonPropertyName("max_height")] int? MaxHeight = null,
+    [property: JsonPropertyName("max_bytes")] long? MaxBytes = null);
 
 internal sealed record CompanionCaptureResult(
     [property: JsonPropertyName("frame_id")] string FrameId,
@@ -277,32 +278,32 @@ internal sealed record CompanionPoint(
 
 internal sealed record CompanionAction(
     [property: JsonPropertyName("op")] string Op,
-    [property: JsonPropertyName("x")] int? X,
-    [property: JsonPropertyName("y")] int? Y,
-    [property: JsonPropertyName("button")] string? Button,
-    [property: JsonPropertyName("count")] int? Count,
-    [property: JsonPropertyName("modifiers")] IReadOnlyList<string>? Modifiers,
-    [property: JsonPropertyName("path")] IReadOnlyList<CompanionPoint>? Path,
-    [property: JsonPropertyName("duration_ms")] int? DurationMs,
-    [property: JsonPropertyName("dx")] int? Dx,
-    [property: JsonPropertyName("dy")] int? Dy,
-    [property: JsonPropertyName("unit")] string? Unit,
-    [property: JsonPropertyName("text")] string? Text,
-    [property: JsonPropertyName("method")] string? Method,
-    [property: JsonPropertyName("keys")] IReadOnlyList<string>? Keys);
+    [property: JsonPropertyName("x")] int? X = null,
+    [property: JsonPropertyName("y")] int? Y = null,
+    [property: JsonPropertyName("button")] string? Button = null,
+    [property: JsonPropertyName("count")] int? Count = null,
+    [property: JsonPropertyName("modifiers")] IReadOnlyList<string>? Modifiers = null,
+    [property: JsonPropertyName("path")] IReadOnlyList<CompanionPoint>? Path = null,
+    [property: JsonPropertyName("duration_ms")] int? DurationMs = null,
+    [property: JsonPropertyName("dx")] int? Dx = null,
+    [property: JsonPropertyName("dy")] int? Dy = null,
+    [property: JsonPropertyName("unit")] string? Unit = null,
+    [property: JsonPropertyName("text")] string? Text = null,
+    [property: JsonPropertyName("method")] string? Method = null,
+    [property: JsonPropertyName("keys")] IReadOnlyList<string>? Keys = null);
 
 internal sealed record CompanionPerformParams(
     [property: JsonPropertyName("desktop_session_id")] string DesktopSessionId,
     [property: JsonPropertyName("frame_id")] string? FrameId,
     [property: JsonPropertyName("actions")] IReadOnlyList<CompanionAction> Actions,
-    [property: JsonPropertyName("capture_after")] CompanionCaptureParams? CaptureAfter);
+    [property: JsonPropertyName("capture_after")] CompanionCaptureParams? CaptureAfter = null);
 
 internal sealed record CompanionPerformResult(
     [property: JsonPropertyName("completed")] int Completed,
     [property: JsonPropertyName("failed_index")] int? FailedIndex,
     [property: JsonPropertyName("error")] CompanionErrorBody? Error,
     [property: JsonPropertyName("notes")] IReadOnlyList<string> Notes,
-    [property: JsonPropertyName("capture")] CompanionCaptureResult? Capture);
+    [property: JsonPropertyName("capture")] CompanionCaptureResult? Capture = null);
 
 internal sealed record CompanionStartParams(
     [property: JsonPropertyName("executable")] string Executable,
@@ -311,18 +312,18 @@ internal sealed record CompanionStartParams(
     [property: JsonPropertyName("env")] Dictionary<string, string>? Env,
     [property: JsonPropertyName("runtime_timeout_ms")] long RuntimeTimeoutMs,
     [property: JsonPropertyName("output_limit_bytes")] long OutputLimitBytes,
-    [property: JsonPropertyName("pty_rows")] int? PtyRows,
-    [property: JsonPropertyName("pty_columns")] int? PtyColumns);
+    [property: JsonPropertyName("pty_rows")] int? PtyRows = null,
+    [property: JsonPropertyName("pty_columns")] int? PtyColumns = null);
 
 internal sealed record CompanionStartResult(
     [property: JsonPropertyName("job_id")] string JobId,
-    [property: JsonPropertyName("pid")] long? Pid);
+    [property: JsonPropertyName("pid")] long? Pid = null);
 
 internal sealed record CompanionInspectParams(
     [property: JsonPropertyName("job_id")] string JobId,
-    [property: JsonPropertyName("stdout_offset")] long? StdoutOffset,
-    [property: JsonPropertyName("stderr_offset")] long? StderrOffset,
-    [property: JsonPropertyName("max_bytes")] int? MaxBytes);
+    [property: JsonPropertyName("stdout_offset")] long? StdoutOffset = null,
+    [property: JsonPropertyName("stderr_offset")] long? StderrOffset = null,
+    [property: JsonPropertyName("max_bytes")] int? MaxBytes = null);
 
 internal sealed record CompanionStreamChunk(
     [property: JsonPropertyName("data_b64")] string DataB64,
@@ -339,12 +340,12 @@ internal sealed record CompanionInspectResult(
     [property: JsonPropertyName("stdout")] CompanionStreamChunk Stdout,
     [property: JsonPropertyName("stderr")] CompanionStreamChunk Stderr,
     [property: JsonPropertyName("started_at")] string StartedAt,
-    [property: JsonPropertyName("finished_at")] string? FinishedAt);
+    [property: JsonPropertyName("finished_at")] string? FinishedAt = null);
 
 internal sealed record CompanionStdinParams(
     [property: JsonPropertyName("job_id")] string JobId,
-    [property: JsonPropertyName("data_b64")] string? DataB64,
-    [property: JsonPropertyName("eof")] bool? Eof);
+    [property: JsonPropertyName("data_b64")] string? DataB64 = null,
+    [property: JsonPropertyName("eof")] bool? Eof = null);
 
 internal sealed record CompanionResizeParams(
     [property: JsonPropertyName("job_id")] string JobId,
@@ -359,10 +360,10 @@ internal sealed record CompanionCallInspectParams(
 
 internal sealed record CompanionCallInspectResult(
     [property: JsonPropertyName("state")] string State,
-    [property: JsonPropertyName("status")] string? Status,
-    [property: JsonPropertyName("result")] System.Text.Json.JsonElement? Result,
-    [property: JsonPropertyName("error")] CompanionErrorBody? Error,
-    [property: JsonPropertyName("job_id")] string? JobId);
+    [property: JsonPropertyName("status")] string? Status = null,
+    [property: JsonPropertyName("result")] System.Text.Json.JsonElement? Result = null,
+    [property: JsonPropertyName("error")] CompanionErrorBody? Error = null,
+    [property: JsonPropertyName("job_id")] string? JobId = null);
 
 internal sealed record CompanionStatParams(
     [property: JsonPropertyName("path")] string Path);
@@ -371,13 +372,13 @@ internal sealed record CompanionStatResult(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("size")] long Size,
-    [property: JsonPropertyName("modified_at")] string? ModifiedAt,
-    [property: JsonPropertyName("sha256")] string? Sha256);
+    [property: JsonPropertyName("modified_at")] string? ModifiedAt = null,
+    [property: JsonPropertyName("sha256")] string? Sha256 = null);
 
 internal sealed record CompanionReadParams(
     [property: JsonPropertyName("path")] string Path,
-    [property: JsonPropertyName("offset")] long? Offset,
-    [property: JsonPropertyName("max_bytes")] int? MaxBytes);
+    [property: JsonPropertyName("offset")] long? Offset = null,
+    [property: JsonPropertyName("max_bytes")] int? MaxBytes = null);
 
 internal sealed record CompanionReadResult(
     [property: JsonPropertyName("path")] string Path,
@@ -388,8 +389,8 @@ internal sealed record CompanionReadResult(
 
 internal sealed record CompanionListParams(
     [property: JsonPropertyName("path")] string Path,
-    [property: JsonPropertyName("max_entries")] int? MaxEntries,
-    [property: JsonPropertyName("recursive")] bool? Recursive);
+    [property: JsonPropertyName("max_entries")] int? MaxEntries = null,
+    [property: JsonPropertyName("recursive")] bool? Recursive = null);
 
 internal sealed record CompanionListEntry(
     [property: JsonPropertyName("path")] string Path,
@@ -403,9 +404,9 @@ internal sealed record CompanionListResult(
 internal sealed record CompanionSearchParams(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("pattern")] string Pattern,
-    [property: JsonPropertyName("regex")] bool? Regex,
-    [property: JsonPropertyName("glob")] string? Glob,
-    [property: JsonPropertyName("max_matches")] int? MaxMatches);
+    [property: JsonPropertyName("regex")] bool? Regex = null,
+    [property: JsonPropertyName("glob")] string? Glob = null,
+    [property: JsonPropertyName("max_matches")] int? MaxMatches = null);
 
 internal sealed record CompanionSearchMatch(
     [property: JsonPropertyName("path")] string Path,
@@ -419,8 +420,8 @@ internal sealed record CompanionSearchResult(
 internal sealed record CompanionWriteParams(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("data_b64")] string DataB64,
-    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256,
-    [property: JsonPropertyName("create_only")] bool? CreateOnly);
+    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256 = null,
+    [property: JsonPropertyName("create_only")] bool? CreateOnly = null);
 
 internal sealed record CompanionWriteResult(
     [property: JsonPropertyName("path")] string Path,
@@ -454,9 +455,9 @@ internal sealed record CompanionRecordingResult(
     [property: JsonPropertyName("seconds")] double Seconds,
     [property: JsonPropertyName("width")] int Width,
     [property: JsonPropertyName("height")] int Height,
-    [property: JsonPropertyName("mime_type")] string? MimeType,
-    [property: JsonPropertyName("sha256")] string? Sha256,
-    [property: JsonPropertyName("reason")] string? Reason);
+    [property: JsonPropertyName("mime_type")] string? MimeType = null,
+    [property: JsonPropertyName("sha256")] string? Sha256 = null,
+    [property: JsonPropertyName("reason")] string? Reason = null);
 
 internal sealed record CompanionArtifactReadParams(
     [property: JsonPropertyName("artifact_id")] string ArtifactId,
@@ -491,7 +492,7 @@ internal sealed record CompanionArtifactWriteBeginParams(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("size")] long Size,
     [property: JsonPropertyName("sha256")] string Sha256,
-    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256);
+    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256 = null);
 
 internal sealed record CompanionArtifactWriteEndParams(
     [property: JsonPropertyName("transfer_id")] string TransferId);
@@ -523,7 +524,7 @@ internal sealed record CompanionWelcomeFrame(
     [property: JsonPropertyName("companion_url")] string CompanionUrl,
     [property: JsonPropertyName("trust_generation")] long TrustGeneration,
     [property: JsonPropertyName("trust_phase")] string TrustPhase,
-    [property: JsonPropertyName("update")] CompanionUpdateOffer? Update);
+    [property: JsonPropertyName("update")] CompanionUpdateOffer? Update = null);
 
 internal sealed record CompanionRefusedFrame(
     [property: JsonPropertyName("code")] string Code,
@@ -550,8 +551,8 @@ internal sealed record CompanionCallFrame(
 internal sealed record CompanionResultFrame(
     [property: JsonPropertyName("call_id")] string CallId,
     [property: JsonPropertyName("status")] string Status,
-    [property: JsonPropertyName("result")] System.Text.Json.JsonElement? Result,
-    [property: JsonPropertyName("error")] CompanionErrorBody? Error);
+    [property: JsonPropertyName("result")] System.Text.Json.JsonElement? Result = null,
+    [property: JsonPropertyName("error")] CompanionErrorBody? Error = null);
 
 internal sealed record CompanionCancelFrame(
     [property: JsonPropertyName("call_id")] string CallId);
@@ -559,19 +560,19 @@ internal sealed record CompanionCancelFrame(
 internal sealed record CompanionJobStateFrame(
     [property: JsonPropertyName("job_id")] string JobId,
     [property: JsonPropertyName("state")] string State,
-    [property: JsonPropertyName("exit_code")] int? ExitCode,
-    [property: JsonPropertyName("signal")] int? Signal,
-    [property: JsonPropertyName("reason")] string? Reason);
+    [property: JsonPropertyName("exit_code")] int? ExitCode = null,
+    [property: JsonPropertyName("signal")] int? Signal = null,
+    [property: JsonPropertyName("reason")] string? Reason = null);
 
 internal sealed record CompanionDeviceStateFrame(
-    [property: JsonPropertyName("hostname")] string? Hostname,
-    [property: JsonPropertyName("desktop")] CompanionDesktopReadiness? Desktop,
-    [property: JsonPropertyName("agent_stopped")] bool? AgentStopped,
-    [property: JsonPropertyName("update")] CompanionUpdateState? Update,
-    [property: JsonPropertyName("trust")] CompanionTrustState? Trust,
-    [property: JsonPropertyName("companion_url_ack")] string? CompanionUrlAck,
-    [property: JsonPropertyName("companion_url_error")] string? CompanionUrlError,
-    [property: JsonPropertyName("server_cert")] CompanionServerCertSeen? ServerCert);
+    [property: JsonPropertyName("hostname")] string? Hostname = null,
+    [property: JsonPropertyName("desktop")] CompanionDesktopReadiness? Desktop = null,
+    [property: JsonPropertyName("agent_stopped")] bool? AgentStopped = null,
+    [property: JsonPropertyName("update")] CompanionUpdateState? Update = null,
+    [property: JsonPropertyName("trust")] CompanionTrustState? Trust = null,
+    [property: JsonPropertyName("companion_url_ack")] string? CompanionUrlAck = null,
+    [property: JsonPropertyName("companion_url_error")] string? CompanionUrlError = null,
+    [property: JsonPropertyName("server_cert")] CompanionServerCertSeen? ServerCert = null);
 
 internal sealed record CompanionDesktopLostFrame(
     [property: JsonPropertyName("desktop_session_id")] string DesktopSessionId,

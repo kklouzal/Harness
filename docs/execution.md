@@ -80,7 +80,7 @@ A **node** is where a tool executes: `harness`, the owner's execution container 
 | `exec`, `exec_interactive` | Optional `node`. Device targets also accept `shell` and `cwd`, which are refused on Harness, where Bash at the workspace root is unchanged. |
 | `exec_status`, `exec_cancel`, `exec_history` | No parameter: the job or session already identifies its node. |
 | `file_read`, `file_list`, `file_search`, `file_edit`, `file_create` | Optional `node`, with the same content limits. A device edit is a hash-checked read and write. Relative device paths resolve against the directory `cwd` last set in this conversation, initially the user's home. |
-| `node_copy` | One file between two nodes, through artifacts. |
+| `node_copy` | One file between two nodes, through artifacts. Both nodes are advertised as required, though an omitted one still defaults (source: the conversation's default; destination: harness). An existing destination is replaced only with `expected_sha256`; the refusal names that digest, on Harness and from a companion that reports `current_sha256` (files up to 64 MiB), and otherwise says to read `metadata.sha256` with `file_read` on that node. |
 | `desktop_view`, `desktop_act`, `desktop_record` | Device only; a call that resolves to Harness fails with `node_required`. |
 | Everything else | Harness only, with no `node` parameter. |
 

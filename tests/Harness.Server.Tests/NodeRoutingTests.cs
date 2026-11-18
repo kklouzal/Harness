@@ -103,6 +103,44 @@ public sealed class NodeRoutingTests
         { "node_unknown", false }, { "capability_missing", false }, { "permission_required", false }
     };
 
+    [Fact]
+    public void ACopyOntoAnExistingDeviceFileSaysHowToReplaceIt()
+    {
+        var device = new NodeTarget(Guid.NewGuid(), "laptop");
+        var plan = new NodeCopyPlan(NodeTarget.Harness, "notes.md", device, "/home/sam/notes.md", null);
+        var digest = new string('a', 64);
+        NodeReceipt Refusal(CompanionErrorBody error, NodeCopyPlan copy)
+        {
+            var outcome = new CompanionCallOutcome(Guid.Empty, "error", null, error, true);
+            return NodeRunSession.UploadRefusal(copy, outcome, NodeReceipts.FromDevice("laptop", error, ["harness", "laptop"]));
+        }
+
+        // A current companion reports the existing file's digest.
+        var named = Refusal(new("file_changed", "/home/sam/notes.md already exists.", false, false, digest), plan);
+        Assert.EndsWith($"Pass expected_sha256 {digest} to replace it.", named.Error, StringComparison.Ordinal);
+        // An older companion (or a file too large to hash on refusal) reports none, and a malformed one is not quoted.
+        foreach (var missing in new string?[] { null, "not-a-digest", new string('A', 64) })
+        {
+            var unnamed = Refusal(new("file_changed", "/home/sam/notes.md already exists.", false, false, missing), plan);
+            Assert.EndsWith("(file_read on laptop shows metadata.sha256).", unnamed.Error, StringComparison.Ordinal);
+            Assert.DoesNotContain(missing ?? "\u0000", unnamed.Error, StringComparison.Ordinal);
+        }
+        // A stale expected digest and other failures keep the device's own message.
+        var stale = Refusal(new("file_changed", "/home/sam/notes.md changed: its SHA-256 is " + digest + ".", false, false), plan with { ExpectedSha256 = new string('b', 64) });
+        Assert.Equal("Node laptop: /home/sam/notes.md changed: its SHA-256 is " + digest + ".", stale.Error);
+        Assert.Equal("Node laptop: disk", Refusal(new("file_io_error", "disk", false, false), plan).Error);
+    }
+
+    [Fact]
+    public void AnErrorBodyWithoutTheAdditiveDigestStillReads()
+    {
+        // Companions before current_sha256 omit it; the field is optional on the wire.
+        var old = JsonSerializer.Deserialize<CompanionErrorBody>("""{"code":"file_changed","message":"x already exists.","may_have_executed":false,"retryable":false}""", CompanionFrames.ReadOptions)!;
+        Assert.Null(old.CurrentSha256);
+        var current = JsonSerializer.Deserialize<CompanionErrorBody>("""{"code":"file_changed","message":"m","may_have_executed":false,"retryable":false,"current_sha256":"ab"}""", CompanionFrames.ReadOptions)!;
+        Assert.Equal("ab", current.CurrentSha256);
+    }
+
     [Theory]
     [MemberData(nameof(RetryableCodes))]
     public void RetryableFollowsTheSpecificationNotTheDevicesFlag(string code, bool retryable)

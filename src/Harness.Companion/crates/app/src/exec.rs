@@ -174,7 +174,7 @@ pub fn duplicate_outcome(record: &Record) -> Outcome {
         CallState::Accepted | CallState::Started => Outcome {
             status: "unknown",
             result: None,
-            error: Some(ErrorBody { code: codes::OUTCOME_UNKNOWN.into(), message: "This call is still in progress or its outcome is unknown; inspect it rather than repeating it.".into(), may_have_executed: true, retryable: false }),
+            error: Some(ErrorBody { code: codes::OUTCOME_UNKNOWN.into(), message: "This call is still in progress or its outcome is unknown; inspect it rather than repeating it.".into(), may_have_executed: true, retryable: false, current_sha256: None }),
         },
     }
 }

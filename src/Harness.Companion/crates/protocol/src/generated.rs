@@ -223,6 +223,8 @@ pub struct ErrorBody {
     pub message: String,
     pub may_have_executed: bool,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

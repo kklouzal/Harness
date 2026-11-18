@@ -139,6 +139,7 @@ impl Journal {
                         message: "The companion restarted before this call started; nothing ran.".into(),
                         may_have_executed: false,
                         retryable: false,
+                        current_sha256: None,
                     });
                 }
                 CallState::Started if record.job_id.is_none() => {
@@ -149,6 +150,7 @@ impl Journal {
                         message: "The companion restarted during this call; its outcome is unknown.".into(),
                         may_have_executed: true,
                         retryable: false,
+                        current_sha256: None,
                     });
                 }
                 _ => {}

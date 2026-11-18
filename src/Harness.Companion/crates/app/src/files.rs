@@ -289,9 +289,22 @@ pub fn write_target(path: &Path) -> Result<PathBuf, CallError> {
     }
 }
 
+/// The largest existing file whose digest a create-only refusal reports.
+const REFUSAL_DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: bool) -> Result<(), CallError> {
     if create_only && std::fs::symlink_metadata(path).is_ok() {
-        return Err(CallError::new(codes::FILE_CHANGED, format!("{} already exists.", path.display())));
+        // A regular file's digest lets the caller replace it in one retry (expected_sha256), as Harness's own refusal
+        // does. Hashing is unrequested work on a refusal, so a large file is left for the caller to hash on purpose.
+        let current = std::fs::metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && metadata.len() <= REFUSAL_DIGEST_MAX_BYTES)
+            .and_then(|_| crate::artifacts::digest_file(path).ok())
+            .map(|(_, digest)| digest);
+        return Err(CallError {
+            current_sha256: current,
+            ..CallError::new(codes::FILE_CHANGED, format!("{} already exists.", path.display()))
+        });
     }
     match std::fs::metadata(path) {
         Ok(_) => {
@@ -500,7 +513,10 @@ mod tests {
         write(&write_params(&path, b"one")).unwrap();
         let mut only = write_params(&path, b"two");
         only.create_only = Some(true);
-        assert_eq!(write(&only).unwrap_err().code, codes::FILE_CHANGED);
+        let refused = write(&only).unwrap_err();
+        assert_eq!(refused.code, codes::FILE_CHANGED);
+        assert_eq!(refused.current_sha256.as_deref(), Some(harness_companion_trust::sha256_hex(b"one").as_str()), "the refusal names the digest to replace");
+        assert_eq!(refused.body().current_sha256, refused.current_sha256);
         let mut stale = write_params(&path, b"two");
         stale.expected_sha256 = Some(harness_companion_trust::sha256_hex(b"other"));
         assert_eq!(write(&stale).unwrap_err().code, codes::FILE_CHANGED);

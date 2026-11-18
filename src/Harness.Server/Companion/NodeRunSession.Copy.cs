@@ -62,7 +62,7 @@ internal sealed partial class NodeRunSession
                 // (13.3). A transfer is never sent twice: it has one ID, and a new one finds the file and its precondition.
                 if (uploaded.Status == "unknown")
                     uploaded = await Service.Calls.ReconcileAsync(plan.To.DeviceId!.Value, uploaded.CallId, uploaded, Service.Time.GetUtcNow() + Service.Options.ReconnectGrace, cancellationToken);
-                if (!uploaded.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.To, uploaded, book, "node_copy"));
+                if (!uploaded.IsOk) return NodeToolOutcome.Failed(UploadRefusal(plan, uploaded, ToReceipt(plan.To, uploaded, book, "node_copy")));
             }
             else
             {
@@ -88,6 +88,19 @@ internal sealed partial class NodeRunSession
                 $"node_copy could not read or write on Harness: {TextBounds.BoundDiagnostic(exception.Message, 400)}. Nothing is at the destination unless a later check says so.", Available(book)));
         }
         finally { DeleteScratch(scratch); }
+    }
+
+    // A device refuses an existing destination without expected_sha256. Like the Harness-side refusal, this says how to
+    // replace it: with the digest a companion reports (ErrorBody.current_sha256), or, from an older companion or for a
+    // file too large to hash on refusal, where to read it. The device's digest is only quoted once it is a well-formed one.
+    internal static NodeReceipt UploadRefusal(NodeCopyPlan plan, CompanionCallOutcome outcome, NodeReceipt receipt)
+    {
+        if (plan.ExpectedSha256 is not null || outcome.Error?.Code != CompanionProtocol.Errors.FileChanged) return receipt;
+        var digest = outcome.Error.CurrentSha256;
+        var hint = digest is { Length: 64 } && digest.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f')
+            ? $" Nothing was copied. Pass expected_sha256 {digest} to replace it."
+            : $" Nothing was copied. To replace it, pass expected_sha256 with its current SHA-256 (file_read on {plan.To.Label} shows metadata.sha256).";
+        return receipt with { Error = receipt.Error + hint };
     }
 
     // Atomic within the workspace, without following links. An existing file is replaced only against

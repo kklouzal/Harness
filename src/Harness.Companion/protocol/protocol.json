@@ -42,7 +42,7 @@
     "UpdateState": { "state": "string", "version": "string?", "error": "string?" },
     "TrustState": { "generation": "long", "successor_root_installed": "long?", "successor_credential_in_use": "long?", "error": "string?" },
     "UpdateOffer": { "version": "string", "sha256": "string", "size": "long", "format": "string" },
-    "ErrorBody": { "code": "string", "message": "string", "may_have_executed": "bool", "retryable": "bool" },
+    "ErrorBody": { "code": "string", "message": "string", "may_have_executed": "bool", "retryable": "bool", "current_sha256": "string?" },
 
     "Display": { "id": "string", "x": "int", "y": "int", "width": "int", "height": "int", "scale": "double", "rotation": "int", "primary": "bool" },
     "DescribeResult": { "displays": "Display[]", "generation": "long", "ready": "bool", "backend": "string?", "reason": "string?", "buttons": "string[]", "scroll_units": "string[]", "text_methods": "string[]" },
