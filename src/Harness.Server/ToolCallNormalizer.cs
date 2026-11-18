@@ -14,7 +14,8 @@ using System.Text.Json;
 //     parameter whose schema admits no string at all (integer/number/boolean,
 //     including union branches);
 //   * an enum value differing only by case or surrounding whitespace from exactly
-//     one advertised value (top-level, or items of a top-level array).
+//     one advertised value (top-level, or items of a top-level array);
+//   * desktop_act action spellings with one meaning (DesktopActionAliases).
 // Free strings (paths, URLs, commands, content) are never touched, so path
 // confinement, URL credential checks and other security validation stay with
 // the tool parsers, which remain authoritative for everything else.
@@ -211,7 +212,17 @@ internal static class ToolCallNormalizer
         {
             try
             {
-                return NormalizeObject(toolName, schema, argumentsJson, document.RootElement);
+                var result = NormalizeObject(toolName, schema, argumentsJson, document.RootElement);
+                // Nested action spellings of the foreground desktop_act (not an MCP tool of that name).
+                if (result.Error is null && toolName == NodeTools.DesktopActName
+                    && ReferenceEquals(schema, ForegroundSchemas.GetValueOrDefault(toolName)))
+                {
+                    var actions = DesktopActionAliases.Apply(result.ArgumentsJson);
+                    if (actions.Error is not null) return Rejected(argumentsJson, actions.Error);
+                    if (actions.Corrections.Count > 0)
+                        return result with { ArgumentsJson = actions.ArgumentsJson, Corrections = [.. result.Corrections, .. actions.Corrections] };
+                }
+                return result;
             }
             catch (InvalidOperationException)
             {

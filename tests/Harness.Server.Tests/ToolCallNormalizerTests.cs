@@ -17,6 +17,57 @@ public sealed class ToolCallNormalizerTests
     private static ToolCallNormalizer.ArgumentsResult Normalize(string tool, string arguments) =>
         ToolCallNormalizer.NormalizeArguments(tool, ToolCallNormalizer.ForegroundSchema(tool), arguments);
 
+    // Spellings gemma4 sent in the group 8 tool-tuning bank, each with one meaning (DesktopActionAliases).
+    [Theory]
+    [InlineData("""{"actions":[{"op":"type","text":"Meeting at 3pm"}]}""", """{"actions":[{"op":"text","text":"Meeting at 3pm"}]}""")]
+    [InlineData("""{"actions":[{"method":"text","op":"type","text":"notepad"},{"op":"key_chord","keys":["enter"]}]}""", """{"actions":[{"method":"type","op":"text","text":"notepad"},{"op":"key_chord","keys":["enter"]}]}""")]
+    [InlineData("""{"frame_id":"f-1","actions":[{"op":"double_click","x":300,"y":420}]}""", """{"frame_id":"f-1","actions":[{"op":"click","x":300,"y":420,"count":2}]}""")]
+    [InlineData("""{"actions":[{"op":"double_click","x":3,"y":4,"count":2,"button":"left"}]}""", """{"actions":[{"op":"click","x":3,"y":4,"count":2,"button":"left"}]}""")]
+    [InlineData("""{"actions":[{"op":"press","key":"enter"}]}""", """{"actions":[{"op":"key_chord","keys":["enter"]}]}""")]
+    [InlineData("""{"actions":[{"keys":["F5"],"op":"press"}]}""", """{"actions":[{"keys":["F5"],"op":"key_chord"}]}""")]
+    [InlineData("""{"actions":[{"key":"Control","op":"key_down"},{"op":"key_up","key":"Control"}]}""", """{"actions":[{"op":"key_down","keys":["Control"]},{"op":"key_up","keys":["Control"]}]}""")]
+    public void DesktopActionSpellingsWithOneMeaningRunAsTheRealOp(string received, string expected)
+    {
+        var result = Normalize(NodeTools.DesktopActName, received);
+        Assert.Null(result.Error);
+        Assert.NotEmpty(result.Corrections);
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(expected), System.Text.Json.Nodes.JsonNode.Parse(result.ArgumentsJson)), result.ArgumentsJson);
+        // The tool's own strict parser accepts what runs.
+        Assert.NotNull(JsonSerializer.Deserialize<NodeRunSession.DesktopActArguments>(result.ArgumentsJson, NodeToolJson.Strict));
+        var admission = RunWorker.AdmitToolCall(new HarnessToolCall("call_1", NodeTools.DesktopActName, received), Label,
+            [.. HarnessToolCatalog.All, .. NodeTools.DeviceDefinitions]);
+        Assert.Null(admission.Error);
+        Assert.Contains("Next time send", admission.Correction!.Note, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"actions":[{"op":"type","keys":["CTRL","S"]}]}""", "op 'key_chord'")]
+    [InlineData("""{"actions":[{"op":"type"}]}""", "op 'text'")]
+    [InlineData("""{"actions":[{"op":"double_click","x":1,"y":1,"count":3}]}""", "op 'click' with count")]
+    [InlineData("""{"actions":[{"op":"press","keys":["CTRL","S"]}]}""", "op 'key_chord' with keys")]
+    [InlineData("""{"actions":[{"op":"press","text":"hi"}]}""", "op 'text'")]
+    [InlineData("""{"actions":[{"op":"click","x":1,"y":1},{"op":"press","key":"a","keys":["b"]}]}""", "actions[1]")]
+    public void AmbiguousDesktopActionSpellingsAreRefusedNamingTheOp(string received, string named)
+    {
+        var result = Normalize(NodeTools.DesktopActName, received);
+        Assert.NotNull(result.Error);
+        Assert.Contains(named, result.Error, StringComparison.Ordinal);
+        Assert.Contains("Nothing was done.", result.Error, StringComparison.Ordinal);
+        Assert.Equal(received, result.ArgumentsJson);
+    }
+
+    [Fact]
+    public void AdvertisedDesktopActionsAreLeftAlone()
+    {
+        const string valid = """{"actions":[{"op":"text","text":"x","method":"type"},{"op":"click","x":1,"y":2,"count":2},{"op":"key_chord","keys":["CTRL","S"]}]}""";
+        var result = Normalize(NodeTools.DesktopActName, valid);
+        Assert.Null(result.Error);
+        Assert.Empty(result.Corrections);
+        Assert.Equal(valid, result.ArgumentsJson);
+        // Other tools never get these mappings.
+        Assert.Empty(Normalize(ExecTool.Name, """{"command":"true"}""").Corrections);
+    }
+
     [Theory]
     [InlineData("{\"command\":\"true\",\"timeout_seconds\":\"60\"}", "{\"command\":\"true\",\"timeout_seconds\":60}")]
     [InlineData("{\"command\":\"true\",\"background\":\"true\",\"timeout_seconds\":\"-1\"}", "{\"command\":\"true\",\"background\":true,\"timeout_seconds\":-1}")]
