@@ -1036,9 +1036,11 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   )
 })
 
-// A team row links members only when it sent to some (a wait names none); its receipt is its output when loaded.
+// A team row links members only when it sent to some, and a subagent row unless it waited (a wait names none; a root sends,
+// posts and waits with subagent); its receipt is its output when loaded.
 const isLinkedSubagentTool = (tool: ToolExecution) => tool.status === 'succeeded' && isSubagentTool(tool.providerToolName)
-  && (tool.providerToolName !== 'team' || tool.stdout === undefined || tool.stdout.includes('"sent"'))
+  && (tool.stdout === undefined || (tool.providerToolName === 'team' ? tool.stdout.includes('"sent"')
+    : !tool.stdout.startsWith('{"status":"waiting"')))
 const subagentLinkLabel = (name: string | null) => name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
   : name === 'team' ? 'Open messaged subagents' : name === 'subagent_wait' ? 'Open awaited subagents'
     : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
