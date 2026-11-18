@@ -202,8 +202,9 @@ public sealed class ChannelMultiUserTests
         Assert.Equal("Agent prompt.\n\n" + MultiUserChannel.PromptBlock + "\n\n" + CodingOverlay.Block(coding) + "\n\nframe",
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding, "frame", multiUserChannel: true));
         // The prompt text, verbatim (docs/channels.md#multi-user-channels).
-        // A voice channel's block comes before the multi-user block; text conversations are unchanged byte for byte.
-        Assert.Equal("Agent prompt.\n\n" + VoiceChannel.PromptBlock + "\n\n" + MultiUserChannel.PromptBlock,
+        // A voice channel's block comes before the multi-user block, and in a multi-user voice channel it ends with the
+        // no-echo rule; text conversations are unchanged byte for byte.
+        Assert.Equal("Agent prompt.\n\n" + VoiceChannel.MultiUserPromptBlock + "\n\n" + MultiUserChannel.PromptBlock,
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null, multiUserChannel: true, voiceChannel: true));
         Assert.Equal("Agent prompt.\n\n" + VoiceChannel.PromptBlock,
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null, voiceChannel: true));
@@ -215,6 +216,14 @@ public sealed class ChannelMultiUserTests
             "blocks, emoji or links: they are read out as noise. Say steps and items in sentences (first, then, after that), and " +
             "say code or commands in words. Keep answers short, and offer to go on if there is more.\n[/Harness voice channel]",
             VoiceChannel.PromptBlock);
+        // Byte-pinned too: measured as the voice block's last sentence (review/prefix-echo-20261117/ledger.md, round 2).
+        Assert.Equal("[Harness voice channel]\nThis is a voice channel: everything you write is read aloud by text-to-speech. Write " +
+            "the way a person talks, in plain sentences. Never write asterisks, bullets, numbered lists, headings, tables, code " +
+            "blocks, emoji or links: they are read out as noise. Say steps and items in sentences (first, then, after that), and " +
+            "say code or commands in words. Keep answers short, and offer to go on if there is more. Write only your own reply: " +
+            "never repeat the message or its [user: NAME]: prefix. To \"[user: Sam]: hi\" reply \"Hey Sam!\", not \"[user: Sam]: hi\"." +
+            "\n[/Harness voice channel]",
+            VoiceChannel.MultiUserPromptBlock);
         var block = MultiUserChannel.PromptBlock;
         Assert.Equal("""
             [Harness multi-user channel]

@@ -232,6 +232,7 @@ internal static class MultiUserChannel
     /// multi-user requests of the tool-tuning bank (review/prefix-echo-20261117/ledger.md): echoes fell from 27 to 11
     /// (voice 21 to 9, text 6 to 2) and tool cases passed 230 against 218. Wordings without the example, placed in the
     /// block, on a line of their own or with another prefix format did less; do not change it without measuring again.
+    /// A multi-user voice channel's block repeats it (VoiceChannel.MultiUserPromptBlock).
     /// </summary>
     internal const string FrameRule = "Write only your own reply: never repeat the message or its [user: NAME]: prefix. " +
         "To \"[user: Sam]: hi\" reply \"Hey Sam!\", not \"[user: Sam]: hi\".";
@@ -290,11 +291,26 @@ internal static class VoiceChannel
 {
     internal const string BlockOpen = "[Harness voice channel]";
 
-    internal const string PromptBlock = BlockOpen + "\n" +
+    private const string BlockClose = "[/Harness voice channel]";
+
+    private const string Instructions =
         "This is a voice channel: everything you write is read aloud by text-to-speech. Write the way a person talks, in plain " +
         "sentences. Never write asterisks, bullets, numbered lists, headings, tables, code blocks, emoji or links: they are read " +
         "out as noise. Say steps and items in sentences (first, then, after that), and say code or commands in words. Keep " +
-        "answers short, and offer to go on if there is more.\n[/Harness voice channel]";
+        "answers short, and offer to go on if there is more.";
+
+    internal const string PromptBlock = BlockOpen + "\n" + Instructions + "\n" + BlockClose;
+
+    /// <summary>
+    /// The block of a voice channel that is also a multi-user channel: it ends with MultiUserChannel.FrameRule, which the
+    /// run's status frame carries as well. With the frame rule alone gemma4 (thinking off) still opened about one fresh
+    /// voice reply in nine by repeating the spoken turn, prefix included, and text-to-speech read it out. Measured on the
+    /// tool-tuning bank's 235 fresh voice requests at three context-utilization figures (705 requests,
+    /// review/prefix-echo-20261117/ledger.md, round 2): echoes 79 to 26, tool cases 516 to 513 (no gain: the echoes that
+    /// had replaced a call mostly fail another way). The rule only in this block, at the end of the multi-user block, on
+    /// the frame's last line, other wordings and another prefix format did less; do not change it without measuring again.
+    /// </summary>
+    internal const string MultiUserPromptBlock = BlockOpen + "\n" + Instructions + " " + MultiUserChannel.FrameRule + "\n" + BlockClose;
 
     /// <summary>Whether the conversation is bound to an enabled, available Cloak voice channel (the scope that offers cloak_music).</summary>
     internal static async Task<bool> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,

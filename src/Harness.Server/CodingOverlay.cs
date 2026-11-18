@@ -32,7 +32,7 @@ internal static class CodingOverlay
         string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
-        prompt = voiceChannel ? prompt + "\n\n" + VoiceChannel.PromptBlock : prompt;
+        prompt = voiceChannel ? prompt + "\n\n" + (multiUserChannel ? VoiceChannel.MultiUserPromptBlock : VoiceChannel.PromptBlock) : prompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
         prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;
