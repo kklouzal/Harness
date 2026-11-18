@@ -117,21 +117,24 @@ internal static class NodeTools
         return true;
     }
 
+    // gemma4 omitted from_node/to_node and listed before copying (review/tool-tuning-20261117/ledger.md, group 8):
+    // advertising all four as required and naming the directions moved it; the parser still defaults an omitted node.
     private static HarnessToolDefinition CopyDefinition() => new(CopyName,
-        "Copy one file between two nodes, through Harness, within device artifact limits. An existing destination is " +
-        "replaced only with expected_sha256.",
+        "Copy one file from one node to another: from your Harness workspace to a user's device, from a device into the " +
+        "workspace, or between two devices. Call it directly with the paths the user gives; a missing source fails and " +
+        "copies nothing. An existing destination is replaced only with expected_sha256.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
-                from_node = new { type = "string", minLength = 1, maxLength = MaxNodeNameLength, description = "Source node; default this conversation's default." },
+                from_node = new { type = "string", minLength = 1, maxLength = MaxNodeNameLength, description = "Node that has the file: harness (your workspace) or a device in the node notice; default this conversation's default." },
                 from_path = new { type = "string", minLength = 1, maxLength = FileTools.MaxPathLength, description = "Source file. Harness: workspace-relative. Device: absolute, or relative to its working directory." },
-                to_node = new { type = "string", minLength = 1, maxLength = MaxNodeNameLength, description = "Destination node; default harness." },
+                to_node = new { type = "string", minLength = 1, maxLength = MaxNodeNameLength, description = "Node to put it on: harness or a device; default harness." },
                 to_path = new { type = "string", minLength = 1, maxLength = FileTools.MaxPathLength, description = "Destination file, under the same path rules." },
-                expected_sha256 = new { type = "string", pattern = "^[0-9a-f]{64}$", description = "Required digest of the destination being replaced." }
+                expected_sha256 = new { type = "string", pattern = "^[0-9a-f]{64}$", description = "Current digest of the destination being replaced: from a Harness refusal, or file_read metadata.sha256 on that node." }
             },
-            required = new[] { "from_path", "to_path" },
+            required = new[] { "from_node", "from_path", "to_node", "to_path" },
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
