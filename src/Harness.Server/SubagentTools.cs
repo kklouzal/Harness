@@ -90,13 +90,14 @@ internal static partial class SubagentTools
         additionalProperties = false
     });
 
+    // A wait may name handles (to on team): gemma4 names them unprompted ("tell me when both are done"), and advertising it
+    // ("with handles, theirs") measured no better (tool-tuning group 7, variant M2), so the text does not say so.
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
         "Delegate scoped work to helpers that share your workspace and tools, not your history. create (title, prompt) " +
         "returns a handle (queued past the active limit). status: how they are doing, with reports. send: message to handles " +
         "or children (new instructions, or more work, which resumes a finished helper); wakes it unless wake is false. " +
         "cancel stops and retire ends helpers, by handles. board: post message to the team; without message, read it. " +
-        "wait: final call; resumes you on the next report (for any) or all reports (for all; with handles, theirs), or after " +
-        "timeout minutes. " +
+        "wait: final call; resumes you on the next report (for any) or all reports (for all), or after timeout minutes. " +
         "Reports arrive by themselves; verify them.",
         SubagentInput, RequiresStrictArguments: false);
 
@@ -115,7 +116,7 @@ internal static partial class SubagentTools
         "send message to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
         "false; needs no reply. board: post message to all (to: #n replies to post n, telling its author); without " +
         "message, read new posts or thread #n. wait: final call; resumes you on a message, the next report (for any) or " +
-        "all reports (for all; with to handles, theirs), or after timeout minutes.",
+        "all reports (for all), or after timeout minutes.",
         TeamInput, RequiresStrictArguments: false);
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions = [SubagentDefinition, TeamDefinition];
