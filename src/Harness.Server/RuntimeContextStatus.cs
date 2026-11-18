@@ -227,6 +227,10 @@ internal sealed class RuntimeContextStatusService(
         ("music", ["cloak_music"]),
     ];
 
+    // gemma4 writes options into its reply text instead of calling ask_user; this sentence in the turn's frame moved it
+    // where no ask_user description did (review/tool-tuning-20261117/ledger.md, group 6).
+    internal const string ChoiceRule = "When the user is to pick from options, call ask_user instead of listing them in text.";
+
     // A multi-user run's line ends with MultiUserChannel.FrameRule, the turn-level half of the prompt block's last rule; on
     // its own line when there are no tools.
     internal static string ToolUseNudge(IReadOnlyList<HarnessToolDefinition>? tools, bool multiUserChannel = false)
@@ -238,6 +242,7 @@ internal sealed class RuntimeContextStatusService(
             (areas.Length == 0 ? "" : $" ({string.Join(", ", areas)})") +
             ", call it now, before any reply text, and answer from its result. " +
             "Never claim an action, lookup or result you did not get from a tool this turn." +
+            (tools.Any(tool => tool.Name == AskUserTool.Name) ? " " + ChoiceRule : "") +
             (multiUserChannel ? " " + MultiUserChannel.FrameRule : "") + "\n";
     }
 

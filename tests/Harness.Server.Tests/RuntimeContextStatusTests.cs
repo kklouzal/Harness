@@ -617,17 +617,22 @@ public sealed class RuntimeContextStatusTests
         var plain = RuntimeContextStatusService.ToolUseNudge(HarnessToolCatalog.ForConversation(false, false));
         Assert.Equal("Tools come first: if a tool can do or answer the next message (web lookups, memory, schedules, files), " +
             "call it now, before any reply text, and answer from its result. " +
-            "Never claim an action, lookup or result you did not get from a tool this turn.\n", plain);
+            "Never claim an action, lookup or result you did not get from a tool this turn. " +
+            "When the user is to pick from options, call ask_user instead of listing them in text.\n", plain);
         var voice = RuntimeContextStatusService.ToolUseNudge(HarnessToolCatalog.ForConversation(false, true, cloakVoice: true));
         Assert.Contains("(web lookups, memory, schedules, files, streams, music)", voice);
         var text = RuntimeContextStatusService.ToolUseNudge(HarnessToolCatalog.ForConversation(false, true));
         Assert.Contains("(web lookups, memory, schedules, files, streams)", text);
         Assert.DoesNotContain("music", text);
         Assert.Contains("next message, call it now", RuntimeContextStatusService.ToolUseNudge([AskUserTool.ToolDefinition]));
+        // The choice rule follows ask_user: a member's catalogue has no ask_user and no rule.
+        Assert.EndsWith(RuntimeContextStatusService.ChoiceRule + "\n",
+            RuntimeContextStatusService.ToolUseNudge([AskUserTool.ToolDefinition]));
+        Assert.DoesNotContain("ask_user", RuntimeContextStatusService.ToolUseNudge(HarnessToolCatalog.ForConversation(true, false)));
         // Inside the frame, right before its closing line; a status without tools carries none.
         var status = new RuntimeContextStatusService();
         var framed = status.Create(1_000, 262_144, tools: HarnessToolCatalog.All);
-        Assert.EndsWith("from a tool this turn.\n[/Harness context status]", framed);
+        Assert.EndsWith(RuntimeContextStatusService.ChoiceRule + "\n[/Harness context status]", framed);
         Assert.DoesNotContain("Tools come first", status.Create(1_000, 262_144));
     }
 

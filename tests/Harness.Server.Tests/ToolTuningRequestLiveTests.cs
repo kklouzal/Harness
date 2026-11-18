@@ -128,8 +128,8 @@ public sealed class ToolTuningRequestLiveTests
             var tools = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(surface.Subagent, surface.Cloak, surface.Coding,
                 surface.Language, surface.Voice, surface.Nodes, surface.Ssh, surface.Audio, surface.Delegates, surface.Coding, surface.Ebay),
                 surface.MemoryLookups ? ChannelToolSwitches.Empty : MultiUserMemoryLookups.RetrievalTools.ToHashSet(StringComparer.Ordinal));
-            var frame1 = status.Create(11_111, ContextMaximum, ExecutionResourceBudget.Unknown, tools);
-            var frame2 = status.Create(22_222, ContextMaximum, ExecutionResourceBudget.Unknown, tools);
+            var frame1 = status.Create(11_111, ContextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel: surface.MultiUser);
+            var frame2 = status.Create(22_222, ContextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel: surface.MultiUser);
             var prefix = surface.MultiUser ? "[user: Ann]: " : "";
             var inputFrames = InputFrames(surface);
             var firstInput = inputFrames.Aggregate(prefix + "Reference turn one: \"quoted\" <tag> & 'apostrophe' + café ✓",
