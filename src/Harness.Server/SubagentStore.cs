@@ -381,11 +381,11 @@ internal sealed class SubagentStore(
             duplicate.Parameters.AddWithValue("prompt", arguments.Prompt!);
             if (await duplicate.ExecuteScalarAsync(token) is string existing)
                 throw new InvalidOperationException($"{existing} already has this title and task and is still on it; nothing was created. " +
-                    $"Wait for its report (team wait), or send it more with team send to {existing}.");
+                    $"Wait for its report (subagent wait), or send it more with subagent send to {existing}.");
         }
         if (created >= settings.CreationsPerRun)
             throw new InvalidOperationException($"Delegation limit reached: at most {settings.CreationsPerRun} subagents per parent run. " +
-                "Continue existing members with team send instead.");
+                "Continue existing members with subagent send instead.");
         if (settings.TeamTokenBudget > 0 && used >= settings.TeamTokenBudget)
             throw new InvalidOperationException(BudgetExhausted(used, settings.TeamTokenBudget) + " Nothing was created.");
         var handle = await UnusedHandleAsync(connection, transaction, team, arguments.Title!, members + 1, token);
@@ -1379,17 +1379,19 @@ internal sealed class SubagentStore(
                 reader.GetFieldValue<string[]>(3), reader.GetBoolean(4));
             outstanding |= children;
         }
+        var member = waiter.ParentConversationId is not null;
+        // A root messages and waits with subagent (it has no team tool); a member with team.
+        var tool = member ? SubagentTools.TeamName : SubagentTools.SubagentName;
         if (steered)
             throw new InvalidOperationException("Events were steered into this run. Process them and finish normally; " +
-                "reports and messages will still resume you. Do not call team wait again in this run.");
-        var member = waiter.ParentConversationId is not null;
+                $"reports and messages will still resume you. Do not call {tool} wait again in this run.");
         // A member that has asked nobody would sit out the whole default timeout for nothing: a message to it starts it again
         // after it has ended, so ending with its report loses nothing (measured on gemma4: it then reports, or asks first). A
         // wait given its own timeout is deliberate (a sibling's board post is never pushed, so its timeout is how a member
         // waits for one) and stands.
         if (!outstanding && (!member || (!exchanged && arguments.TimeoutMinutes is null)))
             throw new InvalidOperationException(waitingOnMe.Length > 0
-                ? $"Nothing to wait for: {string.Join(", ", waitingOnMe)} wait for your reply. Answer with team send."
+                ? $"Nothing to wait for: {string.Join(", ", waitingOnMe)} wait for your reply. Answer with {tool} send."
                 : member
                     ? "Nothing to wait for: you have sent no message in this run and none is pending. To need an answer first, team " +
                         "send your question, then wait; otherwise finish with your report (a later message starts you again)."
@@ -1697,14 +1699,16 @@ internal sealed class SubagentStore(
             }
         }
         var lines = new List<string>();
-        if (waiting.Length > 0) lines.Add($"Team: waiting for your reply: {string.Join(", ", waiting)} (answer with team send).");
+        // Those waiting are the caller's children, and every parent has subagent; a member also has team (its board tool).
+        if (waiting.Length > 0) lines.Add($"Team: waiting for your reply: {string.Join(", ", waiting)} (answer with subagent send).");
         foreach (var post in posts)
         {
             var text = string.Join(' ', post.Body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             if (text.Length > MaximumDigestLineCharacters) text = TextBounds.Truncate(text, MaximumDigestLineCharacters - 1) + "…";
             lines.Add($"Board #{post.Number} {post.Author}{(post.ReplyTo is { } replied ? $" (re #{replied})" : "")}: {text}");
         }
-        if (fresh > posts.Count) lines.Add($"Board: {fresh - posts.Count} more new posts (team board reads them).");
+        if (fresh > posts.Count) lines.Add($"Board: {fresh - posts.Count} more new posts " +
+            $"({(claim.IsSubagent ? SubagentTools.TeamName : SubagentTools.SubagentName)} board reads them).");
         if (budget > 0) lines.Add($"Team tokens this turn: {Compact(used)} of the {Compact(budget)} budget.");
         return lines.Count == 0 ? null : new(string.Join('\n', lines), posts.Count == 0 ? null : posts[^1].Number);
     }

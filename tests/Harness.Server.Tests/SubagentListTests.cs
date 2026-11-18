@@ -226,7 +226,7 @@ public sealed partial class SubagentStoreTests
             await f.Store.StatusAsync(f.Parent, status, [finished.Handle], f.Token);
             var listing = await f.ProviderTool(SubagentTools.SubagentName);
             await f.Store.StatusAsync(f.Parent, listing, null, f.Token);
-            var send = await f.ProviderTool(SubagentTools.TeamName);
+            var send = await f.ProviderTool(SubagentTools.SubagentName);
             await f.Store.SendAsync(f.Parent, send, new(SubagentTools.Send, Handles: [running.Handle], Message: "Hurry."), f.Token);
 
             async Task<string[]> Linked(string? subagent = null, Guid? tool = null, Guid? owner = null) =>

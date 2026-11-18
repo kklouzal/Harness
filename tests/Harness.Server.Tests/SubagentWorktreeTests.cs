@@ -535,10 +535,10 @@ public sealed partial class SubagentStoreTests
             var second45 = (await rig.Notices(wake: true))[^1];
             Assert.Contains(first.Handle, second45, StringComparison.Ordinal);
             Assert.DoesNotContain(second.Handle, second45, StringComparison.Ordinal);
-            // A parent waiting in team wait gets it with whatever ends the wait, not as a wake of its own.
+            // A parent waiting in subagent wait gets it with whatever ends the wait, not as a wake of its own.
             await f.Execute("UPDATE conversation_wakes SET delivered_at=clock_timestamp(),delivery_kind='observed',delivered_run_id=@run WHERE kind='team_notice'");
             await f.Execute("INSERT INTO team_waits(conversation_id,owner_user_id,run_id,tool_execution_id,mode) VALUES(@conversation,@owner,@run,@tool,'any')",
-                ("tool", await f.Tool(f.Parent, "team")));
+                ("tool", await f.Tool(f.Parent, "subagent")));
             await rig.Age(second.Conversation, 46);
             Assert.True((await rig.Remind()).Sent);
             Assert.Equal(0L, await f.AutonomousWakes(f.Parent.ConversationId));
@@ -761,7 +761,7 @@ public sealed partial class SubagentStoreTests
             await f.Complete(resumed, "Stopped in conflicts.");
             var refused = await Assert.ThrowsAsync<CodingConflictException>(() => rig.Merge(member.Handle));
             Assert.Contains($"{member.Handle} is in the middle of its own git_sync (rebase with conflicts)", refused.Message, StringComparison.Ordinal);
-            Assert.Contains("team send", refused.Message, StringComparison.Ordinal);
+            Assert.Contains("subagent send", refused.Message, StringComparison.Ordinal);
             Assert.Null((await rig.Branch(f.Parent.ConversationId)).SyncOperation);
             Assert.Equal("LIMIT = 20\n", await rig.File(f.Parent.ConversationId, "numbers.py"));
             var again = await rig.Resume(member, "Finish your sync.");

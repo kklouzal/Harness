@@ -52,15 +52,22 @@ internal static partial class SubagentTools
 
     // No self-evident property descriptions: every token here is paid on every provider call of every agent
     // (implementation-r1.md, catalogue measurement). Length bounds stay advertised (the chat template drops them).
+    // A root (or delegating member) manages and messages its members with this one tool: tool-tuning group 7 measured gemma4
+    // routing status, cancel and messages to the wrong tool of a subagent/team pair (review/tool-tuning-20261117/ledger.md).
+    // send, board and wait take the same arguments as team's, with handles for team's to.
     private static readonly JsonElement SubagentInput = JsonSerializer.SerializeToElement(new
     {
         type = "object",
         properties = new
         {
-            action = new { type = "string", @enum = new[] { Create, Status, Cancel, Retire } },
+            action = new { type = "string", @enum = new[] { Create, Status, Send, Cancel, Retire, Board, Wait } },
             title = new { type = "string", maxLength = MaxTitleCharacters },
             prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result." },
             handles = new { type = "string" },
+            message = new { type = "string", maxLength = SubagentSchema.MaximumMessageCharacters },
+            wake = new { type = "boolean" },
+            @for = new { type = "string", @enum = new[] { "any", "all" } },
+            timeout = new { type = "integer" },
             reasoning_effort = new { type = "string" }
         },
         required = new[] { "action" },
@@ -84,9 +91,12 @@ internal static partial class SubagentTools
     });
 
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
-        "Delegate scoped work to helpers that share your workspace and tools, not your history. create returns a handle " +
-        "(queued past the active limit). Reports arrive by themselves; verify them. Resume a finished helper with team send " +
-        "instead of a new one.",
+        "Delegate scoped work to helpers that share your workspace and tools, not your history. create (title, prompt) " +
+        "returns a handle (queued past the active limit). status: how they are doing, with reports. send: message to handles " +
+        "or children (new instructions, or more work, which resumes a finished helper); wakes it unless wake is false. " +
+        "cancel stops and retire ends helpers, by handles. board: post message to the team; without message, read it. " +
+        "wait: final call; resumes you on the next report (for any) or all reports (for all), or after timeout minutes. " +
+        "Reports arrive by themselves; verify them.",
         SubagentInput, RequiresStrictArguments: false);
 
     // Coding conversations that own a worktree (fixed per conversation): create also takes isolation and retire
@@ -99,6 +109,7 @@ internal static partial class SubagentTools
         SubagentDefinition.WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" })).InputSchema,
         RequiresStrictArguments: false);
 
+    // A member's messaging tool (members without subagent of their own have only this one; a delegating member has both).
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
         "send message to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
         "false; needs no reply. board: post message to all (to: #n replies to post n, telling its author); without " +
@@ -113,6 +124,12 @@ internal static partial class SubagentTools
         new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" };
 
     internal static bool IsKnown(string name) => name is SubagentName or TeamName;
+
+    // The recipients of send and the post of board: team's to, the subagent tool's handles.
+    private static string Recipients(string name) => name == SubagentName ? "handles" : "to";
+
+    private static IEnumerable<string> Applicable(string name, string action) =>
+        ActionProperties[action].Select(property => property == "to" ? Recipients(name) : property);
 
     private static readonly Dictionary<string, string[]> ActionProperties = new(StringComparer.Ordinal)
     {
@@ -144,7 +161,8 @@ internal static partial class SubagentTools
             return false;
         }
         string[] allowed = name == SubagentName
-            ? ["action", "title", "prompt", "handles", "reasoning_effort", "isolation", "discard_unmerged"]
+            ? ["action", "title", "prompt", "handles", "message", "reply_to", "wake", "for", "timeout", "reasoning_effort", "isolation",
+                "discard_unmerged"]
             : ["action", "to", "message", "reply_to", "wake", "for", "timeout"];
         if (!AttachmentToolJson.TryParseObject(json, name, allowed, out var document, out error))
             return false;
@@ -154,8 +172,10 @@ internal static partial class SubagentTools
             var action = root.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String
                 ? actionValue.GetString() : InferredAction(name, root);
             // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting. The one
-            // exception is a wait written with to: any|all, a frequent slip (measured on GB10) whose meaning is unambiguous.
-            if (action is not null && ActionProperties.TryGetValue(action, out var applicable))
+            // exception is a wait written with to (handles): any|all, a frequent slip (measured on GB10) whose meaning is unambiguous.
+            if (action is not null && ActionProperties.ContainsKey(action))
+            {
+                var applicable = Applicable(name, action).ToArray();
                 foreach (var property in root.EnumerateObject())
                     if (property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null
                         && !applicable.Contains(property.Name, StringComparer.Ordinal) && !WaitTarget(name, action, root, property))
@@ -163,14 +183,15 @@ internal static partial class SubagentTools
                         error = $"{property.Name} does not apply to {name} {action}, which takes {string.Join(", ", applicable)}.";
                         return false;
                     }
-            return name == SubagentName
+            }
+            return name == SubagentName && action is not (Send or Board or Wait)
                 ? TryParseSubagent(root, action, out arguments, out error)
-                : TryParseTeam(root, action, out arguments, out error);
+                : TryParseTeam(name, root, action, out arguments, out error);
         }
     }
 
-    private static bool WaitTarget(string name, string action, JsonElement root, JsonProperty property) => name == TeamName
-        && action == Wait && !root.TryGetProperty("for", out _) && property.Name == "to"
+    private static bool WaitTarget(string name, string action, JsonElement root, JsonProperty property) =>
+        action == Wait && !root.TryGetProperty("for", out _) && property.Name == Recipients(name)
         && property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() is "any" or "all";
 
     // A call without an action whose other properties belong to exactly one action means that action (a model often leaves
@@ -180,11 +201,12 @@ internal static partial class SubagentTools
         var present = root.EnumerateObject().Where(property => property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null)
             .Select(property => property.Name).ToArray();
         if (present.Length == 0) return null;
-        string[] candidates = name == SubagentName ? [Create, Status] : [Send, Board, Wait];
-        var matches = candidates.Where(action => present.All(property => ActionProperties[action].Contains(property, StringComparer.Ordinal))).ToArray();
-        // to and message fit both send and board: a post number (#n) means the board, anything else a send.
+        // The subagent tool's handles alone mean status (as before it also sent): a send or post needs message.
+        string[] candidates = name == TeamName ? [Send, Board, Wait] : present.Contains("message") ? [Send, Board] : [Create, Status, Wait];
+        var matches = candidates.Where(action => present.All(property => Applicable(name, action).Contains(property, StringComparer.Ordinal))).ToArray();
+        // Recipients and message fit both send and board: a post number (#n) means the board, anything else a send.
         if (matches is [Send, Board])
-            return root.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String && to.GetString()!.TrimStart().StartsWith('#')
+            return root.TryGetProperty(Recipients(name), out var to) && to.ValueKind == JsonValueKind.String && to.GetString()!.TrimStart().StartsWith('#')
                 ? Board : Send;
         return matches.Length == 1 ? matches[0] : null;
     }
@@ -225,24 +247,26 @@ internal static partial class SubagentTools
                 arguments = new(action, Handles: handles, DiscardUnmerged: discard);
                 return true;
             default:
-                error = "subagent action must be create, status, cancel or retire.";
+                error = "subagent action must be create, status, send, cancel, retire, board or wait.";
                 return false;
         }
     }
 
-    private static bool TryParseTeam(JsonElement root, string? action, out Arguments? arguments, out string? error)
+    private static bool TryParseTeam(string name, JsonElement root, string? action, out Arguments? arguments, out string? error)
     {
         arguments = null;
+        var recipients = Recipients(name);
         switch (action)
         {
             case Send:
-                if (!TryAddresses(root, "to", true, true, out var to, out error)
+                if (!TryAddresses(root, recipients, true, true, out var to, out error)
                     || !TryText(root, "message", SubagentSchema.MaximumMessageCharacters, true, out var message, out error))
                 {
                     // Live GB10 runs repeated a send without message several times on the generic refusal: show the call.
                     if (to is not null && error is not null && error.StartsWith("This action requires message", StringComparison.Ordinal))
-                        error = "team send needs message, the text to deliver; nothing was sent. Call it as " +
-                            JsonSerializer.Serialize(new { action = Send, to = string.Join(",", to), message = "..." }) + ".";
+                        error = $"{name} send needs message, the text to deliver; nothing was sent. Call it as " +
+                            JsonSerializer.Serialize(new Dictionary<string, string>
+                                { ["action"] = Send, [recipients] = string.Join(",", to), ["message"] = "..." }) + ".";
                     return false;
                 }
                 if (!TryWake(root, out var wake, out error)) return false;
@@ -253,9 +277,10 @@ internal static partial class SubagentTools
                 if (!TryText(root, "message", SubagentSchema.MaximumMessageCharacters, false, out var post, out error)
                     || !TryWake(root, out var replyWake, out error))
                     return false;
-                // The post replied to or read: to "#n" (as advertised), or reply_to (a common spelling, accepted unadvertised).
+                // The post replied to or read: to "#n" (as team advertises; handles for the subagent tool), or reply_to (a common
+                // spelling, accepted unadvertised).
                 int? replyTo = null;
-                if ((root.TryGetProperty("to", out var replyValue) && replyValue.ValueKind != JsonValueKind.Null)
+                if ((root.TryGetProperty(recipients, out var replyValue) && replyValue.ValueKind != JsonValueKind.Null)
                     || (root.TryGetProperty("reply_to", out replyValue) && replyValue.ValueKind != JsonValueKind.Null))
                 {
                     // A model may quote the number as "#7" or "7".
@@ -269,7 +294,7 @@ internal static partial class SubagentTools
                     };
                     if (!valid || number < 1)
                     {
-                        error = "team board to must be a board post number such as #7.";
+                        error = $"{name} board {recipients} must be a board post number such as #7.";
                         return false;
                     }
                     replyTo = number;
@@ -282,13 +307,13 @@ internal static partial class SubagentTools
                 arguments = new(Board, Message: post, Wake: replyWake, ReplyTo: replyTo);
                 return true;
             case Wait:
-                var all = !root.TryGetProperty("for", out var forValue) && root.TryGetProperty("to", out var toValue)
+                var all = !root.TryGetProperty("for", out var forValue) && root.TryGetProperty(recipients, out var toValue)
                     && toValue.ValueKind == JsonValueKind.String && toValue.GetString() == "all";
                 if (forValue.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
                 {
                     if (forValue.ValueKind != JsonValueKind.String || forValue.GetString() is not ("any" or "all"))
                     {
-                        error = "team wait for must be any or all.";
+                        error = $"{name} wait for must be any or all.";
                         return false;
                     }
                     all = forValue.GetString() == "all";
@@ -298,7 +323,7 @@ internal static partial class SubagentTools
                 {
                     if (timeoutValue.ValueKind != JsonValueKind.Number || !timeoutValue.TryGetInt32(out var minutes) || minutes < 1)
                     {
-                        error = "team wait timeout must be a whole number of minutes, at least 1.";
+                        error = $"{name} wait timeout must be a whole number of minutes, at least 1.";
                         return false;
                     }
                     timeout = minutes;

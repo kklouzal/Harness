@@ -191,7 +191,7 @@ public sealed partial class SubagentStoreTests
             var member = await f.Running(child);
             await f.Send(member, "parent", "Which branch?");
             await f.Wait(member);
-            Assert.Equal($"Team: waiting for your reply: {child.Handle} (answer with team send).", await TeamLines(f, f.Parent));
+            Assert.Equal($"Team: waiting for your reply: {child.Handle} (answer with subagent send).", await TeamLines(f, f.Parent));
         });
     }
 

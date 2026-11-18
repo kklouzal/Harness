@@ -33,7 +33,7 @@ public sealed partial class SubagentStoreTests
                 var parentClaim = inlineParent ? f.Parent with { ProviderType = ProviderTypes.Codex, ProviderBaseUrl = null } : f.Parent;
                 var create = new HarnessToolCall("delegate-once", SubagentTools.SubagentName,
                     "{\"action\":\"create\",\"title\":\"Bounded review\",\"prompt\":\"Inspect the assigned contract and report verified findings.\"}");
-                var wait = new HarnessToolCall("wait-for-child", SubagentTools.TeamName, "{\"action\":\"wait\",\"for\":\"all\"}");
+                var wait = new HarnessToolCall("wait-for-child", SubagentTools.SubagentName, "{\"action\":\"wait\",\"for\":\"all\"}");
                 var parentTurns = 0;
                 var parentExecutor = new ChildExecutor(parentClaim.ProviderType, async request =>
                 {
@@ -158,7 +158,7 @@ public sealed partial class SubagentStoreTests
                 {
                     turns++;
                     if (turns == 1) return Task.FromResult(new HarnessTurnResult(null, null, null, null,
-                        [new("misordered-wait", SubagentTools.TeamName, "{\"action\":\"wait\"}"),
+                        [new("misordered-wait", SubagentTools.SubagentName, "{\"action\":\"wait\"}"),
                          new("valid-create", SubagentTools.SubagentName, "{\"action\":\"create\",\"title\":\"Review\",\"prompt\":\"Inspect one boundary.\"}")],
                         new(null, null, null), HarnessFinishReason.ToolCalls));
                     Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
@@ -189,7 +189,7 @@ public sealed partial class SubagentStoreTests
                 {
                     turns++;
                     if (turns == 1) return Task.FromResult(new HarnessTurnResult(null, null, null, null,
-                        [new("empty-wait", SubagentTools.TeamName, "{\"action\":\"wait\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                        [new("empty-wait", SubagentTools.SubagentName, "{\"action\":\"wait\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
                     Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
                         && message.Content!.Contains("Nothing to wait for", StringComparison.Ordinal));
                     return Task.FromResult(new HarnessTurnResult(null, null, "Completed independent work.", null, [], new(null, null, null), HarnessFinishReason.Completed));

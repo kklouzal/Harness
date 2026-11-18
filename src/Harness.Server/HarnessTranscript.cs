@@ -181,18 +181,20 @@ internal static class HarnessToolCatalog
         CronTools.ListToolDefinition,
         CronTools.EditToolDefinition,
         YieldUntilTool.ToolDefinition,
-        AskUserTool.ToolDefinition
-    }.Concat(SubagentTools.ToolDefinitions).ToArray());
+        AskUserTool.ToolDefinition,
+        SubagentTools.SubagentDefinition
+    });
 
-    // A subagent member keeps team and loses yield_until (team wait is its timed wait) and ask_user (it asks its parent,
-    // who is the user's liaison). One below the nesting limit when it was created keeps subagent (DelegatingChildTools);
-    // the class is fixed for the member's life, so its cached prefix stays valid.
+    // A subagent member gains team (it messages its parent and siblings; a root sends with subagent) and loses yield_until
+    // (team wait is its timed wait) and ask_user (it asks its parent, who is the user's liaison). One below the nesting limit
+    // when it was created keeps subagent too (DelegatingChildTools); the class is fixed for the member's life, so its cached
+    // prefix stays valid.
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
         Array.AsReadOnly(All
             .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name))
-            .ToArray());
+            .Append(SubagentTools.TeamDefinition).ToArray());
     internal static readonly IReadOnlyList<HarnessToolDefinition> DelegatingChildTools =
-        Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).ToArray());
+        Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition).ToArray());
 
     // A coding conversation's root catalogue: subagent also takes isolation (create) and discard_unmerged (retire)
     // (docs/design/subagents.md#isolated-worktree-members). Same order as All, so only that one definition differs.
@@ -206,7 +208,7 @@ internal static class HarnessToolCatalog
     // language capabilities to conversations that do not currently have them. Where a tool has a
     // coding variant, the variant (a superset of its properties) is the known one.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
-        Array.AsReadOnly(CodingRootTools.Concat(GitTools.DelegatorDefinitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
+        Array.AsReadOnly(CodingRootTools.Append(SubagentTools.TeamDefinition).Concat(GitTools.DelegatorDefinitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
             .Concat(LanguageTools.Definitions).Concat(NodeTools.DeviceDefinitions).Append(SshTool.ToolDefinition)
             .Append(GenerateAudioTool.ToolDefinition).Append(EbayTool.ToolDefinition).ToArray());
 

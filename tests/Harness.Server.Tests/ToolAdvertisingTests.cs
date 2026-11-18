@@ -7,6 +7,10 @@ namespace Harness.Server.Tests;
 // successfully. No example invokes a provider, modifies files or schedules work.
 public sealed class ToolAdvertisingTests
 {
+    // Every foreground tool some role is offered: the root catalogue, then team, which only members have (a root sends with
+    // subagent).
+    internal static readonly IReadOnlyList<HarnessToolDefinition> Offered = [.. HarnessToolCatalog.All, SubagentTools.TeamDefinition];
+
     public static IEnumerable<object[]> Examples()
     {
         const string id = "11111111-1111-4111-8111-111111111111";
@@ -52,7 +56,7 @@ public sealed class ToolAdvertisingTests
     [MemberData(nameof(Examples))]
     public void EachToolAdvertisesAnActionableTriggerAndItsExampleParses(string name, string trigger, string json)
     {
-        var tool = Assert.Single(HarnessToolCatalog.All, item => item.Name == name);
+        var tool = Assert.Single(Offered, item => item.Name == name);
         Assert.Contains(trigger, tool.Description, StringComparison.Ordinal);
         Assert.True(Parse(name, json), $"The selection example for {name} must satisfy the real argument parser.");
     }
@@ -60,8 +64,8 @@ public sealed class ToolAdvertisingTests
     [Fact]
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
-        Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(33, HarnessToolCatalog.All.Count);
+        Assert.Equal(Offered.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
+        Assert.Equal(32, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
@@ -69,14 +73,15 @@ public sealed class ToolAdvertisingTests
     {
         Assert.Equal(30, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool =>
-            tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name));
+            tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition);
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
         foreach (var child in HarnessToolCatalog.ChildTools)
         {
-            var parent = Assert.Single(HarnessToolCatalog.All, tool => tool.Name == child.Name);
+            var parent = Assert.Single(Offered, tool => tool.Name == child.Name);
             Assert.Same(parent, child);
         }
-        Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SubagentTools.TeamName);
+        // A root messages its members with subagent; team is a member's tool.
+        Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == SubagentTools.TeamName);
         // The parent still has normal timer/clarification capability.
         Assert.Contains(HarnessToolCatalog.All, tool => tool.Name == YieldUntilTool.Name);
         Assert.Contains("blocking choice", AskUserTool.ToolDefinition.Description);

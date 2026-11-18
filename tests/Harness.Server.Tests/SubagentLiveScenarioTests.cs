@@ -22,10 +22,10 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
         1. In one turn, create two subagents with the subagent tool:
            - title "Capital", prompt: "What is the capital of Australia? Reply with the city name only."
            - title "Arithmetic", prompt: "Before you compute anything, ask your parent (team send to parent) whether they want the result in words or in digits, then team wait. When the answer arrives, compute 17*23 in that format and reply with the result only."
-           Then call team wait with for "all".
-        2. When the Arithmetic subagent asks its question, answer it with team send: "digits". Then team wait for all again.
-        3. When both reports have arrived, continue the Arithmetic subagent with team send (do not create a new one):
-           "Now also compute 19*21, digits only." Then team wait.
+           Then call subagent wait with for "all".
+        2. When the Arithmetic subagent asks its question, answer it with subagent send: "digits". Then subagent wait for all again.
+        3. When both reports have arrived, continue the Arithmetic subagent with subagent send (do not create a new one):
+           "Now also compute 19*21, digits only." Then subagent wait.
         4. When its second report arrives, reply to me with one line: the capital, 17*23 and 19*21.
         """;
 

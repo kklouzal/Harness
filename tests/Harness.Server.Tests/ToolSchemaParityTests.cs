@@ -132,7 +132,9 @@ public sealed class ToolSchemaParityTests
         [
             """{"action":"create","title":"Review parser","prompt":"Report edge cases.","reasoning_effort":"high"}""",
             """{"action":"status","handles":"review-parser-1"}""",
-            """{"action":"retire","handles":"review-parser-1"}"""
+            """{"action":"retire","handles":"review-parser-1"}""",
+            """{"action":"send","handles":"children","message":"Stop.","wake":false}""",
+            """{"action":"wait","for":"all","timeout":5}"""
         ],
         ["team"] =
         [
@@ -141,18 +143,21 @@ public sealed class ToolSchemaParityTests
         ]
     };
 
-    public static IEnumerable<object[]> Tools() => HarnessToolCatalog.All.Select(tool => new object[] { tool.Name });
+    // The root catalogue plus team, which only members are offered.
+    private static readonly IReadOnlyList<HarnessToolDefinition> Catalog = [.. HarnessToolCatalog.All, SubagentTools.TeamDefinition];
+
+    public static IEnumerable<object[]> Tools() => Catalog.Select(tool => new object[] { tool.Name });
 
     [Fact]
     public void CoverageExistsForExactlyTheAdvertisedCatalog() =>
-        Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name).Order(StringComparer.Ordinal),
+        Assert.Equal(Catalog.Select(tool => tool.Name).Order(StringComparer.Ordinal),
             Coverage.Keys.Order(StringComparer.Ordinal));
 
     [Theory]
     [MemberData(nameof(Tools))]
     public void ParserAcceptsEveryAdvertisedPropertyForSchemaValidValues(string name)
     {
-        var tool = HarnessToolCatalog.All.Single(item => item.Name == name);
+        var tool = Catalog.Single(item => item.Name == name);
         var used = new HashSet<string>(StringComparer.Ordinal);
         foreach (var example in Coverage[name])
         {
@@ -220,7 +225,7 @@ public sealed class ToolSchemaParityTests
     [MemberData(nameof(Tools))]
     public void EnumValuesAcceptCaseAndWhitespaceVariantsOnlyThroughTheNormalizer(string name)
     {
-        var tool = HarnessToolCatalog.All.Single(item => item.Name == name);
+        var tool = Catalog.Single(item => item.Name == name);
         var properties = tool.InputSchema.GetProperty("properties");
         foreach (var example in Coverage[name])
         {
@@ -255,7 +260,7 @@ public sealed class ToolSchemaParityTests
     }
 
     private static RunWorker.ToolAdmission Admit(string name, string arguments) =>
-        RunWorker.AdmitToolCall(new HarnessToolCall("parity", name, arguments), "Test", HarnessToolCatalog.All);
+        RunWorker.AdmitToolCall(new HarnessToolCall("parity", name, arguments), "Test", Catalog);
 
     // A small validator for the JSON Schema subset the catalog uses. It is an
     // independent oracle for "the example is what the schema advertises".

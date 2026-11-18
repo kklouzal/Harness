@@ -79,8 +79,9 @@ context (never the system prompt or tool list), so provider prefix caches keep h
 
 ## Tools and catalogue
 
-Two tools, fixed per role: `subagent` (the root, and members created below the depth limit) and `team` (every agent:
-`send`, `board`, `wait`). Their schemas are static: the
+Two tools, fixed per role: `subagent` (the root, and members created below the depth limit) and `team` (every member:
+`send`, `board`, `wait`). The root's `subagent` also takes `send`, `board` and `wait` (with `handles` for `to`), and the
+root has no `team` (tool-tuning group 7: gemma4 confused the pair); a delegating member has both. Their schemas are static: the
 reasoning effort is a validated string, not a per-provider enum (deviation D3 in the implementation record), so the
 catalogue, its continuation fingerprint and context counting stay identical everywhere and cache-stable. Members lose
 `yield_until` and `ask_user`, and `subagent` unless they may delegate. The member system block is one constant text per

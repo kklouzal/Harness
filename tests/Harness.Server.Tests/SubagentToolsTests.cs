@@ -175,12 +175,14 @@ public sealed class SubagentToolsTests
     public void DelegationToolsCostNoMoreThanTheFourTheyReplaced()
     {
         var before = ToolBytes(ScheduleTenDelegationTools);
-        var after = ToolBytes(SubagentTools.ToolDefinitions);
-        Assert.True(after <= before, $"subagent+team serialize to {after} bytes; the four subagent_* tools took {before}.");
+        // A root's delegation tool is subagent alone, with team's send, board and wait (tool-tuning group 7); team is a
+        // member's tool.
+        var after = ToolBytes([SubagentTools.SubagentDefinition]);
+        Assert.True(after <= before, $"subagent serializes to {after} bytes; the four subagent_* tools took {before}.");
         // The board and nesting added nothing for an agent that never delegates (measured in tokens on GB10:
         // implementation-r23.md section 4).
         var releaseOne = ToolBytes(ReleaseOneDelegationTools);
-        Assert.True(after <= releaseOne, $"subagent+team serialize to {after} bytes; release 1's took {releaseOne}.");
+        Assert.True(after <= releaseOne, $"subagent serializes to {after} bytes; release 1's took {releaseOne}.");
         // The whole root catalogue therefore does not grow either; a child's has team and no longer ask_user.
         Assert.True(ToolBytes(HarnessToolCatalog.ChildTools) < ToolBytes(HarnessToolCatalog.All));
     }
@@ -277,6 +279,42 @@ public sealed class SubagentToolsTests
         Assert.Equal(action, args!.Action);
         Reject(SubagentTools.TeamName, "{\"to\":\"all\"}"); // A send without its message.
         Reject(SubagentTools.SubagentName, "{\"title\":\"Capital\",\"handles\":\"capital-1\"}"); // Two actions' properties.
+    }
+
+    // A root messages, posts and waits with subagent itself (tool-tuning group 7): team's arguments, with handles for to.
+    [Fact]
+    public void SubagentSendsPostsAndWaitsWithHandlesForTo()
+    {
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"send\",\"handles\":\"children\",\"message\":\" Stop. \",\"wake\":false}", out var args, out var error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Send, Message: "Stop.", Wake: false), args! with { Handles = null });
+        Assert.Equal(["children"], args.Handles!);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"handles\":\"a-1,b-2\",\"message\":\"Also check returns.\"}", out args, out error), error);
+        Assert.Equal(SubagentTools.Send, args!.Action);
+        Assert.Equal(["a-1", "b-2"], args.Handles!);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"board\",\"handles\":\"#3\",\"message\":\"Agreed.\"}", out args, out error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Board, Message: "Agreed.", ReplyTo: 3), args);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"action\":\"wait\",\"for\":\"all\",\"timeout\":5}",
+            out args, out error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Wait, WaitForAll: true, TimeoutMinutes: 5), args);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"action\":\"wait\",\"handles\":\"all\"}",
+            out args, out error), error);
+        Assert.True(args!.WaitForAll);
+        // Handles alone still mean status; a send needs its message, and the refusal shows the call with handles.
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"handles\":\"a-1\"}", out args, out error), error);
+        Assert.Equal(SubagentTools.Status, args!.Action);
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"action\":\"send\",\"handles\":\"a-1\"}", out _, out error));
+        Assert.Equal("subagent send needs message, the text to deliver; nothing was sent. Call it as " +
+            "{\"action\":\"send\",\"handles\":\"a-1\",\"message\":\"...\"}.", error);
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\"}", out _, out error));
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"wait\",\"handles\":\"a-1\"}", out _, out error));
+        Assert.Equal("handles does not apply to subagent wait, which takes for, timeout.", error);
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"status\",\"message\":\"x\"}", out _, out error));
     }
 
     [Fact]

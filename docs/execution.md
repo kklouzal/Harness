@@ -15,7 +15,7 @@
 | Compiler/type-checker problems, semantic navigation | `diagnostics`, `code_navigate`; offered while a [language pack](language-packs.md) is installed. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
-| Parallel bounded analysis/work, continued with its context | `subagent` (create, status, cancel, retire) and `team` (send, wait); see [Subagents](#subagents). |
+| Parallel bounded analysis/work, continued with its context | `subagent` (create, status, send, cancel, retire, board, wait); a member messages with `team` (send, board, wait); see [Subagents](#subagents). |
 | User decision required | `ask_user`; persist the question and end the turn. |
 
 The fixed catalogue and each tool’s parser are authoritative for exact fields. Unknown/duplicate fields and invalid combinations are rejected before execution; tools do not gain an arbitrary JSON escape hatch because another tool accepts code.
@@ -439,7 +439,7 @@ When responding to isolated work, the composer uses the originating question or 
 
 An agent delegates scoped work to **subagents**: helper agents that share its workspace, permissions, provider and model, but not its transcript. A conversation's subagents form its **team**; each **member** has a short **handle** (title words plus the team's next number, e.g. `parser-audit-2`, never reused within the team) by which agents address it and reports name it. A member is one conversation that holds its whole history; each run of it (its start, or a later resumption) is an **activation**. Design: [subagents](design/subagents.md).
 
-**Tools.** Two tools replace the four `subagent_*` tools of schema 10, at no more per-call schema cost:
+**Tools.** Two tools replace the four `subagent_*` tools of schema 10, at no more per-call schema cost. A root agent has `subagent` alone, with team's actions on it (`send`, `board` and `wait`, `handles` in place of `to`): gemma4 routed status questions, cancels and messages to the wrong tool of the pair (tool-tuning group 7, `review/tool-tuning-20261117/ledger.md`). `team` is a member's tool; a member that may delegate has both. Below, `team send`, `team board` and `team wait` name those actions on either tool:
 
 | Tool | Actions |
 |---|---|

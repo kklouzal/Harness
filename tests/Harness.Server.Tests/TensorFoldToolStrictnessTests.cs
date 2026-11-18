@@ -68,11 +68,11 @@ public sealed class TensorFoldToolStrictnessTests
         AssertTools(HarnessToolCatalog.All, probe.RootElement.GetProperty("tools"), tensorFold: true);
         foreach (var tool in tools)
         {
-            var parent = Assert.Single(HarnessToolCatalog.All, item => item.Name == tool.Name);
+            var parent = Assert.Single(ToolAdvertisingTests.Offered, item => item.Name == tool.Name);
             Assert.Equal(parent.RequiresStrictArguments, tool.RequiresStrictArguments);
             Assert.Equal(!RuntimeValidated.Contains(tool.Name), tool.RequiresStrictArguments);
         }
-        Assert.Equal(child ? 24 : 27, tools.Count(tool => !tool.RequiresStrictArguments));
+        Assert.Equal(child ? 24 : 26, tools.Count(tool => !tool.RequiresStrictArguments));
     }
 
     [Theory]
@@ -152,13 +152,13 @@ public sealed class TensorFoldToolStrictnessTests
     [MemberData(nameof(RuntimeValidatedTools))]
     public void EveryRelaxedToolRejectsOverlongArgumentsThroughActualAdmission(string name, string validJson)
     {
-        var tool = Assert.Single(HarnessToolCatalog.All, item => item.Name == name);
+        var tool = Assert.Single(ToolAdvertisingTests.Offered, item => item.Name == name);
         var property = tool.InputSchema.GetProperty("properties").EnumerateObject()
             .First(item => item.Value.TryGetProperty("maxLength", out _));
         var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(validJson)!;
         arguments[property.Name] = JsonSerializer.SerializeToElement(new string('x', property.Value.GetProperty("maxLength").GetInt32() + 1));
         var rejected = RunWorker.AdmitToolCall(new("test-call", name, JsonSerializer.Serialize(arguments)),
-            "TensorFold", HarnessToolCatalog.All);
+            "TensorFold", ToolAdvertisingTests.Offered);
         Assert.NotNull(rejected.Error);
         Assert.Equal(name, rejected.ExecutedName);
     }

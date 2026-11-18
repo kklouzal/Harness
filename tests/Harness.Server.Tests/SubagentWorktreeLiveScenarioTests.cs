@@ -28,7 +28,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
         1. Create these two subagents with the subagent tool (one create call each, never more), each with isolation "worktree":
            - title "Greeting", prompt: "In greeting.py, make greet return "Hello, <name>!" (add an exclamation mark after the name). Edit only greeting.py, with the file tools."
            - title "Numbers", prompt: "In numbers.py, add a function square(x) that returns x * x at the end of the file. Edit only numbers.py, with the file tools."
-           Once both exist, call team wait with for "all".
+           Once both exist, call subagent wait with for "all".
         2. When both reports have arrived, review each subagent's work with git_inspect (action diff, ref: its handle), then merge
            each into your branch with git_sync (action start, source: its handle).
         3. Reply with one line naming the files that changed.
@@ -40,13 +40,13 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
         1. Create these two subagents with the subagent tool (one create call each, never more), each with isolation "worktree":
            - title "Limit", prompt: "In numbers.py, change the first line to LIMIT = 20. Edit only that line, with the file tools."
            - title "Square", prompt: "In numbers.py, change the first line to LIMIT = 15 and add a function square(x) that returns x * x at the end of the file. Use the file tools."
-           Once both exist, call team wait with for "all".
+           Once both exist, call subagent wait with for "all".
         2. When both reports have arrived, merge the Limit subagent into your branch with git_sync (action start, source: its handle).
         3. Then merge the Square subagent the same way. Its change to the first line conflicts with the one you just merged: if
            git_sync reports conflicts, abort that sync (git_sync action abort) and send the Square subagent this message with
-           team send: "Your branch conflicts with your parent's. Bring your parent's branch into yours with git_sync (action
+           subagent send: "Your branch conflicts with your parent's. Bring your parent's branch into yours with git_sync (action
            start, source: parent), resolve the conflict in numbers.py by keeping LIMIT = 20 and your square function, then
-           git_sync action continue." Then team wait for all.
+           git_sync action continue." Then subagent wait for all.
         4. When it reports, review its work with git_inspect (action diff, ref: its handle) and merge it with git_sync (action
            start, source: its handle).
         5. Reply with one line: the first line of numbers.py and whether square exists.

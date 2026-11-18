@@ -279,7 +279,7 @@ internal sealed partial class CodingService
                 "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then merge.");
         var member = await ResolveMemberAsync(branch.OwnerUserId, parentConversationId, worktree.ConversationId, handle, cancellationToken);
         if (member.Running)
-            throw new CodingConflictException($"{handle} is running; only a subagent that is not running can be merged. Wait for its report (team wait) or cancel it.");
+            throw new CodingConflictException($"{handle} is running; only a subagent that is not running can be merged. Wait for its report (subagent wait) or cancel it.");
         if (member.Branch.SyncOperation is { } memberSync)
             throw new CodingConflictException(MidSyncRefusal(handle, memberSync));
         await ClaimSquashAsync(branch, member.Branch.ConversationId, handle, cancellationToken);
@@ -316,10 +316,10 @@ internal sealed partial class CodingService
     // Under the source conversation's row: the squash is claimed with its member while no other merge from that member is in
     // progress and the member is not running (an activation queued, running or unsettled).
     // A member stopped in its own git_sync (conflicts, between its runs) holds a half-rebased or half-merged worktree: merging
-    // that would commit its conflict markers. It finishes or aborts its sync first; the parent asks it with team send.
+    // that would commit its conflict markers. It finishes or aborts its sync first; the parent asks it with subagent send.
     private static string MidSyncRefusal(string handle, string operation) =>
         $"{handle} is in the middle of its own git_sync ({operation} with conflicts), so its work cannot be merged now. Ask it with " +
-        $"team send to finish it (git_sync continue) or abort it (git_sync abort), wait for its report, then merge.";
+        $"subagent send to finish it (git_sync continue) or abort it (git_sync abort), wait for its report, then merge.";
 
     private async Task ClaimSquashAsync(CodingBranch branch, Guid memberConversationId, string handle, CancellationToken cancellationToken)
     {

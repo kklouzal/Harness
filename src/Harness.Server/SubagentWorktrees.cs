@@ -171,7 +171,7 @@ internal static class SubagentWorktrees
             if (await reader.ReadAsync(token) && !reader.IsDBNull(0)) (unmerged, handle) = (reader.GetString(0), reader.GetString(1));
         if (discard || Unmerged.Parse(unmerged) is not { } work) return null;
         return $"not retired: {handle}'s unmerged work ({work.Describe()}). Merge it (git_inspect diff ref: {handle}, then git_sync start source: {handle}), "
-               + $"resume it with team send, or retire with discard_unmerged: true to delete it.";
+               + $"resume it with subagent send, or retire with discard_unmerged: true to delete it.";
     }
 
     /// <summary>
@@ -305,7 +305,7 @@ internal static class SubagentWorktrees
                 }
                 if (included.Count > MaximumReminderLines) text.Append(CultureInfo.InvariantCulture, $"- and {included.Count - MaximumReminderLines} more\n");
                 text.Append("For each: merge it (git_inspect diff ref: <handle> to review, then git_sync start source: <handle>), ")
-                    .Append("resume it (team send), or subagent retire with discard_unmerged: true.");
+                    .Append("resume it (subagent send), or subagent retire with discard_unmerged: true.");
                 // Without an authorizing parent run (none of them ever ran) there is nobody to remind; the marks pass anyway.
                 sent |= await NotifyAsync(connection, transaction, owner, family.Key.Parent, included.Select(candidate => candidate.Member).ToArray(),
                     wake: true, text.ToString(), token);

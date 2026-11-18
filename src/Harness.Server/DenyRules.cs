@@ -127,7 +127,7 @@ internal static class DenyRuleValidation
     internal const int MaxNoteLength = 2000;
 
     internal static IReadOnlySet<string> KnownToolNames { get; } = new HashSet<string>(
-        HarnessToolCatalog.All.Select(tool => tool.Name)
+        HarnessToolCatalog.All.Select(tool => tool.Name).Append(SubagentTools.TeamName)
             .Concat(CloakTools.Definitions.Concat(CloakTools.VoiceDefinitions).Select(tool => tool.Name)),
         StringComparer.Ordinal);
 
