@@ -128,6 +128,12 @@ internal static class ProviderThinkingProfiles
             "enable_thinking", [],
             "https://github.com/kklouzal/TensorFold/blob/6fde81066fbc216f6876cf77fed6078f4d7670f8/deploy/gb10/gemma4-chat-template-harness-20261119.jinja",
             ProviderReasoningReplayPolicy.CurrentUserTurn, true),
+        // The same with T4: thinking on opens the thought channel after a user turn (long multi-turn conversations
+        // otherwise produced an unnamed, unclosed channel). Same thinking contract.
+        new Definition("c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539",
+            "enable_thinking", [],
+            "https://github.com/kklouzal/TensorFold/blob/d393266eed97d67c47d9d98967279f63597ea9d8/deploy/gb10/gemma4-chat-template-harness-20261119-t4.jinja",
+            ProviderReasoningReplayPolicy.CurrentUserTurn, true),
         new Definition("45690185067ea25c073bff2d3e425a45ee2564d2bbf6cdf7d885e139d460b8e0",
             "thinking", [],
             "https://huggingface.co/deepseek-ai/DeepSeek-V3.1/resolve/c0781d039fb7a1ba2abc4add0bdc293e92d2b8db/tokenizer_config.json",

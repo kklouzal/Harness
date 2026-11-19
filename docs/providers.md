@@ -558,7 +558,10 @@ with the same contract. With thinking off it also prompts the empty thought chan
 a tool result, where Google's prompts none and gemma opened a channel itself and filled it
 with stray text (shown as reasoning although thinking was off); it re-renders that channel
 in the current turn so each tool step extends the previous prompt, and renders a message's
-text before its tool calls.
+text before its tool calls. Its T4 successor (`-20261119-t4.jinja`, SHA256 `c9bfe97c…`, same contract) also opens
+the thought channel after a user turn when thinking is on: in long multi-turn conversations the checkpoint otherwise
+opened an unnamed channel, wrote its reply inside and never closed it (an empty answer, or an unbounded channel that
+degenerated into repetition).
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.

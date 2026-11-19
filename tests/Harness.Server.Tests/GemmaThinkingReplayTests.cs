@@ -38,18 +38,19 @@ public sealed class GemmaThinkingReplayTests
         Assert.Empty(namedUnknown.SupportedSelections);
     }
 
-    // GB10's derived template (TensorFold 6fde8106) carries the same thinking and replay contract as Google's.
-    [Fact]
-    public async Task DerivedGb10TemplateKeepsGooglesThinkingContract()
+    // GB10's derived templates (TensorFold 6fde8106, and d393266e with T4) carry Google's thinking and replay contract.
+    [Theory]
+    [InlineData("gemma4-harness-20261119.jinja", "c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33", "6fde81066fbc216f6876cf77fed6078f4d7670f8")]
+    [InlineData("gemma4-harness-20261119-t4.jinja", "c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539", "d393266eed97d67c47d9d98967279f63597ea9d8")]
+    public async Task DerivedGb10TemplateKeepsGooglesThinkingContract(string fixture, string derived, string commit)
     {
         var template = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
-            "Fixtures", "gemma4-harness-20261119.jinja"), TestContext.Current.CancellationToken);
-        const string derived = "c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33";
+            "Fixtures", fixture), TestContext.Current.CancellationToken);
         Assert.Equal(derived, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(template))));
         var profile = ProviderThinkingProfiles.FromTemplate(template);
         var google = ProviderThinkingProfiles.FromTemplateFingerprint(Fingerprint);
         Assert.Equal(derived, profile.TemplateSha256);
-        Assert.Contains("/kklouzal/TensorFold/blob/6fde81066fbc216f6876cf77fed6078f4d7670f8/", profile.SourceUri);
+        Assert.Contains($"/kklouzal/TensorFold/blob/{commit}/", profile.SourceUri);
         Assert.Equal(google.ReasoningReplayField, profile.ReasoningReplayField);
         Assert.Equal(google.ReplayPolicy, profile.ReplayPolicy);
         Assert.Equal(google.SupportsReasoningWithTools, profile.SupportsReasoningWithTools);

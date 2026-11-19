@@ -30,6 +30,9 @@ template override. Preserve its bytes, including whitespace, when copying it.
 derived copy at TensorFold `6fde81066fbc216f6876cf77fed6078f4d7670f8`
 (`deploy/gb10/gemma4-chat-template-harness-20261119.jinja`), SHA256
 `c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33`. Same rule: copy bytes exactly.
+`gemma4-harness-20261119-t4.jinja` is the same with T4 (thinking on opens the thought channel after a user turn),
+TensorFold `d393266eed97d67c47d9d98967279f63597ea9d8`, SHA256
+`c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539`; GB10's template since 2026-11-19 (second swap).
 
 ## Project-check outputs
 

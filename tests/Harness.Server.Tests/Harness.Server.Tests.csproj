@@ -23,6 +23,7 @@
     <Content Include="Fixtures/video-view.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/gemma4-google-4d7ae498.jinja" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/gemma4-harness-20261119.jinja" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/gemma4-harness-20261119-t4.jinja" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-lsp-server.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-formatter.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-check.mjs" CopyToOutputDirectory="PreserveNewest" />
