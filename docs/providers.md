@@ -552,6 +552,14 @@ not select this profile. Provider-default thinking and TensorFold's native
 unlimited budget remain unchanged. This integration contract does not by
 itself establish that a model will avoid repeated tool calls.
 
+GB10 serves a derived copy of that template since 2026-11-19 (TensorFold
+`deploy/gb10/gemma4-chat-template-harness-20261119.jinja`, SHA256 `c59098e2…`), qualified
+with the same contract. With thinking off it also prompts the empty thought channel after
+a tool result, where Google's prompts none and gemma opened a channel itself and filled it
+with stray text (shown as reasoning although thinking was off); it re-renders that channel
+in the current turn so each tool step extends the previous prompt, and renders a message's
+text before its tool calls.
+
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
 The nullable catalog field `reasoningEffortAliases` records supported earlier spellings;

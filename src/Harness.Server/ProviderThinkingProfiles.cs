@@ -122,6 +122,12 @@ internal static class ProviderThinkingProfiles
             "enable_thinking", [],
             "https://huggingface.co/google/gemma-4-26B-A4B-it/resolve/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/chat_template.jinja",
             ProviderReasoningReplayPolicy.CurrentUserTurn, true),
+        // GB10's template since 2026-11-19: Google's above with the thinking-off empty thought channel also prompted after
+        // tool results (and replayed in the current turn), and OpenAI-form text before its calls. Same thinking contract.
+        new Definition("c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33",
+            "enable_thinking", [],
+            "https://github.com/kklouzal/TensorFold/blob/6fde81066fbc216f6876cf77fed6078f4d7670f8/deploy/gb10/gemma4-chat-template-harness-20261119.jinja",
+            ProviderReasoningReplayPolicy.CurrentUserTurn, true),
         new Definition("45690185067ea25c073bff2d3e425a45ee2564d2bbf6cdf7d885e139d460b8e0",
             "thinking", [],
             "https://huggingface.co/deepseek-ai/DeepSeek-V3.1/resolve/c0781d039fb7a1ba2abc4add0bdc293e92d2b8db/tokenizer_config.json",

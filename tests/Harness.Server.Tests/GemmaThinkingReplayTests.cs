@@ -38,6 +38,29 @@ public sealed class GemmaThinkingReplayTests
         Assert.Empty(namedUnknown.SupportedSelections);
     }
 
+    // GB10's derived template (TensorFold 6fde8106) carries the same thinking and replay contract as Google's.
+    [Fact]
+    public async Task DerivedGb10TemplateKeepsGooglesThinkingContract()
+    {
+        var template = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
+            "Fixtures", "gemma4-harness-20261119.jinja"), TestContext.Current.CancellationToken);
+        const string derived = "c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33";
+        Assert.Equal(derived, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(template))));
+        var profile = ProviderThinkingProfiles.FromTemplate(template);
+        var google = ProviderThinkingProfiles.FromTemplateFingerprint(Fingerprint);
+        Assert.Equal(derived, profile.TemplateSha256);
+        Assert.Contains("/kklouzal/TensorFold/blob/6fde81066fbc216f6876cf77fed6078f4d7670f8/", profile.SourceUri);
+        Assert.Equal(google.ReasoningReplayField, profile.ReasoningReplayField);
+        Assert.Equal(google.ReplayPolicy, profile.ReplayPolicy);
+        Assert.Equal(google.SupportsReasoningWithTools, profile.SupportsReasoningWithTools);
+        Assert.Equal(google.SupportsTools, profile.SupportsTools);
+        Assert.Equal(google.ToolChatSelections, profile.ToolChatSelections);
+        Assert.Equal(google.Toggle.Keyword, profile.Toggle.Keyword);
+        // The bridge reports it the way it reports Google's: the native control agrees with the pin.
+        using var metadata = JsonDocument.Parse(Metadata(derived, 1, "gemma4-26b"));
+        Assert.Equal(derived, ProviderThinkingProfiles.FromMetadata(ProviderTypes.TensorFold, metadata.RootElement).TemplateSha256);
+    }
+
     // The running model's own template (2026-11-01) matches no pin, so the launcher's facts decide.
     private const string UnpinnedTemplate = "24d32be0f96bbea1b9e1afd89e19bd4a632ab567c90555c7284be65f5e7f7609";
 

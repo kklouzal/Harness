@@ -26,6 +26,11 @@ The pinned Hugging Face tree identifies its Git blob as
 This is immutable test input for the exact model-profile identity, not a runtime
 template override. Preserve its bytes, including whitespace, when copying it.
 
+`gemma4-harness-20261119.jinja` is GB10's production template since 2026-11-19, the
+derived copy at TensorFold `6fde81066fbc216f6876cf77fed6078f4d7670f8`
+(`deploy/gb10/gemma4-chat-template-harness-20261119.jinja`), SHA256
+`c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33`. Same rule: copy bytes exactly.
+
 ## Project-check outputs
 
 `project-checks/` holds unmodified output of the real tools, captured on 2026-10-28 from
