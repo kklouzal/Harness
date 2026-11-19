@@ -4787,6 +4787,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // successful transaction, so mirror that orchestration boundary here.
                 broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
 
+                // Wait for the collector to drain the four expected notifications (a fixed 100 ms wait raced it under a
+                // loaded suite), then keep the same 100 ms window open so an extra notification is still counted.
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (Volatile.Read(ref durableNotifications) < 4 && DateTime.UtcNow < deadline)
+                    await Task.Delay(10);
                 await Task.Delay(100);
                 collectorCancellation.Cancel();
                 await collector;
