@@ -2644,6 +2644,9 @@ try {
       await stop.click()
       await banner.getByRole('button', { name: 'Stopping…', exact: true }).waitFor()
       assert.equal(await banner.getByRole('alert').count(), 0)
+      // "Stopping…" shows on click, before the request reaches the fixture: wait for it to be recorded (a loaded gate
+      // asserted first once, 2026-11-16).
+      for (const until = Date.now() + 10_000; (state.cancelledRuns?.length ?? 0) < 2 && Date.now() < until;) await page.waitForTimeout(50)
       // Both requests named the child's run, never the parent's.
       assert.deepEqual(state.cancelledRuns, [subagentIds.running, subagentIds.running])
       await shot('subagents-desktop-stopping')
