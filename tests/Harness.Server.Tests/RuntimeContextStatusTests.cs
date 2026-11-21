@@ -675,6 +675,31 @@ public sealed class RuntimeContextStatusTests
         Assert.Equal(frame.Content, Assert.Single(recorded));
     }
 
+    // A cron run's status names the scheduler's deadline (ScheduledRunTimeLimit) before its closing marker, in the recorded frame.
+    [Fact]
+    public async Task ACronRunRecordsItsDeadlineInItsStatus()
+    {
+        var input = Guid.NewGuid();
+        var recorded = new List<string>();
+        var line = ScheduledRunTimeLimit.StatusLine(new DateTime(2026, 11, 20, 19, 0, 0, DateTimeKind.Utc), 3_600, InstanceTimeZone.Named("UTC"));
+        Assert.Equal("Scheduled run: 60-minute limit, ends 2026-11-20 19:00 UTC. Pace the work so the final reply is written before then.", line);
+        var sink = new RuntimeStatusSink(TestWorkspaces.Owner, input, false, (_, content, _) =>
+        {
+            recorded.Add(content);
+            return Task.FromResult(true);
+        }, scheduleLine: line);
+        var messages = new List<HarnessMessage> { HarnessMessage.Instruction("policy"), HarnessMessage.User("Sweep.").WithSource(input) };
+
+        var prepared = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, new RecordingMetrics(),
+            new StaticRuntimeSettingsAccessor(50), new RuntimeContextStatusService(), new RecordingCapability(_ => Task.FromResult(true)),
+            CancellationToken.None, statusSink: sink);
+
+        var frame = Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
+        Assert.EndsWith(line + "\n[/Harness context status]", frame.Content, StringComparison.Ordinal);
+        Assert.Equal(frame.Content, Assert.Single(recorded));
+    }
+
     private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => utcNow;

@@ -78,14 +78,16 @@ internal sealed class CronDelivery(
         string? error, reply;
         Guid? originConversation, originEvent, targetBinding;
         string? targetUnavailable, targetName;
-        bool asked, yielded, repeatedFailure, voice, reachable, originBusy, superseded;
+        bool asked, yielded, repeatedFailure, voice, reachable, originBusy, superseded, timedOut;
+        int maxRunSeconds;
         DateTime endedAt;
         await using (var command = new NpgsqlCommand($"""
             SELECT cr.run_id, j.id, j.prompt, r.status, r.error, origin.id, origin_event.id,
                 (SELECT content FROM messages m WHERE m.run_id=r.id AND m.role='assistant' ORDER BY m.run_sequence DESC, m.id DESC LIMIT 1),
                 EXISTS (SELECT 1 FROM tool_executions t WHERE t.run_id=r.id AND t.provider_tool_name='ask_user' AND t.status='succeeded'),
                 EXISTS (SELECT 1 FROM tool_executions t WHERE t.run_id=r.id AND t.provider_tool_name='yield_until' AND t.status='succeeded'),
-                COALESCE((SELECT previous_run.status='failed' FROM cron_job_runs previous
+                -- A timed-out run counts as a failure here: its result was lost the same way.
+                COALESCE((SELECT previous_run.status='failed' OR previous.timed_out_at IS NOT NULL FROM cron_job_runs previous
                     JOIN runs previous_run ON previous_run.id=previous.run_id
                     WHERE previous.cron_job_id=j.id AND (previous.created_at, previous.run_id) < (cr.created_at, cr.run_id)
                     ORDER BY previous.created_at DESC, previous.run_id DESC LIMIT 1), FALSE),
@@ -105,7 +107,8 @@ internal sealed class CronDelivery(
                 EXISTS (SELECT 1 FROM cron_job_runs newer
                     WHERE newer.cron_job_id=j.id AND newer.delivery='delivered'
                       AND (newer.created_at, newer.run_id) > (cr.created_at, cr.run_id)),
-                j.delivery_binding_id, {BindingUnavailableSql("target", "target_route", "j.agent_id")}, target.display_name
+                j.delivery_binding_id, {BindingUnavailableSql("target", "target_route", "j.agent_id")}, target.display_name,
+                cr.timed_out_at IS NOT NULL, j.max_run_duration_seconds
             FROM cron_jobs j
             JOIN cron_job_runs cr ON cr.cron_job_id=j.id
             JOIN runs r ON r.id=cr.run_id AND r.owner_user_id=j.owner_user_id
@@ -146,6 +149,8 @@ internal sealed class CronDelivery(
             targetBinding = reader.IsDBNull(16) ? null : reader.GetGuid(16);
             targetUnavailable = reader.IsDBNull(17) ? null : reader.GetString(17);
             targetName = reader.IsDBNull(18) ? null : reader.GetString(18);
+            timedOut = reader.GetBoolean(19);
+            maxRunSeconds = reader.GetInt32(20);
         }
 
         var preview = Preview(prompt);
@@ -153,7 +158,9 @@ internal sealed class CronDelivery(
         string? body = null;
         string? nothing = status switch
         {
-            "cancelled" => "The run was cancelled.",
+            // The scheduler's own cancellation at the job's maximum duration is a lost result, reported once like a failure.
+            "cancelled" when timedOut && repeatedFailure => "The run ran out of time after a failure or timeout; the first of that series was reported.",
+            "cancelled" when !timedOut => "The run was cancelled.",
             "failed" when repeatedFailure => "The job failed again; its first failure was reported.",
             "succeeded" when asked => "The run asked a question; answer it in Run history.",
             "succeeded" when yielded => "The run paused itself; the reply of its continuation is delivered.",
@@ -161,9 +168,13 @@ internal sealed class CronDelivery(
             _ => null
         };
         if (nothing is null)
-            body = status == "failed"
-                ? $"The scheduled run failed: {TextBounds.Truncate(string.IsNullOrWhiteSpace(error) ? "no error was recorded" : error.Trim(), MaximumErrorLength)}"
-                : reply!.Trim();
+            body = status switch
+            {
+                "failed" => $"The scheduled run failed: {TextBounds.Truncate(string.IsNullOrWhiteSpace(error) ? "no error was recorded" : error.Trim(), MaximumErrorLength)}",
+                "cancelled" => $"The scheduled run reached its {ScheduledRunTimeLimit.Minutes(maxRunSeconds)} limit before it finished, " +
+                    "so it has no result this time.",
+                _ => reply!.Trim()
+            };
 
         string decision, detail;
         Guid? changedConversation = null;

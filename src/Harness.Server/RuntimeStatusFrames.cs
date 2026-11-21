@@ -280,8 +280,12 @@ internal static class RuntimeStatusFrames
 internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, bool recorded,
     Func<bool, string, CancellationToken, Task<bool>> record,
     Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
-    Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false)
+    Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
+    string? scheduleLine = null)
 {
+    /// <summary>A cron run's deadline line (ScheduledRunTimeLimit.StatusLine) for its new status.</summary>
+    internal string? ScheduleLine { get; } = scheduleLine;
+
     /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
     internal bool MultiUserChannel { get; } = multiUserChannel;
 

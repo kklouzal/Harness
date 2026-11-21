@@ -434,6 +434,7 @@ internal sealed record RunResumeState
     [JsonPropertyName("providerSteps")] public int ProviderSteps { get; init; }
     [JsonPropertyName("textualCorrections")] public int TextualCorrections { get; init; }
     [JsonPropertyName("outputLimitRecoveries")] public int OutputLimitRecoveries { get; init; }
+    // The final-reply notice (RunWorker.FinalReply: step limit or a cron run's time limit) is in the run's input.
     [JsonPropertyName("stepLimitNoticeSent")] public bool StepLimitNoticeSent { get; init; }
     // The empty-reasoning reseed in progress, so the resumed call is the identical request.
     [JsonPropertyName("retrySeed")] public int? RetrySeed { get; init; }

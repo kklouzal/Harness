@@ -77,3 +77,47 @@ internal static class RunStepLimit
         $"{providerLabel} reached this agent's step limit of {limit} provider {(limit == 1 ? "call" : "calls")}; " +
         "its final reply was tool-call markup returned as text, which did not run. Send a new message to continue.";
 }
+
+// A scheduled (cron) run's maximum duration, as a final reply rather than a silent cancellation. The scheduler cancels a run at
+// started_at + max_run_duration_seconds (CronJobStore.CancelTimedOutRunAsync); a run still working then has no result to deliver.
+// So once the wrap-up margin before that deadline is reached, the next provider call is the last one, exactly as for the step
+// limit (RunStepLimit): the same request with this notice appended, its tool calls answered with failed receipts, its reply the
+// run's result. The run's status frame also states the deadline, so the model can pace itself before that.
+internal static class ScheduledRunTimeLimit
+{
+    // A sixth of the limit, at most ten minutes: room for the final call to read the whole context and write the report.
+    internal static readonly TimeSpan MaximumWrapUpMargin = TimeSpan.FromMinutes(10);
+
+    internal static TimeSpan WrapUpMargin(int maxRunSeconds) =>
+        TimeSpan.FromSeconds(Math.Min(MaximumWrapUpMargin.TotalSeconds, maxRunSeconds / 6d));
+
+    internal static DateTime? WrapUpAt(DateTime? deadline, int? maxRunSeconds) =>
+        deadline is { } end && maxRunSeconds is { } seconds ? end - WrapUpMargin(seconds) : null;
+
+    internal static string Minutes(int maxRunSeconds) =>
+        $"{Math.Max(1, (int)Math.Round(maxRunSeconds / 60d))}-minute";
+
+    internal static string NoticeReceipt(Guid runId) => $"time_limit:{runId:D}";
+
+    internal static string Notice(int maxRunSeconds) =>
+        "[Harness time limit]\n" +
+        $"This scheduled run is near its {Minutes(maxRunSeconds)} limit and this reply is the last one. " +
+        "The tools are still listed, but no tool call in this reply will run. Reply now with the final result from what " +
+        "you have so far, in the format the task asks for, and say briefly what was not covered.";
+
+    internal static string StatusLine(DateTime deadline, int maxRunSeconds, InstanceTimeZone.Value timeZone) =>
+        $"Scheduled run: {Minutes(maxRunSeconds)} limit, ends " +
+        $"{RuntimeContextStatusService.LocalDateTime(new DateTimeOffset(DateTime.SpecifyKind(deadline, DateTimeKind.Utc)), timeZone)}. " +
+        "Pace the work so the final reply is written before then.";
+
+    internal static string ToolRejection(int maxRunSeconds) =>
+        $"Not run: this scheduled run reached the end of its {Minutes(maxRunSeconds)} limit, so its final reply cannot use tools.";
+
+    internal static string ToolCallsFailure(string providerLabel, int maxRunSeconds, IEnumerable<string> toolNames) =>
+        $"{providerLabel} reached the end of this scheduled run's {Minutes(maxRunSeconds)} limit; its final reply requested " +
+        $"{string.Join(", ", toolNames.Distinct(StringComparer.Ordinal).Select(name => $"`{name}`"))}, which did not run.";
+
+    internal static string TextualToolCallFailure(string providerLabel, int maxRunSeconds) =>
+        $"{providerLabel} reached the end of this scheduled run's {Minutes(maxRunSeconds)} limit; its final reply was " +
+        "tool-call markup returned as text, which did not run.";
+}

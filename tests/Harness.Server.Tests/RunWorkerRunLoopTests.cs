@@ -262,6 +262,89 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // A cron run's claim carries the scheduler's deadline. Inside the wrap-up margin before it, the next provider call is
+        // the last: the time-limit notice, no tool runs, and a text reply is the run's successful result (no stop reason).
+        [PostgreSqlFact]
+        public async Task ACronRunNearItsTimeLimitGetsOneFinalReplyWithoutTools()
+        {
+            foreach (var answersWithText in new[] { true, false })
+            {
+                var fixture = await CreateFixture();
+                try
+                {
+                    await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                    {
+                        await connection.OpenAsync();
+                        await using var cron = new NpgsqlCommand("""
+                            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,next_run_at)
+                            SELECT @job,owner_user_id,agent_id,id,'Sweep.',86400,600,false,clock_timestamp()+interval '1 day'
+                            FROM conversations WHERE id=@conversation;
+                            INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
+                            SELECT @job,@run,owner_user_id,agent_id,id,clock_timestamp() FROM conversations WHERE id=@conversation;
+                            """, connection);
+                        cron.Parameters.AddWithValue("job", Guid.NewGuid());
+                        cron.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                        cron.Parameters.AddWithValue("run", fixture.RunId);
+                        await cron.ExecuteNonQueryAsync();
+                    }
+                    var requests = new List<JsonElement>();
+                    using var client = new HttpClient(new StubHandler(async request =>
+                    {
+                        using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                        requests.Add(body.RootElement.Clone());
+                        return Sse(HttpStatusCode.OK, answersWithText
+                            ? TextStream("Report: two listings checked; the rest were not covered.")
+                            : ToolStream("late", ExecTool.Name, "{\"command\":\"printf more\"}"));
+                    }));
+                    var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                    var workspace = Workspace(fixture);
+                    var runtime = new RecordingExecRuntime(workspace);
+                    var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
+                    Assert.Equal(600, claim.CronMaxRunSeconds);
+                    var started = await ScalarAsync<DateTime>(fixture.ConnectionString, "SELECT started_at FROM runs WHERE id=@id", fixture.RunId);
+                    Assert.Equal(started.AddSeconds(600), claim.CronDeadline);
+                    Assert.Equal(started.AddSeconds(500), claim.CronWrapUpAt);
+                    // Already inside the margin.
+                    claim = claim with { CronDeadline = DateTime.UtcNow.AddSeconds(30) };
+
+                    var run = () => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
+                        providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, execRuntime: runtime);
+                    if (answersWithText) await run();
+                    else Assert.Equal(ScheduledRunTimeLimit.ToolCallsFailure(label, 600, [ExecTool.Name]),
+                        (await Assert.ThrowsAsync<InvalidOperationException>(run)).Message);
+
+                    var request = Assert.Single(requests);
+                    Assert.Equal(ScheduledRunTimeLimit.Notice(600), RequestMessages(request)[^1].GetProperty("content").GetString());
+                    Assert.NotEqual(JsonValueKind.Undefined, request.GetProperty("tools").ValueKind);
+                    Assert.Equal(0, runtime.CallCount);
+                    Assert.Null(await ScalarAsync<string>(fixture.ConnectionString, "SELECT stop_reason FROM runs WHERE id=@id", fixture.RunId));
+                    var append = Assert.Single(await ReadInputAppendsAsync(fixture.ConnectionString, fixture.RunId));
+                    Assert.Equal(("internal_wake", ScheduledRunTimeLimit.NoticeReceipt(fixture.RunId)), (append.Origin, append.Receipt));
+                    if (answersWithText)
+                    {
+                        Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                    }
+                    else
+                    {
+                        var tool = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+                        Assert.Contains(ScheduledRunTimeLimit.ToolRejection(600), tool.ProviderResultContent, StringComparison.Ordinal);
+                    }
+                }
+                finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+            }
+        }
+
+        [Fact]
+        public void TheWrapUpMarginIsASixthOfTheLimitAndAtMostTenMinutes()
+        {
+            Assert.Equal(TimeSpan.FromSeconds(10), ScheduledRunTimeLimit.WrapUpMargin(60));
+            Assert.Equal(TimeSpan.FromMinutes(5), ScheduledRunTimeLimit.WrapUpMargin(1_800));
+            Assert.Equal(TimeSpan.FromMinutes(10), ScheduledRunTimeLimit.WrapUpMargin(3_600));
+            Assert.Equal(TimeSpan.FromMinutes(10), ScheduledRunTimeLimit.WrapUpMargin(30 * 86_400));
+            Assert.Null(ScheduledRunTimeLimit.WrapUpAt(null, 3_600));
+            Assert.Equal("60-minute", ScheduledRunTimeLimit.Minutes(3_600));
+        }
+
         [PostgreSqlFact]
         public async Task RunsSnapshotTheAgentStepLimitAtAdmission()
         {

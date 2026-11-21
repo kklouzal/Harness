@@ -731,7 +731,12 @@ internal sealed class RunWorker(
                       r.default_node_id, r.node_scope, r.disabled_tools,
                       EXISTS (SELECT 1 FROM cron_jobs job WHERE job.conversation_id=r.conversation_id),
                       candidate.resume_state,
-                      COALESCE((SELECT delegates FROM team_members WHERE conversation_id=r.conversation_id), FALSE);
+                      COALESCE((SELECT delegates FROM team_members WHERE conversation_id=r.conversation_id), FALSE),
+                      -- A cron run's limit; the scheduler cancels it at started_at plus that (CronJobStore's timeout wake).
+                      (SELECT job.max_run_duration_seconds FROM cron_job_runs cr
+                          JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
+                          WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
+                      r.started_at;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
@@ -758,7 +763,9 @@ internal sealed class RunWorker(
                 reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
                 reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
                 reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
-                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21))
+                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
+                reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
+                reader.IsDBNull(22) ? null : reader.GetInt32(22))
             : null;
     }
 
@@ -1199,10 +1206,15 @@ internal sealed class RunWorker(
             if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
             // The last allowed step keeps the same tools and tool choice (a stable,
             // cache-reusable prefix) and only appends the step-limit notice.
-            var finalStep = claim.StepLimit is int stepLimit && providerSteps >= stepLimit - 1;
-            if (finalStep && !stepLimitNoticeSent)
+            // A cron run near its maximum duration ends the same way (ScheduledRunTimeLimit), with its own texts.
+            var stepFinal = claim.StepLimit is int stepLimit && providerSteps >= stepLimit - 1;
+            var final = stepFinal ? FinalReply.ForSteps(claim.StepLimit!.Value)
+                : claim.CronWrapUpAt is { } wrapUpAt && (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime >= wrapUpAt
+                    ? FinalReply.ForTime(claim.CronMaxRunSeconds!.Value) : null;
+            // Once per run (persisted across a provider pause): the notice for whichever limit came first.
+            if (final is not null && !stepLimitNoticeSent)
             {
-                var notice = await PersistStepLimitNoticeAsync(connectionString, claim, cancellationToken);
+                var notice = await PersistFinalReplyNoticeAsync(connectionString, claim, final, cancellationToken);
                 messages.Add(HarnessMessage.User(notice));
                 preparedMaxCompletionTokens = null;
                 stepLimitNoticeSent = true;
@@ -1386,7 +1398,7 @@ internal sealed class RunWorker(
             }
             // A cut at the output limit is recovered below (OutputLimitContinuation).
             catch (Exception exception) when (
-                exception is IHarnessCompletionLimitFailure limit && !finalStep
+                exception is IHarnessCompletionLimitFailure limit && final is null
                 && outputLimitRecoveries < OutputLimitContinuation.MaxRecoveriesPerRun
                 && OutputLimitContinuation.CanRecover(limit))
             {
@@ -1603,7 +1615,7 @@ internal sealed class RunWorker(
                 if (TextualToolCall.Detect(turn.AssistantContent,
                         toolCatalog.Tools) is { } textualCall)
                 {
-                    var exhausted = finalStep || ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
+                    var exhausted = final is not null || ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
                     LogTextualToolCall(logger, claim, textualCall, textualToolCallCorrections, exhausted);
                     if (exhausted)
                     {
@@ -1614,9 +1626,9 @@ internal sealed class RunWorker(
                             cancellationToken);
                         deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                        throw finalStep
-                            ? await StepLimitFailureAsync(connectionString, claim,
-                                RunStepLimit.TextualToolCallFailure(providerLabel, claim.StepLimit!.Value), cancellationToken)
+                        throw final is not null
+                            ? await FinalReplyFailureAsync(connectionString, claim, final,
+                                final.TextualToolCallFailure(providerLabel), cancellationToken)
                             : new InvalidOperationException(TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
                     }
                     nonterminalNotice = TextualToolCall.Correction(textualCall);
@@ -1666,7 +1678,7 @@ internal sealed class RunWorker(
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken, voiceOutboxWakeSignal,
-                    finalStep ? RunStepLimit.StopReason : null);
+                    final?.StopReason);
                 await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
                 return;
             }
@@ -1687,12 +1699,11 @@ internal sealed class RunWorker(
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
             RejectNonTerminalCalls(acceptedCalls);
-            if (finalStep)
+            if (final is not null)
             {
                 for (var index = 0; index < acceptedCalls.Length; index++)
                     if (acceptedCalls[index].ArgumentError is null)
-                        acceptedCalls[index] = RejectAfterParsing(acceptedCalls[index],
-                            RunStepLimit.ToolRejection(claim.StepLimit!.Value));
+                        acceptedCalls[index] = RejectAfterParsing(acceptedCalls[index], final.ToolRejection);
             }
             foreach (var acceptedCall in acceptedCalls) LogCorrection(logger, claim, acceptedCall);
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
@@ -1729,9 +1740,9 @@ internal sealed class RunWorker(
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
             // The final step's calls are durable failed receipts; nothing runs.
-            if (finalStep)
-                throw await StepLimitFailureAsync(connectionString, claim, RunStepLimit.ToolCallsFailure(
-                    providerLabel, claim.StepLimit!.Value, acceptedCalls.Select(call => call.Call.Name)), cancellationToken);
+            if (final is not null)
+                throw await FinalReplyFailureAsync(connectionString, claim, final, final.ToolCallsFailure(
+                    providerLabel, acceptedCalls.Select(call => call.Call.Name)), cancellationToken);
 
             var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
@@ -5597,6 +5608,7 @@ internal sealed class RunWorker(
                 providerRuntimeSystemMessage.RuntimeSystemMessageTools, statusSink.MultiUserChannel);
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
+            if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
             if (RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
             {
@@ -6771,14 +6783,34 @@ internal sealed class RunWorker(
         return false;
     }
 
-    // Records the step-limit notice before the final provider call. A run that
+    /// <summary>The last provider call of a run that reached a limit: its step limit (RunStepLimit) or a cron run's
+    /// maximum duration (ScheduledRunTimeLimit). Only the step limit records a stop reason, which the transcript shows.</summary>
+    internal sealed record FinalReply(string Notice, Func<Guid, string> NoticeReceipt, string ToolRejection, string? StopReason,
+        string CapacityFailure, Func<string, IEnumerable<string>, string> ToolCallsFailure, Func<string, string> TextualToolCallFailure)
+    {
+        internal static FinalReply ForSteps(int limit) => new(RunStepLimit.Notice(limit), RunStepLimit.NoticeReceipt, RunStepLimit.ToolRejection(limit),
+            RunStepLimit.StopReason,
+            $"This run reached its step limit of {limit} provider calls, and Harness could not " +
+            "record the final summary notice because the run's input message is at its size limit.",
+            (label, tools) => RunStepLimit.ToolCallsFailure(label, limit, tools),
+            label => RunStepLimit.TextualToolCallFailure(label, limit));
+
+        internal static FinalReply ForTime(int maxRunSeconds) => new(ScheduledRunTimeLimit.Notice(maxRunSeconds), ScheduledRunTimeLimit.NoticeReceipt,
+            ScheduledRunTimeLimit.ToolRejection(maxRunSeconds), null,
+            $"This scheduled run reached the end of its {ScheduledRunTimeLimit.Minutes(maxRunSeconds)} limit, and Harness could not " +
+            "record the final summary notice because the run's input message is at its size limit.",
+            (label, tools) => ScheduledRunTimeLimit.ToolCallsFailure(label, maxRunSeconds, tools),
+            label => ScheduledRunTimeLimit.TextualToolCallFailure(label, maxRunSeconds));
+    }
+
+    // Records the final-reply notice before the last provider call. A run that
     // cannot record its notice stops explicitly.
-    private static async Task<string> PersistStepLimitNoticeAsync(
+    private static async Task<string> PersistFinalReplyNoticeAsync(
         string connectionString,
         RunClaim claim,
+        FinalReply final,
         CancellationToken cancellationToken)
     {
-        var notice = RunStepLimit.Notice(claim.StepLimit!.Value);
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -6791,36 +6823,37 @@ internal sealed class RunWorker(
         {
             AddActiveRunParameters(runLock, claim);
             if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
-                throw new InvalidOperationException("Run was no longer active while recording its step limit.");
+                throw new InvalidOperationException("Run was no longer active while recording its final-reply notice.");
         }
         var appended = await AppendHarnessNoticeAsync(connection, transaction, claim,
-            RunStepLimit.NoticeReceipt(claim.Id), notice, cancellationToken);
+            final.NoticeReceipt(claim.Id), final.Notice, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        if (!appended)
-            throw new InvalidOperationException(
-                $"This run reached its step limit of {claim.StepLimit.Value} provider calls, and Harness could not " +
-                "record the final summary notice because the run's input message is at its size limit.");
-        return notice;
+        if (!appended) throw new InvalidOperationException(final.CapacityFailure);
+        return final.Notice;
     }
 
-    // The final step-limit reply asked for tools: record why the run ends before
+    // The final reply asked for tools: record why the run ends (the step limit's stop reason) before
     // the explicit failure that ends it.
-    private static async Task<InvalidOperationException> StepLimitFailureAsync(
+    private static async Task<InvalidOperationException> FinalReplyFailureAsync(
         string connectionString,
         RunClaim claim,
+        FinalReply final,
         string message,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var stop = new NpgsqlCommand("""
-            UPDATE runs SET stop_reason=@stop_reason
-            WHERE id=@run_id AND owner_user_id=@owner_user_id
-              AND conversation_id=@conversation_id AND status='running';
-            """, connection);
-        AddActiveRunParameters(stop, claim);
-        stop.Parameters.AddWithValue("stop_reason", RunStepLimit.StopReason);
-        await stop.ExecuteNonQueryAsync(cancellationToken);
+        if (final.StopReason is { } reason)
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+            var connection = ownerDb.Connection;
+            await using var stop = new NpgsqlCommand("""
+                UPDATE runs SET stop_reason=@stop_reason
+                WHERE id=@run_id AND owner_user_id=@owner_user_id
+                  AND conversation_id=@conversation_id AND status='running';
+                """, connection);
+            AddActiveRunParameters(stop, claim);
+            stop.Parameters.AddWithValue("stop_reason", reason);
+            await stop.ExecuteNonQueryAsync(cancellationToken);
+        }
         return new InvalidOperationException(message);
     }
 
@@ -7322,8 +7355,12 @@ internal sealed class RunWorker(
         // stored. Read through Resume inside the run's execution, so an unreadable record fails that run, not the worker.
         string? ResumeStateJson = null,
         // A member below the nesting limit when it was created (team_members.delegates): it has the subagent tool.
-        bool MemberDelegates = false)
+        bool MemberDelegates = false,
+        // A cron job's run: when the scheduler cancels it (started_at + max_run_duration_seconds) and that duration
+        // (ScheduledRunTimeLimit).
+        DateTime? CronDeadline = null, int? CronMaxRunSeconds = null)
     {
+        internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
         internal RunResumeState? Resume => ResumeStateJson is null ? null : RunResumeState.Parse(ResumeStateJson);
         internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
@@ -7443,7 +7480,9 @@ internal sealed class RunWorker(
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, token),
-                (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel);
+                (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
+                claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

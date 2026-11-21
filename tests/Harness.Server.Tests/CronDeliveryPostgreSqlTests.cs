@@ -183,6 +183,54 @@ public sealed class CronDeliveryPostgreSqlTests
         }
     }
 
+    // The scheduler's cancellation at the job's maximum duration loses the run's result: it is reported like a failure (once
+    // until a run gets through), while a person's Stop of a run still adds nothing.
+    [PostgreSqlFact]
+    public async Task ATimedOutRunIsReportedOnceWhileAStoppedRunAddsNothing()
+    {
+        var f = await CreateAsync("timeout");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (_, creating) = await f.ConversationAsync();
+            var job = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Sweep the listings.", originRun: creating), DateTime.UtcNow, token)).Job!;
+
+            var timedOut = await TimedOutAsync();
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("delivered", (await f.DecisionAsync(timedOut)).Delivery);
+            Assert.EndsWith($"\n\nThe scheduled run reached its {ScheduledRunTimeLimit.Minutes(60)} limit before it finished, so it has no result this time.",
+                await ScalarAsync<string>(f.Cs, "SELECT m.content FROM messages m JOIN runs r ON r.id=m.run_id WHERE r.request_id=@request",
+                    ("request", CronDelivery.NoticeRequestId(timedOut))), StringComparison.Ordinal);
+
+            Assert.Equal("The run ran out of time after a failure or timeout; the first of that series was reported.", await NothingAsync(await TimedOutAsync()));
+            Assert.Equal("The job failed again; its first failure was reported.",
+                await NothingAsync(await f.RunAsync(job.Id, "failed", null, "Provider unavailable.")));
+            Assert.Equal("The run ran out of time after a failure or timeout; the first of that series was reported.",
+                await NothingAsync(await TimedOutAsync()));
+            Assert.Equal("The run was cancelled.", await NothingAsync(await f.RunAsync(job.Id, "cancelled", "Partial.")));
+
+            async Task<Guid> TimedOutAsync()
+            {
+                var run = await f.RunAsync(job.Id, "cancelled", null);
+                await ExecuteAsync(f.Cs, "UPDATE cron_job_runs SET cancellation_requested_at=clock_timestamp(), timed_out_at=clock_timestamp() WHERE run_id=@run",
+                    ("run", run));
+                return run;
+            }
+
+            async Task<string?> NothingAsync(Guid ended)
+            {
+                Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+                var (delivery, detail) = await f.DecisionAsync(ended);
+                Assert.Equal("nothing", delivery);
+                return detail;
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner);
+        }
+    }
+
     // The server-side message queue (docs/api.md#the-message-queue) and a scheduled result on one conversation: the
     // result is a notice, never an entry of the queue. It waits while the person's queued messages are sent, one turn
     // each, and is shown when the conversation is idle; its notice run is a wake turn that takes no queued message
