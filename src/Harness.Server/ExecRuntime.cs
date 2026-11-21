@@ -417,7 +417,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             // The request may have reached the runtime. Stop this run; its finally
             // path closes/fences/joins the exact scope before releasing execution.
             throw new ForegroundSettlementException(
-                "Foreground execution acknowledgement or settlement is uncertain; stop this run and join its owned scope. No command was replayed.", exception);
+                "Harness lost contact with the execution environment while a command was running, so the command's outcome is unknown. It was not run again.", exception);
         }
     }
 

@@ -20,7 +20,8 @@ internal sealed record OwnerRuntimeSettings(
     TimeSpan TerminationGrace,
     int MaximumSignInPods = OwnerRuntimeSettings.DefaultMaximumSignInPods)
 {
-    // A sign-in Pod is one native container: 1 GiB against an owner Pod's 4. Two fit the 2 GiB that remains of the node's 26 GiB above six owner Pods (MD1, MD31).
+    // A sign-in Pod is one native container: 1 GiB against an owner Pod's 5 (4 GiB execution + 1 GiB native). Five owner Pods and two sign-in
+    // Pods are 27 GiB of limits (26 GiB before the owner's 2026-11-20 raise) on a node of about 30 GiB allocatable that also runs the server (MD1, MD31).
     internal const int DefaultMaximumSignInPods = 2;
     // A sign-in's own limit in the worker, which the Pod must not outlive by more than its start and stop.
     internal static readonly TimeSpan SignInLifetime = TimeSpan.FromMinutes(15);
@@ -53,7 +54,7 @@ internal sealed record OwnerRuntimeSettings(
             ConfigurationValue.Required(configuration["Workspaces:RootPath"], "Workspaces:RootPath"),
             Required(section, "ServerNativeRoot"),
             Required(section, "ServerControlRoot"),
-            section.GetValue("MaximumActivePods", 6),
+            section.GetValue("MaximumActivePods", 5),
             TimeSpan.FromSeconds(section.GetValue("IdleTimeoutSeconds", 600)),
             TimeSpan.FromSeconds(section.GetValue("StartupDeadlineSeconds", 120)),
             TimeSpan.FromSeconds(section.GetValue("TerminationGraceSeconds", 60)),

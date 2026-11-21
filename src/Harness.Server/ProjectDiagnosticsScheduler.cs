@@ -67,7 +67,7 @@ internal sealed record ProjectDiagnosticsSchedulerOptions
 /// On-demand scheduling of project analyses (ledger §B1, owner requirement 2026-10-28): nothing runs
 /// at startup or on a timer; only coding-conversation activity queues work. Requests never block a
 /// turn (in-memory, O(1)); each worktree has at most one queued and one running analysis, and each
-/// owner at most one running analysis, so that owner's Pod (2 CPU / 3 GiB for its commands) sees one
+/// owner at most one running analysis, so that owner's Pod (2 CPU / 4 GiB for its commands) sees one
 /// project check at a time while other owners' analyses proceed in their own Pods, up to
 /// <see cref="ProjectDiagnosticsSchedulerOptions.MaximumConcurrent"/>. Automatic (changed-files)
 /// requests wait while any run of that worktree is active in this process (the run's own tools come

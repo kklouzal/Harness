@@ -6,7 +6,7 @@
 // and HARNESS_TEST_ESLINT_DIR: a directory whose node_modules holds eslint (the container has no
 // network to install it), produced by `npm install --prefix <dir> eslint@10.13.0`.
 // The tools root is bind-mounted read-only at /opt/harness-tools exactly as in Kubernetes, the
-// container has no network, the production 2 CPU / 3 GiB limits and the trusted launcher.
+// container has no network, the production 2 CPU / 4 GiB limits and the trusted launcher.
 // Run as root (fixture ownership), from the repository root.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -343,6 +343,6 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   const caches = path.join(workspace, 'projects', projectId, 'caches', 'project-checks', conversationId);
   summary.projectChecks.caches = (await readdir(caches)).filter(name => !name.endsWith('.used')).sort();
   assert.ok(summary.projectChecks.caches.includes('rust.clippy') && summary.projectChecks.caches.includes('go.vet'));
-}, { memory: '3g', cpus: '2', deadlineMs: 2_700_000, bindings: [{ source: tools, target: '/opt/harness-tools' }] })
+}, { memory: '4g', cpus: '2', deadlineMs: 2_700_000, bindings: [{ source: tools, target: '/opt/harness-tools' }] })
   .catch(error => { error.message = `[${stage}] ${error.message}`; throw error; });
 console.log(JSON.stringify(summary, null, 2));

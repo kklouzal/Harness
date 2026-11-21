@@ -55,11 +55,75 @@ public sealed class InterruptedRunRecoveryTests
         try
         {
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
-                "Server stopped while this run was executing.", resumeAfterInterruption: true);
+                "Server stopped while this run was executing.", resume: RunWorker.RunResume.AfterInterruption);
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
-                "Server stopped while this run was executing.", resumeAfterInterruption: true);
+                "Server stopped while this run was executing.", resume: RunWorker.RunResume.AfterInterruption);
             await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
             await VerifyRecoveryAsync(fixture);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner); }
+    }
+
+    [PostgreSqlFact]
+    public async Task EnvironmentLossQueuesOneContinuationThatDoesNotResumeAgain()
+    {
+        var fixture = await CreateFixtureAsync();
+        try
+        {
+            const string lost = "Harness lost contact with the execution environment while a command was running.";
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            // A passive runtime notice handed to the ordinary turn at a boundary does not make it a resumed turn.
+            await using (var notice = new NpgsqlCommand("""
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,
+                    delivered_at,delivery_kind,delivered_run_id)
+                VALUES (gen_random_uuid(),@owner,@conversation,'runtime',gen_random_uuid(),'Runtime notice.',
+                    clock_timestamp(),clock_timestamp() + interval '1 second','boundary',@run);
+                """, connection))
+            {
+                notice.Parameters.AddWithValue("owner", fixture.Owner);
+                notice.Parameters.AddWithValue("conversation", fixture.Conversation);
+                notice.Parameters.AddWithValue("run", fixture.Run);
+                Assert.Equal(1, await notice.ExecuteNonQueryAsync());
+            }
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run, lost,
+                resume: RunWorker.RunResume.AfterEnvironmentLoss);
+            await using (var wake = new NpgsqlCommand(
+                "SELECT content FROM conversation_wakes WHERE source_id=@run AND kind='runtime'", connection))
+            {
+                wake.Parameters.AddWithValue("run", fixture.Run);
+                var content = (string)(await wake.ExecuteScalarAsync())!;
+                Assert.StartsWith(RunWorker.EnvironmentLossRecoveryNotice, content, StringComparison.Ordinal);
+                Assert.Contains(OwnerPodTemplate.ExecutionMemoryLimit, content, StringComparison.Ordinal);
+                Assert.EndsWith(fixture.Run.ToString(), content, StringComparison.OrdinalIgnoreCase);
+                Assert.InRange(content.Length, 1, ConversationWakeStore.MaximumContentCharacters);
+            }
+
+            using var signal = new ConversationWakeSignal();
+            var store = new ConversationWakeStore(fixture.Configuration, signal);
+            var continuation = await store.TryQueueDueRunAsync(
+                fixture.Owner, fixture.Conversation, "llama.cpp", fixture.Origin,
+                DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
+            Assert.NotNull(continuation);
+
+            // The continuation loses its environment too: it ends there instead of queueing another.
+            await using (var start = new NpgsqlCommand(
+                "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@run", connection))
+            {
+                start.Parameters.AddWithValue("run", continuation!.RunId);
+                Assert.Equal(1, await start.ExecuteNonQueryAsync());
+            }
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, continuation.RunId, lost,
+                resume: RunWorker.RunResume.AfterEnvironmentLoss);
+            await using var verify = new NpgsqlCommand("""
+                SELECT status, (SELECT count(*) FROM conversation_wakes WHERE source_id=@run)
+                FROM runs WHERE id=@run;
+                """, connection);
+            verify.Parameters.AddWithValue("run", continuation.RunId);
+            await using var reader = await verify.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("failed", reader.GetString(0));
+            Assert.Equal(0L, reader.GetInt64(1));
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner); }
     }
@@ -82,7 +146,7 @@ public sealed class InterruptedRunRecoveryTests
                     Assert.Equal(1, await update.ExecuteNonQueryAsync());
                 }
                 await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
-                    "Server stopped while this run was executing.", resumeAfterInterruption: true);
+                    "Server stopped while this run was executing.", resume: RunWorker.RunResume.AfterInterruption);
                 await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
                 await using var verify = new NpgsqlCommand("""
                     SELECT status, (SELECT count(*) FROM conversation_wakes WHERE source_id=@run)
@@ -145,7 +209,7 @@ public sealed class InterruptedRunRecoveryTests
                         await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
                     else
                         await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
-                            "Server stopped while this run was executing.", resumeAfterInterruption: true);
+                            "Server stopped while this run was executing.", resume: RunWorker.RunResume.AfterInterruption);
                     await using var verify = new NpgsqlCommand("""
                         SELECT status,error,(SELECT count(*) FROM conversation_wakes WHERE source_id=@run)
                         FROM runs WHERE id=@run;

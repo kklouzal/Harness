@@ -169,7 +169,7 @@ is required cleanup; it never treats killing a supervisor as child settlement.
 `scripts/test-browser-runtime.mjs` uses the same fixture and image to qualify the managed Playwright owner (v2); `HARNESS_TEST_BROWSER_MODE=producer` separately qualifies the pinned producer on a reference image.
 
 `scripts/test-language-runtime.mjs` uses the same fixture to run the four shipped
-language packs in that image (read-only tools mount, production 2 CPU / 3 GiB limits,
+language packs in that image (read-only tools mount, production 2 CPU / 4 GiB limits,
 no network). It needs an installed tools root; the prerequisites and the env-gated
 real-artifact tests are listed in [Language packs](language-packs.md#verification).
 

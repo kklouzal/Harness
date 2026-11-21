@@ -243,9 +243,13 @@ internal sealed class RunWorker(
             catch (Exception exception)
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
+                // A lost execution environment (most often its memory limit ending the whole container) is not the turn's
+                // own failure: it resumes once that environment is proved stopped, as an interrupted turn does after a restart.
                 await MarkFailedAsync(
                     _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception),
-                    stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
+                    stoppingToken, deltaBroadcaster,
+                    resume: exception is ForegroundSettlementException ? RunResume.AfterEnvironmentLoss : RunResume.None,
+                    voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
                     await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -5712,6 +5716,25 @@ internal sealed class RunWorker(
         "An interrupted tool may already have had side effects; do not blindly repeat it. " +
         "Do not resume work the user cancelled or superseded.\nInterrupted run: ";
 
+    internal static readonly string EnvironmentLossRecoveryNotice =
+        "[Harness run interrupted]\nHarness lost contact with the execution environment while a command was running, so that " +
+        "command's outcome is unknown and it was not run again. A common cause is running out of memory: the environment's " +
+        $"{OwnerPodTemplate.ExecutionMemoryLimit} limit is shared by every command running at once, background jobs included, and " +
+        "exceeding it ends all of them. If the environment restarted, every process in it ended and /tmp and /dev/shm were " +
+        "cleared; workspace files remain. Inspect recorded tool outcomes and current state before continuing the latest user " +
+        "request. Do not blindly repeat an interrupted command, and do not run memory-heavy commands at the same time. " +
+        "Do not resume work the user cancelled or superseded.\nInterrupted run: ";
+
+    /// <summary>Whether a failed run queues a turn that continues it (a <c>runtime</c> wake).</summary>
+    internal enum RunResume
+    {
+        None,
+        /// <summary>The server stopped under it.</summary>
+        AfterInterruption,
+        /// <summary>Its execution environment was lost. Only once: a turn a recovery wake started does not resume again.</summary>
+        AfterEnvironmentLoss
+    }
+
     internal static async Task MarkFailedAsync(
         string connectionString,
         Guid ownerUserId,
@@ -5719,7 +5742,7 @@ internal sealed class RunWorker(
         string error,
         CancellationToken cancellationToken = default,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
-        bool resumeAfterInterruption = false,
+        RunResume resume = RunResume.None,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
     {
         const string sql = """
@@ -5764,6 +5787,12 @@ internal sealed class RunWorker(
                 FROM failed
                 WHERE @resume AND status='failed'
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=failed.id)
+                  -- Bounded to one resume: a repeatable loss (the same command exhausting memory again) ends here. Only a
+                  -- turn a recovery wake started counts ('turn' deliveries are autonomous, so their source is a failed run);
+                  -- a passive runtime notice handed to an ordinary turn at a boundary does not.
+                  AND (NOT @once OR NOT EXISTS (SELECT 1 FROM conversation_wakes prior
+                      WHERE prior.delivered_run_id=failed.id AND prior.delivery_kind='turn'
+                        AND prior.owner_user_id=failed.owner_user_id AND prior.kind='runtime'))
                 ON CONFLICT (kind, source_id) DO NOTHING
             )
             UPDATE execution_scopes c
@@ -5782,8 +5811,10 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
-        command.Parameters.AddWithValue("resume", resumeAfterInterruption);
-        command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
+        command.Parameters.AddWithValue("resume", resume != RunResume.None);
+        command.Parameters.AddWithValue("once", resume == RunResume.AfterEnvironmentLoss);
+        command.Parameters.AddWithValue("recovery_notice",
+            resume == RunResume.AfterEnvironmentLoss ? EnvironmentLossRecoveryNotice : InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_failed", "Run failed while this MCP tool was executing. "
             + McpToolExecutor.UncertainOutcome(null));
         Guid? conversationId = null;
@@ -5819,7 +5850,7 @@ internal sealed class RunWorker(
                 "Server stopped while this run was executing.",
                 timeout.Token,
                 deltaBroadcaster,
-                resumeAfterInterruption: true,
+                resume: RunResume.AfterInterruption,
                 voiceOutboxWakeSignal: voiceWakeSignal);
         }
         catch (Exception exception)

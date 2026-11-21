@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 /// <summary>
-/// Execution-container language-server limits. The execution container has 2 CPU / 3 GiB shared with commands,
+/// Execution-container language-server limits. The execution container has 2 CPU / 4 GiB shared with commands,
 /// PTYs and browsers, so the defaults are conservative: three concurrent (root, pack) sessions,
 /// 1.5 GiB of language-server resident memory in total. A session stays warm for its pack's idle
 /// grace (<c>idle_timeout_minutes</c>, else <see cref="IdleTimeout"/>) so a conversation does not pay
