@@ -97,7 +97,8 @@ internal static class OpenAiCompatibleRequestBuilder
         ProviderThinkingProfile? thinkingProfile = null,
         string? providerType = null,
         int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes,
-        bool continueFinalMessage = false)
+        bool continueFinalMessage = false,
+        bool omitTokenIds = false)
     {
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
             tools is null || tools.Count > 0, false, EffectiveBudgetControl(thinkingProfile,
@@ -115,6 +116,7 @@ internal static class OpenAiCompatibleRequestBuilder
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload, thinkingControl, true);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (includePromptProgress) payload["return_progress"] = true;
+        if (omitTokenIds) payload["return_tokens"] = false;
         if (requestOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
         if (requestOptions.SlotId is int slotId)
@@ -198,7 +200,8 @@ internal static class OpenAiCompatibleRequestBuilder
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
         ProviderThinkingProfile? thinkingProfile = null,
-        string? providerType = null)
+        string? providerType = null,
+        bool omitTokenIds = false)
     {
         var selectedControl = (thinkingControl ?? ThinkingControl.Unknown).ForRequest(enableThinking);
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
@@ -216,6 +219,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile, providerType == ProviderTypes.TensorFold)
         };
         if (temperature is not null) payload["temperature"] = temperature.Value;
+        if (omitTokenIds) payload["return_tokens"] = false;
         if (requestOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
         if (requestOptions.SlotId is int slotId)

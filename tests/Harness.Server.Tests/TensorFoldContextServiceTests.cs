@@ -388,7 +388,7 @@ public sealed class TensorFoldContextServiceTests
         var factory = new TensorFoldTestHttpClientFactory((request, _) =>
         {
             Assert.Equal(path, request.RequestUri!.AbsolutePath);
-            return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(42));
+            return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(300_004));
         });
         var service = CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = Provider(endpoint) with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -405,7 +405,7 @@ public sealed class TensorFoldContextServiceTests
         var count = await service.CountPromptTokensAsync(
             provider, messages, HarnessToolChoice.Required, tools, TestContext.Current.CancellationToken);
 
-        Assert.Equal(42, count);
+        Assert.Equal(300_004, count);
         var request = Assert.Single(factory.Requests);
         Assert.Equal(HttpMethod.Post, request.Method);
         using var payload = JsonDocument.Parse(request.Body!);
@@ -415,6 +415,7 @@ public sealed class TensorFoldContextServiceTests
         Assert.Equal("lookup", tool.GetProperty("function").GetProperty("name").GetString());
         Assert.Equal(2, payload.RootElement.GetProperty("messages").GetArrayLength());
         Assert.False(payload.RootElement.GetProperty("stream").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("return_tokens").GetBoolean());
     }
 
     [Fact]
@@ -443,6 +444,7 @@ public sealed class TensorFoldContextServiceTests
             .GetProperty("function").GetProperty("name").GetString());
         Assert.False(payload.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
         Assert.False(payload.RootElement.TryGetProperty("response_format", out _));
+        Assert.False(payload.RootElement.GetProperty("return_tokens").GetBoolean());
     }
 
     internal static ProviderConfig Provider(string endpoint = "http://provider.invalid/prefix/v1/") =>

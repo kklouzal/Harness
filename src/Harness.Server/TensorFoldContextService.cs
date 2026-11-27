@@ -44,7 +44,7 @@ internal sealed class TensorFoldContextService(
             // Metadata checks the required endpoint without optional thinking probes.
             var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 provider.Model, [HarnessMessage.User("Harness compatibility probe.")],
-                stream: false, maxCompletionTokens: 1, tools: [], providerType: provider.Type);
+                stream: false, maxCompletionTokens: 1, tools: [], providerType: provider.Type, omitTokenIds: true);
             await CountAsync(provider, payload, timeout.Token);
             return metadata;
         }
@@ -105,7 +105,7 @@ internal sealed class TensorFoldContextService(
                 _ => throw new ArgumentOutOfRangeException(nameof(toolChoice))
             }, tools: tools, thinkingControl: control,
             thinkingTokenBudget: thinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
-            thinkingProfile: profile, providerType: provider.Type);
+            thinkingProfile: profile, providerType: provider.Type, omitTokenIds: true);
         return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasMediaInput));
     }
 
@@ -121,7 +121,7 @@ internal sealed class TensorFoldContextService(
             jsonSchema: options?.JsonSchema, function: options?.Function,
             thinkingControl: control, additionalFunction: options?.AdditionalFunction,
             thinkingTokenBudget: options?.ThinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
-            thinkingProfile: profile, providerType: provider.Type);
+            thinkingProfile: profile, providerType: provider.Type, omitTokenIds: true);
         return await CountAsync(provider, payload, cancellationToken);
     }
 
