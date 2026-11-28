@@ -124,6 +124,37 @@ internal static class ConversationMaintenanceFailures
         await command.ExecuteNonQueryAsync(token);
     }
 
+    // The owner dismisses a resolved notice: its row is removed. A failed episode
+    // stays until maintenance succeeds; a later failure starts a new episode row.
+    internal static async Task<bool> DismissResolvedAsync(string connectionString, Guid owner,
+        Guid conversation, Guid scope, string kind, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM conversation_maintenance_failures
+            WHERE owner_user_id=@owner AND conversation_id=@conversation
+              AND execution_scope_id=@scope AND kind=@kind AND state='resolved';
+            """, ownerDb.Connection, ownerDb.Transaction);
+        Identity(command, owner, conversation, scope, kind);
+        return await command.ExecuteNonQueryAsync(token) == 1;
+    }
+
+    internal static void MapMaintenanceFailureEndpoints(this WebApplication app) =>
+        app.MapDelete("/api/conversations/{conversationId:guid}/maintenance-failures/{scopeId:guid}/{kind}", DismissAsync);
+
+    private static async Task<IResult> DismissAsync(Guid conversationId, Guid scopeId, string kind,
+        IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster broadcaster,
+        CancellationToken cancellationToken)
+    {
+        if (kind is not ("conversation" or "toolPair"))
+            return Results.BadRequest(new { error = "kind must be conversation or toolPair.", code = "invalid_request" });
+        if (!await DismissResolvedAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id,
+                conversationId, scopeId, kind, cancellationToken))
+            return Results.Conflict(new { error = "There is no resolved maintenance notice to dismiss.", code = "maintenance_notice_not_resolved" });
+        broadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        return Results.NoContent();
+    }
+
     internal static async Task<IReadOnlyList<ConversationMaintenanceFailureResponse>> ReadAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid conversation, Guid? run, CancellationToken token)

@@ -66,6 +66,7 @@ public sealed class EndpointClassificationTests
         "DELETE /api/agents/{agentId}/skills/{skillId}",
         "DELETE /api/conversations/{conversationId}",
         "DELETE /api/conversations/{conversationId}/attachments/{attachmentId}",
+        "DELETE /api/conversations/{conversationId}/maintenance-failures/{scopeId}/{kind}",
         "DELETE /api/conversations/{conversationId}/parked-branches/{memberId}",
         "DELETE /api/conversations/{conversationId}/pending-question/{executionId}",
         "DELETE /api/conversations/{conversationId}/pending-wake/{wakeId}",

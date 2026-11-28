@@ -30,6 +30,7 @@ type ChatLiveTailProps = {
   completedCompactionForActiveRun: ConversationCompaction | null
   latestFailedCompaction: ConversationCompaction | null
   maintenanceFailures: MaintenanceFailure[]
+  conversationId: string | null
   /** Assistant-working status text, or null when the indicator is hidden. */
   providerActivity: string | null
   /** The active run when it is paused for its provider (it carries `providerWait`); null otherwise. */
@@ -45,7 +46,7 @@ type ChatLiveTailProps = {
  * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
-  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, pausedRun, assistantName,
+  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
   serverClockOffset,
 }: ChatLiveTailProps) {
   return <>
@@ -63,7 +64,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {!pendingCompaction && latestFailedCompaction && (
       <CompactionBubble compaction={latestFailedCompaction} />
     )}
-    <MaintenanceNotices failures={maintenanceFailures} />
+    <MaintenanceNotices conversationId={conversationId} failures={maintenanceFailures} />
     {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} serverClockOffset={serverClockOffset} wait={pausedRun.providerWait} />}
     {providerActivity !== null && (
       <article className="provider-activity" aria-label="Assistant working" role="status">

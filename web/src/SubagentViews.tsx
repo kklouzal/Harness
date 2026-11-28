@@ -680,6 +680,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           expandReasoningBlocks={expandReasoningBlocks}
           latestFailedCompaction={latestFailedCompaction}
           maintenanceFailures={maintenanceFailures}
+          conversationId={conversationId}
           partialAssistant={assistantText}
           partialReasoning={reasoningText}
           pausedRun={pausedRun}

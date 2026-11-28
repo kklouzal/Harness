@@ -1629,6 +1629,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .compaction-bubble details > summary { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); color: var(--color-info); font-size: var(--text-xs); }
 .compaction-bubble.active details > summary, .compaction-bubble.active details > summary strong { color: var(--color-positive-text); }
 .compaction-bubble details > summary span { color: var(--color-muted); font-size: var(--text-2xs); font-weight: 450; text-align: right; }
+details.compaction-bubble > summary:has(.maintenance-dismiss) { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.maintenance-dismiss { flex: none; padding: 0 var(--space-2); font-size: var(--text-2xs); }
 .compaction-bubble details[open] > summary { margin-bottom: var(--space-3); }
 .compaction-bubble .compaction-explanation { padding-bottom: var(--space-2); border-bottom: 1px solid var(--color-border); }
 .compaction-bubble .compaction-summary { max-height: 22rem; margin-top: var(--space-3); padding: var(--space-3); overflow: auto; border-radius: var(--radius-control); color: var(--color-text-soft); background: var(--color-inset); }

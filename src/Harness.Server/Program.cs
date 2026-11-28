@@ -781,6 +781,7 @@ app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapConversationWakes();
+app.MapMaintenanceFailureEndpoints();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();

@@ -4041,6 +4041,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               expandReasoningBlocks={expandReasoningBlocks}
               latestFailedCompaction={latestFailedCompaction}
               maintenanceFailures={maintenanceFailures}
+              conversationId={selectedConversationId}
               partialAssistant={visiblePartialAssistant}
               partialReasoning={visiblePartialReasoning}
               pausedRun={pausedRun}
