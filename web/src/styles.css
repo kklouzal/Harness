@@ -1996,7 +1996,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .queue-status { display: flex; align-items: center; min-width: 0; min-height: 0; gap: 0.25rem var(--space-3); flex-wrap: wrap; color: var(--color-muted-strong); font-size: var(--text-2xs); }
 .queue-status .composer-status-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
 .queue-status .cache-status { min-width: 0; color: var(--color-cache-text); overflow-wrap: anywhere; line-height: 1.4; }
-.queue-status .provider-metrics-status { min-width: 0; color: var(--color-reasoning); overflow-wrap: anywhere; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.queue-status .provider-metrics-status { min-width: 0; white-space: pre-line; color: var(--color-reasoning); overflow-wrap: anywhere; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .queue-status .queue-actions { display: flex; flex: none; gap: 0.375rem; }
 .queue-status .queue-actions button { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
 /* Slash-command menu: a popover above the composer card, aligned with its edges. Options are touch-sized. */

@@ -316,9 +316,9 @@ export const ChatComposer = memo(function ChatComposer({
             Prompt cache · {latestRun.cacheWritePromptTokens.toLocaleString()} written token{latestRun.cacheWritePromptTokens === 1 ? '' : 's'}
           </span>
         )}
-        {latestRun?.providerMetrics && (
+        {latestRun?.providerMetrics && providerMetricsLabel(latestRun.providerMetrics) && (
           <span className="provider-metrics-status" role="status"
-            title="Counts and native timings describe the latest provider call. Client-observed TTFT runs from request dispatch to the first meaningful text, reasoning, or tool-call output. Derived rates are backend-computed phase averages for that same call; derived input excludes cached tokens.">
+            title="Counts and native timings describe the latest provider call. Observed TTFT runs from request dispatch to the first meaningful text, reasoning, or tool-call output. Phase averages are backend-computed for that same call; the input phase average excludes cached tokens.">
             {providerMetricsLabel(latestRun.providerMetrics)}
           </span>
         )}

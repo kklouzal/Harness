@@ -35,7 +35,7 @@ export function MaintenanceFailureNotices({ failures, conversationId }: { failur
       </div>
     </article>
     : <details className="compaction-bubble" key={`${failure.executionScopeId}:${failure.kind}`}>
-      <summary>{kindLabel(failure.kind)} issue resolved{conversationId && <button aria-label={`Dismiss ${kindLabel(failure.kind).toLowerCase()} issue resolved notice`} className="secondary-button maintenance-dismiss" onClick={(event) => { event.preventDefault(); dismiss(failure) }} title="Removes this notice" type="button">Dismiss</button>}</summary>
+      <summary><span>{kindLabel(failure.kind)} issue resolved</span>{conversationId && <button aria-label={`Dismiss ${kindLabel(failure.kind).toLowerCase()} issue resolved notice`} className="secondary-button maintenance-dismiss" onClick={(event) => { event.preventDefault(); dismiss(failure) }} title="Removes this notice" type="button">Dismiss</button>}</summary>
       <p>{failure.diagnostic}</p>
       {failure.resolvedAt && <p>Resolved <time dateTime={failure.resolvedAt}>{formatDateTime(failure.resolvedAt)}</time>; {failure.failureCount} recorded failure{failure.failureCount === 1 ? '' : 's'}.</p>}
     </details>)}</>

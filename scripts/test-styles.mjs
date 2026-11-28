@@ -348,7 +348,7 @@ try {
       <div class="messages">${'<article><p class="plain-message-body">Transcript message</p></article>'.repeat(30)}</div>
       <form class="message-form"><label for="message">New user message</label><textarea id="message"></textarea>
         <div class="attachment-controls"><button type="button"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"></svg><span class="attach-label">Attach files</span></button><span>Up to 6 files, 25 MiB each, 150 MiB total.</span></div>
-        <div class="queue-status"><span class="composer-status-text">Ready · Stored context unavailable</span><span class="provider-metrics-status">Latest provider call · TTFT 3.2 s</span></div>
+        <div class="queue-status"><span class="composer-status-text">Ready · Context unavailable</span><span class="provider-metrics-status">TTFT 3.2 s</span></div>
         <div class="composer-actions"><div class="composer-view-toggles"><label class="reasoning-expand-toggle"><input type="checkbox"> Expand Reasoning</label><label class="reasoning-expand-toggle"><input type="checkbox"> Show Injections</label></div>
           <button class="manual-compaction" type="button">Clear Ctx</button><button class="manual-compaction" type="button">Compact</button><button class="message-submit" type="submit">Send</button></div>
       </form></section></div></main></div>`)

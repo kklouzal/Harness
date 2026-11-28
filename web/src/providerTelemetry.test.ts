@@ -27,7 +27,7 @@ test('provider-reported final metrics validate and format as latest-call telemet
   assert.equal(isProviderMetrics(value), true)
   assert.equal(
     providerMetricsLabel(value),
-    'Latest provider call · TTFT 85 ms · queue 12 ms · generation 1.2 s · mean ITL 9 ms · overall 103.2 tok/s',
+    'TTFT 85 ms · queue 12 ms · generation 1.2 s · mean ITL 9 ms · overall 103.2 tok/s',
   )
 })
 
@@ -114,7 +114,7 @@ test('latest-call label preserves counts and separates native, client, and deriv
     derivedInputTokensPerSecond: 200, derivedOutputTokensPerSecond: 20,
   }
   assert.equal(providerMetricsLabel(value),
-    'Latest provider call · input 100 tokens · cached 20 tokens · output 40 tokens · TTFT 10 ms · client-observed TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · derived input phase average 200 tok/s · derived output phase average 20 tok/s')
+    'input 100 tokens · cached 20 tokens · output 40 tokens\nTTFT 10 ms · observed TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
 })
 
 test('TensorFold stats v2 latency breakdown labels preparation before queue and input processing', () => {
@@ -126,7 +126,7 @@ test('TensorFold stats v2 latency breakdown labels preparation before queue and 
   assert.equal(isProviderMetrics(value), true)
   assert.equal(isProviderMetrics({ ...empty, inputPreparationMilliseconds: 0 }), true)
   assert.equal(providerMetricsLabel(value),
-    'Latest provider call · TTFT 2.5 s · preparation 300 ms · queue 1.2 s · input 900 ms')
+    'TTFT 2.5 s · preparation 300 ms · queue 1.2 s · input 900 ms')
 })
 
 test('zero telemetry is shown while null and absent optional telemetry is omitted', () => {
@@ -137,10 +137,10 @@ test('zero telemetry is shown while null and absent optional telemetry is omitte
     clientTimeToFirstTokenMilliseconds: 0, derivedInputTokensPerSecond: 0, derivedOutputTokensPerSecond: 0,
   }
   assert.equal(providerMetricsLabel(value),
-    'Latest provider call · input 0 tokens · cached 0 tokens · output 0 tokens · client-observed TTFT 0 ms · input 1 ms · generation 1 ms · derived input phase average 0 tok/s · derived output phase average 0 tok/s')
+    'input 0 tokens · cached 0 tokens · output 0 tokens\nobserved TTFT 0 ms · input 1 ms · generation 1 ms · input phase average 0 tok/s · output phase average 0 tok/s')
   assert.equal(providerMetricsLabel({ ...empty, clientTimeToFirstTokenMilliseconds: null,
-    derivedInputTokensPerSecond: null, derivedOutputTokensPerSecond: null }), 'Latest provider call')
-  assert.equal(providerMetricsLabel(empty), 'Latest provider call')
+    derivedInputTokensPerSecond: null, derivedOutputTokensPerSecond: null }), '')
+  assert.equal(providerMetricsLabel(empty), '')
 })
 
 test('live provider progress is scoped, coherent, and uses only reported values', () => {

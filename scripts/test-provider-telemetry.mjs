@@ -41,6 +41,7 @@ try {
   let turnCount = 0
   let acceptedRun = null
   let maintenanceFailures
+  let maintenanceDismissCount = 0
   let execJobs = []
   let jobCancellationCount = 0
   let jobSettlementCount = 0
@@ -196,6 +197,11 @@ try {
     // The conversation header's MCP control reads the selection; this fixture registers no MCP servers.
     if (/^\/api\/conversations\/[^/]+\/mcp$/.test(pathname) && request.method() === 'GET')
       return route.fulfill({ json: { readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } } })
+    if (/^\/api\/conversations\/[^/]+\/maintenance-failures\/[^/]+\/conversation$/.test(pathname) && request.method() === 'DELETE') {
+      maintenanceDismissCount++
+      maintenanceFailures = maintenanceFailures.filter(row => row.kind !== 'conversation')
+      return route.fulfill({ status: 204, body: '' })
+    }
     // The conversation header's node control, for a Harness with no devices.
     const companion = companionFixtureBody(pathname, request.method())
     if (companion) return route.fulfill({ json: companion })
@@ -211,11 +217,11 @@ try {
     await page.waitForFunction(expected => document.querySelector('.provider-metrics-status')?.textContent === expected, expected)
     assert.equal(await label.textContent(), expected)
   }
-  await reload('Latest provider call · TTFT 10 ms · output 19 tok/s')
+  await reload('TTFT 10 ms · output 19 tok/s')
   checks.push('The production App accepts an older metrics DTO with no client/derived fields')
 
   metrics = { ...emptyMetrics, clientTimeToFirstTokenMilliseconds: 0 }
-  await reload('Latest provider call · client-observed TTFT 0 ms')
+  await reload('observed TTFT 0 ms')
   checks.push('Client-only telemetry renders when every older native field is null')
 
   metrics = { ...emptyMetrics, inputTokens: 100, cachedInputTokens: 20, outputTokens: 40,
@@ -223,7 +229,7 @@ try {
     inputProcessingMilliseconds: 400, generationMilliseconds: 2000,
     inputTokensPerSecond: 17, outputTokensPerSecond: 19,
     derivedInputTokensPerSecond: 200, derivedOutputTokensPerSecond: 20 }
-  await reload('Latest provider call · input 100 tokens · cached 20 tokens · output 40 tokens · TTFT 10 ms · client-observed TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · derived input phase average 200 tok/s · derived output phase average 20 tok/s')
+  await reload('input 100 tokens · cached 20 tokens · output 40 tokens\nTTFT 10 ms · observed TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
   assert.doesNotMatch(await label.textContent(), /100,000|50,000|90,000/)
   assert.match(await label.getAttribute('title'), /request dispatch.*first meaningful text, reasoning, or tool-call output/)
   assert.match(await label.getAttribute('title'), /same call.*excludes cached tokens/)
@@ -232,18 +238,18 @@ try {
   metrics = { ...emptyMetrics, inputTokens: 100, cachedInputTokens: 20, outputTokens: 40,
     inputProcessingMilliseconds: 35.5, generationMilliseconds: 230.7,
     derivedInputTokensPerSecond: 80000 / 35.5, derivedOutputTokensPerSecond: 40000 / 230.7 }
-  await reload('Latest provider call · input 100 tokens · cached 20 tokens · output 40 tokens · input 36 ms · generation 231 ms · derived input phase average 2,253.5 tok/s · derived output phase average 173.4 tok/s')
+  await reload('input 100 tokens · cached 20 tokens · output 40 tokens\ninput 36 ms · generation 231 ms · input phase average 2,253.5 tok/s · output phase average 173.4 tok/s')
   checks.push('Fractional phase durations and serialized double rates survive the actual App boundary and rendering')
 
   metrics = { ...emptyMetrics, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
     clientTimeToFirstTokenMilliseconds: 0, inputProcessingMilliseconds: 1, generationMilliseconds: 1,
     derivedInputTokensPerSecond: 0, derivedOutputTokensPerSecond: 0 }
-  await reload('Latest provider call · input 0 tokens · cached 0 tokens · output 0 tokens · client-observed TTFT 0 ms · input 1 ms · generation 1 ms · derived input phase average 0 tok/s · derived output phase average 0 tok/s')
+  await reload('input 0 tokens · cached 0 tokens · output 0 tokens\nobserved TTFT 0 ms · input 1 ms · generation 1 ms · input phase average 0 tok/s · output phase average 0 tok/s')
   checks.push('Valid zero counts, client duration, and derived rates remain visible')
 
   metrics = { ...emptyMetrics, outputTokensPerSecond: 19, clientTimeToFirstTokenMilliseconds: null,
     derivedInputTokensPerSecond: null, derivedOutputTokensPerSecond: null }
-  await reload('Latest provider call · output 19 tok/s')
+  await reload('output 19 tok/s')
   checks.push('Explicit null optional metrics are omitted without inventing zero or deriving from run totals')
 
   malformedRestMetrics = true
@@ -256,13 +262,13 @@ try {
   malformedRestMetrics = false
   metrics = { ...emptyMetrics, outputTokensPerSecond: 19 }
   runStatus = 'running'
-  await reload('Latest provider call · output 19 tok/s')
+  await reload('output 19 tok/s')
   await page.getByRole('button', { name: 'Stop', exact: true }).click()
   await page.getByRole('alert').filter({ hasText: 'Cancellation accepted, but returned provider metrics are invalid; awaiting refreshed run state.' }).waitFor()
   assert.equal(cancellationCount, 1)
-  assert.equal(await label.textContent(), 'Latest provider call · output 19 tok/s')
+  assert.equal(await label.textContent(), 'output 19 tok/s')
   runStatus = 'cancelled'
-  await reload('Latest provider call · output 19 tok/s')
+  await reload('output 19 tok/s')
   assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0)
   assert.equal(cancellationCount, 1)
   checks.push('Accepted cancellation with invalid metrics reports acknowledgement, waits for refreshed state, and sends exactly one POST')
@@ -330,6 +336,10 @@ try {
   await page.getByText('Conversation compaction issue resolved', { exact: true }).waitFor()
   assert.equal(await page.getByRole('alert', { name: 'Context maintenance failure' }).count(), 0)
   checks.push('A resolved maintenance episode is visible without remaining an active error')
+  await page.getByRole('button', { name: 'Dismiss conversation compaction issue resolved notice', exact: true }).click()
+  await page.getByText('Conversation compaction issue resolved', { exact: true }).waitFor({ state: 'detached' })
+  assert.equal(maintenanceDismissCount, 1)
+  checks.push('Dismiss removes a resolved maintenance notice with one DELETE')
   await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
   await page.getByRole('button', { name: /^Memory status/ }).click()
   const index = page.getByRole('region', { name: 'Conversation search index' })

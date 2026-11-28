@@ -77,33 +77,33 @@ test('context estimate percentage formats boundary values without hiding over-ca
 
 test('current context formatting uses the durable total rather than the draft-inclusive total', () => {
   const estimate = { contextMaximum: 8192, promptTokens: 1234, currentPromptTokens: 1200, candidateMessageTokens: 34, availableTokens: 6958 }
-  assert.equal(formatCurrentContextEstimate(estimate), 'Stored context snapshot 1,200 / 8,192 tokens (14.6%)')
+  assert.equal(formatCurrentContextEstimate(estimate), 'Context snapshot 1,200 / 8,192 tokens (14.6%)')
 })
 
 test('composer status combines readiness, durable occupancy, queue exclusion, and estimate states', () => {
   const estimate = { contextMaximum: 131072, promptTokens: 3500, currentPromptTokens: 3459, candidateMessageTokens: 41, availableTokens: 127572 }
   assert.equal(
     composerContextStatus(estimate, true, 'pending', 0, null),
-    'Ready · Stored context snapshot 3,459 / 131,072 tokens (2.6%)',
+    'Ready · Context snapshot 3,459 / 131,072 tokens (2.6%)',
   )
   assert.equal(
     composerContextStatus(estimate, true, 'pending', 2, null),
-    '2 queued · Stored context snapshot 3,459 / 131,072 tokens (2.6%); queued turns excluded',
+    '2 queued · Context snapshot 3,459 / 131,072 tokens (2.6%); queued turns excluded',
   )
   assert.equal(
     composerContextStatus(estimate, true, 'pending', 1, 'network error'),
-    '1 queued · send failed: network error · Stored context snapshot 3,459 / 131,072 tokens (2.6%); queued turns excluded',
+    '1 queued · send failed: network error · Context snapshot 3,459 / 131,072 tokens (2.6%); queued turns excluded',
   )
-  assert.equal(composerContextStatus(null, false, 'loading', 0, null), 'Ready · Stored context loading…')
-  assert.equal(composerContextStatus(null, false, 'unavailable', 0, null), 'Ready · Stored context unavailable')
-  assert.equal(composerContextStatus(null, false, 'pending', 0, null), 'Ready · Stored context pending…')
+  assert.equal(composerContextStatus(null, false, 'loading', 0, null), 'Ready · Context loading…')
+  assert.equal(composerContextStatus(null, false, 'unavailable', 0, null), 'Ready · Context unavailable')
+  assert.equal(composerContextStatus(null, false, 'pending', 0, null), 'Ready · Context pending…')
   assert.equal(
     composerContextStatus(null, false, 'pending', 2, null),
-    '2 queued · Stored context pending; queued turns excluded',
+    '2 queued · Context pending; queued turns excluded',
   )
   assert.equal(
     composerContextStatus(estimate, false, 'unavailable', 0, null),
-    'Ready · Stored context unavailable',
+    'Ready · Context unavailable',
   )
 })
 
@@ -224,11 +224,11 @@ test('a tool row listed without its output has the same witness as the row with 
 })
 
 test('the composer status names what the conversation is doing instead of "Ready", and why an estimate is unavailable', () => {
-  assert.equal(composerContextStatus(null, false, 'loading', 0, null, 'Working'), 'Working · Stored context loading…')
+  assert.equal(composerContextStatus(null, false, 'loading', 0, null, 'Working'), 'Working · Context loading…')
   assert.equal(composerContextStatus(null, false, 'pending', 2, null, 'Paused for the provider'),
-    'Paused for the provider · 2 queued · Stored context pending; queued turns excluded')
+    'Paused for the provider · 2 queued · Context pending; queued turns excluded')
   assert.equal(composerContextStatus(null, false, 'pending', 1, 'network error', 'Working'),
-    '1 queued · send failed: network error · Stored context pending; queued turns excluded')
+    '1 queued · send failed: network error · Context pending; queued turns excluded')
   assert.equal(composerContextStatus(null, false, 'unavailable', 0, null, null, 'The provider did not answer the token count.'),
-    'Ready · Stored context unavailable: The provider did not answer the token count.')
+    'Ready · Context unavailable: The provider did not answer the token count.')
 })

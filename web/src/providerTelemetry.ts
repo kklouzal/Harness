@@ -128,18 +128,20 @@ export function providerProgressLabel(progress: ProviderProgress): string {
   return parts.join(' · ')
 }
 
+/** The latest provider call's counts on the first line and its timings and rates on the second; empty when it has none. */
 export function providerMetricsLabel(metrics: ProviderMetrics): string {
-  const parts: string[] = ['Latest provider call']
+  const counts: string[] = []
   if (metrics.inputTokens !== null)
-    parts.push(`input ${metrics.inputTokens.toLocaleString()} tokens`)
+    counts.push(`input ${metrics.inputTokens.toLocaleString()} tokens`)
   if (metrics.cachedInputTokens !== null)
-    parts.push(`cached ${metrics.cachedInputTokens.toLocaleString()} tokens`)
+    counts.push(`cached ${metrics.cachedInputTokens.toLocaleString()} tokens`)
   if (metrics.outputTokens !== null)
-    parts.push(`output ${metrics.outputTokens.toLocaleString()} tokens`)
+    counts.push(`output ${metrics.outputTokens.toLocaleString()} tokens`)
+  const parts: string[] = []
   if (metrics.timeToFirstTokenMilliseconds !== null)
     parts.push(`TTFT ${duration(metrics.timeToFirstTokenMilliseconds)}`)
   if (metrics.clientTimeToFirstTokenMilliseconds != null)
-    parts.push(`client-observed TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
+    parts.push(`observed TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
   if (metrics.inputPreparationMilliseconds != null)
     parts.push(`preparation ${duration(metrics.inputPreparationMilliseconds)}`)
   if (metrics.queueTimeMilliseconds !== null)
@@ -157,10 +159,10 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
   if (metrics.overallOutputTokensPerSecond !== null)
     parts.push(`overall ${tokensPerSecondLabel(metrics.overallOutputTokensPerSecond)}`)
   if (metrics.derivedInputTokensPerSecond != null)
-    parts.push(`derived input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
+    parts.push(`input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
   if (metrics.derivedOutputTokensPerSecond != null)
-    parts.push(`derived output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
-  return parts.join(' · ')
+    parts.push(`output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
+  return [counts, parts].filter((line) => line.length > 0).map((line) => line.join(' · ')).join('\n')
 }
 
 /**

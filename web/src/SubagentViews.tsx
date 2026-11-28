@@ -163,7 +163,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             {entry.tokens ? <span className="subagent-usage" title="Provider tokens of all its activations: input / output">
               {tokenCountLabel(entry.tokens.input)} / {tokenCountLabel(entry.tokens.output)} tok</span>
               : <span aria-hidden="true" className="subagent-usage" />}
-            <span className="subagent-rate" title="Output rate of the latest provider call (derived output phase average)">
+            <span className="subagent-rate" title="Output rate of the latest provider call (output phase average)">
               {entry.rate === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">output rate unknown</span></>
                 : tokensPerSecondLabel(entry.rate)}
             </span>
