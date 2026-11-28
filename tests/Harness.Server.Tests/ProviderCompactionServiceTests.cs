@@ -679,8 +679,10 @@ public sealed class ProviderCompactionServiceTests
 
     [Theory]
     [InlineData(589)]
-    [InlineData(590)]
-    public async Task ConversationSummaryAcceptsWholeSpillButRejectsOversizedMaterialTail(int characters)
+    [InlineData(5_000)]
+    [InlineData(100_000)]
+    [InlineData(100_001)]
+    public async Task ConversationSummaryKeepsOverTargetOutputUpToItsSlotLimit(int characters)
     {
         const string materialTail = "😀 Material final constraint must survive.";
         var summary = new string('x', characters - materialTail.Length) + materialTail;
@@ -697,7 +699,7 @@ public sealed class ProviderCompactionServiceTests
                 512,
                 CancellationToken.None));
 
-        if (characters <= ProviderCompactionService.SpillCeilingCharacters(512))
+        if (characters <= ProviderCompactionService.MaxConversationSummaryCharacters)
         {
             var result = await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None);
             Assert.Equal(summary, result.Content);
@@ -708,7 +710,7 @@ public sealed class ProviderCompactionServiceTests
         {
             var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
                 service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
-            Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
+            Assert.Contains("exceeded its slot limit", error.Message, StringComparison.Ordinal);
             Assert.DoesNotContain(materialTail, error.Message, StringComparison.Ordinal);
         }
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");

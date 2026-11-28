@@ -97,7 +97,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 var registry = new ProviderRegistryStore(configuration);
                 var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
                 var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000)
-                { SummaryContent = new string('x', 10_000) + " Material final constraint." };
+                { SummaryContent = new string('x', ProviderCompactionService.MaxConversationSummaryCharacters) + " Material final constraint." };
                 var adapters = new ProviderAdapterCatalog([plugin]);
                 var policy = new CompactionPolicySettings(70, 10, 16);
                 using var broadcaster = new AssistantDeltaBroadcaster();
@@ -107,7 +107,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     NullLogger<ConversationCompactionMaintenance>.Instance);
                 var outcome = await maintenance.CompactAsync(owner.Id, conversation, run, provider, null, CancellationToken.None);
                 Assert.Equal("failed", outcome.Status);
-                Assert.Contains("character spill limit", outcome.Reason, StringComparison.Ordinal);
+                Assert.Contains("exceeded its slot limit", outcome.Reason, StringComparison.Ordinal);
                 Assert.DoesNotContain("Material final constraint", outcome.Reason, StringComparison.Ordinal);
                 Assert.Single(plugin.CompletionSources);
                 await using var connection = new NpgsqlConnection(cs);

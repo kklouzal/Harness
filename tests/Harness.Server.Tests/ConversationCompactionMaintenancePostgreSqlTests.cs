@@ -805,16 +805,25 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
                 Assert.Equal(prepared.Chunks.Count, plugin.CompletionSources.Count);
 
-                // Oversized output cannot silently discard a material fragment tail,
-                // nor can a partial chunk result be returned as a complete summary.
-                plugin.SummaryContent = new string('x', 2_000);
+                // Fragment output past its target is kept whole while the joined
+                // summary fits its slot.
                 var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
                     4096, CancellationToken.None);
                 Assert.NotNull(expanding);
                 Assert.NotNull(expanding.Chunks);
+                Assert.True(expanding.Chunks.Count > 1);
+                var fragmentCharacters = ProviderCompactionService.MaxConversationSummaryCharacters / expanding.Chunks.Count - 2;
+                Assert.True(fragmentCharacters > 4096 / expanding.Chunks.Count * 2);
+                plugin.SummaryContent = new string('x', fragmentCharacters);
+                var expanded = await service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None);
+                Assert.Equal(string.Join("\n\n", Enumerable.Repeat(plugin.SummaryContent, expanding.Chunks.Count)),
+                    expanded.Content);
+
+                // A joined summary past the slot limit is never truncated or partially returned.
+                plugin.SummaryContent = new string('x', ProviderCompactionService.MaxConversationSummaryCharacters / 2 + 1);
                 var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
                     service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
-                Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
+                Assert.Contains("exceeded its slot limit", error.Message, StringComparison.Ordinal);
             }
             var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
                 new ConversationSummaryAdmission(20), 512, CancellationToken.None);
