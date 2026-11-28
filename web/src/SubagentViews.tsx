@@ -4,7 +4,7 @@
 // composer stay untouched while a child is shown.
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
-import { liveTailCompactions } from './compactionHistory.ts'
+import { latestFailedCompaction as findLatestFailedCompaction } from './compactionHistory.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
@@ -572,8 +572,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const visibleToolCallStarts = useMemo(() => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs), [runs, toolCallStarts, toolExecutions])
   const pendingCompaction = compactions.find(row => row.status === 'pending') ?? null
   const latestRun = runs.at(-1) ?? null
-  const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
-    liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
+  const latestFailedCompaction = findLatestFailedCompaction(compactions, activeRun?.id ?? null, latestRun?.id ?? null)
   const status = details.status ?? childRunStatus(latestRun)
   // Stop: cancels this conversation's active run (POST /api/runs/{id}/cancel). The run's end arrives with the next snapshot.
   const [stopRequest, setStopRequest] = useState<{ runId: string; error: string | null } | null>(null)
@@ -676,7 +675,6 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         />
         <ChatLiveTail
           assistantName={assistantName}
-          completedCompactionForActiveRun={completedCompactionForActiveRun}
           expandReasoningBlocks={expandReasoningBlocks}
           latestFailedCompaction={latestFailedCompaction}
           maintenanceFailures={maintenanceFailures}

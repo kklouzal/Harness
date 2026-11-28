@@ -29,7 +29,7 @@ import { compareTimestamps } from './timestampOrder.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
-import { CompactionSnapshotProtocolError, compareCompactions, liveTailCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, compareCompactions, latestFailedCompaction as findLatestFailedCompaction, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
@@ -669,8 +669,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [compactions, hasEarlierCompactions])
   const latestRun = runs.at(-1) ?? null
   const timerRun = activeRun ?? latestRun
-  const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
-    liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
+  const latestFailedCompaction = findLatestFailedCompaction(compactions, activeRun?.id ?? null, latestRun?.id ?? null)
   // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
   const pausedRun = activeRun?.providerWait ? activeRun : null
   const steeringNotice = pendingSteeringNotice(listedPendingSteering, pendingSteering, activeRun?.id ?? null, pausedRun !== null)
@@ -4037,7 +4036,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             />
             <ChatLiveTail
               assistantName={conversationAgentName}
-              completedCompactionForActiveRun={completedCompactionForActiveRun}
               expandReasoningBlocks={expandReasoningBlocks}
               latestFailedCompaction={latestFailedCompaction}
               maintenanceFailures={maintenanceFailures}

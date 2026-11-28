@@ -92,13 +92,7 @@ function compactionUsage(
 const compactionDuration = (compaction: ConversationCompaction): string | null =>
   compaction.completedAt ? compactElapsed(compaction.createdAt, compaction.completedAt) : null
 
-export function ConversationCompactionBubble({
-  compaction,
-  boundary = false,
-}: {
-  compaction: ConversationCompaction
-  boundary?: boolean
-}) {
+export function ConversationCompactionBubble({ compaction }: { compaction: ConversationCompaction }) {
   const duration = compactionDuration(compaction)
   const before = compactionUsage(
     compaction.contextUsageBefore,
@@ -150,19 +144,6 @@ export function ConversationCompactionBubble({
             <span>{duration ?? 'ready'}</span>
           </div>
           <p>The transcript remains available here. The next model turn starts with no earlier conversation context.</p>
-        </div>
-      </article>
-    )
-  }
-  if (!boundary) {
-    return (
-      <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed">
-        <div role="status">
-          <div className="message-header">
-            <strong>Context summarized</strong>
-            <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
-          </div>
-          <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
         </div>
       </article>
     )

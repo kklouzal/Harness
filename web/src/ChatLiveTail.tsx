@@ -27,7 +27,6 @@ type ChatLiveTailProps = {
   expandReasoningBlocks: boolean
   toolCallStarts: LiveToolCallStart[]
   pendingCompaction: ConversationCompaction | null
-  completedCompactionForActiveRun: ConversationCompaction | null
   latestFailedCompaction: ConversationCompaction | null
   maintenanceFailures: MaintenanceFailure[]
   conversationId: string | null
@@ -46,7 +45,7 @@ type ChatLiveTailProps = {
  * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
-  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
+  latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
   serverClockOffset,
 }: ChatLiveTailProps) {
   return <>
@@ -57,9 +56,6 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     )}
     {pendingCompaction && (
       <CompactionBubble compaction={pendingCompaction} />
-    )}
-    {!pendingCompaction && completedCompactionForActiveRun && (
-      <CompactionBubble compaction={completedCompactionForActiveRun} />
     )}
     {!pendingCompaction && latestFailedCompaction && (
       <CompactionBubble compaction={latestFailedCompaction} />

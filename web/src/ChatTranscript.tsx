@@ -169,7 +169,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       </article>
     ),
     (compaction) => (
-      <ConversationCompactionBubble compaction={compaction} boundary />
+      <ConversationCompactionBubble compaction={compaction} />
     ),
     elements,
     (row) => isRewoundRow(row, rewoundRuns),
