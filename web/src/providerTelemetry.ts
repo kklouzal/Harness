@@ -128,7 +128,7 @@ export function providerProgressLabel(progress: ProviderProgress): string {
   return parts.join(' · ')
 }
 
-/** The latest provider call's counts on the first line and its timings and rates on the second; empty when it has none. */
+/** The latest provider call's counts, timings and rates, one line each; empty when it has none. */
 export function providerMetricsLabel(metrics: ProviderMetrics): string {
   const counts: string[] = []
   if (metrics.inputTokens !== null)
@@ -137,32 +137,32 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
     counts.push(`cached ${metrics.cachedInputTokens.toLocaleString()} tokens`)
   if (metrics.outputTokens !== null)
     counts.push(`output ${metrics.outputTokens.toLocaleString()} tokens`)
-  const parts: string[] = []
-  if (metrics.timeToFirstTokenMilliseconds !== null)
-    parts.push(`TTFT ${duration(metrics.timeToFirstTokenMilliseconds)}`)
+  const timings: string[] = []
+  // Observed from request dispatch to the first meaningful output; the provider's own TTFT is not shown.
   if (metrics.clientTimeToFirstTokenMilliseconds != null)
-    parts.push(`observed TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
+    timings.push(`TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
   if (metrics.inputPreparationMilliseconds != null)
-    parts.push(`preparation ${duration(metrics.inputPreparationMilliseconds)}`)
+    timings.push(`preparation ${duration(metrics.inputPreparationMilliseconds)}`)
   if (metrics.queueTimeMilliseconds !== null)
-    parts.push(`queue ${duration(metrics.queueTimeMilliseconds)}`)
+    timings.push(`queue ${duration(metrics.queueTimeMilliseconds)}`)
   if (metrics.inputProcessingMilliseconds !== null)
-    parts.push(`input ${duration(metrics.inputProcessingMilliseconds)}`)
+    timings.push(`input ${duration(metrics.inputProcessingMilliseconds)}`)
   if (metrics.generationMilliseconds !== null)
-    parts.push(`generation ${duration(metrics.generationMilliseconds)}`)
+    timings.push(`generation ${duration(metrics.generationMilliseconds)}`)
   if (metrics.meanInterTokenLatencyMilliseconds !== null)
-    parts.push(`mean ITL ${duration(metrics.meanInterTokenLatencyMilliseconds)}`)
+    timings.push(`mean ITL ${duration(metrics.meanInterTokenLatencyMilliseconds)}`)
+  const rates: string[] = []
   if (metrics.inputTokensPerSecond !== null)
-    parts.push(`input ${tokensPerSecondLabel(metrics.inputTokensPerSecond)}`)
+    rates.push(`input ${tokensPerSecondLabel(metrics.inputTokensPerSecond)}`)
   if (metrics.outputTokensPerSecond !== null)
-    parts.push(`output ${tokensPerSecondLabel(metrics.outputTokensPerSecond)}`)
+    rates.push(`output ${tokensPerSecondLabel(metrics.outputTokensPerSecond)}`)
   if (metrics.overallOutputTokensPerSecond !== null)
-    parts.push(`overall ${tokensPerSecondLabel(metrics.overallOutputTokensPerSecond)}`)
+    rates.push(`overall ${tokensPerSecondLabel(metrics.overallOutputTokensPerSecond)}`)
   if (metrics.derivedInputTokensPerSecond != null)
-    parts.push(`input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
+    rates.push(`input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
   if (metrics.derivedOutputTokensPerSecond != null)
-    parts.push(`output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
-  return [counts, parts].filter((line) => line.length > 0).map((line) => line.join(' · ')).join('\n')
+    rates.push(`output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
+  return [counts, timings, rates].filter((line) => line.length > 0).map((line) => line.join(' · ')).join('\n')
 }
 
 /**
