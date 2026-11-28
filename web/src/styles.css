@@ -1884,7 +1884,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form::after { content: ""; position: absolute; bottom: 100%; left: 0; right: 0.5rem; height: 1.25rem; background: linear-gradient(to bottom, transparent, var(--color-frame)); pointer-events: none; }
 .message-form:focus-within::before { border-color: var(--color-border-interactive); box-shadow: var(--highlight), 0 0 0 3px rgba(var(--rgb-accent), 0.1), var(--shadow-composer); }
 .message-form > * { grid-column: 1 / -1; margin-inline: var(--space-3); }
-.message-form > label:first-child { order: 1; margin: var(--space-3) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; }
+.message-form > label:first-child { order: 1; grid-column: 1 / -2; margin: var(--space-3) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; }
 .message-form > label:not(:first-child) { order: 2; margin-top: var(--space-2); }
 .message-form textarea { order: 4; width: auto; min-height: 2.75rem; max-height: min(40dvh, 18rem); margin-top: 0.125rem; margin-bottom: 0; padding: var(--space-1); border: 0; border-radius: 0; background: transparent; font-size: 0.9375rem; line-height: 1.6; resize: none; field-sizing: content; box-shadow: none; }
 .message-form textarea:focus { box-shadow: none; }
@@ -1905,7 +1905,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-skills li { padding: 0.125rem var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); font-size: var(--text-2xs); overflow-wrap: anywhere; }
 .message-skills li.message-skill-retired { border-style: dashed; border-color: var(--color-border-strong); color: var(--color-muted); }
 .message-form > .queue-status { position: relative; }
-.composer-skill-attach { margin-left: auto; }
+.message-form > .composer-skill-attach { order: 1; grid-column: -2 / -1; justify-self: end; position: relative; margin: var(--space-2) var(--space-4) 0; }
 .composer-skill-button { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
 .composer-skill-button[aria-expanded="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }

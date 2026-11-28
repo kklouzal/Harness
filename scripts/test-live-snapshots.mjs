@@ -345,7 +345,7 @@ try {
   checks.push('A reconnect reads history once when its first snapshot is complete, and still repairs a stale read')
   // Acknowledgement can arrive before an older complete durable frame.
   const preAcknowledgement = structuredClone(snapshot(true))
-  // Skills attached from the chat box: the button on the token-count line opens a picker focused on its search box.
+  // Skills attached from the chat box: the button at the box's top right opens a picker focused on its search box.
   const skillButton = page.getByRole('button', { name: 'Attach a skill', exact: true })
   const skillSearch = page.getByRole('combobox', { name: 'Search skills to attach' })
   const options = page.locator('.skill-picker [role="option"]')

@@ -172,6 +172,17 @@ export const ChatComposer = memo(function ChatComposer({
     <form className="message-form" data-composer-more={moreShown || undefined} onSubmit={postMessage}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMoreShown(false) }}>
       <label htmlFor="message">{messageLabel}</label>
+      {/* Top right, on the label's row. */}
+      <span className="composer-skill-attach">
+        <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
+          data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
+          onClick={() => setSkillPickerFor(skillPickerOpen ? null : selectedConversationId)}
+          title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
+          <Icon name="sparkles" />{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
+        </button>
+        {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
+          returnFocus={textarea} staged={stagedSkills} />}
+      </span>
       {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
         <label>
           Context to continue
@@ -322,16 +333,6 @@ export const ChatComposer = memo(function ChatComposer({
             {providerMetricsLabel(latestRun.providerMetrics)}
           </span>
         )}
-        <span className="composer-skill-attach">
-          <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
-            data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
-            onClick={() => setSkillPickerFor(skillPickerOpen ? null : selectedConversationId)}
-            title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
-            <Icon name="sparkles" />{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
-          </button>
-          {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
-            returnFocus={textarea} staged={stagedSkills} />}
-        </span>
         {failedQueuedTurn && (
           <span className="queue-actions">
             <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
