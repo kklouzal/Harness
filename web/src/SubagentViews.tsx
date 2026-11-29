@@ -259,7 +259,7 @@ const historyProblem = (noun: string) => `The ${noun}’s full history could not
  * window comes from the child's conversation stream; its history (a window of it, older windows on scrolling up,
  * historyWindow.ts) is read only when that live window is partial, after a reconnect, or when the server invalidates it.
  */
-export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active,
+export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, expandTools, active,
   subject = SUBAGENT_SUBJECT, summary = null }: {
   /** Whose transcript this is, for its texts; a subagent's when omitted. */
   subject?: TranscriptSubject
@@ -273,6 +273,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   back: () => void
   assistantName: string | null
   expandReasoningBlocks: boolean
+  expandTools: boolean
   showInjections: boolean
   active: boolean
 }) {
@@ -661,6 +662,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           dismissQuestion={answers ? dismissQuestion : ignore}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
+          expandTools={expandTools}
           injections={showInjections ? injections : null}
           mcpResourceLinks={null}
           presentedQuestionIds={presentedQuestionIds}
@@ -676,6 +678,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         <ChatLiveTail
           assistantName={assistantName}
           expandReasoningBlocks={expandReasoningBlocks}
+          expandTools={expandTools}
           latestFailedCompaction={latestFailedCompaction}
           maintenanceFailures={maintenanceFailures}
           conversationId={conversationId}

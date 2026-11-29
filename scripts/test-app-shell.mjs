@@ -642,7 +642,7 @@ try {
       assert.equal(await page.locator('.run-failure[role]').count(), 0)
     })
 
-    await check('older succeeded tool output is listed by size; failed groups open with their output', async () => {
+    await check('tool groups start collapsed and older succeeded output is listed by size', async () => {
       assert.deepEqual(requested(/tool-executions/).map((request) => request.path + request.search),
         [`/api/conversations/${alpha}/tool-executions?includeOutput=false`])
       assert.equal(await page.evaluate((alpha) => window.__sources.filter((source) => source.url.includes(alpha))
@@ -651,8 +651,8 @@ try {
           return url.pathname.endsWith('/events') && url.searchParams.get('includeOutput') === 'false'
         }), alpha), true)
       const failed = page.locator('[data-transcript-history] .tool-group-error')
-      assert.equal(await failed.locator('details').first().evaluate((element) => element.open), true)
-      await failed.getByText('ls: cannot access missing: No such file').waitFor()
+      assert.equal(await failed.locator('details').first().evaluate((element) => element.open), false)
+      assert.equal(await failed.getByText('ls: cannot access missing: No such file').isVisible(), false)
       const succeeded = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
       assert.equal(await succeeded.locator('details').first().evaluate((element) => element.open), false)
       assert.equal(await succeeded.locator('pre').count(), 0)
@@ -716,9 +716,38 @@ try {
       assert.deepEqual(requested(/reasoning-messages\/content/).slice(1).map((request) => request.search), [`?ids=${uuid(603)}`, `?ids=${uuid(603)}`])
     })
 
+    await check('the display gear follows Skills and controls tool groups without disabling individual disclosure', async () => {
+      const gear = page.getByRole('button', { name: 'Conversation display options' })
+      const skill = page.getByRole('button', { name: 'Attach a skill' })
+      assert.ok((await skill.boundingBox()).x < (await gear.boundingBox()).x)
+      assert.equal(await page.getByRole('checkbox', { name: 'Expand Tools' }).count(), 0)
+      await gear.click()
+      const panel = page.getByRole('dialog', { name: 'Conversation display options' })
+      const tools = panel.getByRole('checkbox', { name: 'Expand Tools' })
+      const failed = page.locator('[data-transcript-history] .tool-group-error > details')
+      await tools.check()
+      await failed.locator('pre', { hasText: 'ls: cannot access missing' }).waitFor()
+      await tools.uncheck()
+      await page.waitForFunction(() => !document.querySelector('.tool-group-error > details')?.open)
+      await page.keyboard.press('Escape')
+      assert.equal(await gear.evaluate(button => document.activeElement === button), true)
+      assert.equal(await panel.count(), 0)
+      await gear.press('Enter')
+      await tools.focus()
+      await page.keyboard.press('Tab')
+      assert.equal(await panel.count(), 0)
+      assert.equal(await gear.evaluate(button => !button.parentElement.contains(document.activeElement)), true)
+      await failed.locator(':scope > summary').click()
+      await failed.locator('pre', { hasText: 'ls: cannot access missing' }).waitFor()
+      await failed.locator(':scope > summary').click()
+      await page.waitForFunction(() => !document.querySelector('.tool-group-error > details')?.open)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve))))
+    })
+
     await check('Expand Reasoning reads the unread visible rows in one batch; absent rows say so', async () => {
       const rows = page.locator('[data-transcript-history] .reasoning-bubble')
       const before = requested(/reasoning-messages\/content/).length
+      await page.getByRole('button', { name: 'Conversation display options' }).click()
       const renders = await counts()
       await page.getByRole('checkbox', { name: 'Expand Reasoning' }).check()
       await rows.nth(1).locator('.plain-message-body').filter({ hasText: 'Compare caf\u00e9 \u2192 r\u00e9sum\u00e9 \u{1F600}' }).waitFor()
@@ -733,6 +762,7 @@ try {
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered on reasoning expansion: ${JSON.stringify(rendered)}`)
       assert.ok(rendered.TranscriptReasoning >= 4, JSON.stringify(rendered))
       await page.getByRole('checkbox', { name: 'Expand Reasoning' }).uncheck()
+      await page.keyboard.press('Escape')
       await page.waitForFunction(() => document.querySelectorAll('[data-transcript-history] .reasoning-bubble details[open]').length === 0)
     })
 
@@ -1190,6 +1220,8 @@ try {
     })
 
     await check('Show Injections reads nothing until on, then shows each injection at its message and everything else separately', async () => {
+      const gear = page.getByRole('button', { name: 'Conversation display options' })
+      await gear.click()
       const toggle = page.getByRole('checkbox', { name: 'Show Injections', exact: true })
       assert.equal(await toggle.isChecked(), false)
       assert.equal(requested(/\/context-injections/).length, 0, 'the record is read only while shown')
@@ -1219,6 +1251,7 @@ try {
       await outside.getByText('1 injection from earlier history or outside any loaded message').waitFor()
       await placed.locator('.context-injection summary').first().click()
       await placed.getByText('Harness context status body', { exact: true }).waitFor()
+      await gear.click()
       await toggle.uncheck()
       await page.waitForFunction(() => !document.querySelector('.context-injection'))
       assert.equal(await page.locator('.context-injection-outside').count(), 0)
@@ -1235,7 +1268,9 @@ try {
       await page.locator('.workspace-list').getByRole('button', { name: /Alpha conversation/ }).click()
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       await placed.locator('.context-injection').first().waitFor()
+      await gear.click()
       await toggle.uncheck()
+      await page.keyboard.press('Escape')
       await page.waitForFunction(() => !document.querySelector('.context-injection'))
       assert.deepEqual(state.errors, [])
       state.contextInjections = null
@@ -1398,6 +1433,7 @@ try {
     }
 
     await check('tool call arguments are not prefetched, even for visible expanded tool output', async () => {
+      await failed.locator('summary').first().click()
       await failed.getByText('ls: cannot access missing: No such file').waitFor()
       await revealSucceeded()
       await succeeded.locator('pre', { hasText: 'README.md' }).waitFor()
@@ -1530,8 +1566,9 @@ try {
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
     await check('tool call inspection and deadline retry work without newer AbortSignal static methods', async () => {
       assert.deepEqual(await page.evaluate(() => [typeof AbortSignal.any, typeof AbortSignal.timeout]), ['undefined', 'undefined'])
-      const inspector = page.locator('[data-transcript-history] .tool-group-error')
-        .getByText('Inspect tool call', { exact: true }).locator('..')
+      const failed = page.locator('[data-transcript-history] .tool-group-error')
+      await failed.locator('summary').first().click()
+      const inspector = failed.getByText('Inspect tool call', { exact: true }).locator('..')
       const callPath = `/api/tool-executions/${uuid(701)}/call`
       const read = (request) => new URL(request.url()).pathname === callPath
       const release = gate(new RegExp(`^${callPath}$`))
@@ -3519,22 +3556,22 @@ try {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     await page.goto(origin)
     await page.locator('#message').waitFor()
-    await check('phone typing with a short visible height sets aside the top bar, view toggles, pane switch and Runtime strip; More brings them back', async () => {
+    await check('phone typing with a short visible height sets aside the top bar, pane switch and Runtime strip; More brings them back', async () => {
       const layout = () => page.evaluate(() => {
         const seen = (selector) => { const element = document.querySelector(selector); return element !== null && element.getBoundingClientRect().height > 2 }
         const more = document.querySelector('.composer-more')
-        return { topbar: seen('.topbar'), toggles: seen('.composer-view-toggles label'), paneSwitch: seen('.workspace-frame[data-view="chat"] > .workspace-pane-switch'),
+        return { topbar: seen('.topbar'), gear: seen('.composer-skill-attach button[aria-label="Conversation display options"]'), paneSwitch: seen('.workspace-frame[data-view="chat"] > .workspace-pane-switch'),
           runtime: seen('.workspace-frame[data-view="chat"] > .jobs-inspector'), more: seen('.composer-more'), expanded: more?.getAttribute('aria-expanded') ?? null,
           send: seen('.message-submit'), attach: seen('.message-form > .attachment-controls button'), transcript: Math.round(document.querySelector('.messages').getBoundingClientRect().height) }
       })
       // A tall phone: nothing changes while typing, and More is not offered.
       await page.locator('#message').focus()
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, gear: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
       // The keyboard shrinks the layout (Android) to a short height; the composer keeps focus.
       await page.setViewportSize({ width: 390, height: 480 })
       await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
       const typing = await layout()
-      assert.deepEqual({ ...typing, transcript: 0 }, { topbar: false, toggles: false, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...typing, transcript: 0 }, { topbar: false, gear: true, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
       // Out of sight, not out of reach: the box keeps its name, and the top bar, pane switch and Runtime stay in the accessibility tree.
       assert.equal(await page.getByRole('combobox', { name: 'New user message' }).count() + await page.getByRole('textbox', { name: 'New user message' }).count(), 1)
       assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch button').isVisible(), true)
@@ -3544,10 +3581,12 @@ try {
       assert.equal(await page.locator('.composer-more').evaluate((button) => button === document.activeElement), true, 'More is reached by Tab from the message box')
       await page.keyboard.press('Enter')
       const shown = await layout()
-      assert.deepEqual({ ...shown, transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: true, expanded: 'true', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...shown, transcript: 0 }, { topbar: true, gear: true, paneSwitch: true, runtime: true, more: true, expanded: 'true', send: true, attach: true, transcript: 0 })
       assert.ok(typing.transcript > shown.transcript, `typing keeps more transcript (${typing.transcript} px) than with More (${shown.transcript} px)`)
-      await page.keyboard.press('Tab')
-      assert.equal(await page.evaluate(() => document.activeElement?.closest('.composer-view-toggles') != null), true, 'Tab after More reaches the view toggles')
+      const gear = page.getByRole('button', { name: 'Conversation display options' })
+      await gear.click()
+      assert.equal(await page.getByRole('checkbox', { name: 'Expand Tools' }).isVisible(), true)
+      await page.keyboard.press('Escape')
       // A pointer press on More does not take focus from the message box (the on-screen keyboard stays up).
       await page.locator('#message').focus()
       await page.locator('.composer-more').click()
@@ -3556,13 +3595,13 @@ try {
       // Leaving the composer brings everything back and forgets More.
       await page.locator('.composer-more').click()
       await page.evaluate(() => document.activeElement.blur())
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: false, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, gear: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
       await page.locator('#message').focus()
-      assert.equal((await layout()).toggles, false, 'More starts closed on the next focus')
+      assert.equal((await layout()).expanded, 'false', 'More starts closed on the next focus')
       // The keyboard closes with focus still in the box: the full layout is back.
       await page.setViewportSize({ width: 390, height: 844 })
       await page.waitForFunction(() => !document.documentElement.hasAttribute('data-viewport-short'))
-      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, toggles: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
+      assert.deepEqual({ ...await layout(), transcript: 0 }, { topbar: true, gear: true, paneSwitch: true, runtime: true, more: false, expanded: 'false', send: true, attach: true, transcript: 0 })
       assert.deepEqual(state.errors, [])
     })
     await context.close()

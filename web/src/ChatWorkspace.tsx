@@ -442,6 +442,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
+  const [expandTools, setExpandTools] = useState(false)
   const [showInjections, setShowInjections] = useState(false)
   // Show channel chatter: on unless this account turned it off in this browser; offered only where the conversation has it.
   const { session: accountSession } = useAccountSession()
@@ -3978,7 +3979,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           conversationId={selectedConversation.id} revision={`${latestRun.id}:${latestRun.status}`} />}
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
-          expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} showInjections={showInjections} />
+          expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} />
         : <McpLiveContext.Provider value={mcpLive}><div
           className="messages"
           ref={chatHistory.scrollerRef}
@@ -4024,6 +4025,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               editTurn={activeRun || pendingCompaction || queueBlocksIdleActions || editedQueuedTurn || sendingTurnEdit
                 ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
+              expandTools={expandTools}
               injections={showInjections ? contextInjections : null}
               chatter={chatterSource}
               olderRowsHidden={chatHistory.hasOlder}
@@ -4041,6 +4043,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ChatLiveTail
               assistantName={conversationAgentName}
               expandReasoningBlocks={expandReasoningBlocks}
+              expandTools={expandTools}
               latestFailedCompaction={latestFailedCompaction}
               maintenanceFailures={maintenanceFailures}
               conversationId={selectedConversationId}
@@ -4091,7 +4094,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         </>}
         {selectedConversation && shownSubagent && <div className="subagent-transcript-footer">
           <SubagentReadOnlyNote />
-          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
+          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} setExpandTools={setExpandTools} setExpandReasoningBlocks={setExpandReasoningBlocks}
             setShowInjections={setShowInjections} showInjections={showInjections} />
         </div>}
         {selectedConversation && !shownSubagent && <ChatComposer
@@ -4137,6 +4140,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           retryFailedQueuedTurn={stableRetryFailedQueuedTurn}
           selectedConversationId={selectedConversationId}
           setComposerDrafts={setComposerDrafts}
+          expandTools={expandTools}
+          setExpandTools={setExpandTools}
           setExpandReasoningBlocks={setExpandReasoningBlocks}
           setShowInjections={setShowInjections}
           showInjections={showInjections}

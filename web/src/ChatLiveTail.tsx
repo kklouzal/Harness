@@ -25,6 +25,7 @@ type ChatLiveTailProps = {
   /** Visible in-progress assistant text, or null when none is shown. */
   partialAssistant: string | null
   expandReasoningBlocks: boolean
+  expandTools: boolean
   toolCallStarts: LiveToolCallStart[]
   pendingCompaction: ConversationCompaction | null
   latestFailedCompaction: ConversationCompaction | null
@@ -44,7 +45,7 @@ type ChatLiveTailProps = {
  * re-renders only this subtree, and only the bubble whose text changed; the response's
  * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
-  partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
+  partialReasoning, partialAssistant, expandReasoningBlocks, expandTools, toolCallStarts, pendingCompaction,
   latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
   serverClockOffset,
 }: ChatLiveTailProps) {
@@ -52,7 +53,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
-      <ToolCallsStarted toolCalls={toolCallStarts} />
+      <ToolCallsStarted expandTools={expandTools} toolCalls={toolCallStarts} />
     )}
     {pendingCompaction && (
       <CompactionBubble compaction={pendingCompaction} />

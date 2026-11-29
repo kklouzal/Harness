@@ -930,6 +930,7 @@ export function UserQuestionCard({
  * groups keep the same tools array and question state, so they skip re-rendering. */
 export const ToolGroupBubble = memo(function ToolGroupBubble({
   tools,
+  expandTools = false,
   presentedQuestionIds = new Set<string>(),
   activeQuestionId = null,
   queuedQuestionIds = new Set<string>(),
@@ -941,6 +942,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   mcpResourceLinks = null,
 }: {
   tools: ToolExecution[]
+  expandTools?: boolean
   presentedQuestionIds?: ReadonlySet<string>
   activeQuestionId?: string | null
   queuedQuestionIds?: ReadonlySet<string>
@@ -960,22 +962,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
     tool.question !== null)
   const regularTools = tools.filter((tool) => !presentedQuestionIds.has(tool.id))
   const presentation = toolGroupPresentation(regularTools)
-  const latestCompletion = regularTools.reduce<string | null>((latest, tool) => {
-    if (!tool.completedAt) return latest
-    return latest === null || Date.parse(tool.completedAt) > Date.parse(latest)
-      ? tool.completedAt
-      : latest
-  }, null)
-  const [open, setOpen] = useState(
-    presentation.processing || presentation.hasErrors
-      || isRecentToolCompletion(latestCompletion, Date.now()),
-  )
-  const wasProcessing = useRef(presentation.processing)
-
-  useEffect(() => {
-    if (wasProcessing.current && !presentation.processing) setOpen(true)
-    wasProcessing.current = presentation.processing
-  }, [presentation.processing])
+  const [open, setOpen] = useToolGroupDisclosure(expandTools)
 
   return (
     <Fragment>
@@ -1031,11 +1018,18 @@ const subagentLinkLabel = ({ providerToolName: name, stdout }: ToolExecution) =>
       : name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
         : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
 
-export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
+function useToolGroupDisclosure(expandTools: boolean) {
+  const [open, setOpen] = useState(expandTools)
+  useEffect(() => setOpen(expandTools), [expandTools])
+  return [open, setOpen] as const
+}
+
+export function ToolCallStartedGroupBubble({ toolCalls, expandTools }: { toolCalls: LiveToolCallStart[]; expandTools: boolean }) {
+  const [open, setOpen] = useToolGroupDisclosure(expandTools)
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
   return (
     <article className="tool-group tool-group-composing" aria-label={`Provider composing ${requests}`}>
-      <details open>
+      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>Provider composing {requests}…</summary>
         <div className="tool-group-children">
           {toolCalls.map((toolCall) => (

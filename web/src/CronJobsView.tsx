@@ -1021,7 +1021,7 @@ export function CronJobsView({
           <div className="cron-history">
             <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
               conversationId={historyJob.conversationId} details={{ title: cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
-              expandReasoningBlocks={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY}
+              expandReasoningBlocks={false} expandTools={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY}
               summary={<CronRunList job={historyJob} request={request} />} />
             <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
           </div>

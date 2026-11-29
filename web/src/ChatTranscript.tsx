@@ -45,6 +45,7 @@ type ChatTranscriptProps = {
   deferredQuestionIds: ReadonlySet<string>
   presentedQuestionIds: ReadonlySet<string>
   expandReasoningBlocks: boolean
+  expandTools: boolean
   /** The conversation's recorded injections while Show Injections is on; null while it is off. */
   injections?: ContextInjectionState | null
   /** Reads reasoning text when a row without it opens; stable for the conversation's lifetime. */
@@ -77,7 +78,7 @@ type ChatTranscriptProps = {
  */
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
   editTurn, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
 }: ChatTranscriptProps) {
   const chatterView = useChannelChatter(chatter)
@@ -97,7 +98,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     placement,
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
     editTurn, subagentLinks, mcpResourceLinks, inlineClips,
   ])
   const rewoundRuns = useMemo(() => rewoundRunIds(rows), [rows])
@@ -127,6 +128,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       <ToolGroupBubble
         activeQuestionId={activeQuestionId}
         deferredQuestionIds={deferredQuestionIds}
+        expandTools={expandTools}
         mcpResourceLinks={mcpResourceLinks}
         onQuestionAnswer={answerQuestion}
         outputLoader={toolOutput}
