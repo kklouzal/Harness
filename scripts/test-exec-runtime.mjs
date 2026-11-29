@@ -39,6 +39,13 @@ function settled(result, status) {
 
   assert.deepEqual(await readdir(proofs), [], 'Prior-lifetime proof cache was not reclaimed before admission');
   assert.equal(await readFile(tokenPath, 'utf8'), token, 'Startup touched non-cache control state');
+  stage = 'execution pressure reads the container cgroup';
+  const pressure = await request('/v1/execution-pressure');
+  assert.equal(pressure.status, 200);
+  assert.equal(pressure.value.memoryLimitBytes, 512 * 1024 * 1024);
+  assert.ok(pressure.value.memoryBytes > 0);
+  assert.equal(pressure.value.memoryEpisode, 0);
+  assert.ok(pressure.value.throttledPeriodsPercent >= 0 && pressure.value.throttledPeriodsPercent <= 100);
   const state = (await request('/v1/file-executions/state')).value;
   const reset = await request('/v1/file-executions/reset', { fence: state.fence });
   assert.equal(reset.value.settlementConfirmed, true);

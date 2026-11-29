@@ -857,6 +857,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
         internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
+        internal ExecutionPressure? Pressure { get; init; }
+        public Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) => Task.FromResult(Pressure);
         internal List<Guid> CommandScopes { get; } = [];
         private readonly HashSet<Guid> _closedScopes = [];
         public int CallCount { get; private set; }

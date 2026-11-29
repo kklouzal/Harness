@@ -174,6 +174,52 @@ public sealed partial class RunWorkerPostgreSqlTests
     public sealed class RunWorkerProviderOutageCases
     {
         [PostgreSqlFact]
+        public async Task PressureNoticeIsSentOnTheNextDeferredRequestAndDoesNotEnterReplay()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var bodies = new List<string>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    return bodies.Count switch
+                    {
+                        1 => Sse(HttpStatusCode.OK, ToolStream("one", ExecTool.Name, "{\"command\":\"printf one\"}")),
+                        2 => Sse(HttpStatusCode.OK, ToolStream("two", ExecTool.Name, "{\"command\":\"printf two\"}")),
+                        _ => Sse(HttpStatusCode.OK, TextStream("Done."))
+                    };
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var workspace = Workspace(fixture);
+                var runtime = new RecordingExecRuntime(workspace)
+                {
+                    Pressure = new(3_600_000_000, 4_294_967_296, 1, 65, 1)
+                };
+                var owners = new TestOwnerRuntimes(runtime);
+                var (_, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, ownerRuntimes: owners);
+                Assert.Equal(3, bodies.Count);
+                Assert.DoesNotContain("harness_execution_pressure", bodies[0], StringComparison.Ordinal);
+                Assert.Contains("harness_execution_pressure", bodies[1], StringComparison.Ordinal);
+                Assert.Contains("CPU quota throttled 65%", bodies[1], StringComparison.Ordinal);
+                Assert.DoesNotContain("harness_execution_pressure", bodies[2], StringComparison.Ordinal);
+                Assert.Equal(0, owners.AcquireAttempts);
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync();
+                await using var query = new NpgsqlCommand("""
+                    SELECT count(*) FROM tool_executions
+                    WHERE run_id = @run AND provider_result_content LIKE '%harness_execution_pressure%'
+                    """, connection);
+                query.Parameters.AddWithValue("run", claim.Id);
+                Assert.Equal(0L, await query.ExecuteScalarAsync());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task ProviderDownAfterQuickRetriesPausesTheRunAndItResumesWithTheIdenticalRequest()
         {
             var fixture = await CreateFixture();

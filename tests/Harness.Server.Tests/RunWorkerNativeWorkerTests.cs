@@ -21,6 +21,34 @@ public sealed partial class RunWorkerPostgreSqlTests
     public sealed class RunWorkerNativeWorkerCases
     {
         [PostgreSqlFact]
+        public async Task NativeToolCallbackReceivesPressureWithoutChangingTheDurableResult()
+        {
+            var (fixture, worker, adapter) = await NativeRunRigAsync();
+            await using var ownedWorker = worker;
+            try
+            {
+                worker.ScriptCodexToolCalls((ExecTool.Name, new { command = "printf pressure-fixture" }));
+                var runtime = new RecordingExecRuntime(Workspace(fixture))
+                {
+                    Pressure = new(3_600_000_000, 4_294_967_296, 1, 0, 0)
+                };
+                var owners = new TestOwnerRuntimes(runtime);
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: adapter, providerNativeContinuation: adapter, execRuntime: runtime,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    ownerRuntimes: owners);
+
+                var tool = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+                Assert.Contains("pressure-fixture", tool.ProviderResultContent, StringComparison.Ordinal);
+                Assert.DoesNotContain("harness_execution_pressure", tool.ProviderResultContent, StringComparison.Ordinal);
+                Assert.Contains("harness_execution_pressure", File.ReadAllText(worker.CodexRequestLog), StringComparison.Ordinal);
+                Assert.Equal(0, owners.AcquireAttempts);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task ANativeRunDispatchesItsToolsOnTheServerAndRecordsTheirReceipts()
         {
             var (fixture, worker, adapter) = await NativeRunRigAsync();

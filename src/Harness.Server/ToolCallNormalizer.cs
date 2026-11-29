@@ -344,25 +344,31 @@ internal static class ToolCallNormalizer
     // The model-facing projection of a corrected call's result. A JSON-object
     // result gains one "harness_note" property so result parsers keep working;
     // any other text gains one trailing line. Deterministic for replay.
-    internal static string WithNote(string content, string note)
+    internal static string WithNote(string content, string note, string property = NoteProperty)
     {
         try
         {
             using var document = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = MaxJsonDepth });
+            if (property != NoteProperty && (document.RootElement.ValueKind != JsonValueKind.Object
+                || document.RootElement.TryGetProperty(property, out _)))
+                return content;
             if (document.RootElement.ValueKind == JsonValueKind.Object
-                && !document.RootElement.TryGetProperty(NoteProperty, out _))
+                && !document.RootElement.TryGetProperty(property, out _))
             {
                 var end = content.TrimEnd(' ', '\t', '\r', '\n').Length - 1;
                 if (end >= 0 && content[end] == '}')
                 {
                     var separator = document.RootElement.EnumerateObject().Any() ? "," : "";
-                    return content[..end] + separator + "\"" + NoteProperty + "\":"
+                    return content[..end] + separator + "\"" + property + "\":"
                         + ModelInputJson.Serialize(note) + content[end..];
                 }
             }
         }
         catch (JsonException)
         {
+            if (property != NoteProperty && content.AsSpan().TrimStart() is var trimmed
+                && !trimmed.IsEmpty && trimmed[0] is '{' or '[')
+                return content;
         }
         return content + "\n\n[" + note + "]";
     }

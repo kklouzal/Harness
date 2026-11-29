@@ -28,6 +28,9 @@ internal interface IExecRuntime
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
+    Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<ExecutionPressure?>(null);
+
     /// <summary>What pins the Pod: tracked executions (compressions among them), terminals and browsers still alive.</summary>
     Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
         Task.FromResult(new ExecLiveWork(0, 0, 0));
@@ -332,6 +335,17 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             return await response.Content.ReadFromJsonAsync<T>(RuntimeJson, token)
                 ?? throw new InvalidOperationException($"The execution runtime returned no {what}.");
         }, MetadataResponseTimeout, cancellationToken);
+
+    public async Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/execution-pressure", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(MaximumMetadataResponseBytes, cancellationToken);
+        var pressure = await response.Content.ReadFromJsonAsync<ExecutionPressure>(RuntimeJson, cancellationToken);
+        return pressure is { IsValid: true } ? pressure : throw new JsonException("Execution pressure receipt is invalid.");
+    }
 
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
     {
@@ -798,6 +812,9 @@ internal static class ExecRuntimeHost
             options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
+        var pressureSampler = ExecutionPressureSampler.ForContainer();
+        builder.Services.AddSingleton(pressureSampler);
+        builder.Services.AddHostedService<ExecutionPressureSampler>(services => services.GetRequiredService<ExecutionPressureSampler>());
         var app = builder.Build();
         if (Environment.ProcessId != 1)
             throw new InvalidOperationException("The isolated execution runtime must own PID 1 of its container lifetime.");
@@ -842,6 +859,7 @@ internal static class ExecRuntimeHost
         TcpRelay.Map(app);
         app.MapGet("/v1/live-work", () => Results.Ok(new ExecLiveWork(
             fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount)));
+        app.MapGet("/v1/execution-pressure", () => Results.Ok(pressureSampler.Read()));
         app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));
         app.MapGet("/v1/lifecycle", () => Results.Ok(lifecycle.Read()));
         app.MapPost("/v1/lifecycle/ack", (RuntimeLifecycleAcknowledgement acknowledgement) =>

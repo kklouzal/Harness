@@ -1208,6 +1208,11 @@ internal sealed class RunWorker(
             return refreshed;
         }
 
+        var pressureNotices = new ExecutionPressureNotice(ownerRuntimes, claim.OwnerUserId);
+        Guid? pressureReceipt = null;
+        bool pressureReadPending = false;
+        ExecutionPressureNotice.Candidate? pressureCandidate = null;
+
         while (true)
         {
             if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
@@ -1290,6 +1295,7 @@ internal sealed class RunWorker(
             var streamedReasoningBytes = 0;
             var toolCallStarted = false;
             var providerCallStarted = false;
+            ExecutionPressureNotice.Candidate? sentPressure = null;
             HarnessTurnResult? attemptTurn = null;
             ProviderTransientRetry.Decision? transientRetry = null;
             IHarnessCompletionLimitFailure? outputLimitCut = null;
@@ -1304,15 +1310,34 @@ internal sealed class RunWorker(
                     messages = await skillSession.SubmitAsync(messages, cancellationToken);
                 messages = await SubmitGoalInputAsync(goalSession, messages, logger, claim.Id, cancellationToken);
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                IReadOnlyList<HarnessMessage> outbound = continuationMessage is null ? messages : [.. messages, continuationMessage];
+                var outboundCompletionTokens = maxCompletionTokens;
+                if (pressureReadPending && !stepLimitNoticeSent)
+                {
+                    pressureReadPending = false;
+                    pressureCandidate = await pressureNotices.ReadAsync(cancellationToken);
+                }
+                if (pressureReceipt is { } pressureSource && !stepLimitNoticeSent
+                    && pressureCandidate is { } pressure
+                    && await TryProjectExecutionPressureAsync(outbound, pressureSource, pressure.Text,
+                        provider, promptMetrics, toolCatalog.Tools, runtimeSettingsAccessor, claim.ProviderReasoningEffort,
+                        replayPolicy, maxCompletionTokens, cancellationToken) is { } projected
+                    && pressureNotices.IsCurrent(pressure))
+                {
+                    outbound = projected.Messages;
+                    outboundCompletionTokens = projected.MaxCompletionTokens;
+                    sentPressure = pressure;
+                }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
-                contextInjections.CaptureRequest(messages, toolCatalog.Tools);
+                contextInjections.CaptureRequest(sentPressure is null ? messages
+                    : continuationMessage is null ? outbound : outbound.Take(messages.Count).ToArray(), toolCatalog.Tools);
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
                 attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
-                        continuationMessage is null ? messages : [.. messages, continuationMessage],
+                        outbound,
                         provider.Model,
                         Tools: toolCatalog.Tools,
                         ContentDeltaCallback: delta =>
@@ -1340,7 +1365,7 @@ internal sealed class RunWorker(
                             activityTracker?.ProviderProgress(claim.Id);
                             return ValueTask.CompletedTask;
                         },
-                        MaxCompletionTokens: maxCompletionTokens,
+                        MaxCompletionTokens: outboundCompletionTokens,
                         ReasoningEffort: claim.ProviderReasoningEffort,
                         ThinkingTokenBudget: -1,
                         ToolChoice: toolChoice,
@@ -1583,6 +1608,9 @@ internal sealed class RunWorker(
                 continue;
             }
             retrySeed = null;
+            pressureReceipt = null;
+            pressureCandidate = null;
+            if (sentPressure is not null) pressureNotices.Delivered(sentPressure);
             providerSteps++;
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
@@ -1843,6 +1871,9 @@ internal sealed class RunWorker(
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
             }
 
+            pressureReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
+            pressureReadPending = pressureReceipt.HasValue;
+
             // D1.7: the completed group is a tool-group checkpoint when it could change files.
             if (contextTools.Coding is { } groupCoding && acceptedCalls.Any(MayChangeFiles))
                 await groupCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
@@ -2079,6 +2110,7 @@ internal sealed class RunWorker(
         var runSequence = 1;
         string? pendingTerminalContent = null;
         Guid? pendingQuestionExecutionId = null;
+        var pressureNotices = new ExecutionPressureNotice(ownerRuntimes, claim.OwnerUserId);
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -2461,6 +2493,13 @@ internal sealed class RunWorker(
                     // retain it for the next supported request/compaction boundary.
                     await ObserveCompletedToolAsync();
                     var modelFacing = ModelFacingResult(parsedCall, toolResult.Content);
+                    if (toolResult.TerminalContent is null && contextTools.Pending?.ExecutionId != parsedCall.ExecutionId
+                        && await pressureNotices.ReadAsync(callbackCancellationToken) is { } pressure)
+                    {
+                        var decorated = ExecutionPressureNotice.Decorate(modelFacing, pressure.Text, MaxProviderResponseBytes);
+                        if (!ReferenceEquals(decorated, modelFacing)) pressureNotices.Delivered(pressure);
+                        modelFacing = decorated;
+                    }
                     contextInjections.CaptureNativeToolResult(parsedCall.ExecutionId, parsedCall.Call.ProviderCallId, modelFacing);
                     return new HarnessToolResult(
                         modelFacing, toolResult.Success,
@@ -5642,6 +5681,51 @@ internal sealed class RunWorker(
 
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
         return new PreparedPrompt(messages, maxCompletionTokens);
+    }
+
+    private static async Task<(IReadOnlyList<HarnessMessage> Messages, int MaxCompletionTokens)?> TryProjectExecutionPressureAsync(
+        IReadOnlyList<HarnessMessage> messages, Guid toolExecutionId, string notice, ProviderConfig provider,
+        IProviderPromptMetricsCapability metrics, IReadOnlyList<HarnessToolDefinition> tools,
+        IRuntimeSettingsAccessor? settings, string? reasoningEffort,
+        ProviderReasoningReplayPolicy replayPolicy, int admittedCompletionTokens, CancellationToken cancellationToken)
+    {
+        if (settings is null) return null;
+        var index = -1;
+        for (var candidate = messages.Count - 1; candidate >= 0; candidate--)
+            if (messages[candidate].Kind == HarnessMessageKind.ToolResult && messages[candidate].SourceMessageId == toolExecutionId)
+            {
+                index = candidate;
+                break;
+            }
+        if (index < 0 || messages[index].Content is not { } original) return null;
+        var decorated = ExecutionPressureNotice.Decorate(original, notice, MaxProviderResponseBytes);
+        if (ReferenceEquals(original, decorated)) return null;
+        var projected = messages.ToArray();
+        projected[index] = messages[index].WithContent(decorated);
+        if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
+            return null;
+
+        // Optional telemetry may never cause context compaction, exhaust the
+        // provider budget, or turn a healthy base prompt into a provider outage.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline.Token));
+            if (metadata.Capability.ContextMaximum is not int maximum) return null;
+            var count = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(
+                provider, projected, HarnessToolChoice.Auto, tools,
+                new HarnessPromptMeasurementOptions(reasoningEffort), deadline.Token));
+            var reserved = (await settings.GetAsync(deadline.Token)).ReservedCompletionTokens;
+            var available = (long)maximum - count - reserved;
+            return available < 1 ? null : (projected, (int)Math.Min(admittedCompletionTokens, available));
+        }
+        catch (Exception error) when (error is ProviderUnavailableException or ProviderContextUnavailableException
+            or ProviderProtocolException or HttpRequestException or IOException or TimeoutException
+            || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private static async Task<int> CalculateCompletionAdmissionAsync(
