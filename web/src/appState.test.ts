@@ -1127,6 +1127,16 @@ test('live coverage proves completeness only when every declared collection is c
     assert.equal(isConversationLiveCoverage(bad), false)
 })
 
+test('targeted history invalidation must be explicitly advertised by a bounded snapshot', () => {
+  const state = representativeConversationState()
+  const coverage = { messagesComplete: false, reasoningComplete: true, runsComplete: true,
+    toolsComplete: true, compactionsComplete: true, historyComplete: false }
+  assert.equal(isConversationState({ ...state, coverage, targetedHistoryInvalidation: true }, 'conversation-a'), true)
+  assert.equal(isConversationState({ ...state, targetedHistoryInvalidation: true }, 'conversation-a'), false)
+  for (const invalid of [false, 'true', null, undefined])
+    assert.equal(isConversationState({ ...state, coverage, targetedHistoryInvalidation: invalid }, 'conversation-a'), false)
+})
+
 test('interactive-only live frames retain ownership and runtime capacity validation', () => {
   assert.equal(isConversationInteractiveSessions([], 'agent'), true)
   assert.equal(isConversationInteractiveSessions(null, 'agent'), false)

@@ -705,6 +705,8 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null
   coverage?: ConversationLiveCoverage
+  /** The server explicitly invalidates history when a change is not covered by the live window. */
+  targetedHistoryInvalidation?: true
   /** Coding conversations only (codingApi.decodeCodingSnapshot). */
   coding?: CodingSnapshot
   /** The conversation's listed subagents (subagents.ts); absent when none is listed. */

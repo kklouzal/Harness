@@ -955,6 +955,67 @@ public sealed partial class ConversationEventsTests
             }
         }
 
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PartialWindowRepairsOnlyUncoveredToolChangesWhenNegotiated(bool targeted)
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(cs, $"sse-targeted-history-{Guid.NewGuid():N}", "SSE History Owner"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, user);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var tools = await FeatureEndpointTests.InsertToolRows(cs, user.Id, conversation,
+                    Enumerable.Range(1, 101).Select(index =>
+                        new FeatureEndpointTests.ToolRow($"tool-{index}", "succeeded", "original", "", 5)).ToArray());
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                var token = deadline.Token;
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events?liveWindow=true&targetedHistory={targeted.ToString().ToLowerInvariant()}",
+                    HttpCompletionOption.ResponseHeadersRead, token);
+                response.EnsureSuccessStatusCode();
+                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+                var initial = (await ReadNamedFrame(reader, "conversation-state", token)).Data;
+                Assert.False(initial.GetProperty("coverage").GetProperty("historyComplete").GetBoolean());
+                Assert.Equal(targeted, initial.TryGetProperty("targetedHistoryInvalidation", out var capability) && capability.GetBoolean());
+                Assert.DoesNotContain(initial.GetProperty("toolExecutions").EnumerateArray(),
+                    tool => tool.GetProperty("id").GetGuid() == tools[0].Id);
+                await ReadNamedFrame(reader, "server-time", token);
+
+                await using var connection = new NpgsqlConnection(cs);
+                await connection.OpenAsync(token);
+                async Task UpdateReceipt(FeatureEndpointTests.ToolRow tool)
+                {
+                    await using var command = new NpgsqlCommand("UPDATE tool_executions SET stdout='updated' WHERE id=@id", connection);
+                    command.Parameters.AddWithValue("id", tool.Id);
+                    Assert.Equal(1, await command.ExecuteNonQueryAsync(token));
+                    broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id, tool.Id);
+                }
+
+                await UpdateReceipt(tools[^1]);
+                var update = (await ReadNamedFrame(reader, "conversation-state", token)).Data;
+                Assert.Contains(update.GetProperty("toolExecutions").EnumerateArray(),
+                    tool => tool.GetProperty("id").GetGuid() == tools[^1].Id && tool.GetProperty("stdout").GetString() == "updated");
+                await ReadNamedFrame(reader, "server-time", token);
+                if (!targeted)
+                    await ReadNamedFrame(reader, "conversation-history-invalidated", token);
+
+                // The omitted mutation leaves the transmitted snapshot unchanged.
+                // Its server-time must come before any history invalidation.
+                await UpdateReceipt(tools[0]);
+                Assert.Equal("event: server-time", await reader.ReadLineAsync(token));
+                await ReadNamedFrame(reader, "conversation-history-invalidated", token);
+
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                await ReadNamedFrame(reader, "conversation-history-invalidated", token);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, user.Id); }
+        }
+
         [PostgreSqlFact]
         public async Task Stream_WithoutToolOutputOmitsOnlyOlderSucceededOutput()
         {

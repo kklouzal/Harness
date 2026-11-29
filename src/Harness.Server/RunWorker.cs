@@ -3593,7 +3593,7 @@ internal sealed class RunWorker(
         await PersistToolStartedAsync(
             context.ConnectionString, context.Claim, call.ExecutionId, cancellationToken);
         context.DeltaBroadcaster?.NotifyDurableStateChanged(
-            context.Claim.OwnerUserId, context.Claim.ConversationId);
+            context.Claim.OwnerUserId, context.Claim.ConversationId, toolExecutionId: call.ExecutionId);
 
         try
         {
@@ -3919,7 +3919,7 @@ internal sealed class RunWorker(
                     result,
                     content,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, result.Status == "succeeded");
             }
 
@@ -3953,7 +3953,7 @@ internal sealed class RunWorker(
                     auditResult,
                     content,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, auditResult.Status == "succeeded");
             }
 
@@ -3990,7 +3990,7 @@ internal sealed class RunWorker(
                     status,
                     error,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, status == "succeeded");
             }
 
@@ -4663,6 +4663,10 @@ internal sealed class RunWorker(
             NotifyChanged();
             return new(content, Success: false);
         }
+
+        void NotifyToolReceiptChanged() =>
+            context.DeltaBroadcaster?.NotifyDurableStateChanged(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                toolExecutionId: context.Coding?.Mode == CodingMode.Build ? null : call.ExecutionId);
 
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(

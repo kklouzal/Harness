@@ -434,7 +434,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       try { return JSON.parse((event as MessageEvent).data) } catch { return null }
     }
     const stopEvents = openReconnectingEventSource(
-      sessionEventSource(`${path}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`${path}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', (event) => {
           const parsed = parse(event)

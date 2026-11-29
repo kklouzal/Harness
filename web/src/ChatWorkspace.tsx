@@ -1306,6 +1306,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolOutput(toolOutputLoader)
     let stopEvents = () => {}
     let receivedSnapshot = false
+    let receivedConnectionSnapshot = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     let invalidSnapshots = 0
@@ -1455,15 +1456,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
       receivedSnapshot = true
       // The first read checks a snapshot that arrives during it when it lands (the snapshot waits for it), and so does
-      // a later read for a complete one: its rows are compared with what the read returned. Only a partial window
-      // cannot vouch for older rows the read may predate, so it asks for another read.
+      // a later read for a complete one. A partial connection baseline can miss older changes from before the
+      // subscription. After it, a server advertising targeted invalidation explicitly signals uncovered changes.
       if (historyReadInFlight) {
-        if (snapshot.coverage?.historyComplete === false) historyReadRequested = true
-        else if (!loadState.initialRestPending) {
+        if (snapshot.coverage?.historyComplete === false) {
+          if (!receivedConnectionSnapshot || snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+        } else if (!loadState.initialRestPending) {
           if (snapshot.coverage?.historyComplete === true) completeSnapshotDuringRead = snapshot
           else historyReadRequested = true
         }
       }
+      receivedConnectionSnapshot = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
@@ -1549,7 +1552,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
       // Older succeeded tool rows arrive with output sizes; their output is read on demand.
-      sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
         events.addEventListener('server-time', (event) => {
@@ -1590,6 +1593,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
       () => {
         liveConnected = true
+        receivedConnectionSnapshot = false
         resetPartial()
         // A reconnect may have missed any number of durable notifications, including
         // mutations outside the newly visible suffix. Reload once, with coalescing.

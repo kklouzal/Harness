@@ -48,7 +48,9 @@ internal static class ConversationEvents
             return;
         }
         var liveWindow = liveWindowValue == "true";
-        using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
+        var targetedHistory = liveWindow && context.Request.Query.TryGetValue("targetedHistory", out var targetedValue)
+            && targetedValue.Count == 1 && targetedValue[0] == "true";
+        using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId, trackDurableToolChanges: targetedHistory);
         if (subscription is null)
         {
             await ApiErrors.WriteAsync(
@@ -112,7 +114,7 @@ internal static class ConversationEvents
             }
 
             ReadOnlyMemory<byte> serialized;
-            try { (snapshot, serialized) = PrepareSnapshot(snapshot); }
+            try { (snapshot, serialized) = PrepareSnapshot(snapshot with { TargetedHistoryInvalidation = targetedHistory ? true : null }); }
             catch (SnapshotTransportLimitException)
             {
                 await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
@@ -206,6 +208,8 @@ internal static class ConversationEvents
                 {
                     await pendingDurableStateChange;
                     pendingDurableStateChange = null;
+                    var changedTools = targetedHistory ? subscription.TakeChangedTools() : null;
+                    if (changedTools is { Length: 0 }) continue;
                     var current = await ReadSnapshotAsync(
                         connectionString,
                         conversationId,
@@ -219,7 +223,7 @@ internal static class ConversationEvents
                         snapshot.InteractiveSessions);
                     if (current is null) break;
 
-                    var prepared = PrepareSnapshot(current);
+                    var prepared = PrepareSnapshot(current with { TargetedHistoryInvalidation = snapshot.TargetedHistoryInvalidation });
                     current = prepared.Snapshot;
                     var currentSerialized = prepared.Serialized;
                     if (!currentSerialized.Span.SequenceEqual(serialized.Span))
@@ -232,7 +236,8 @@ internal static class ConversationEvents
                     // Publish the window first, then invalidate history: the canonical
                     // reads start after this durable view rather than racing its delivery.
                     // Partial windows cannot attest older simultaneous edits/deletions.
-                    if (current.Coverage is { HistoryComplete: false })
+                    if (current.Coverage is { HistoryComplete: false }
+                        && (!targetedHistory || NeedsHistoryRepair(changedTools, current.ToolExecutions)))
                         await WriteEventAsync(context.Response, "conversation-history-invalidated",
                             JsonSerializer.SerializeToUtf8Bytes(new { conversationId }, JsonOptions), cancellationToken);
                     snapshot = current;
@@ -353,6 +358,14 @@ internal static class ConversationEvents
         try { await task; }
         catch (OperationCanceledException canceled) when (owner.IsCancellationRequested && canceled.CancellationToken == owner) { }
         catch (ChannelClosedException closed) when (closed.InnerException is null) { }
+    }
+
+    internal static bool NeedsHistoryRepair(Guid[]? changedTools, IReadOnlyList<ToolExecutionResponse> visibleTools)
+    {
+        // A missing tool row may have been shed by a row or byte limit, or
+        // displaced when its run ended. Only a transmitted receipt proves coverage.
+        if (changedTools is null) return true;
+        return changedTools.Any(id => !visibleTools.Any(tool => tool.Id == id));
     }
 
     // Reflection-based .NET 10 stream serialization flushes between properties
@@ -1022,7 +1035,9 @@ internal static class ConversationEvents
         [property: System.Text.Json.Serialization.JsonIgnore]
         DateTime ServerTime,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        LiveCoverage? Coverage);
+        LiveCoverage? Coverage,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        bool? TargetedHistoryInvalidation = null);
 
     private sealed record LiveCoverage(bool MessagesComplete, bool ReasoningComplete, bool RunsComplete, bool ToolsComplete, bool CompactionsComplete)
     {

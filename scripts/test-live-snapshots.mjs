@@ -204,7 +204,8 @@ try {
   await page.goto(origin)
   await page.getByText('Durable message 0', { exact: true }).waitFor()
   await emit('conversation-state', snapshot(false))
-  assert.ok((await page.evaluate(() => window.__liveFixture.urls())).some(url => url.includes('liveWindow=true')))
+  assert.ok((await page.evaluate(() => window.__liveFixture.urls())).some(url =>
+    url.includes('liveWindow=true') && url.includes('targetedHistory=true')))
   await idle()
   assert.equal(modelCatalogQueries.at(-1), 'fixture-model')
   assert.equal(await page.locator('#conversation-thinking').isDisabled(), true)
@@ -288,6 +289,7 @@ try {
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor({ state: 'detached' })
   checks.push('History failure is visible, retains loaded history and a later invalidation retries')
   // A healthy stream continues applying during a slow canonical reconciliation.
+  const beforeLegacyPartialRead = reads
   hold = true
   await emit('conversation-history-invalidated', { conversationId })
   await eventually(() => held !== null)
@@ -296,7 +298,39 @@ try {
   await page.getByText('Live row while history read waits', { exact: true }).waitFor()
   await held.fulfill({ json: messages }); held = null
   await idle()
+  assert.equal(reads, beforeLegacyPartialRead + 2, 'a server without the capability retains conservative partial repair')
   checks.push('Slow history reconciliation keeps healthy live durable updates visible')
+  // A negotiated partial frame is mergeable while a read is out. Only an
+  // explicit invalidation schedules another read after the captured response.
+  const targeted = () => ({ ...snapshot(false), targetedHistoryInvalidation: true })
+  const beforeTargetedRead = reads
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  const historyBeforeTargetedFrames = [...messages]
+  for (let i = 0; i < 8; i++) {
+    messages = [...messages, { ...messages.at(-1), id: 'covered-targeted-' + i, content: 'Covered update ' + i,
+      createdAt: new Date(Date.parse('2026-10-06T00:02:00Z') + i + 1).toISOString() }]
+    await emit('conversation-state', targeted())
+  }
+  await page.getByText('Covered update 7', { exact: true }).waitFor()
+  await held.fulfill({ json: historyBeforeTargetedFrames }); held = null
+  await idle()
+  assert.equal(reads, beforeTargetedRead + 1)
+  assert.equal(await page.getByText('Covered update 7', { exact: true }).count(), 1)
+  const beforeTargetedInvalidation = reads
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  const historyBeforeEdit = [...messages]
+  messages = messages.map(row => row.id === 'message-0' ? { ...row, content: 'Uncovered historical edit' } : row)
+  await emit('conversation-state', targeted())
+  await emit('conversation-history-invalidated', { conversationId })
+  await held.fulfill({ json: historyBeforeEdit }); held = null
+  await page.getByText('Uncovered historical edit', { exact: true }).waitFor()
+  await idle()
+  assert.equal(reads, beforeTargetedInvalidation + 2)
+  checks.push('Targeted partial updates produce no extra history fetch, and an uncovered edit still reconciles')
   // Failure of one sibling aborts the held read; a later invalidation can restart.
   const abortedBefore = abortedHistoryReads.length
   hold = true; failRuns = true
