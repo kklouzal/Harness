@@ -857,6 +857,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
         internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
+        internal List<Guid> CommandScopes { get; } = [];
+        private readonly HashSet<Guid> _closedScopes = [];
         public int CallCount { get; private set; }
         public Guid AgentId { get; private set; }
         public Guid InteractiveSessionId { get; } = Guid.NewGuid();
@@ -871,7 +873,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             Guid executionId,
             CancellationToken cancellationToken)
         {
+            if (_closedScopes.Contains(runId))
+                throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
             CallCount++;
+            CommandScopes.Add(runId);
             AgentId = root.AgentId;
             if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
@@ -916,7 +921,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
 
         public Task CloseInteractiveSessionsAsync(
-            Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+            Guid agentId, Guid runId, CancellationToken cancellationToken)
+        {
+            _closedScopes.Add(runId);
+            return Task.CompletedTask;
+        }
 
         public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
             Task.CompletedTask;

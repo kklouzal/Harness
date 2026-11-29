@@ -24,6 +24,7 @@ internal static class ConversationEvents
         AssistantDeltaBroadcaster deltaBroadcaster,
         SseBaselineIdGenerator baselineIds,
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILoggerFactory loggerFactory)
     {
@@ -93,6 +94,7 @@ internal static class ConversationEvents
                     currentIdentity.User.Id,
                     queryPlan,
                     ownerRuntimes,
+                    settlement,
                     schedulingPolicy,
                     logger,
                     cancellationToken);
@@ -210,6 +212,7 @@ internal static class ConversationEvents
                         currentIdentity.User.Id,
                         queryPlan,
                         ownerRuntimes,
+                        settlement,
                         schedulingPolicy,
                         logger,
                         cancellationToken,
@@ -283,6 +286,8 @@ internal static class ConversationEvents
                 {
                     var interactiveSessions = await TryListInteractiveSessionsAsync(
                         ownerRuntimes,
+                        settlement,
+                        conversationId,
                         connectionString,
                         currentIdentity.User.Id,
                         snapshot.AgentId,
@@ -755,6 +760,7 @@ internal static class ConversationEvents
         Guid ownerUserId,
         SnapshotQueryPlan queryPlan,
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILogger logger,
         CancellationToken cancellationToken,
@@ -826,7 +832,7 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            runs.Add(RunResponse.Read(reader));
+            runs.Add(RunResponse.Read(reader, settlement: settlement));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -898,7 +904,7 @@ internal static class ConversationEvents
         }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
-            ownerRuntimes, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
+            ownerRuntimes, settlement, conversationId, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
         var interactiveSessions = listedInteractiveSessions
             ?? interactiveFallback
             ?? [];
@@ -938,6 +944,8 @@ internal static class ConversationEvents
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
+        Guid conversationId,
         string connectionString,
         Guid ownerUserId,
         Guid agentId,
@@ -951,9 +959,12 @@ internal static class ConversationEvents
         try
         {
             // Passive: a stopped environment has no sessions to report, and this never starts one.
+            var scopeId = settlement.ForegroundScopeId(conversationId, activeRun.Id);
             IReadOnlyList<InteractiveSessionSummary> harness = ownerRuntimes.TryRunning(ownerUserId) is { } runtime
-                ? await runtime.ListInteractiveSessionsAsync(agentId, activeRun.Id, cancellationToken)
+                ? await runtime.ListInteractiveSessionsAsync(agentId, scopeId, cancellationToken)
                 : [];
+            if (scopeId != activeRun.Id)
+                harness = harness.Select(session => session with { RunId = activeRun.Id }).ToArray();
             var devices = await DeviceTerminals.ListAsync(connectionString, ownerUserId, agentId, activeRun.Id, cancellationToken);
             return devices.Count == 0 ? harness : [.. harness, .. devices];
         }

@@ -2722,6 +2722,7 @@ internal static class FeatureEndpoints
         int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        RunExecutionSettlement settlement,
         CancellationToken cancellationToken)
     {
         // A window that reaches the newest run also lists every queued or running run, however old: whether the
@@ -2762,7 +2763,7 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            runs.Add(RunResponse.Read(reader));
+            runs.Add(RunResponse.Read(reader, settlement: settlement));
         }
 
         return Results.Ok(runs);
@@ -2927,6 +2928,7 @@ internal static class FeatureEndpoints
         Guid runId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        RunExecutionSettlement settlement,
         CancellationToken cancellationToken)
     {
         var sql = $"""
@@ -2945,7 +2947,8 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? Results.Ok(RunResponse.Read(reader)) : ApiErrors.NotFound("run");
+        return await reader.ReadAsync(cancellationToken)
+            ? Results.Ok(RunResponse.Read(reader, settlement: settlement)) : ApiErrors.NotFound("run");
     }
 
     private static async Task<IResult> ListToolExecutionsAsync(

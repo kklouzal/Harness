@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -1410,7 +1411,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await using var reader = await inspect.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal("cancelled", reader.GetString(0));
-                Assert.Contains("proved stopped", reader.GetString(1), StringComparison.Ordinal);
+                Assert.Equal(RunWorker.ForegroundCleanupHistory, reader.GetString(1));
             }
             finally
             {
@@ -1422,9 +1423,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         // a subagent's settlement), the conversation goes on at once instead of waiting for a server restart, and what it
         // records does not claim it waits for an environment to stop.
         [PostgreSqlTheory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ACleanupFailureOfARunThatUsedNoExecutionEnvironmentReleasesItsConversation(bool usedGeneration)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task CleanupWarningFollowsOnlyTheUnprovedExecutionGeneration(bool usedGeneration, bool jobRecoveryCancelled)
         {
             var fixture = await CreateFixture();
             var settlement = new RunExecutionSettlement();
@@ -1436,7 +1438,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
                 await connection.OpenAsync();
                 await using (var command = new NpgsqlCommand("""
-                    UPDATE runs SET status = 'succeeded', completed_at = clock_timestamp() WHERE id = @run;
+                    UPDATE runs SET status = 'failed', completed_at = clock_timestamp(), error = 'Original run failure.' WHERE id = @run;
                     INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'queued');
                     """, connection))
                 {
@@ -1449,11 +1451,14 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var runtimes = new TestOwnerRuntimes(new NoopExecRuntime());
                 Guid? generation = usedGeneration ? Guid.NewGuid() : null;
                 runtimes.Status = new(OwnerRuntimeStates.Ready, generation, null, null, false);
+                var broadcaster = new AssistantDeltaBroadcaster();
+                using var subscription = Assert.IsType<AssistantDeltaBroadcaster.Subscription>(
+                    broadcaster.Subscribe(fixture.UserId, fixture.ConversationId));
                 await settlement.RetireAsync(execution, _ => Task.FromException(new TimeoutException("Settlement timed out.")),
                     TimeSpan.Zero, CancellationToken.None,
                     () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not proof."),
                     failure => RunWorker.SettleFailedCleanupAsync(fixture.ConnectionString, settlement, runtimes, null,
-                        new AssistantDeltaBroadcaster(), Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                        broadcaster, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
                         execution.Claim, execution, generation, failure));
                 execution.Dispose();
 
@@ -1463,7 +1468,38 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await using var inspect = new NpgsqlCommand("SELECT error FROM runs WHERE id = @run", connection);
                 inspect.Parameters.AddWithValue("run", fixture.RunId);
                 var error = (string)(await inspect.ExecuteScalarAsync())!;
-                if (usedGeneration) Assert.Contains("proved stopped", error, StringComparison.Ordinal);
+                if (generation is { } untilStopped)
+                {
+                    var historical = "Original run failure.\n" + RunWorker.ForegroundCleanupHistory;
+                    var active = "Original run failure.\n" + RunWorker.ForegroundCleanupWaiting;
+                    Assert.Equal(historical, error);
+                    Assert.Equal(active, global::RunResponse.ReadExecutionError(error, settlement,
+                        fixture.UserId, fixture.ConversationId, fixture.RunId));
+                    Assert.Equal(historical, global::RunResponse.ReadExecutionError(active, settlement,
+                        fixture.UserId, fixture.ConversationId, Guid.NewGuid()));
+                    Assert.True(subscription.DurableStateChanges.TryRead(out _));
+                    Assert.Equal(0, await settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, Guid.NewGuid()));
+                    if (jobRecoveryCancelled)
+                    {
+                        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+                            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = fixture.ConnectionString }).Build();
+                        using var activeJobs = new ExecJobCancellationCoordinator();
+                        var recovery = new OwnerGenerationRecovery(new ExecJobRecovery(configuration, new ExecJobWakeSignal(),
+                            broadcaster, activeJobs), settlement);
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                            recovery.OnGenerationStoppedAsync(fixture.UserId, untilStopped, new CancellationToken(canceled: true)));
+                    }
+                    else
+                        Assert.Equal(1, await settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, untilStopped));
+                    Assert.Equal(1, releases);
+                    Assert.True(subscription.DurableStateChanges.TryRead(out _));
+                    Assert.Equal(historical, global::RunResponse.ReadExecutionError(error, settlement,
+                        fixture.UserId, fixture.ConversationId, fixture.RunId));
+                    Assert.Equal(historical, global::RunResponse.ReadExecutionError(active, settlement,
+                        fixture.UserId, fixture.ConversationId, fixture.RunId));
+                    using var next = await settlement.ClaimAsync(fixture.ConnectionString, () => { });
+                    Assert.Equal(fixture.ConversationId, next?.Claim.ConversationId);
+                }
                 else
                 {
                     Assert.DoesNotContain("proved stopped", error, StringComparison.Ordinal);

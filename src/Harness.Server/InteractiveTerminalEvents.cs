@@ -24,6 +24,7 @@ internal static class InteractiveTerminalEvents
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime applicationLifetime,
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
         ILoggerFactory loggerFactory)
     {
         if (!TryReadOffset(context.Request, ExecInteractiveTool.MaxSessionOutputBytes, out var offset))
@@ -59,7 +60,7 @@ internal static class InteractiveTerminalEvents
             await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
-        await StreamSessionAsync(context, applicationLifetime, execRuntime, loggerFactory, agentId.Value, runId, sessionId,
+        await StreamSessionAsync(context, applicationLifetime, execRuntime, loggerFactory, agentId.Value, settlement.ForegroundScopeId(conversationId, runId), sessionId,
             offset, window: false);
     }
 

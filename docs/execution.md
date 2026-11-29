@@ -178,12 +178,14 @@ reclaimed by a periodic scan or mistaken for persistent execution authority.
 
 Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captured bytes that exceed the inline representation are spilled to `.harness/exec-output/<execution-id>/{stdout,stderr}.log`; the result provides a deterministic marker/path and counts. A truncated preview keeps the start and the end of the stream around one omitted-middle marker. The tail gets three quarters of the text budget, because build/test output usually ends with the decisive error or summary; the head keeps the opening context and first reported failure. The marker is `[... N bytes (L line breaks) omitted from byte offset O of T; full output saved at <path> ...]`, followed on the next line by the `[HARNESS_SPILL path=<path> offset=0 total_bytes=T]` integrity sentinel that compaction preserves. Offsets and counts are raw captured bytes, and line breaks are the `\n` bytes in the omitted range, so `tail -c +$((O+1)) <path> | head -c N` reads exactly the omitted part. Both cuts fall on UTF-8 scalar boundaries. UTF-8 replacement in a readable preview is not proof of original binary identity. Read the spill or use binary file modes when exact bytes matter. A spill failure is explicit rather than a successful truncated result: the marker then ends `full output was not preserved ...]` with no path or sentinel, and the result carries the stream's `*_spill_error`. Background jobs write complete logs instead; `exec_status` returns their tails (below).
 
-The isolated runtime tracks foreground commands by agent/run/tool ID and the
+The isolated runtime tracks foreground commands by agent, foreground scope, and tool ID and the
 recovered runtime generation, using the same protected native proof authority as
-background work. Closing a run fences late requests before joining its foreground
+background work. Closing a run attempt fences late requests before joining its foreground
 commands and PTYs; detached background jobs remain separately owned. A disconnected
 request, supervisor exit, empty output, or terminal database status is not settlement
-proof. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
+proof. After a provider pause, a resumed run keeps its durable run ID and uses a fresh
+foreground scope. An explicit closed-scope rejection confirms that no command was
+dispatched. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
 its conversation quarantined rather than continuing into another tool/model call.
 A server stop cancels its runs but still sends each run's scope close, with 10
 seconds left for it (inside the host's 30 s shutdown and the Pod's 40 s grace), so a

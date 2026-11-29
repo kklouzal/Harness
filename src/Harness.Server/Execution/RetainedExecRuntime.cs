@@ -5,7 +5,7 @@
 /// run's resources are closed. Waiting for a cold start spends none of a tool's own timeout: each timeout
 /// starts when the call reaches the runtime.
 /// </summary>
-internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, OwnerRuntimePurpose purpose) : IExecRuntime, IAsyncDisposable
+internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, OwnerRuntimePurpose purpose, Guid? foregroundScopeId = null) : IExecRuntime, IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private OwnerRuntimeLease? _lease;
@@ -32,19 +32,19 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
 
     public async Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
         Guid executionId, CancellationToken cancellationToken) =>
-        await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, runId, command, timeout, executionId, cancellationToken);
+        await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, foregroundScopeId ?? runId, command, timeout, executionId, cancellationToken);
 
     public async Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit, CancellationToken cancellationToken) =>
-        await (await RuntimeAsync(cancellationToken)).ExecuteInteractiveAsync(root, runId, arguments, activeSessionLimit, cancellationToken);
+        await (await RuntimeAsync(cancellationToken)).ExecuteInteractiveAsync(root, foregroundScopeId ?? runId, arguments, activeSessionLimit, cancellationToken);
 
     public async Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
         PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) =>
-        await (await RuntimeAsync(cancellationToken)).ExecutePlaywrightAsync(agentId, runId, conversationId, arguments, cancellationToken);
+        await (await RuntimeAsync(cancellationToken)).ExecutePlaywrightAsync(agentId, foregroundScopeId ?? runId, conversationId, arguments, cancellationToken);
 
     public async Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
         CancellationToken cancellationToken) =>
-        await (await RuntimeAsync(cancellationToken)).ReadInteractiveAsync(agentId, runId, sessionId, offset, waitSeconds, cancellationToken);
+        await (await RuntimeAsync(cancellationToken)).ReadInteractiveAsync(agentId, foregroundScopeId ?? runId, sessionId, offset, waitSeconds, cancellationToken);
 
     public async Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
         CancellationToken cancellationToken) =>
@@ -55,12 +55,12 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
     // A run that never reached the runtime owns nothing in it, so closing must not start a Pod to find that out.
     public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) =>
         Volatile.Read(ref _lease) is { } lease
-            ? lease.Runtime.ListInteractiveSessionsAsync(agentId, runId, cancellationToken)
+            ? lease.Runtime.ListInteractiveSessionsAsync(agentId, foregroundScopeId ?? runId, cancellationToken)
             : Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
 
     public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) =>
         Volatile.Read(ref _lease) is { } lease
-            ? lease.Runtime.CloseInteractiveSessionsAsync(agentId, runId, cancellationToken)
+            ? lease.Runtime.CloseInteractiveSessionsAsync(agentId, foregroundScopeId ?? runId, cancellationToken)
             : Task.CompletedTask;
 
     public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>

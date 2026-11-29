@@ -436,6 +436,68 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task RunResumesShellWorkInAFreshScopeOnTheSameRuntime()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var settlement = new RunExecutionSettlement();
+                var workspace = Workspace(fixture);
+                var runtime = new RecordingExecRuntime(workspace);
+                var owners = new TestOwnerRuntimes(runtime);
+                var down = true;
+                var sentAfterResume = false;
+                var step = 0;
+                using var client = new HttpClient(new StubHandler(_ =>
+                {
+                    if (step++ == 0)
+                        return Task.FromResult(Sse(HttpStatusCode.OK, ToolStream("before", ExecTool.Name, "{\"command\":\"printf before\"}")));
+                    if (down) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
+                    if (sentAfterResume) return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("Done.")));
+                    sentAfterResume = true;
+                    return Task.FromResult(Sse(HttpStatusCode.OK, ToolStream("after", ExecTool.Name, "{\"command\":\"printf after\"}")));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var first = Assert.IsType<RunExecutionSettlement.Execution>(
+                    await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+                using (first)
+                {
+                    await using var retained = new RetainedExecRuntime(owners, first.Claim.OwnerUserId,
+                        OwnerRuntimePurpose.Run, first.Identity.ForegroundScopeId);
+                    await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                        workspace, client, first.Claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                        providerDisplayName: label, execRuntime: retained, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+                    await settlement.RetireAsync(first, token => RunWorker.CloseRunScopeAsync(retained, first.Claim.AgentId,
+                        first.Claim.Id, token, TimeSpan.FromSeconds(10)), TimeSpan.FromSeconds(7), CancellationToken.None,
+                        () => throw new InvalidOperationException("Unexpected pending cleanup."), () => { }, Task.FromException);
+                }
+                Assert.Equal(first.Claim.Id, Assert.Single(runtime.CommandScopes));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.ExecuteAsync(
+                    ExecRootDescriptor.Agent(first.Claim.OwnerUserId, first.Claim.AgentId), first.Claim.Id, "true",
+                    TimeSpan.FromSeconds(1), Guid.NewGuid(), TestContext.Current.CancellationToken));
+
+                down = false;
+                await harness.Pauses.ProviderRecoveredAsync(first.Claim.ProviderId, Live(first.Claim), TestContext.Current.CancellationToken);
+                using var resumed = Assert.IsType<RunExecutionSettlement.Execution>(
+                    await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+                Assert.Equal(first.Claim.Id, resumed.Claim.Id);
+                Assert.NotNull(resumed.Claim.Resume);
+                Assert.NotEqual(first.Identity.ForegroundScopeId, resumed.Identity.ForegroundScopeId);
+                Assert.Equal(resumed.Identity.ForegroundScopeId, settlement.ForegroundScopeId(fixture.ConversationId, resumed.Claim.Id));
+                await using var resumedRuntime = new RetainedExecRuntime(owners, resumed.Claim.OwnerUserId,
+                    OwnerRuntimePurpose.Run, resumed.Identity.ForegroundScopeId);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, resumed.Claim,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: resumedRuntime, pauses: harness.Pauses);
+                Assert.Equal([first.Identity.ForegroundScopeId, resumed.Identity.ForegroundScopeId], runtime.CommandScopes);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                Assert.Equal(2, (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Length);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task APausedRunKeepsItsCompletedToolGroupsCountersAndUsageAcrossARestart()
         {
             await using var schema = new PrivatePostgresSchema();

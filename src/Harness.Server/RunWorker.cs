@@ -148,7 +148,7 @@ internal sealed class RunWorker(
             var claim = execution.Claim;
             pauses?.Claimed(claim.Id);
             // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
-            var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run);
+            var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run, execution.Identity.ForegroundScopeId);
             var paused = false;
 
             // A single admission signal may represent several queued conversations.
@@ -388,7 +388,7 @@ internal sealed class RunWorker(
             if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
                 "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
                 claim.Id);
-            stopped = await ReleaseWithGenerationAsync(settlement, ownerRuntimes, subagents, logger, claim, execution, used);
+            stopped = await ReleaseWithGenerationAsync(settlement, ownerRuntimes, subagents, broadcaster, logger, claim, execution, used);
         }
         else
         {
@@ -413,12 +413,14 @@ internal sealed class RunWorker(
     // Returns whether the generation was already proved stopped, which releases the conversation now. A row that left this
     // generation only ever does so through Stopped; otherwise the generation's own stop releases it later.
     private static async Task<bool> ReleaseWithGenerationAsync(RunExecutionSettlement settlement, IOwnerRuntimes ownerRuntimes,
-        SubagentStore? subagents, ILogger logger, RunClaim claim, RunExecutionSettlement.Execution execution, Guid generation)
+        SubagentStore? subagents, AssistantDeltaBroadcaster broadcaster, ILogger logger, RunClaim claim,
+        RunExecutionSettlement.Execution execution, Guid generation)
     {
         Func<Task>? settled = claim.IsSubagent && subagents is not null
             ? () => CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, CancellationToken.None)
             : null;
-        settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled);
+        settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled,
+            () => broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId));
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         try
         {
@@ -443,6 +445,10 @@ internal sealed class RunWorker(
 
     // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
     // serverStopping: not proved, but the server is stopping, so the hold ends with it and the next start proves it.
+    internal const string ForegroundCleanupHistory = "Harness could not confirm foreground session cleanup at the time.";
+    internal const string ForegroundCleanupWaiting = "Harness could not confirm foreground session cleanup." +
+        " This conversation waits until its execution environment is proved stopped; queued work remains queued.";
+
     internal static Task<bool> TryRecordCleanupFailureAsync(
         string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default,
         bool stopped = false, bool serverStopping = false) =>
@@ -452,7 +458,9 @@ internal sealed class RunWorker(
             var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
-                SET error = LEFT(COALESCE(NULLIF(error, '') || E'\n', '') || @error, 1000)
+                SET error = CASE WHEN NULLIF(error, '') IS NULL THEN @error
+                    WHEN char_length(error) + 1 + char_length(@error) <= 1000 THEN error || E'\n' || @error
+                    ELSE error END
                 WHERE id = @id AND owner_user_id = @owner;
                 """, connection);
             command.Parameters.AddWithValue("id", runId);
@@ -463,8 +471,7 @@ internal sealed class RunWorker(
                     ? "Harness could not confirm this run's command cleanup before the server stopped. This does not hold the " +
                       "conversation: when the server starts again, it confirms those commands stopped before running anything in " +
                       "the execution environment."
-                    : "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
-                      "environment is proved stopped; queued work remains queued.");
+                    : ForegroundCleanupHistory);
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 
