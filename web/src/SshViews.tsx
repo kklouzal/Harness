@@ -352,6 +352,8 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
 function SshImportKey({ available, request, reload }: { available: boolean; request: Request; reload: () => Promise<void> }) {
   const [name, setName] = useState('')
   const [privateKey, setPrivateKey] = useState('')
+  const [keyFile, setKeyFile] = useState<File | null>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
   const [passphrase, setPassphrase] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<{ message: string; field: string | null } | null>(null)
@@ -366,10 +368,19 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
     setError(null)
     setCreated(null)
     try {
-      const key = decodeSshKey(await request<unknown>('/api/devices/ssh/keys', jsonRequest({ name, import: { privateKey, ...(passphrase ? { passphrase } : {}) } })))
+      let keyText = privateKey
+      if (keyFile) {
+        try { keyText = await keyFile.text() }
+        catch {
+          setError({ message: 'The .ppk file could not be read. Choose the file again.', field: 'privateKey' })
+          return
+        }
+      }
+      const key = decodeSshKey(await request<unknown>('/api/devices/ssh/keys', jsonRequest({ name, import: { privateKey: keyText, ...(passphrase ? { passphrase } : {}) } })))
       setCreated(`Key ${key.name} imported (${key.fingerprint}).`)
       setName('')
       setPrivateKey('')
+      setKeyFile(null)
       setPassphrase('')
       await reload()
       showOutcome(form)
@@ -386,13 +397,41 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
 
   const fieldError = (field: string) => error?.field === field ? error.message : null
   return <section aria-labelledby={`${id}-title`} className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader description="Paste a private key you already use (OpenSSH, PEM or PuTTY format). Harness encrypts it, with its passphrase, and never shows either again." title="Import a key" titleId={`${id}-title`} />
+    <WorkspaceSurfaceHeader description="Paste an OpenSSH, PEM or PuTTY key, or choose a PuTTY .ppk file. Harness encrypts it, with its passphrase, and never shows either again." title="Import a key" titleId={`${id}-title`} />
     <form autoComplete="off" className="ssh-form" onSubmit={(event) => void submit(event)}>
       <SshField error={fieldError('name')} id={`${id}-name`} label="Key name">
         <input {...fieldAttributes(`${id}-name`, false, fieldError('name'))} disabled={!available} maxLength={64} onChange={(event) => setName(event.target.value)} required value={name} />
       </SshField>
-      <SshField error={fieldError('privateKey')} id={`${id}-privateKey`} label="Private key">
-        <textarea {...fieldAttributes(`${id}-privateKey`, false, fieldError('privateKey'))} className="ssh-private-key" disabled={!available} onChange={(event) => setPrivateKey(event.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required rows={6} spellCheck={false} value={privateKey} />
+      <SshField error={fieldError('privateKey')} id={keyFile ? `${id}-privateKey-file-button` : `${id}-privateKey`} label="Private key">
+        <div className="form-actions">
+          <button {...fieldAttributes(`${id}-privateKey-file-button`, false, keyFile ? fieldError('privateKey') : null)} aria-label="Import .ppk file" className="secondary-button" disabled={!available || saving} onClick={() => fileInput.current?.click()} type="button">Import .ppk file</button>
+          <input accept=".ppk" aria-label="PuTTY private key file" hidden onChange={(event) => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (!file) return
+            // The import endpoint allows 16,384 UTF-16 code units. UTF-8 needs
+            // at most 3 bytes per unit, plus an optional three-byte BOM.
+            if (file.size > 3 * 16_384 + 3) {
+              setKeyFile(null)
+              setError({ message: 'The .ppk file is too large to import.', field: 'privateKey' })
+              return
+            }
+            setError(null)
+            setCreated(null)
+            setKeyFile(file)
+            setPrivateKey('')
+            setPassphrase('')
+            setName((current) => current.trim() ? current : file.name.replace(/\.ppk$/i, '').slice(0, 64))
+          }} ref={fileInput} type="file" />
+          {keyFile && <button className="secondary-button" disabled={saving} onClick={() => {
+            setKeyFile(null)
+            setPassphrase('')
+            setError(null)
+          }} type="button">Use pasted key</button>}
+        </div>
+        {keyFile
+          ? <p aria-live="polite" className="muted">{keyFile.name}</p>
+          : <textarea {...fieldAttributes(`${id}-privateKey`, false, fieldError('privateKey'))} className="ssh-private-key" disabled={!available} onChange={(event) => setPrivateKey(event.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required rows={6} spellCheck={false} value={privateKey} />}
       </SshField>
       <SshField error={fieldError('passphrase')} id={`${id}-passphrase`} label="Passphrase (if the key has one)">
         <input {...fieldAttributes(`${id}-passphrase`, false, fieldError('passphrase'))} autoComplete="new-password" disabled={!available} onChange={(event) => setPassphrase(event.target.value)} type="password" value={passphrase} />
