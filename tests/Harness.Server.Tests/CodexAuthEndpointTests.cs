@@ -437,6 +437,32 @@ public sealed class CodexAuthEndpointTests
     });
 
     [Fact]
+    public async Task Poll_BusyAccountVerificationCanFinishOnTheNextPoll()
+    {
+        var reads = 0;
+        var service = new StubAccountService
+        {
+            PollLogin = (_, _, _) => Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Succeeded, ExpiresAt)),
+            ReadAccount = _ => Interlocked.Increment(ref reads) == 1
+                ? throw new ProviderAuthenticationCapacityException(new InvalidOperationException("busy account observation"))
+                : Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false))
+        };
+        await using var factory = new CodexAuthFactory(service);
+        using var client = factory.CreateClient();
+        await StartLoginAsync(client);
+        const string path = "/api/provider-plugins/codex/authentication/login/opaque-login-id";
+
+        using var waiting = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, waiting.StatusCode);
+        Assert.Contains("\"pending\"", await waiting.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using var finished = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, finished.StatusCode);
+        Assert.Contains("\"succeeded\"", await finished.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
     public async Task Poll_UnknownAndOversizedIdsAreBoundedNotFoundResponses()
     {
         var service = new StubAccountService
