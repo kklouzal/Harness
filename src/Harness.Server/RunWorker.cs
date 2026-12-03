@@ -5913,7 +5913,7 @@ internal sealed class RunWorker(
         None,
         /// <summary>The server stopped under it.</summary>
         AfterInterruption,
-        /// <summary>Its execution environment was lost. Only once: a turn a recovery wake started does not resume again.</summary>
+        /// <summary>Its execution environment was lost. A recovery turn may continue again after recorded progress and a distinct interruption.</summary>
         AfterEnvironmentLoss
     }
 
@@ -5934,20 +5934,20 @@ internal sealed class RunWorker(
                 error = CASE
                     WHEN status = 'pending' THEN 'Run failed before this tool began.'
                     WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
-                    ELSE 'Run failed while this tool was executing.'
+                    ELSE @interrupted_tool
                 END,
                 provider_result_content = CASE
                     WHEN provider_turn_id IS NULL THEN provider_result_content
                     ELSE jsonb_build_object('error', CASE
                         WHEN status = 'pending' THEN 'Run failed before this tool began.'
                         WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
-                        ELSE 'Run failed while this tool was executing.'
+                        ELSE @interrupted_tool
                     END)::text
                 END
             WHERE run_id = @id AND owner_user_id = @owner AND status IN ('pending', 'running')
               AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.owner_user_id = @owner AND runs.status = 'running');
 
-            WITH disposition AS (
+            WITH RECURSIVE disposition AS (
                 SELECT EXISTS (
                     SELECT 1 FROM cron_job_runs
                     WHERE run_id=@id AND cancellation_requested_at IS NOT NULL
@@ -5959,7 +5959,20 @@ internal sealed class RunWorker(
                     error = CASE WHEN disposition.cancelled THEN NULL ELSE @error END
                 FROM disposition
                 WHERE id = @id AND owner_user_id = @owner AND status = 'running'
-                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
+                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status,
+                          execution_scope_id, autonomous_epoch
+            ), recovery_chain (id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch) AS (
+                SELECT id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch
+                FROM failed WHERE @environment_loss AND status='failed'
+                UNION
+                SELECT parent.id, parent.owner_user_id, parent.conversation_id, parent.execution_scope_id,
+                       parent.autonomous_epoch
+                FROM recovery_chain child
+                JOIN conversation_wakes wake ON wake.delivered_run_id=child.id AND wake.kind='runtime'
+                    AND wake.delivery_kind='turn' AND wake.owner_user_id=child.owner_user_id
+                JOIN runs parent ON parent.id=wake.source_id AND parent.owner_user_id=child.owner_user_id
+                    AND parent.conversation_id=child.conversation_id AND parent.execution_scope_id=child.execution_scope_id
+                    AND parent.autonomous_epoch=child.autonomous_epoch AND parent.status='failed'
             ), recovery_wakes AS (
                 INSERT INTO conversation_wakes (
                     id, owner_user_id, conversation_id, kind, source_id,
@@ -5969,12 +5982,43 @@ internal sealed class RunWorker(
                 FROM failed
                 WHERE @resume AND status='failed'
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=failed.id)
-                  -- Bounded to one resume: a repeatable loss (the same command exhausting memory again) ends here. Only a
-                  -- turn a recovery wake started counts ('turn' deliveries are autonomous, so their source is a failed run);
-                  -- a passive runtime notice handed to an ordinary turn at a boundary does not.
-                  AND (NOT @once OR NOT EXISTS (SELECT 1 FROM conversation_wakes prior
+                  -- A passive runtime notice does not make a turn a recovery attempt. An autonomous
+                  -- recovery must record successful work before losing a different, identifiable command.
+                  AND (NOT @environment_loss OR NOT EXISTS (
+                      SELECT 1 FROM conversation_wakes prior
                       WHERE prior.delivered_run_id=failed.id AND prior.delivery_kind='turn'
-                        AND prior.owner_user_id=failed.owner_user_id AND prior.kind='runtime'))
+                        AND prior.owner_user_id=failed.owner_user_id AND prior.kind='runtime'
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM LATERAL (
+                                SELECT min(command) AS command, min(started_at) AS started_at
+                                FROM tool_executions
+                                WHERE owner_user_id=failed.owner_user_id AND run_id=failed.id
+                                  AND provider_tool_name='exec' AND error=@interrupted_tool
+                                HAVING count(*)=1
+                            ) current_loss
+                            CROSS JOIN LATERAL (
+                                SELECT min(command) AS command
+                                FROM tool_executions
+                                WHERE owner_user_id=failed.owner_user_id AND run_id=prior.source_id
+                                  AND provider_tool_name='exec' AND error=@interrupted_tool
+                                HAVING count(*)=1
+                            ) previous_loss
+                            WHERE current_loss.command COLLATE "C" <> previous_loss.command COLLATE "C"
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM recovery_chain ancestor
+                                  JOIN tool_executions earlier ON earlier.run_id=ancestor.id AND earlier.owner_user_id=ancestor.owner_user_id
+                                  WHERE ancestor.id<>failed.id AND earlier.provider_tool_name='exec'
+                                    AND earlier.error=@interrupted_tool
+                                    AND earlier.command COLLATE "C"=current_loss.command COLLATE "C"
+                              )
+                              AND EXISTS (
+                                  SELECT 1 FROM tool_executions progress
+                                  WHERE progress.owner_user_id=failed.owner_user_id AND progress.run_id=failed.id
+                                    AND progress.status='succeeded' AND progress.completed_at <= current_loss.started_at
+                              )
+                        )
+                  ))
                 ON CONFLICT (kind, source_id) DO NOTHING
             )
             UPDATE execution_scopes c
@@ -5994,7 +6038,8 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
         command.Parameters.AddWithValue("resume", resume != RunResume.None);
-        command.Parameters.AddWithValue("once", resume == RunResume.AfterEnvironmentLoss);
+        command.Parameters.AddWithValue("environment_loss", resume == RunResume.AfterEnvironmentLoss);
+        command.Parameters.AddWithValue("interrupted_tool", "Run failed while this tool was executing.");
         command.Parameters.AddWithValue("recovery_notice",
             resume == RunResume.AfterEnvironmentLoss ? EnvironmentLossRecoveryNotice : InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_failed", "Run failed while this MCP tool was executing. "
