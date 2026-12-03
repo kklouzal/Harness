@@ -280,6 +280,7 @@ internal sealed class RunWorker(
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     },
                     failed: exception => RecordRunCleanupFailureAsync(claim, exception, execution, runtime, stoppingToken.IsCancellationRequested));
+                if (paused) deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             }
         }
     }
@@ -292,22 +293,38 @@ internal sealed class RunWorker(
     internal static async Task CloseRunResourcesAsync(RunClaim claim, RetainedExecRuntime runtime, CodingRunHooks? coding,
         SubagentStore? subagents, CancellationToken stoppingToken, bool paused = false)
     {
+        Exception? failure = null;
+        var scopeClosed = false;
         try
         {
             await CloseRunScopeAsync(runtime, claim.AgentId, claim.Id, stoppingToken, ShutdownScopeCloseBudget);
-            if (paused || stoppingToken.IsCancellationRequested) return;
-            // D1.8: the turn commit; it records its own failures and never throws.
-            if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
-            if (claim.IsSubagent && subagents is not null)
+            scopeClosed = true;
+            if (!paused && !stoppingToken.IsCancellationRequested)
             {
-                using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                settlement.CancelAfter(TimeSpan.FromSeconds(7));
-                await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+                // D1.8: the turn commit; it records its own failures and never throws.
+                if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
+                if (claim.IsSubagent && subagents is not null)
+                {
+                    using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    settlement.CancelAfter(TimeSpan.FromSeconds(7));
+                    await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+                }
             }
         }
+        catch (Exception cleanupFailure) { failure = cleanupFailure; }
         // Anything a failed close left running is still live work, which pins the Pod without this lease.
-        finally { await runtime.DisposeAsync(); }
+        try { await runtime.DisposeAsync(); }
+        catch (Exception releaseFailure)
+        {
+            failure = failure is null ? releaseFailure : new AggregateException(failure, releaseFailure);
+        }
+        if (failure is null) return;
+        if (scopeClosed) throw new PostSettlementCleanupException(failure);
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
+
+    private sealed class PostSettlementCleanupException(Exception failure) :
+        InvalidOperationException("Foreground execution was settled before run cleanup failed.", failure);
 
     /// <summary>
     /// How long a run's scope close may still take once the server is stopping. A shutdown cancels the run itself, but a close
@@ -330,7 +347,15 @@ internal sealed class RunWorker(
         // Disposed before `close` (reverse declaration order), and its Dispose waits for a running callback, so CancelAfter
         // never reaches a disposed source. An already-cancelled token runs the callback here, synchronously.
         using var shutdown = stoppingToken.Register(() => close.CancelAfter(shutdownBudget));
-        await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token);
+        try { await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token); }
+        catch (Exception first) when (!stoppingToken.IsCancellationRequested
+            && first is HttpRequestException or IOException or TimeoutException)
+        {
+            // A lost reply can hide a successful close. Re-observe the same irrevocably
+            // fenced scope before treating its generation as blocked. No tool was dispatched.
+            try { await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token); }
+            catch (Exception second) { throw new AggregateException("Foreground scope close could not be confirmed.", first, second); }
+        }
     }
 
     // A run that ended while paused (cancelled, stopped, deleted): what its worker would have done at its end. Its
@@ -362,9 +387,8 @@ internal sealed class RunWorker(
 
     /// <summary>
     /// A run's cleanup failed. Its conversation stays held only while something of the run can still be running, that is
-    /// until the generation it used is proved stopped. A run that never reached an execution environment (no command,
-    /// session or browser) has nothing there to wait for: what failed is bookkeeping, which only a subagent's settlement
-    /// can fail, so it is released at once and that settlement is tried again. What is recorded says which of these holds.
+    /// until the generation it used is proved stopped. A run that already proved its foreground scope closed or never
+    /// reached an execution environment can release the conversation immediately and retry subagent bookkeeping.
     /// While the server stops (<paramref name="serverStopping"/>) the hold ends with this process, and what proves the run's
     /// commands stopped is the next start's generation recovery, which joins them before that generation admits anything
     /// (OwnerGenerationRecovery); the record says so instead of telling the person the conversation waits.
@@ -374,8 +398,9 @@ internal sealed class RunWorker(
         RunClaim claim, RunExecutionSettlement.Execution execution, Guid? generation, Exception exception, bool serverStopping = false)
     {
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var unconfirmedGeneration = exception is PostSettlementCleanupException ? null : generation;
         bool stopped;
-        var restartProves = generation is not null && serverStopping;
+        var restartProves = unconfirmedGeneration is not null && serverStopping;
         if (restartProves)
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
@@ -383,7 +408,7 @@ internal sealed class RunWorker(
                 claim.Id);
             stopped = false;
         }
-        else if (generation is { } used)
+        else if (unconfirmedGeneration is { } used)
         {
             if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
                 "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
@@ -393,7 +418,7 @@ internal sealed class RunWorker(
         else
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
-                "Cleanup of run {RunId} failed, but the run used no execution environment, so nothing of it can still be running; its conversation is released",
+                "Cleanup of run {RunId} failed after foreground execution was settled; its conversation is released",
                 claim.Id);
             execution.ReleaseProvedStopped();
             stopped = true;
@@ -421,6 +446,7 @@ internal sealed class RunWorker(
             : null;
         settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled,
             () => broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId));
+        broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         try
         {

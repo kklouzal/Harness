@@ -400,8 +400,10 @@ export type PendingSteering = {
 export type RunProviderWait = {
   /** When this run paused. */
   since: string
-  /** The provider answered; the run waits for a worker to continue. */
+  /** The provider answered and the run can continue after execution cleanup. */
   resuming: boolean
+  /** The previous attempt is still settling, or its execution environment must be retired. */
+  executionCleanup?: 'pending' | 'blocked'
   /** The provider outage's start; null once resuming. */
   outageSince: string | null
   /** The next probe; null once resuming. */

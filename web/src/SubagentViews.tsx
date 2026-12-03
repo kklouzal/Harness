@@ -15,7 +15,7 @@ import {
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
-import { liveOrKeptPartial } from './providerWait.ts'
+import { liveOrKeptPartial, providerWaitHeadline } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import {
@@ -216,7 +216,7 @@ function SubagentBanner({ subject, title, status, waiting, pausedFor, error, cod
       <div className="subagent-banner-copy">
         <p><span>{subject.viewing}</span> <strong>{title}</strong>
           {pausedFor !== null
-            ? <span className="subagent-status waiting" title="It resumes by itself when its provider answers again.">Paused · {pausedFor}</span>
+            ? <span className="subagent-status waiting">Paused · {pausedFor}</span>
             : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, waiting)}>{subagentStatusLabel(status)}</span>}</p>
         {coding && (branch
           ? <small>It works in its own worktree on <code>{branch}</code>, which the main conversation merges; the coding bar and inspector
@@ -630,7 +630,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
 
   return <>
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
-      ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
+      ? providerWaitHeadline(pausedRun.providerWait, pausedRun.providerName) : null} status={status}
       title={details.title} />
     {summary}
     {(question.problem ?? question.readProblem) && <div className="subagent-view-problem" role="alert"><p>{question.problem ?? question.readProblem}</p></div>}

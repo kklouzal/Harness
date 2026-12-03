@@ -524,8 +524,10 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
         }
         if (!_proof.ConfirmSettlement())
         {
-            return new(false, false, CombinedFailure() ?? new IOException(
-                "Native browser owner did not provide its protected descendant-settlement proof."));
+            var diagnostic = Diagnostic;
+            var message = "Native browser owner did not provide its protected descendant-settlement proof.";
+            return new(false, false, new IOException(string.IsNullOrWhiteSpace(diagnostic)
+                ? message : $"{message} {diagnostic}", CombinedFailure()));
         }
         lock (_sync) _settled = true;
         lock (_sync) _actionLease?.ConfirmSettlement();

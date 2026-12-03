@@ -14,6 +14,7 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     /// <summary>Every acquisition: what would have started a Pod in production.</summary>
     internal System.Collections.Concurrent.ConcurrentQueue<(Guid Owner, OwnerRuntimePurpose Purpose)> Acquired { get; } = new();
     internal int LiveLeases => Volatile.Read(ref _leases);
+    internal Action? AfterRelease { get; set; }
     private int _leases;
     /// <summary>Attempts, whether or not a runtime exists: what passive code must never make.</summary>
     internal int AcquireAttempts => Volatile.Read(ref _attempts);
@@ -29,7 +30,11 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no execution environment.");
         Acquired.Enqueue((owner, purpose));
         Interlocked.Increment(ref _leases);
-        return Task.FromResult(new OwnerRuntimeLease(owner, Generation, runtime!, _native, () => Interlocked.Decrement(ref _leases)));
+        return Task.FromResult(new OwnerRuntimeLease(owner, Generation, runtime!, _native, () =>
+        {
+            Interlocked.Decrement(ref _leases);
+            AfterRelease?.Invoke();
+        }));
     }
 
     /// <summary>The environment stopped: nothing is running, and an acquisition would have to start it.</summary>

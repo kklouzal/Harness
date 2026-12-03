@@ -609,6 +609,7 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
 /** A paused run's `providerWait` (RunProviderWait on the server); the server omits it when the run is not paused. */
 const isRunProviderWait = (value: unknown): value is RunProviderWait => isRecord(value) &&
   isTimestamp(value.since) && typeof value.resuming === 'boolean' &&
+  (value.executionCleanup === undefined || value.executionCleanup === 'pending' || value.executionCleanup === 'blocked') &&
   isNullableTimestamp(value.outageSince) && isNullableTimestamp(value.nextAttemptAt) &&
   isNullableString(value.failure) && isNullableString(value.partialContent) && isNullableString(value.partialReasoning)
 

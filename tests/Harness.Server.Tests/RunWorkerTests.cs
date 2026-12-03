@@ -857,6 +857,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
         internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
+        internal Func<Guid, CancellationToken, Task>? CloseScopeOverride { get; init; }
         internal ExecutionPressure? Pressure { get; init; }
         public Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) => Task.FromResult(Pressure);
         internal List<Guid> CommandScopes { get; } = [];
@@ -926,7 +927,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Guid agentId, Guid runId, CancellationToken cancellationToken)
         {
             _closedScopes.Add(runId);
-            return Task.CompletedTask;
+            return CloseScopeOverride?.Invoke(runId, cancellationToken) ?? Task.CompletedTask;
         }
 
         public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>

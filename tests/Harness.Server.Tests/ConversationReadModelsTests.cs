@@ -50,6 +50,22 @@ public sealed class ConversationReadModelsTests
         });
     }
 
+    internal static JsonElement ReadRecoveredProviderWait(Guid runId, Guid owner, Guid conversation, RunExecutionSettlement settlement)
+    {
+        const string pause = """
+            {"since":"2026-01-02T03:04:05Z","resuming":true,"outageSince":null,"nextAttemptAt":null,
+             "failure":null,"partialContent":null,"partialReasoning":null}
+            """;
+        JsonElement wire = default;
+        WithRow([runId, owner, conversation, "running", Created, Created, null, null, null, null, null,
+            null, null, null, Guid.NewGuid(), "Provider", "model", null, null, null, false, pause], reader =>
+        {
+            var run = global::RunResponse.Read(reader, settlement: settlement);
+            wire = JsonSerializer.SerializeToElement(run, WebJson).GetProperty("providerWait");
+        });
+        return wire;
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

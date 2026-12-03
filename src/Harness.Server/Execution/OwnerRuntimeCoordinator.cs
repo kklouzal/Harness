@@ -130,7 +130,8 @@ internal sealed class OwnerRuntimeCoordinator(
     IConfiguration configuration,
     TimeProvider timeProvider,
     ILogger<OwnerRuntimeCoordinator> logger,
-    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
+    DatabaseInitializationReadiness? readiness = null,
+    RunExecutionSettlement? settlement = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
@@ -1005,6 +1006,20 @@ internal sealed class OwnerRuntimeCoordinator(
             await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "component_failed", null, cancellationToken);
             return;
         }
+        // A failed foreground close already fences the conversation. Ordinary pending cleanup keeps
+        // observing its live owner and never enters this branch. With no in-generation proof left,
+        // gracefully retire exactly this generation, even if its other leases would pin idle stop.
+        if (settlement?.HasGenerationQuarantine(row.OwnerUserId, generation) == true)
+        {
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+            try
+            {
+                if (settlement.HasGenerationQuarantine(row.OwnerUserId, generation))
+                    await BeginReadyDrainAsync(row, generation, entry, "foreground_cleanup", cancellationToken);
+            }
+            finally { entry.Gate.Release(); }
+            return;
+        }
         await ReconcileAllowlistAsync(entry, cancellationToken);
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
@@ -1018,12 +1033,21 @@ internal sealed class OwnerRuntimeCoordinator(
             if (!await IsSettledForDrainAsync(entry.Connection!, cancellationToken)) return;
             // Idle native hosts close before the Pod is deleted, so their processes settle under the grace period rather than be killed by it.
             if (!(await entry.Connection!.Native.RetireIdleHostsAsync(cancellationToken)).SettlementConfirmed) return;
-            var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
-            if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, null, drainDeadline, cancellationToken)) return;
-            await DropConnectionAsync(entry, generation);
-            await pods.DeletePodAsync(row.PodName!, row.PodUid!, cancellationToken);
+            await BeginReadyDrainAsync(row, generation, entry, null, cancellationToken);
         }
         finally { entry.Gate.Release(); }
+    }
+
+    // Called under the owner's admission gate. The conditional transition fences a stale review
+    // before any connection is dropped or UID-bound Kubernetes delete is sent.
+    private async Task BeginReadyDrainAsync(OwnerRuntimeRow row, Guid generation, Entry entry, string? reason,
+        CancellationToken cancellationToken)
+    {
+        var deadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
+        if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining,
+                null, reason, deadline, cancellationToken)) return;
+        await DropConnectionAsync(entry, generation);
+        await pods.DeletePodAsync(row.PodName!, row.PodUid!, cancellationToken);
     }
 
     // A background service, terminal or browser is live work even with no output. Native settlement is checked the same way.
@@ -1056,7 +1080,7 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task TrySettleAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
     {
         var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
-        if (pod is not null)
+        if (pod is not null && (row.PodUid is null || pod.Uid == row.PodUid))
         {
             // Graceful and exact, so safe to repeat; a quarantined Pod is otherwise stuck if its one delete never took.
             await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);

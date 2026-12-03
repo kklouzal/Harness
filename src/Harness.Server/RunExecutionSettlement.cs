@@ -11,7 +11,7 @@ internal sealed class RunExecutionSettlement
     internal const int MaximumDeletionLeases = PlaywrightSessionManager.MaximumSessions;
     private readonly SemaphoreSlim _claimGate = new(1, 1);
     private readonly OwnerRotation _claimRotation = new();
-    private readonly Dictionary<Guid, ClaimIdentity> _conversations = [];
+    private readonly Dictionary<Guid, Execution> _conversations = [];
     private readonly HashSet<DeletionOwner> _deletions = [];
     private int _pendingDeletionAdmissions;
     private bool _deletionAdmissionClosed;
@@ -33,7 +33,7 @@ internal sealed class RunExecutionSettlement
     }
     internal bool HoldsAgent(Guid agentId)
     {
-        lock (_conversations) return _conversations.Values.Any(claim => claim.AgentId == agentId);
+        lock (_conversations) return _conversations.Values.Any(execution => execution.Claim.AgentId == agentId);
     }
 
     internal async Task<Execution?> ClaimAsync(
@@ -70,7 +70,7 @@ internal sealed class RunExecutionSettlement
                     if (claim is null) return null;
                     var execution = new Execution(this, claim, released);
                     lock (_conversations)
-                        _conversations.Add(claim.ConversationId, execution.Identity);
+                        _conversations.Add(claim.ConversationId, execution);
                     return execution;
                 }
             }
@@ -258,9 +258,9 @@ internal sealed class RunExecutionSettlement
                 if (overlapping.Length != 0)
                     return new(overlapping.Any(lease => lease.RequiresRecovery)
                         ? DeletionAdmissionStatus.Unavailable : DeletionAdmissionStatus.Active);
-                if (wholeAgent && _conversations.Values.Any(claim => claim.AgentId == agentId))
+                if (wholeAgent && _conversations.Values.Any(execution => execution.Claim.AgentId == agentId))
                     return new(DeletionAdmissionStatus.Active);
-                guarded = wholeAgent ? [] : [.. _conversations.Where(pair => pair.Value.AgentId == agentId).Select(pair => pair.Key)];
+                guarded = wholeAgent ? [] : [.. _conversations.Where(pair => pair.Value.Claim.AgentId == agentId).Select(pair => pair.Key)];
                 roots = wholeAgent ? [] : [.. _deletions.Where(lease => lease.AgentId == agentId).Select(lease => lease.RootConversationId!.Value)];
                 recoveryRoots = wholeAgent ? [] : [.. _deletions.Where(lease => lease.AgentId == agentId && lease.RequiresRecovery).Select(lease => lease.RootConversationId!.Value)];
             }
@@ -440,6 +440,22 @@ internal sealed class RunExecutionSettlement
                 && item.Execution.Claim.ConversationId == conversationId && item.Execution.Claim.Id == runId);
     }
 
+    internal bool HasGenerationQuarantine(Guid ownerUserId, Guid generation)
+    {
+        lock (_quarantined)
+            return _quarantined.Any(item => item.OwnerUserId == ownerUserId && item.Generation == generation);
+    }
+
+    internal bool IsCleanupPending(Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        Execution? execution;
+        lock (_conversations)
+            if (!_conversations.TryGetValue(conversationId, out execution)
+                || execution.Claim.OwnerUserId != ownerUserId || execution.Claim.Id != runId)
+                return false;
+        return execution.CleanupPending;
+    }
+
     /// <summary>
     /// A cleanup that failed on one lifecycle generation has only that generation left to fear: once its processes are proved gone
     /// (spec 13.5) nothing of the run can still be running, so its conversation can go on without restarting the server for everyone.
@@ -476,8 +492,8 @@ internal sealed class RunExecutionSettlement
     internal Guid ForegroundScopeId(Guid conversationId, Guid runId)
     {
         lock (_conversations)
-            return _conversations.TryGetValue(conversationId, out var current) && current.RunId == runId
-                ? current.ForegroundScopeId : runId;
+            return _conversations.TryGetValue(conversationId, out var current) && current.Claim.Id == runId
+                ? current.Identity.ForegroundScopeId : runId;
     }
 
     private void Release(Execution execution, Action released)
@@ -487,7 +503,7 @@ internal sealed class RunExecutionSettlement
         lock (_conversations)
         {
             if (!_conversations.TryGetValue(claim.ConversationId, out var current)
-                || current != execution.Identity)
+                || !ReferenceEquals(current, execution))
                 throw new InvalidOperationException("Run settlement no longer owns this conversation guard.");
             _conversations.Remove(claim.ConversationId);
             capacity = _capacityChanged;
@@ -670,6 +686,7 @@ internal sealed class RunExecutionSettlement
         internal ClaimIdentity Identity { get; } = new(claim.AgentId, claim.Id,
             claim.ResumeStateJson is null ? claim.Id : Guid.NewGuid());
         internal bool OwnedBy(RunExecutionSettlement candidate) => ReferenceEquals(owner, candidate);
+        internal bool CleanupPending { get { lock (_gate) return _cleanupPending && !_cleanupConfirmed; } }
 
         internal void BeginCleanup()
         {
