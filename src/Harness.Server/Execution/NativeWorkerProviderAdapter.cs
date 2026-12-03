@@ -155,7 +155,7 @@ internal sealed class NativeProviderMetadataStore(IConfiguration configuration) 
             INSERT INTO native_provider_metadata (owner_user_id, native_kind, refresh_failed) VALUES (@owner, @kind, TRUE)
             ON CONFLICT (owner_user_id, native_kind) DO UPDATE SET refresh_failed=TRUE
             WHERE (@at IS NULL OR native_provider_metadata.account_verified_at IS NULL OR native_provider_metadata.account_verified_at <= @at)
-                AND (@generation IS NULL OR auth_generation=@generation)
+                AND (@generation IS NULL OR native_provider_metadata.auth_generation=@generation)
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("kind", kind);
@@ -455,6 +455,11 @@ internal abstract class NativeWorkerProviderAdapter(
         {
             await using var lease = await AcquireAsync(owner, OwnerRuntimePurpose.Native, cancellationToken);
             return await VerifyAsync(lease.Native, owner, snapshot, providerId, started, cancellationToken);
+        }
+        catch (ProviderAuthenticationCapacityException exception)
+        {
+            await MarkRefreshFailedAsync(owner, cancellationToken, started);
+            throw new ProviderUnavailableException("The native account is busy. Wait for its current operation and check again.", exception);
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
