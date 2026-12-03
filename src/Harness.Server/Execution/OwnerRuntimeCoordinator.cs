@@ -186,8 +186,8 @@ internal sealed class OwnerRuntimeCoordinator(
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Generations an earlier server left admitting work (ready or starting) that the startup pass could not reconnect and recover,
     // by owner, until each is proved stopped (SettleStoppedAsync, or no live row names it any more: ReconcileOnceAsync). These are where the runs a restart interrupted were working: a
-    // run's work goes to its owner's row generation, while a draining, unavailable or quarantined one was already refusing new work
-    // in the earlier server (and unclaimed Pods name no row's generation). Written only by the startup pass, before _reconciled completes.
+    // run's work goes to its owner's row generation. Draining and failed generations reject new work but can still hold
+    // work admitted earlier, including a paused attempt. Written only by the startup pass, before _reconciled completes.
     private readonly ConcurrentDictionary<Guid, StartupHeld> _startupHeld = new();
     private sealed record StartupHeld(Guid Generation, TaskCompletionSource Settled);
 
@@ -869,6 +869,9 @@ internal sealed class OwnerRuntimeCoordinator(
                 await store.TransitionAsync(row.OwnerUserId, starting, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "server_restarted", null, cancellationToken);
                 HoldUntilStopped(row.OwnerUserId, starting);
             }
+            else if (row is { State: OwnerRuntimeStates.Draining or OwnerRuntimeStates.Unavailable or OwnerRuntimeStates.Quarantined,
+                Generation: { } retiring })
+                HoldUntilStopped(row.OwnerUserId, retiring);
         }
         await ReconcileOnceAsync(cancellationToken);
         _reconciled.TrySetResult();
@@ -998,14 +1001,6 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task ReviewReadyAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
     {
         var entry = EntryFor(row.OwnerUserId);
-        var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
-        if (pod is null || pod.Uid != row.PodUid || !pod.AllRunning)
-        {
-            // Failure of one container does not prove its sibling or external effects ended.
-            await DropConnectionAsync(entry, generation);
-            await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "component_failed", null, cancellationToken);
-            return;
-        }
         // A failed foreground close already fences the conversation. Ordinary pending cleanup keeps
         // observing its live owner and never enters this branch. With no in-generation proof left,
         // gracefully retire exactly this generation, even if its other leases would pin idle stop.
@@ -1018,6 +1013,14 @@ internal sealed class OwnerRuntimeCoordinator(
                     await BeginReadyDrainAsync(row, generation, entry, "foreground_cleanup", cancellationToken);
             }
             finally { entry.Gate.Release(); }
+            return;
+        }
+        var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
+        if (pod is null || pod.Uid != row.PodUid || !pod.AllRunning)
+        {
+            // Failure of one container does not prove its sibling or external effects ended.
+            await DropConnectionAsync(entry, generation);
+            await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "component_failed", null, cancellationToken);
             return;
         }
         await ReconcileAllowlistAsync(entry, cancellationToken);

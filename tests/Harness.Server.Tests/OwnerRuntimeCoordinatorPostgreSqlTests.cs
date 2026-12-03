@@ -401,10 +401,15 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
             await connection.OpenAsync(Token);
             await using var command = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Fixture','');
-                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Fixture');
+                INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order)
+                VALUES(@provider,NULL,@provider_name,'llama.cpp','http://provider.invalid/','test-model',30,true,1);
+                INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
+                VALUES(@conversation,@owner,@agent,'Fixture',@provider,'test-model');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(gen_random_uuid(),@owner,@conversation,'queued');
                 """, connection);
             command.Parameters.AddWithValue("agent", Guid.NewGuid());
+            command.Parameters.AddWithValue("provider", Guid.NewGuid());
+            command.Parameters.AddWithValue("provider_name", $"Recovery fixture {Guid.NewGuid():N}");
             command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("conversation", Guid.NewGuid());
             await command.ExecuteNonQueryAsync(Token);
@@ -887,6 +892,43 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(frozen, CancellationToken.None))!.State);
         await proved.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully);
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(OwnerRuntimeStates.Draining, "foreground_cleanup")]
+    [InlineData(OwnerRuntimeStates.Unavailable, "component_failed")]
+    [InlineData(OwnerRuntimeStates.Quarantined, "termination_overdue")]
+    public async Task APreviouslyRetiringGenerationStillHoldsStartupWorkUntilProvedStopped(string state, string reason)
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var unrelated = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        await fixture.Coordinator.StopAsync(Token);
+        var old = (await fixture.Store.GetAsync(owner, Token))!;
+        var generation = old.Generation!.Value;
+        DateTimeOffset? deadline = state == OwnerRuntimeStates.Draining
+            ? fixture.Time.GetUtcNow() + fixture.Settings.TerminationGrace : null;
+        Assert.True(await fixture.Store.TransitionAsync(owner, generation, OwnerRuntimeStates.Ready, state,
+            null, reason, deadline, Token));
+        fixture.Connector.ComponentsGone = false;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
+        using var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings),
+            fixture.Pods, fixture.Connector, [], configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        await restarted.ReconcileAtStartupAsync(Token);
+        Assert.Null(await fixture.Pods.GetPodAsync(old.PodName!, Token));
+        Assert.Equal(generation, (await fixture.Store.GetAsync(owner, Token))!.Generation);
+        var waiting = restarted.WaitStartupRecoveredAsync(owner, Token);
+        Assert.False(waiting.IsCompleted);
+        Assert.True(restarted.WaitStartupRecoveredAsync(unrelated, Token).IsCompletedSuccessfully);
+
+        fixture.Connector.ComponentsGone = true;
+        await restarted.ReconcileOnceAsync(Token);
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5), Token);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, Token))!.State);
+        Assert.True(restarted.WaitStartupRecoveredAsync(owner, Token).IsCompletedSuccessfully);
     }
 
     // A held generation whose stop was recorded without SettleStoppedAsync observing its own write (the update committed, then
