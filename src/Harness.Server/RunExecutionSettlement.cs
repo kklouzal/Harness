@@ -446,6 +446,12 @@ internal sealed class RunExecutionSettlement
             return _quarantined.Any(item => item.OwnerUserId == ownerUserId && item.Generation == generation);
     }
 
+    internal (Guid OwnerUserId, Guid Generation)[] GenerationsAwaitingTermination()
+    {
+        lock (_quarantined)
+            return [.. _quarantined.Select(item => (item.OwnerUserId, item.Generation)).Distinct()];
+    }
+
     internal bool IsCleanupPending(Guid ownerUserId, Guid conversationId, Guid runId)
     {
         Execution? execution;

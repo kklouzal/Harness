@@ -383,8 +383,10 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Equal(creates, fixture.Pods.Creates);
     }
 
-    [PostgreSqlFact]
-    public async Task ForegroundQuarantineAutomaticallyDrainsOnlyTheAffectedGenerationDespiteActiveWork()
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundQuarantineAutomaticallyDrainsOnlyTheAffectedGenerationDespiteActiveWork(bool lostStopReply)
     {
         var settlement = new RunExecutionSettlement();
         var recovery = new RecordingRecovery();
@@ -420,7 +422,9 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         await fixture.Coordinator.ReconcileOnceAsync(Token);
         Assert.Empty(fixture.Pods.Deletes);
 
+        execution.RetainAfterCleanupFailure();
         settlement.QuarantineUntilGenerationEnds(execution, owner, affected.Generation);
+        execution.Dispose();
         fixture.Pods.FailDeletes = 1;
         fixture.Connector.ComponentsGone = false;
         await fixture.Coordinator.ReconcileOnceAsync(Token);
@@ -432,11 +436,23 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.NotNull(fixture.Coordinator.TryRunning(other));
         Assert.NotNull(await fixture.Pods.GetPodAsync(otherRow.PodName!, Token));
         Assert.DoesNotContain(("stopped", owner, affected.Generation), recovery.Calls);
+        Assert.True(settlement.HoldsConversation(execution.Claim.ConversationId));
 
         fixture.Connector.ComponentsGone = true;
+        if (lostStopReply)
+            Assert.True(await fixture.Store.MarkStoppedAsync(owner, affected.Generation, Token));
         await fixture.Coordinator.ReconcileOnceAsync(Token);
-        Assert.Contains(("stopped", owner, affected.Generation), recovery.Calls);
-        Assert.Equal(1, await settlement.ReleaseAfterGenerationEndedAsync(owner, affected.Generation));
+        if (lostStopReply)
+        {
+            Assert.DoesNotContain(("stopped", owner, affected.Generation), recovery.Calls);
+            Assert.False(settlement.IsGenerationQuarantined(owner, execution.Claim.ConversationId, execution.Claim.Id));
+        }
+        else
+        {
+            Assert.Contains(("stopped", owner, affected.Generation), recovery.Calls);
+            Assert.Equal(1, await settlement.ReleaseAfterGenerationEndedAsync(owner, affected.Generation));
+        }
+        Assert.False(settlement.HoldsConversation(execution.Claim.ConversationId));
     }
 
     [PostgreSqlFact]

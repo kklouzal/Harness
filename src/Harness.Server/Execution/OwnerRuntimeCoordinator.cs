@@ -913,6 +913,8 @@ internal sealed class OwnerRuntimeCoordinator(
 
     internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
     {
+        // Capture holds before the database read so its absence proof cannot be applied to a newer hold.
+        var foregroundHolds = settlement?.GenerationsAwaitingTermination() ?? [];
         var rows = await store.ListLiveAsync(cancellationToken);
         // A held generation no live row names any more was proved stopped (only MarkStoppedAsync clears a generation, and a
         // new one starts only from stopped), also when SettleStoppedAsync did not observe its own write (committed, then
@@ -921,6 +923,19 @@ internal sealed class OwnerRuntimeCoordinator(
         foreach (var (owner, held) in _startupHeld)
             if (!rows.Any(row => row.OwnerUserId == owner && row.Generation == held.Generation))
                 ReleaseStartupHold(owner, held.Generation);
+        if (settlement is not null)
+        {
+            foreach (var (owner, generation) in foregroundHolds)
+            {
+                if (rows.Any(row => row.OwnerUserId == owner && row.Generation == generation)) continue;
+                try { await settlement.ReleaseAfterGenerationEndedAsync(owner, generation); }
+                catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Settling foreground holds of proved-stopped generation {Generation} failed.", generation);
+                }
+            }
+        }
         foreach (var row in rows)
         {
             if (row.Generation is not { } generation || row.PodName is null) continue;
