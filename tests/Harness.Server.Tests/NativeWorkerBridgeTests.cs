@@ -1186,7 +1186,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
                 (await adapter.SubmitAuthenticationCodeAsync(actor, challenge.LoginId, "late-code", Token)).State);
             Assert.True((await adapter.RefreshAuthenticationStatusAsync(actor, Token)).Authenticated);
-            Assert.NotEmpty(await adapter.ReadVerifiedModelsAsync(worker.Owner, Token));
+            Assert.NotEmpty((await adapter.ReadLastKnownAsync(worker.Owner, Token)).Models!);
         }
         Assert.Equal(1, runtimes.Acquisitions);
         Assert.Equal(calls, counting.Calls);
