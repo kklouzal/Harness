@@ -488,7 +488,8 @@ internal abstract class NativeWorkerProviderAdapter(
                         models = observed;
                 }
             }
-            catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+            catch (Exception exception) when (exception is ProviderAuthenticationCapacityException
+                || ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
             {
                 // Account verification stands independently of catalog discovery.
             }
@@ -579,6 +580,13 @@ internal abstract class NativeWorkerProviderAdapter(
             if (record.Final is { } final) return final;
             var started = timeProvider.GetUtcNow();
             try { await VerifyAsync(worker, record.Owner, AccountSnapshot(kind), Guid.Empty, started, cancellationToken); }
+            catch (ProviderAuthenticationCapacityException)
+            {
+                // The native receipt is terminal, but a busy worker did not
+                // verify its account yet. A follow-up can finish that read.
+                await MarkRefreshFailedAsync(record.Owner, cancellationToken, started);
+                return new(ProviderAuthenticationCompletionState.Pending, completion.ExpiresAt);
+            }
             catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
             {
                 // The worker's durable record stands, and the next check reads it. Last-known is older until then.

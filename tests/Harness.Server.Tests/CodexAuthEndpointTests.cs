@@ -374,8 +374,10 @@ public sealed class CodexAuthEndpointTests
         Assert.Equal(1, reconciler.CallCount);
     }
 
-    [PostgreSqlFact]
-    public Task Poll_ConcurrentTerminalReadsPreserveSuccessWhenCatalogFails() => WithOwnerAsync(async (owner, connectionString) =>
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Poll_ConcurrentTerminalReadsPreserveSuccessWhenCatalogFails(bool busy) => WithOwnerAsync(async (owner, connectionString) =>
     {
         var token = TestContext.Current.CancellationToken;
         var catalogStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -397,7 +399,9 @@ public sealed class CodexAuthEndpointTests
                 Interlocked.Increment(ref catalogReads);
                 catalogStarted.TrySetResult();
                 await allowCatalogFailure.Task.WaitAsync(cancellationToken);
-                throw new CodexAppServerProtocolException("bounded fixture catalog failure");
+                throw busy
+                    ? new ProviderAuthenticationCapacityException(new InvalidOperationException("busy catalog"))
+                    : new CodexAppServerProtocolException("bounded fixture catalog failure");
             }
         };
         var reconciler = new StubProviderReconciler();
