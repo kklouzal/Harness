@@ -348,6 +348,64 @@ public sealed class CodexAuthEndpointTests
         Assert.Equal(1, reconciler.CallCount);
     }
 
+    [PostgreSqlFact]
+    public Task Poll_ConcurrentTerminalReadsPreserveSuccessWhenCatalogFails() => WithOwnerAsync(async (owner, connectionString) =>
+    {
+        var token = TestContext.Current.CancellationToken;
+        var catalogStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowCatalogFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogReads = 0;
+        var nativePolls = 0;
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false)),
+            PollLogin = (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref nativePolls) == 2)
+                    secondPollStarted.TrySetResult();
+                return Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Succeeded, ExpiresAt));
+            },
+            ListModels = async (_, _, _, cancellationToken) =>
+            {
+                Interlocked.Increment(ref catalogReads);
+                catalogStarted.TrySetResult();
+                await allowCatalogFailure.Task.WaitAsync(cancellationToken);
+                throw new CodexAppServerProtocolException("bounded fixture catalog failure");
+            }
+        };
+        var reconciler = new StubProviderReconciler();
+        await using var factory = new CodexAuthFactory(service, reconciler, user: owner, connectionString: connectionString);
+        using var client = factory.CreateClient();
+        await StartLoginAsync(client);
+        const string pollPath = "/api/provider-plugins/codex/authentication/login/opaque-login-id";
+        var first = client.GetAsync(pollPath, token);
+        Task<HttpResponseMessage>? second = null;
+        try
+        {
+            await catalogStarted.Task.WaitAsync(token);
+            second = client.GetAsync(pollPath, token);
+            await secondPollStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            Assert.False(second.IsCompleted);
+        }
+        finally { allowCatalogFailure.TrySetResult(); }
+
+        using var originalResponse = await first;
+        using var concurrentResponse = await second!;
+        Assert.Equal(HttpStatusCode.OK, originalResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, concurrentResponse.StatusCode);
+        Assert.Contains("\"succeeded\"", await originalResponse.Content.ReadAsStringAsync(token), StringComparison.Ordinal);
+        Assert.Contains("\"succeeded\"", await concurrentResponse.Content.ReadAsStringAsync(token), StringComparison.Ordinal);
+        Assert.Equal(1, catalogReads);
+        Assert.Equal(0, reconciler.CallCount);
+        using var account = await client.GetAsync("/api/account/providers", token);
+        using var body = JsonDocument.Parse(await account.Content.ReadAsStringAsync(token));
+        var status = body.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == "codex")
+            .GetProperty("status");
+        Assert.Equal("signed_in", status.GetProperty("state").GetString());
+        Assert.True(status.GetProperty("refreshFailed").GetBoolean());
+    });
+
     [Fact]
     public async Task Poll_UnknownAndOversizedIdsAreBoundedNotFoundResponses()
     {
@@ -581,13 +639,13 @@ public sealed class CodexAuthEndpointTests
 
         public Task ReconcileAsync(
             Guid ownerUserId,
-            IReadOnlyList<ProviderModel> visibleModels,
+            NativeAccountMetadata observation,
             CancellationToken cancellationToken = default)
         {
             if (Failure is not null) throw Failure;
             CallCount++;
             OwnerUserId = ownerUserId;
-            VisibleModels = visibleModels;
+            VisibleModels = observation.Models;
             return Task.CompletedTask;
         }
     }

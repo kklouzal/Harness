@@ -942,6 +942,22 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        var usesNativeContinuation = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0;
+        var usesInlineTools = (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0;
+        async Task<string> ReadContinuationScopeAsync()
+        {
+            var capability = providerNativeContinuation
+                ?? throw new UnsupportedProviderCapabilityException(
+                    provider.Type, nameof(IProviderNativeContinuationCapability));
+            return ProviderResultContract.ValidateContinuationScope(
+                await capability.GetContinuationScopeAsync(provider, cancellationToken));
+        }
+
+        // Codex validates this account fence under its native turn lease. Capturing it before
+        // model discovery keeps a concurrent sign-in from admitting stale model capabilities.
+        string? continuationScope = provider.Type == ProviderTypes.Codex && usesNativeContinuation && usesInlineTools
+            ? await ReadContinuationScopeAsync()
+            : null;
         HarnessProviderModelSupport modelSupport;
         try
         {
@@ -952,6 +968,12 @@ internal sealed class RunWorker(
         {
             throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new(), logger, cancellationToken);
         }
+        if (provider.Type == ProviderTypes.Codex
+            && claim.ProviderReasoningEffort is { } effort
+            && modelSupport.ReasoningEfforts is { } supportedEfforts
+            && !supportedEfforts.Contains(effort, StringComparer.Ordinal))
+            throw new ProviderUnavailableException(
+                "The saved reasoning effort is no longer offered by the selected Codex model. Choose a supported effort or Provider default.");
         var replayPolicy = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0
             ? ProviderReasoningReplayPolicy.Unknown : modelSupport.ReplayPolicy;
         // Passive restart notices must reach native as well as deferred providers
@@ -1067,24 +1089,15 @@ internal sealed class RunWorker(
                 cancellationToken);
         var messages = context.Messages;
         using var mediaLeases = new MediaMemoryLeases();
-        if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
+        if (usesInlineTools)
         {
-            string? continuationScope = null;
-            if ((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0)
-            {
-                var continuationCapability = providerNativeContinuation
-                    ?? throw new UnsupportedProviderCapabilityException(
-                        provider.Type, nameof(IProviderNativeContinuationCapability));
-                continuationScope = ProviderResultContract.ValidateContinuationScope(
-                    await continuationCapability.GetContinuationScopeAsync(
-                        provider, cancellationToken));
-            }
+            if (usesNativeContinuation) continuationScope ??= await ReadContinuationScopeAsync();
             await ExecuteInlineToolRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, modelSupport, context,
                 executionRoot, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryEditQueue,
-                (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
+                usesNativeContinuation,
                 continuationScope,
                 providerPromptMetrics,
                 providerDisplayName,
@@ -2132,6 +2145,7 @@ internal sealed class RunWorker(
         }
         var usageAccumulator = new RunUsageAccumulator();
         var resumeContextCheckpoint = false;
+        var restoreMissingCodexThread = false;
         var toolSequence = 0;
         var runSequence = 1;
         string? pendingTerminalContent = null;
@@ -2275,6 +2289,31 @@ internal sealed class RunWorker(
 
         while (true)
         {
+            if (restoreMissingCodexThread)
+            {
+                // This retry follows an exact pre-turn rejection. The already projected canonical
+                // history includes the current run's original input and frames, and has no effects
+                // from the rejected attempt. Forget only the missing continuation.
+                await ClearProviderContinuationAsync(connectionString, claim, continuationId!, cancellationToken);
+                continuationId = null;
+                restoreMissingCodexThread = false;
+                messages = context.Messages.ToList();
+                if (skillStore is not null)
+                {
+                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                        context.AgentId, context.Compaction?.Id,
+                        context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                        cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
+                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
+                        claim.Id, cancellationToken);
+                }
+                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
+                    connectionString, claim, provider, providerPromptMetrics, context, true, null, continuationScope, true,
+                    logger, timeProvider, cancellationToken);
+                messages = await PrepareGoalInputAsync(goalSession, messages, false, false, goalLedgerObserver,
+                    logger, claim, cancellationToken);
+                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.MaxNativeContextContentBytes, context.ReplayPolicy);
+            }
             if (await toolCatalog.RefreshAsync(cancellationToken))
             {
                 preparedMaxCompletionTokens = null;
@@ -2331,6 +2370,7 @@ internal sealed class RunWorker(
             using var callbackGate = new SemaphoreSlim(1, 1);
             var activeCallbacks = new HashSet<Task>();
             var callbacksClosed = false;
+            var callbackAdmitted = false;
             Exception? callbackFailure = null;
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
@@ -2344,6 +2384,7 @@ internal sealed class RunWorker(
                 {
                     if (callbacksClosed)
                         throw new InvalidOperationException("The provider turn no longer accepts tool callbacks.");
+                    callbackAdmitted = true;
                     var task = start();
                     activeCallbacks.Add(task);
                     _ = task.ContinueWith(completed =>
@@ -2679,6 +2720,14 @@ internal sealed class RunWorker(
             }
             catch (Exception exception)
             {
+                if (exception is CodexContinuationMissingException && provider.Type == ProviderTypes.Codex
+                    && continuationId is not null && !callbackAdmitted && reportedUsage is null
+                    && streamedAssistantBytes == 0 && streamedReasoningBytes == 0
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    restoreMissingCodexThread = true;
+                    continue;
+                }
                 // The success path below never runs here, so this is the one record. A
                 // cancelled run still records what it consumed, within a short bound.
                 if (reportedUsage is { PromptTokens: long, CompletionTokens: long } billed)

@@ -95,7 +95,7 @@ internal interface ICodexAccountService
     Task<CodexLoginCompletion> CancelLoginAsync(
         string loginId,
         CancellationToken cancellationToken = default);
-    Task EraseAccountAsync(CancellationToken cancellationToken = default) =>
+    Task<long> EraseAccountAsync(CancellationToken cancellationToken = default) =>
         throw new UnsupportedProviderCapabilityException(ProviderTypes.Codex, "Account erasure");
 }
 
@@ -157,7 +157,7 @@ internal sealed class CodexAccountService(
     /// The same fence as a sign-in: BeginLoginAsync refuses while any turn, read or login holds the scope, and its durable marker
     /// blocks new ones. So an interruption reads back as unresolved, never as an account that might still be there unnoticed.
     /// </summary>
-    public async Task EraseAccountAsync(CancellationToken cancellationToken = default)
+    public async Task<long> EraseAccountAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         var attempt = await authenticationScope.BeginLoginAsync(cancellationToken);
@@ -179,7 +179,7 @@ internal sealed class CodexAccountService(
             await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unresolved);
             throw new ProviderUnavailableException("The Codex account could not be completely erased. Sign in or try again.", exception);
         }
-        await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded);
+        return await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded);
     }
 
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)

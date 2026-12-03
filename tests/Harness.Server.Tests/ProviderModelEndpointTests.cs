@@ -145,6 +145,72 @@ public sealed class ProviderModelEndpointTests
             .GetProperty("status").GetProperty("refreshFailed").GetBoolean();
     }
 
+    [Fact]
+    public async Task Codex_CatalogKeepsOneAuthenticationGenerationAcrossPages()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var scope = new TestCodexAuthenticationScopeStore();
+        var secondPageStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishSecondPage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new StubCodexAccountService
+        {
+            ListModels = async (cursor, _, _, cancellationToken) =>
+            {
+                if (cursor is null)
+                    return new([CodexModel("first")], "next");
+                Assert.Equal("next", cursor);
+                secondPageStarted.TrySetResult();
+                await finishSecondPage.Task.WaitAsync(cancellationToken);
+                return new([CodexModel("second")], null);
+            }
+        };
+        var worker = new InProcessNativeWorker(service, scope: scope);
+        var provider = NativeProviderSnapshot.From(Provider(ProviderTypes.Codex));
+        var pendingCatalog = worker.ListModelsAsync(
+            new(ProviderTypes.Codex, provider.Id, provider.Revision, Guid.NewGuid()), provider, token);
+        try
+        {
+            await secondPageStarted.Task.WaitAsync(token);
+            await Assert.ThrowsAsync<CodexLoginCapacityException>(() => scope.BeginLoginAsync(token));
+        }
+        finally { finishSecondPage.TrySetResult(); }
+
+        var catalog = await pendingCatalog;
+        Assert.Equal(0L, catalog.AuthGeneration);
+        Assert.Equal(new[] { "first", "second" }, catalog.Models.Select(model => model.Id));
+        var nextAuthentication = await scope.BeginLoginAsync(token);
+        await scope.CompleteLoginAsync(nextAuthentication, CodexAuthenticationOutcome.Succeeded);
+        Assert.Equal(1L, await scope.ReadGenerationAsync(token));
+    }
+
+    [PostgreSqlFact]
+    public async Task Codex_VerifiedEmptyCatalogReplacesThePriorModelList()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"codex-empty-{Guid.NewGuid():N}", "Codex catalog"));
+        var provider = Provider(ProviderTypes.Codex) with { OwnerUserId = owner.Id };
+        var models = new[] { CodexModel("before") };
+        var account = new StubCodexAccountService
+        {
+            ListModels = (_, _, _, _) => Task.FromResult(new CodexAppServerProtocol.ModelListResponse(models, null))
+        };
+        try
+        {
+            await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account, owner, connectionString);
+            using var client = factory.CreateClient();
+            Assert.Contains("before", await RefreshAsync(client), StringComparison.Ordinal);
+            models = [];
+            Assert.False(RefreshFailed(await RefreshAsync(client)));
+
+            using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+            using var catalog = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("available", catalog.RootElement.GetProperty("availability").GetString());
+            Assert.Empty(catalog.RootElement.GetProperty("models").EnumerateArray());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task Codex_ReturnsParsedCapabilitiesWithExplicitlyNullContext()
     {

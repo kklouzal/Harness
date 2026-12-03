@@ -1,12 +1,12 @@
 using Npgsql;
+using System.Text.Json;
 
 internal interface ICodexProviderReconciler
 {
-    // Takes the catalog rather than a way to read one: model truth is resolved before any
-    // database transaction, so native latency can never hold registry locks.
+    // Native discovery has finished before the registry transaction begins.
     Task ReconcileAsync(
         Guid ownerUserId,
-        IReadOnlyList<ProviderModel> visibleModels,
+        NativeAccountMetadata observation,
         CancellationToken cancellationToken = default);
 }
 
@@ -19,17 +19,12 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
 
     public async Task ReconcileAsync(
         Guid ownerUserId,
-        IReadOnlyList<ProviderModel> visibleModels,
+        NativeAccountMetadata observation,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(visibleModels);
-        if (visibleModels.Count == 0)
-            throw new CodexAppServerProtocolException("Codex app-server returned no visible text-capable models.");
-
-        var preferredModel = visibleModels.FirstOrDefault(model => model.IsDefault == true)
-            ?? visibleModels[0];
-        var availableIds = visibleModels.Select(model => model.Id).ToHashSet(StringComparer.Ordinal);
-
+        ArgumentNullException.ThrowIfNull(observation);
+        if (observation.CatalogAuthGeneration is not { } generation || observation.CatalogVerifiedAt is not { } at)
+            return;
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -42,6 +37,26 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
             if (await ownerLock.ExecuteScalarAsync(cancellationToken) is null)
                 throw new InvalidOperationException("The provider owner does not exist.");
         }
+
+        // The verified snapshot can change before this request takes the owner
+        // lock. Hold the exact current catalog until the preset update commits.
+        await using var catalog = new NpgsqlCommand("""
+            SELECT models::text FROM native_provider_metadata
+            WHERE owner_user_id=@owner AND native_kind=@kind AND authenticated AND NOT auth_unresolved AND NOT refresh_failed
+                AND auth_generation=@generation AND catalog_auth_generation=@generation AND catalog_verified_at=@at
+                AND catalog_image IS NOT DISTINCT FROM @image
+            FOR SHARE;
+            """, connection, transaction);
+        catalog.Parameters.AddWithValue("owner", ownerUserId);
+        catalog.Parameters.AddWithValue("kind", ProviderTypes.Codex);
+        catalog.Parameters.AddWithValue("generation", generation);
+        catalog.Parameters.AddWithValue("at", at);
+        catalog.Parameters.Add(new NpgsqlParameter<string?>("image", NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = observation.CatalogImage });
+        if (await catalog.ExecuteScalarAsync(cancellationToken) is not string storedCatalog
+            || JsonSerializer.Deserialize<ProviderModel[]>(storedCatalog, NativeBridgeJson.Options) is not { Length: > 0 } visibleModels)
+            return;
+        var preferredModel = visibleModels.FirstOrDefault(model => model.IsDefault == true) ?? visibleModels[0];
+        var availableIds = visibleModels.Select(model => model.Id).ToHashSet(StringComparer.Ordinal);
 
         Guid providerId;
         string? existingModel = null;
@@ -130,6 +145,13 @@ internal sealed class CodexAuthenticationReconciler(
 {
     public string ProviderType => ProviderTypes.Codex;
 
-    public async Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
-        await reconciler.ReconcileAsync(ownerUserId, await adapter.ReadVerifiedModelsAsync(ownerUserId, cancellationToken), cancellationToken);
+    public async Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        // Sign-in and explicit refresh publish their observations before calling
+        // this reconciler. Missing catalog data must not relaunch the worker or
+        // turn a successful sign-in into a sign-in failure.
+        var (known, models) = await adapter.ReadLastKnownAsync(ownerUserId, cancellationToken);
+        if (known is { RefreshFailed: false } && models is not null)
+            await reconciler.ReconcileAsync(ownerUserId, known, cancellationToken);
+    }
 }

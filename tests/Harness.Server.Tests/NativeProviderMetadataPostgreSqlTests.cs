@@ -58,6 +58,47 @@ public sealed class NativeProviderMetadataPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task LateCatalogsAndFailuresCannotRetagAnAccountOrResurrectItsCatalog()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"native-meta-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            var store = new NativeProviderMetadataStore(Configuration(cs));
+            var time = DateTimeOffset.UtcNow;
+            var old = new NativeAuthStatusReply(true, "chatgpt", "old@example.test", "plus", 3, false);
+            var current = old with { DisplayIdentifier = "new@example.test", AuthGeneration = 4 };
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, old, time, Token);
+            Assert.True(await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new("old-model")], 3, "native:1", time, Token));
+
+            var newerGenerationStartedFirst = time.AddSeconds(-1);
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, current, newerGenerationStartedFirst, Token);
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, old, time.AddSeconds(1), Token);
+            await store.SaveErasedAsync(owner.Id, ProviderTypes.Codex, 3, time.AddSeconds(1), Token);
+            var known = (await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!;
+            Assert.Equal(4L, known.AuthGeneration);
+            Assert.True(known.Authenticated);
+            Assert.Null(known.CatalogAuthGeneration);
+            Assert.True(await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new("current-model")], 4, "native:1", newerGenerationStartedFirst, Token));
+            Assert.False(await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new("late-model")], 3, "native:1", time.AddSeconds(2), Token));
+            await store.MarkRefreshFailedAsync(owner.Id, ProviderTypes.Codex, Token, time.AddSeconds(2), generation: 3);
+            var retained = (await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!;
+            Assert.Equal("current-model", Assert.Single(retained.Models!).Id);
+            Assert.False(retained.RefreshFailed);
+
+            // Even with the same generation, a verified change in account
+            // identity or entitlements invalidates the earlier observation.
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, current with { PlanType = "pro" }, time.AddSeconds(3), Token);
+            Assert.False(await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new("old-plan-model")], 4, "native:1", newerGenerationStartedFirst, Token));
+            Assert.Null((await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!.CatalogAuthGeneration);
+            await store.SaveErasedAsync(owner.Id, ProviderTypes.Codex, 5, time.AddSeconds(4), Token);
+            Assert.False(await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new("after-erase")], 4, "native:1", time.AddSeconds(5), Token));
+            Assert.Null((await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!.Models);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task EachOwnerSeesOnlyTheirOwnAccountAndCatalog()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

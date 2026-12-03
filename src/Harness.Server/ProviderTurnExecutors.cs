@@ -170,14 +170,14 @@ internal sealed class CodexProviderAdapter(
         }
     }
 
-    public Task EraseAccountAsync(CancellationToken cancellationToken) =>
+    internal Task<long> EraseAccountAsync(CancellationToken cancellationToken) =>
         accountService is null
             ? throw new InvalidOperationException("Codex account capability is unavailable.")
             : EraseCoreAsync(accountService, cancellationToken);
 
-    private static async Task EraseCoreAsync(ICodexAccountService accounts, CancellationToken cancellationToken)
+    private static async Task<long> EraseCoreAsync(ICodexAccountService accounts, CancellationToken cancellationToken)
     {
-        try { await accounts.EraseAccountAsync(cancellationToken); }
+        try { return await accounts.EraseAccountAsync(cancellationToken); }
         catch (CodexLoginCapacityException exception) { throw new ProviderAuthenticationCapacityException(exception); }
         catch (CodexDiagnosticCapacityException exception) { throw new ProviderAuthenticationCapacityException(exception); }
     }

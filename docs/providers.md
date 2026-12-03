@@ -437,6 +437,10 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 The native-worker image pins `codex-cli 0.164.0`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)); each owner authenticates through the supported provider UI, and the private state persists in their native home. One authenticated app-server process per worker is shared lazily, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
 
+Fresh thread setup allows the full serialized conversation envelope for instructions, tool definitions, history, and user input. Harness injects history in one request, preserving tool-call and result order. A resumed thread omits its old turns from the resume response. If the app-server definitively reports the saved thread missing before starting the turn, Harness clears that continuation and rebuilds once from the canonical history. A failed turn that already streamed output, reported usage, or admitted a callback follows ordinary failure handling.
+
+The account settings and conversation picker use the last verified visible text catalog from the authenticated app-server. The authentication generation and native image identify that catalog. **Check now** requests a live refresh, and account replacement invalidates the previous generation's list. On turn admission, an explicit reasoning effort that disappeared from the selected model's current capabilities requires a new selection or **Provider default**.
+
 Threads and turns run with no native execution environment, and the thread configuration turns
 off native shell, exec, image viewing, browser, web search, plugin, agent, goal, planning,
 user-input and permission-request tools. Since 0.164.0 the native `apply_patch` tool is offered to
@@ -471,8 +475,9 @@ native account reload and commits a new authentication generation before reporti
 The generation distinguishes same-email replacement accounts and survives ordinary process
 or pod restart; scope version changes rebuild context from preserved canonical history.
 Proven pre-spawn rejection preserves the old generation. Possible partial native persistence
-keeps the managed continuation scope unresolved until a fresh verified sign-in, while actual
-account status and the model catalog remain readable. The metadata journal uses atomic
+keeps the managed continuation scope unresolved until a fresh verified sign-in. Account
+status remains inspectable, while the picker requires a catalog verified under a resolved
+generation. The metadata journal uses atomic
 publication, file flush and Linux directory sync; it does not make the vendor's non-atomic
 credential file safe against host loss. No native credential bytes are copied or restored.
 
