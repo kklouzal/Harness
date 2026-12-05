@@ -1,34 +1,43 @@
 using System.Data;
-using System.Text.Json;
 using Npgsql;
 
 
 internal sealed record VoiceSidechatResult(bool Admits, string Decision, double? Score = null, double? InferenceMs = null,
-    string ModelRevision = VoiceSidechatClient.ModelRevision);
+    string ModelRevision = VoiceSidechatPolicy.ModelRevision);
 
 /// <summary>
-/// Scoring for opt-in voice bindings at the reference policy's operating point. The database scope ends before the
-/// network call. The configured scorer also retains its own native slots until inference actually completes.
+/// Scoring for opt-in voice bindings at the reference policy's operating point. The database scope ends before
+/// native inference, which owns its slot until the local computation completes.
 /// </summary>
-internal sealed class VoiceSidechatAdmission : IDisposable
+internal sealed class VoiceSidechatAdmission : IAsyncDisposable
 {
     internal const string LiveReason = "sidechat";
     internal const double AudienceReferenceThreshold = 0.99;
 
     private readonly HashSet<Guid> _bindings = [];
-    private readonly VoiceSidechatClient? _client;
-    private readonly bool _firstContactEnabled;
+    private readonly VoiceSidechatModelRunner? _models;
+    private readonly VoiceSidechatModelSpec _continuation;
+    private readonly VoiceSidechatModelSpec? _firstContact;
     private readonly string _connectionString;
     private readonly AudienceRoster _roster;
     private readonly TimeProvider _clock;
-    private readonly SemaphoreSlim _inferences = new(ChannelAudienceAdmission.MaxInferences, ChannelAudienceAdmission.MaxInferences);
 
-    public VoiceSidechatAdmission(IConfiguration configuration, AudienceRoster roster, TimeProvider clock)
+    public VoiceSidechatAdmission(IConfiguration configuration, AudienceRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger)
+        : this(configuration, roster, clock, logger, new(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold,
+            () => VoiceSidechatModel.Load(Path.Combine(AppContext.BaseDirectory, "SidechatModel"))),
+            new(VoiceSidechatFirstContactModel.Revision, VoiceSidechatFirstContactModel.Threshold,
+                () => VoiceSidechatFirstContactModel.Load(Path.Combine(AppContext.BaseDirectory, "SidechatFirstContactModel"))))
+    {
+    }
+
+    internal VoiceSidechatAdmission(IConfiguration configuration, AudienceRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger,
+        VoiceSidechatModelSpec continuation, VoiceSidechatModelSpec? firstContact)
     {
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
         _roster = roster;
         _clock = clock;
+        _continuation = continuation;
         var section = configuration.GetSection("Channels:Sidechat");
         foreach (var binding in section.GetSection("BindingIds").GetChildren())
         {
@@ -36,15 +45,19 @@ internal sealed class VoiceSidechatAdmission : IDisposable
                 throw new InvalidOperationException("Channels:Sidechat:BindingIds must contain distinct non-empty binding IDs.");
         }
 
-        if (_bindings.Count == 0)
+        if (_bindings.Count == 0 || !ChannelAudienceAdmission.IsEnabled(configuration))
             return;
-        if (!Uri.TryCreate(section["Endpoint"], UriKind.Absolute, out var endpoint) || section["ApiKey"] is not { } apiKey)
-            throw new InvalidOperationException("Channels:Sidechat requires an endpoint and API key when a binding is selected.");
-        if (section["FirstContactEnabled"] is { } firstContactEnabled
-            && !bool.TryParse(firstContactEnabled, out _firstContactEnabled))
-            throw new InvalidOperationException("Channels:Sidechat:FirstContactEnabled must be true or false.");
-        _client = new VoiceSidechatClient(endpoint, apiKey, section["TrustedRootFile"]);
+        if (section["FirstContactEnabled"] is { } firstContactEnabled)
+        {
+            if (!bool.TryParse(firstContactEnabled, out var enabled))
+                throw new InvalidOperationException("Channels:Sidechat:FirstContactEnabled must be true or false.");
+            if (enabled)
+                _firstContact = firstContact ?? throw new InvalidOperationException("This build has no local Sidechat first-contact model.");
+        }
+        _models = new VoiceSidechatModelRunner(_continuation.Load, _firstContact?.Load, logger);
     }
+
+    internal Task WarmupCompletion => _models?.WarmupCompletion ?? Task.CompletedTask;
 
     /// <summary>Recheck against the locked binding before using a decision from outside the admission transaction.</summary>
     internal bool Selects(Guid bindingId, ChannelInboundReceipt receipt, double? audienceThreshold) =>
@@ -73,7 +86,7 @@ internal sealed class VoiceSidechatAdmission : IDisposable
                 bounded.Token.ThrowIfCancellationRequested();
                 var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
                 var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
-                    && _firstContactEnabled && VoiceSidechatPolicy.IsFirstContactCandidate(reference);
+                    && _firstContact is not null && VoiceSidechatPolicy.IsFirstContactCandidate(reference, receipt.VoiceSpeechMilliseconds);
                 early = decision switch
                 {
                     VoiceSidechatDecision.Respond => new(true, "question_shortcut"),
@@ -108,33 +121,24 @@ internal sealed class VoiceSidechatAdmission : IDisposable
             return new(false, "scene_unavailable");
         }
 
-        var revision = firstContact ? VoiceSidechatClient.FirstContactModelRevision : VoiceSidechatClient.ModelRevision;
-        if (!_inferences.Wait(0))
-            return new(false, "busy", ModelRevision: revision);
+        var model = firstContact ? _firstContact! : _continuation;
+        var started = _clock.GetTimestamp();
+        var inference = _models!.TryStart(scene!.Request, firstContact, bounded.Token);
+        if (inference is null)
+            return new(false, "busy", ModelRevision: model.Revision);
         try
         {
-            var started = _clock.GetTimestamp();
-            var score = await _client!.ScoreAsync(scene!.Request, firstContact, bounded.Token);
-            var threshold = firstContact ? VoiceSidechatPolicy.FirstContactThreshold : VoiceSidechatPolicy.Threshold;
-            return new(score >= threshold, "scored", score, _clock.GetElapsedTime(started).TotalMilliseconds, revision);
+            var score = await inference.WaitAsync(bounded.Token);
+            bounded.Token.ThrowIfCancellationRequested();
+            return score is { } probability
+                ? new(probability >= model.Threshold, "scored", probability, _clock.GetElapsedTime(started).TotalMilliseconds, model.Revision)
+                : new(false, "inference_unavailable", ModelRevision: model.Revision);
         }
         catch (OperationCanceledException) when (bounded.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            return new(false, "timeout", ModelRevision: revision);
-        }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException)
-        {
-            return new(false, "inference_unavailable", ModelRevision: revision);
-        }
-        finally
-        {
-            _inferences.Release();
+            return new(false, "timeout", ModelRevision: model.Revision);
         }
     }
 
-    public void Dispose()
-    {
-        _client?.Dispose();
-        _inferences.Dispose();
-    }
+    public ValueTask DisposeAsync() => _models?.DisposeAsync() ?? ValueTask.CompletedTask;
 }

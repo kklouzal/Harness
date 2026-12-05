@@ -139,8 +139,7 @@ internal sealed class ChannelAudienceAdmission(
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
-        || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
+    private readonly bool _enabled = IsEnabled(configuration);
     private readonly UserNotificationBroadcaster _notifications = notifications;
     private readonly ILogger<ChannelAudienceAdmission> _logger = logger;
     private readonly ConcurrentDictionary<Guid, byte> _scoring = new();
@@ -154,6 +153,9 @@ internal sealed class ChannelAudienceAdmission(
 
     /// <summary>Whether the message is being scored live now: its row is written when its admission is decided.</summary>
     internal bool IsScoring(Guid eventId) => _scoring.ContainsKey(eventId);
+
+    internal static bool IsEnabled(IConfiguration configuration) => configuration["Channels:Audience:Enabled"] is not { } enabled
+        || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
 
     internal bool SelectsSidechat(Guid bindingId, ChannelInboundReceipt receipt, double? threshold) =>
         sidechat?.Selects(bindingId, receipt, threshold) == true;

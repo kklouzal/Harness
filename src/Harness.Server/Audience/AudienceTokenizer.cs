@@ -79,7 +79,17 @@ internal sealed class AudienceTokenizer
     /// The ids and UTF-16 offsets of <paramref name="text"/> with <c>[CLS]</c> and <c>[SEP]</c>, truncated to
     /// <paramref name="maxLength"/> tokens in all (special tokens have the empty offset (0, 0)).
     /// </summary>
-    internal (long[] Ids, (int Start, int End)[] Offsets) Encode(string text, int maxLength)
+    internal (long[] Ids, (int Start, int End)[] Offsets) Encode(string text, int maxLength) =>
+        Encode(text, maxLength, preserveSeparator: true);
+
+    /// <summary>Sidechat slices the full encoded sequence, so a truncated prefix does not include a new separator.</summary>
+    internal long[] EncodePrefix(string text, int maxLength)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLength);
+        return Encode(text, maxLength, preserveSeparator: false).Ids;
+    }
+
+    private (long[] Ids, (int Start, int End)[] Offsets) Encode(string text, int maxLength, bool preserveSeparator)
     {
         // An unpaired surrogate (never valid UTF-8) reads as U+FFFD, as UTF-8 encoding writes it.
         text = text.EnumerateRunes().Aggregate(new StringBuilder(text.Length), (builder, rune) => builder.Append(rune.ToString())).ToString();
@@ -106,11 +116,13 @@ internal sealed class AudienceTokenizer
                     EncodeWord(normalized, wordStart, wordEnd, alignment, ids, offsets);
             }
         }
-        var kept = Math.Min(ids.Count - 1, Math.Max(0, maxLength - 2));
-        var resultIds = new long[kept + 2];
-        var resultOffsets = new (int, int)[kept + 2];
-        for (var index = 0; index <= kept; index++) (resultIds[index], resultOffsets[index]) = (ids[index], offsets[index]);
-        (resultIds[^1], resultOffsets[^1]) = (_separator, (0, 0));
+        var appendSeparator = preserveSeparator || ids.Count < maxLength;
+        var kept = Math.Min(ids.Count, Math.Max(1, maxLength - (appendSeparator ? 1 : 0)));
+        var resultLength = kept + (appendSeparator ? 1 : 0);
+        var resultIds = new long[resultLength];
+        var resultOffsets = new (int, int)[resultLength];
+        for (var index = 0; index < kept; index++) (resultIds[index], resultOffsets[index]) = (ids[index], offsets[index]);
+        if (appendSeparator) (resultIds[^1], resultOffsets[^1]) = (_separator, (0, 0));
         return (resultIds, resultOffsets);
     }
 

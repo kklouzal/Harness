@@ -40,7 +40,8 @@ internal sealed record ChannelInboundReceipt(
     long? ConnectionGeneration = null,
     bool LineageCurrent = false,
     bool AudienceThreshold = false,
-    bool? VoiceOthersSpeaking = null);
+    bool? VoiceOthersSpeaking = null,
+    int? VoiceSpeechMilliseconds = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -81,6 +82,12 @@ internal sealed class ChannelInboxStore(
         ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_others_speaking boolean;
         """;
 
+    internal const string VoiceSpeechSchemaSql = """
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_speech_milliseconds integer
+            CONSTRAINT channel_inbound_events_voice_speech_milliseconds_check
+            CHECK (voice_speech_milliseconds IS NULL OR (channel_mode='voice' AND voice_speech_milliseconds BETWEEN 0 AND 60000));
+        """;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -102,7 +109,7 @@ internal sealed class ChannelInboxStore(
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name, native_user_name,
                 native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition,
-                voice_others_speaking)
+                voice_others_speaking, voice_speech_milliseconds)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
@@ -111,7 +118,7 @@ internal sealed class ChannelInboxStore(
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
                 @question_id, @command_name, @user_name, @reply_user_name,
                 @binding_id, @route_generation, @connection_generation, @status, @disposition,
-                @voice_others_speaking);
+                @voice_others_speaking, @voice_speech_milliseconds);
             """;
         var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
             new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
@@ -128,6 +135,7 @@ internal sealed class ChannelInboxStore(
                     Attachments = [],
                     QuestionId = null,
                     VoiceOthersSpeaking = null,
+                    VoiceSpeechMilliseconds = null,
                 };
                 await using var command = new NpgsqlCommand(sql, connection, transaction);
                 command.Parameters.AddWithValue("status", authorized ? "received" : "ignored");
@@ -157,6 +165,8 @@ internal sealed class ChannelInboxStore(
                 command.Parameters.AddWithValue("channel_mode", kept.ChannelMode);
                 command.Parameters.Add("voice_others_speaking", NpgsqlDbType.Boolean).Value =
                     (object?)kept.VoiceOthersSpeaking ?? DBNull.Value;
+                command.Parameters.Add("voice_speech_milliseconds", NpgsqlDbType.Integer).Value =
+                    (object?)kept.VoiceSpeechMilliseconds ?? DBNull.Value;
                 AddNullableText(command, "reply_message_id", kept.RepliedTo?.NativeMessageId);
                 AddNullableText(command, "reply_user_id", kept.RepliedTo?.NativeUserId);
                 command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
@@ -207,7 +217,7 @@ internal sealed class ChannelInboxStore(
             e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
             harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation),
             EXISTS (SELECT 1 FROM channel_bindings ab WHERE ab.id=e.binding_id AND ab.audience_threshold IS NOT NULL),
-            e.voice_others_speaking
+            e.voice_others_speaking, e.voice_speech_milliseconds
             """;
 
     private const string ClaimSql = $"""
@@ -304,7 +314,8 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(31) ? null : reader.GetGuid(31),
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
             reader.IsDBNull(33) ? null : reader.GetInt64(33),
-            reader.GetBoolean(34), reader.GetBoolean(35), reader.IsDBNull(36) ? null : reader.GetBoolean(36));
+            reader.GetBoolean(34), reader.GetBoolean(35), reader.IsDBNull(36) ? null : reader.GetBoolean(36),
+            reader.IsDBNull(37) ? null : reader.GetInt32(37));
     }
 
     internal async Task<bool> FinishAsync(
@@ -1021,7 +1032,7 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking
+                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -1044,8 +1055,9 @@ internal sealed class ChannelInboxWorker(
             if (reader.GetInt32(4) != receipt.AttemptCount)
                 return new(ConversationTurnAdmissionStatus.SourceChanged);
             var overlap = reader.IsDBNull(10) ? (bool?)null : reader.GetBoolean(10);
+            var speechMilliseconds = reader.IsDBNull(11) ? (int?)null : reader.GetInt32(11);
             if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision
-                || overlap != receipt.VoiceOthersSpeaking)
+                || overlap != receipt.VoiceOthersSpeaking || speechMilliseconds != receipt.VoiceSpeechMilliseconds)
             {
                 await reader.DisposeAsync();
                 return await RequeueChangedSourceAsync();

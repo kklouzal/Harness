@@ -7,7 +7,7 @@ namespace Harness.Server.Tests;
 /// <summary>Schema 50 records both release identifiers and full model weight digests.</summary>
 public sealed class SchemaVersionFiftyPostgreSqlTests
 {
-    internal const string RestoreSchemaFortyNineSql = """
+    internal const string RestoreSchemaFortyNineSql = SchemaVersionFiftyOnePostgreSqlTests.RestoreSchemaFiftySql + """
         DO $restore49$ BEGIN
             IF EXISTS (SELECT 1 FROM pg_constraint
                 WHERE conrelid=to_regclass(format('%I.channel_voice_sidechat_scores', current_schema()))
@@ -46,7 +46,7 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
             VALUES (@release, @owner, 0, 0, @old_revision, 'question_shortcut', TRUE, TRUE, 'sidechat'),
                    (@digest, @owner, 0, 0, @weights, 'question_shortcut', TRUE, TRUE, 'sidechat');
             """, ("account", account), ("owner", owner.Id), ("release", release), ("digest", digest),
-            ("old_revision", VoiceSidechatClient.ModelRevision), ("weights", weights));
+            ("old_revision", VoiceSidechatPolicy.ModelRevision), ("weights", weights));
 
         const string readRevision = "SELECT model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id";
         const string insertDigest = """
@@ -64,7 +64,7 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
         await ExecuteAsync(cs, RestoreSchemaFortyNineSql);
         await ExecuteAsync(cs, RestoreSchemaFortyNineSql);
         Assert.Equal(49, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal(VoiceSidechatClient.ModelRevision, await ScalarAsync<string>(cs, readRevision, ("id", release)));
+        Assert.Equal(VoiceSidechatPolicy.ModelRevision, await ScalarAsync<string>(cs, readRevision, ("id", release)));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_voice_sidechat_scores WHERE event_id=@id", ("id", digest)));
         Assert.Equal("sidechat", await ScalarAsync<string>(cs,
             "SELECT disposition_detail FROM channel_inbound_events WHERE id=@id", ("id", digest)));
@@ -76,7 +76,7 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(freshCatalog, await CatalogAsync(cs));
-        Assert.Equal(VoiceSidechatClient.ModelRevision, await ScalarAsync<string>(cs, readRevision, ("id", release)));
+        Assert.Equal(VoiceSidechatPolicy.ModelRevision, await ScalarAsync<string>(cs, readRevision, ("id", release)));
         await ExecuteAsync(cs, insertDigest, ("event", digest), ("owner", owner.Id), ("weights", weights));
         Assert.Equal(weights, await ScalarAsync<string>(cs, readRevision, ("id", digest)));
     }

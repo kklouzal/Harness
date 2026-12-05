@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -50,46 +49,46 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", unselectedBinding);
                 await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", firstContactBinding);
 
-                const string key = "test-sidechat-token";
                 const string cold = "Could you please tell me what time the nearby library opens tomorrow morning and whether it has a quiet room available for study sessions?";
                 const string unavailable = cold + " I'd appreciate it.";
                 const string delayed = cold + " It would help me plan.";
-                var deadlineReachedScorer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var requests = new ConcurrentQueue<(string Method, string? Path, string Authorization, JsonElement Body)>();
-                await using var scorer = await LoopbackHttpServer.StartAsync(async context =>
+                const string firstContactRevision = "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48";
+                const double firstContactThreshold = 0.1663823351264;
+                const int firstContactSpeechMilliseconds = 10_000;
+                var nativeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var nativeFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var releaseNative = new ManualResetEventSlim();
+                var requests = new ConcurrentQueue<(bool FirstContact, VoiceSidechatRequest Scene)>();
+                double Score(VoiceSidechatRequest scene, bool isFirstContact, double threshold)
                 {
-                    using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
-                    requests.Enqueue((context.Request.Method, context.Request.Path.Value,
-                        context.Request.Headers.Authorization.ToString(), body.RootElement.Clone()));
-                    switch (body.RootElement.GetProperty("utterance").GetString())
+                    requests.Enqueue((isFirstContact, scene));
+                    switch (scene.Utterance)
                     {
                         case unavailable:
-                            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                            return;
+                            throw new IOException("Synthetic inference failure.");
                         case delayed:
-                            try { await Task.Delay(Timeout.InfiniteTimeSpan, context.RequestAborted); }
-                            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+                            nativeStarted.TrySetResult();
+                            try
                             {
-                                deadlineReachedScorer.TrySetResult();
+                                if (!releaseNative.Wait(TimeSpan.FromSeconds(10), token))
+                                    throw new IOException("The synthetic native inference was not released.");
                             }
-                            return;
+                            finally { nativeFinished.TrySetResult(); }
+                            break;
                     }
-                    var isFirstContact = context.Request.Path == VoiceSidechatClient.FirstContactPath;
-                    await context.Response.WriteAsJsonAsync(new
-                    {
-                        score = isFirstContact ? VoiceSidechatPolicy.FirstContactThreshold : VoiceSidechatPolicy.Threshold,
-                        model_revision = isFirstContact ? VoiceSidechatClient.FirstContactModelRevision : VoiceSidechatClient.ModelRevision,
-                    }, context.RequestAborted);
-                });
+                    return threshold;
+                }
+                var continuationModel = new VoiceSidechatModelSpec(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold,
+                    () => new FakeSidechatModel(scene => Score(scene, false, VoiceSidechatPolicy.Threshold)));
+                var firstContactModel = new VoiceSidechatModelSpec(firstContactRevision, firstContactThreshold,
+                    () => new FakeSidechatModel(scene => Score(scene, true, firstContactThreshold)));
                 IConfiguration GateConfiguration(bool enableFirstContact, params Guid[] bindings)
                 {
                     var settings = new Dictionary<string, string?>
-                {
-                    ["ConnectionStrings:Postgres"] = connectionString,
-                    ["Channels:Audience:LiveTimeoutMilliseconds"] = "2000",
-                    ["Channels:Sidechat:Endpoint"] = scorer.BaseAddress.ToString(),
-                    ["Channels:Sidechat:ApiKey"] = key,
-                    ["Channels:Sidechat:FirstContactEnabled"] = enableFirstContact ? "true" : "false",
+                    {
+                        ["ConnectionStrings:Postgres"] = connectionString,
+                        ["Channels:Audience:LiveTimeoutMilliseconds"] = "2000",
+                        ["Channels:Sidechat:FirstContactEnabled"] = enableFirstContact ? "true" : "false",
                     };
                     for (var index = 0; index < bindings.Length; index++)
                         settings[$"Channels:Sidechat:BindingIds:{index}"] = bindings[index].ToString("D");
@@ -100,9 +99,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var audienceOnlyConfiguration = GateConfiguration(true);
                 // The target speaker and a silent listener are present. Only the target has a receipt.
                 var roster = Roster(new FakeVoicePresence { Answer = (_, _) => new HashSet<string> { "allowed", "quiet" } });
-                using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System);
-                using var sidechatWithoutFirstContact = new VoiceSidechatAdmission(disabledConfiguration, roster, TimeProvider.System);
-                using var sidechatWithoutBindings = new VoiceSidechatAdmission(audienceOnlyConfiguration, roster, TimeProvider.System);
+                VoiceSidechatAdmission Sidechat(IConfiguration settings) => new(settings, roster, TimeProvider.System,
+                    NullLogger<VoiceSidechatAdmission>.Instance, continuationModel, firstContactModel);
+                await using var sidechat = Sidechat(configuration);
+                await using var sidechatWithoutFirstContact = Sidechat(disabledConfiguration);
+                await using var sidechatWithoutBindings = Sidechat(audienceOnlyConfiguration);
+                await Task.WhenAll(sidechat.WarmupCompletion, sidechatWithoutFirstContact.WarmupCompletion,
+                    sidechatWithoutBindings.WarmupCompletion).WaitAsync(TimeSpan.FromSeconds(5), token);
                 var legacy = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, 0.999, 0.01) };
                 ChannelAudienceAdmission Admission(IConfiguration settings, VoiceSidechatAdmission voiceGate,
                     IAudienceLiveModel? audienceModel = null) => new(settings, audienceModel ?? legacy,
@@ -116,7 +119,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // its logical timestamp so process speed cannot accidentally exhaust the continuation window.
                 var epoch = DateTime.UtcNow;
                 async Task<ChannelInboundReceipt> SayAsync(Guid accountId, string id, string text, int milliseconds, bool overlap,
-                    ChannelInboxWorker? processor = null)
+                    ChannelInboxWorker? processor = null, int? speechMilliseconds = null)
                 {
                     var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
                         JsonSerializer.SerializeToElement(new { }));
@@ -125,10 +128,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         ChannelMode = "voice",
                         OccurredAt = epoch.AddMilliseconds(milliseconds),
                         VoiceOthersSpeaking = overlap,
+                        VoiceSpeechMilliseconds = speechMilliseconds,
                     }, token);
                     var receipt = Require(await inbox.ClaimAsync(token));
                     Assert.Equal(accountId, receipt.AccountId);
                     Assert.Equal(overlap, receipt.VoiceOthersSpeaking);
+                    Assert.Equal(speechMilliseconds, receipt.VoiceSpeechMilliseconds);
                     await (processor ?? worker).ProcessAsync(receipt, token);
                     return receipt;
                 }
@@ -168,21 +173,21 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var followed = await SayAsync(selectedAccount, "follow", followup, 7, false);
                 Assert.Equal("admitted/sidechat", await Status(connectionString, followed.Id));
                 Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, followed.Id));
-                Assert.Equal(VoiceSidechatClient.ModelRevision, await ScalarAsync<string>(connectionString,
+                Assert.Equal(VoiceSidechatPolicy.ModelRevision, await ScalarAsync<string>(connectionString,
                     "SELECT model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id", followed.Id));
                 Assert.Equal(VoiceSidechatPolicy.Threshold, await ScalarAsync<double>(connectionString,
                     "SELECT score FROM channel_voice_sidechat_scores WHERE event_id=@id", followed.Id));
                 var request = Assert.Single(requests);
-                Assert.Equal(("POST", VoiceSidechatClient.ScorePath, "Bearer " + key), (request.Method, request.Path, request.Authorization));
-                Assert.Equal("Nova", request.Body.GetProperty("agent").GetString());
-                Assert.Equal(followup, request.Body.GetProperty("utterance").GetString());
-                var speaker = request.Body.GetProperty("speaker").GetString();
+                Assert.False(request.FirstContact);
+                Assert.Equal("Nova", request.Scene.Agent);
+                Assert.Equal(followup, request.Scene.Utterance);
+                var speaker = request.Scene.Speaker;
                 Assert.NotEqual("allowed", speaker);
-                var history = request.Body.GetProperty("history").EnumerateArray().ToArray();
-                Assert.Equal(new[] { "human", "agent", "human" }, history.Select(turn => turn.GetProperty("role").GetString()));
-                Assert.Equal(playedReply, history[1].GetProperty("text").GetString());
-                Assert.Equal(speaker, history[0].GetProperty("speaker").GetString());
-                Assert.Equal(speaker, history[2].GetProperty("speaker").GetString());
+                var history = request.Scene.History;
+                Assert.Equal(new[] { "human", "agent", "human" }, history.Select(turn => turn.Role));
+                Assert.Equal(playedReply, history[1].Text);
+                Assert.Equal(speaker, history[0].Speaker);
+                Assert.Equal(speaker, history[2].Speaker);
                 Assert.Equal(0, legacy.Calls);
 
                 var preserved = await SayAsync(unselectedAccount, "legacy", "Anyone here?", 8, false);
@@ -229,48 +234,75 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(2, legacy.Calls);
 
                 var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
-                    CreateAudienceInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)));
+                    CreateAudienceInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)),
+                    firstContactSpeechMilliseconds);
                 Assert.Equal("ignored/-", await Status(connectionString, disabled.Id));
                 Assert.Equal("outside_continuation/false/false/-", await Decision(connectionString, disabled.Id));
                 Assert.Equal(2, requests.Count);
 
-                var enabled = await SayAsync(firstContactAccount, "first-contact-enabled", cold, 11, false);
+                var enabled = await SayAsync(firstContactAccount, "first-contact-enabled", cold, 11, false,
+                    speechMilliseconds: firstContactSpeechMilliseconds);
                 Assert.Equal("admitted/sidechat", await Status(connectionString, enabled.Id));
                 Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, enabled.Id));
-                Assert.Equal(VoiceSidechatClient.FirstContactModelRevision, await ScalarAsync<string>(connectionString,
+                Assert.Equal(firstContactRevision, await ScalarAsync<string>(connectionString,
                     "SELECT model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id", enabled.Id));
-                Assert.Equal(VoiceSidechatPolicy.FirstContactThreshold, await ScalarAsync<double>(connectionString,
+                Assert.Equal(firstContactThreshold, await ScalarAsync<double>(connectionString,
                     "SELECT score FROM channel_voice_sidechat_scores WHERE event_id=@id", enabled.Id));
                 Assert.Equal(3, requests.Count);
                 var directRequest = requests.Last();
-                Assert.Equal(("POST", VoiceSidechatClient.FirstContactPath, "Bearer " + key),
-                    (directRequest.Method, directRequest.Path, directRequest.Authorization));
-                Assert.Equal(cold, directRequest.Body.GetProperty("utterance").GetString());
-                Assert.Equal(JsonValueKind.False, directRequest.Body.GetProperty("alone").ValueKind);
-                Assert.Single(directRequest.Body.GetProperty("history").EnumerateArray(),
-                    turn => turn.GetProperty("role").GetString() == "human");
+                Assert.True(directRequest.FirstContact);
+                Assert.Equal(cold, directRequest.Scene.Utterance);
+                Assert.False(directRequest.Scene.Alone);
+                Assert.Single(directRequest.Scene.History, turn => turn.Role == "human");
 
                 var firstContactRun = await ScalarAsync<Guid>(connectionString,
                     "SELECT run_id FROM channel_inbound_events WHERE id=@id", enabled.Id);
                 await CompleteRunAsync(connectionString, firstContactRun, owner.Id, firstContact.Id, "The library opens at nine.");
 
-                var failed = await SayAsync(firstContactAccount, "first-contact-unavailable", unavailable, 12, false);
+                var noDuration = await SayAsync(firstContactAccount, "first-contact-no-duration", cold, 12, false);
+                Assert.Equal("ignored/-", await Status(connectionString, noDuration.Id));
+                Assert.Equal("outside_continuation/false/false/-", await Decision(connectionString, noDuration.Id));
+                Assert.Equal(3, requests.Count);
+
+                var failed = await SayAsync(firstContactAccount, "first-contact-unavailable", unavailable, 13, false,
+                    speechMilliseconds: firstContactSpeechMilliseconds);
                 Assert.Equal("ignored/-", await Status(connectionString, failed.Id));
                 Assert.Equal("inference_unavailable/false/false/-", await Decision(connectionString, failed.Id));
 
-                var expired = await SayAsync(firstContactAccount, "first-contact-delayed", delayed, 13, false);
-                Assert.Equal("ignored/-", await Status(connectionString, expired.Id));
-                Assert.Equal("timeout/false/false/-", await Decision(connectionString, expired.Id));
-                await deadlineReachedScorer.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+                try
+                {
+                    var expired = await SayAsync(firstContactAccount, "first-contact-delayed", delayed, 14, false,
+                        speechMilliseconds: firstContactSpeechMilliseconds)
+                        .WaitAsync(TimeSpan.FromSeconds(5), token);
+                    Assert.True(nativeStarted.Task.IsCompletedSuccessfully);
+                    Assert.False(nativeFinished.Task.IsCompleted);
+                    Assert.Equal("ignored/-", await Status(connectionString, expired.Id));
+                    Assert.Equal("timeout/false/false/-", await Decision(connectionString, expired.Id));
+                }
+                finally { releaseNative.Set(); }
+                await nativeFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
 
                 var (model, error) = missingModel.Get();
                 Assert.Null(model);
                 Assert.StartsWith("model_unavailable:", error, StringComparison.Ordinal);
                 var unavailableAudience = factory.Services.GetRequiredService<IAudienceLiveModel>();
-                var recovered = await SayAsync(firstContactAccount, "first-contact-recovered", cold, 14, false,
-                    CreateAudienceInboxWorker(factory, inbox, Admission(configuration, sidechat, unavailableAudience)));
+                var recoveryWorker = CreateAudienceInboxWorker(factory, inbox, Admission(configuration, sidechat, unavailableAudience));
+                var recoveryStarted = TimeProvider.System.GetTimestamp();
+                var attempt = 0;
+                ChannelInboundReceipt recovered;
+                string recoveryDecision;
+                do
+                {
+                    // The fake can signal completion just before the runner releases its native slot.
+                    recovered = await SayAsync(firstContactAccount, $"first-contact-recovered-{attempt}", cold, 15 + attempt, false,
+                        recoveryWorker, firstContactSpeechMilliseconds);
+                    recoveryDecision = await Decision(connectionString, recovered.Id);
+                    if (recoveryDecision != "busy/false/false/-") break;
+                    await Task.Delay(TimeSpan.FromMilliseconds(10), token);
+                    attempt++;
+                } while (TimeProvider.System.GetElapsedTime(recoveryStarted) < TimeSpan.FromSeconds(5));
                 Assert.Equal("admitted/sidechat", await Status(connectionString, recovered.Id));
-                Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, recovered.Id));
+                Assert.Equal("scored/true/true/sidechat", recoveryDecision);
                 Assert.Equal(6, requests.Count);
                 Assert.Equal(2, legacy.Calls);
 
@@ -289,6 +321,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("sidechat", score.GetProperty("decisions").GetProperty("liveReason").GetString());
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        private sealed class FakeSidechatModel(Func<VoiceSidechatRequest, double> score) : IVoiceSidechatModel
+        {
+            public double Score(VoiceSidechatRequest request) => score(request);
+            public void Dispose() { }
         }
 
         private static Task<string> Status(string connectionString, Guid id) => ScalarAsync<string>(connectionString,

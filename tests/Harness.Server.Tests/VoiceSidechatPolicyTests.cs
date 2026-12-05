@@ -1,4 +1,3 @@
-using Microsoft.AspNetCore.Http;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -91,7 +90,7 @@ public sealed class VoiceSidechatPolicyTests
             Crowd = new(present, others, false),
         };
 
-        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene));
+        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, 10_000));
     }
 
     [Theory]
@@ -105,45 +104,31 @@ public sealed class VoiceSidechatPolicyTests
         var text = "\t " + string.Join(separator + separator, Enumerable.Repeat("word", words)) + " \n";
         var scene = Reference(text) with { RosterSource = AudienceRosterSource.Presence, Crowd = new(0, 0, false) };
 
-        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene));
-    }
-}
-
-public sealed class VoiceSidechatClientConfigurationTests
-{
-    [Theory]
-    [InlineData("http://127.0.0.1:9970/")]
-    [InlineData("http://[::1]:9970/")]
-    [InlineData("https://192.168.1.50:9970/")]
-    public void AcceptsSupportedOriginsWithoutOpeningAConnection(string origin)
-    {
-        using var client = new VoiceSidechatClient(new Uri(origin), "test-key");
+        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, 10_000));
     }
 
     [Theory]
-    [InlineData("http://192.168.1.50:9970/")]
-    [InlineData("https://8.8.8.8/")]
-    [InlineData("https://localhost/")]
-    [InlineData("https://user@192.168.1.50/")]
-    [InlineData("https://192.168.1.50/path")]
-    [InlineData("https://192.168.1.50/?query")]
-    [InlineData("https://192.168.1.50/#fragment")]
-    public void RejectsOriginsOutsideTheTransportContract(string origin) =>
-        Assert.Throws<ArgumentException>("endpoint", () => new VoiceSidechatClient(new Uri(origin), "test-key"));
-
-    [Fact]
-    public async Task FirstContactRejectsTheContinuationModelsRevision()
+    [InlineData(null, false)]
+    [InlineData(9_999, false)]
+    [InlineData(10_000, true)]
+    [InlineData(10_001, true)]
+    public void FirstContactRequiresTenSecondsOfDetectedSpeech(int? milliseconds, bool eligible)
     {
-        await using var server = await LoopbackHttpServer.StartAsync(context => context.Response.WriteAsJsonAsync(new
+        var scene = Reference(string.Join(' ', Enumerable.Repeat("word", 24))) with
         {
-            score = 0.9,
-            model_revision = VoiceSidechatClient.ModelRevision,
-        }, context.RequestAborted));
-        using var client = new VoiceSidechatClient(server.BaseAddress, "test-key");
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        bounded.CancelAfter(TimeSpan.FromSeconds(2));
+            RosterSource = AudienceRosterSource.Presence,
+            Crowd = new(0, 0, false),
+        };
+        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, milliseconds));
+    }
 
-        await Assert.ThrowsAsync<InvalidDataException>(() =>
-            client.ScoreAsync(new("Claudia", "h1", "Could you check that?", [], false), firstContact: true, bounded.Token));
+    [Theory]
+    [InlineData(", Sam", "?", 1)]
+    [InlineData(", Sam", "and more", 0)]
+    [InlineData(", Claudia", "?", 0)]
+    public void TrailingNameUsesTheSameCueAfterALongWhitespaceRun(string start, string end, int expected)
+    {
+        var scene = new VoiceSidechatRequest("Claudia", "h1", start + new string(' ', 19_980) + end, [], false);
+        Assert.Equal((float)expected, VoiceSidechatFeatures.Numbers(scene, 0)[^1]);
     }
 }

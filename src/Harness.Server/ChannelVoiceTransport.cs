@@ -20,7 +20,7 @@ internal sealed record CloakVoiceUtterance(
     JsonElement? Turn = null)
 {
     // What the voice models saw. Diagnostics must never fail an utterance, so malformed or oversized
-    // data is left out. Only the speaker overlap flag is also used by admission.
+    // data is left out. Admission takes only the bounded overlap and detected speech measurements.
     private const int MaximumTurnCharacters = 2_048;
     private static JsonElement? ReadTurn(JsonElement value) =>
         value.TryGetProperty("turn", out var turn) && turn.ValueKind == JsonValueKind.Object
@@ -35,6 +35,13 @@ internal sealed record CloakVoiceUtterance(
                 _ => null,
             }
             : null;
+
+    // speechMs counts the samples that the segmenter classified as speech. Receiver timing spans
+    // the complete utterance and therefore includes pauses and silence.
+    internal int? SpeechMilliseconds => Turn is { ValueKind: JsonValueKind.Object } turn
+        && turn.TryGetProperty("speechMs", out var speech)
+        && speech.ValueKind == JsonValueKind.Number && speech.TryGetInt32(out var milliseconds)
+        && milliseconds is >= 0 and <= ChannelInboundContract.MaximumVoiceSpeechMilliseconds ? milliseconds : null;
 
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
@@ -445,7 +452,8 @@ internal sealed class ChannelVoiceIngressWorker(
                         utterance.NativeUserId, utterance.NativeUserDisplayName,
                         utterance.NativeMessageId, null, transcription.Text,
                         utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName,
-                        VoiceOthersSpeaking: utterance.OthersSpeaking), requestToken);
+                        VoiceOthersSpeaking: utterance.OthersSpeaking,
+                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);

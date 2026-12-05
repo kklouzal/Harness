@@ -279,7 +279,8 @@ internal sealed class ChannelMessageMutationService(
         {
             const string removeSql = """
                 UPDATE channel_inbound_events
-                SET status='ignored', disposition='message_deleted', content=NULL, voice_others_speaking=NULL,
+                SET status='ignored', disposition='message_deleted', content=NULL,
+                    voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                     lease_until=NULL, updated_at=clock_timestamp()
                 WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL
                   AND source_mutation_revision=@revision
@@ -325,7 +326,7 @@ internal sealed class ChannelMessageMutationService(
                       AND attachment.message_id=message.id;
 
                     UPDATE channel_inbound_events
-                    SET content=@deleted_marker, voice_others_speaking=NULL,
+                    SET content=@deleted_marker, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                         disposition='message_deleted', updated_at=clock_timestamp()
                     WHERE id=@id AND source_mutation_revision=@revision
                     RETURNING source_mutation_revision;
@@ -560,7 +561,8 @@ internal sealed class ChannelMessageMutationService(
     {
         const string sql = """
             UPDATE channel_inbound_events
-            SET content=@content, native_attachments=@attachments, voice_others_speaking=NULL,
+            SET content=@content, native_attachments=@attachments,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                 turn_revision=turn_revision + 1,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
@@ -591,7 +593,8 @@ internal sealed class ChannelMessageMutationService(
     {
         const string sql = """
             WITH changed AS (UPDATE channel_inbound_events
-            SET content=@source_content, native_attachments=@attachments, voice_others_speaking=NULL,
+            SET content=@source_content, native_attachments=@attachments,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
             WHERE id=@source_id AND status='admitted' AND run_id=@run_id

@@ -391,8 +391,7 @@ internal sealed class ChannelAddresseeShadowWorker(
     AudienceRoster roster,
     ChannelAudienceAdmission? audienceAdmission = null) : BackgroundService
 {
-    private readonly bool _enabled = configuration["Channels:Audience:Enabled"] is not { } enabled
-        || (bool.TryParse(enabled, out var value) ? value : throw new InvalidOperationException("Channels:Audience:Enabled must be true or false."));
+    private readonly bool _enabled = ChannelAudienceAdmission.IsEnabled(configuration);
     internal const int QueueCapacity = 256;
     internal const int BatchSize = 32;
     internal static readonly TimeSpan Lookback = TimeSpan.FromDays(1);

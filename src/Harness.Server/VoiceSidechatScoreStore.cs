@@ -45,6 +45,9 @@ internal static class VoiceSidechatScoreStore
             DELETE FROM channel_voice_sidechat_scores WHERE event_id=NEW.id AND owner_user_id=NEW.owner_user_id;
             RETURN NULL;
         END $sidechat_retire$;
+        """;
+
+    internal const string SourceRetirementSql = """
         DROP TRIGGER IF EXISTS channel_inbound_events_retire_voice_sidechat_score ON channel_inbound_events;
         CREATE TRIGGER channel_inbound_events_retire_voice_sidechat_score AFTER UPDATE ON channel_inbound_events
             FOR EACH ROW WHEN (NEW.turn_revision IS DISTINCT FROM OLD.turn_revision
@@ -53,6 +56,7 @@ internal static class VoiceSidechatScoreStore
                 OR NEW.route_generation IS DISTINCT FROM OLD.route_generation
                 OR NEW.connection_generation IS DISTINCT FROM OLD.connection_generation
                 OR NEW.voice_others_speaking IS DISTINCT FROM OLD.voice_others_speaking
+                OR NEW.voice_speech_milliseconds IS DISTINCT FROM OLD.voice_speech_milliseconds
                 OR (NEW.disposition = 'message_deleted' AND NEW.disposition IS DISTINCT FROM OLD.disposition))
             EXECUTE FUNCTION harness_retire_voice_sidechat_score();
         """;
@@ -87,6 +91,7 @@ internal static class VoiceSidechatScoreStore
                 AND e.kind='message' AND e.channel_mode='voice' AND e.conversation_kind='group'
                 AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
                 AND e.voice_others_speaking=@overlap
+                AND e.voice_speech_milliseconds IS NOT DISTINCT FROM @speech_milliseconds
                 AND harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
                 AND e.status IN ('processing', 'admitted', 'ignored')
             FOR SHARE OF e
@@ -102,6 +107,8 @@ internal static class VoiceSidechatScoreStore
         command.Parameters.AddWithValue("turn", receipt.TurnRevision);
         command.Parameters.AddWithValue("source", receipt.SourceMutationRevision);
         command.Parameters.Add("overlap", NpgsqlDbType.Boolean).Value = (object?)receipt.VoiceOthersSpeaking ?? DBNull.Value;
+        command.Parameters.Add("speech_milliseconds", NpgsqlDbType.Integer).Value =
+            (object?)receipt.VoiceSpeechMilliseconds ?? DBNull.Value;
         command.Parameters.AddWithValue("model", result.ModelRevision);
         command.Parameters.AddWithValue("decision", result.Decision);
         command.Parameters.AddWithValue("admits", result.Admits);

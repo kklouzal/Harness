@@ -465,6 +465,38 @@ ADD --chmod=0644 --checksum=sha256:82d1ca5ef2019321c91a01b78653345e6fe8ef25a38b7
 ADD --chmod=0644 --checksum=sha256:91460ca6cff39af841f0cf6396aacd834b5acc81d485d1daa7a767d04471cbfd \
     https://huggingface.co/pipecat-ai/audience/resolve/979a299867fffd08093bcfb52ab821f5688c48cd/config.json \
     /app/AudienceModel/config.json
+# The pinned Sidechat continuation model uses the server's existing ONNX Runtime CPU provider.
+ADD --chmod=0644 --checksum=sha256:2d5f6336d8f712745d038a7915d38f324605da2a83345d9da34ad11ccacc7710 \
+    https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/agent-1x/config.json \
+    /app/SidechatModel/config.json
+ADD --chmod=0644 --checksum=sha256:b1b49b618e5f744727808c8f0bed87f7d185452d4095669bbb6d6f915729afcb \
+    https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/agent-1x/context-int8.onnx \
+    /app/SidechatModel/context-int8.onnx
+ADD --chmod=0644 --checksum=sha256:2214091259048019a78772021cfee849f57c305499db9162e1f70e9d49919635 \
+    https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/agent-1x/line-int8.onnx \
+    /app/SidechatModel/line-int8.onnx
+ADD --chmod=0644 --checksum=sha256:6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30 \
+    https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/agent-1x/tokenizer.json \
+    /app/SidechatModel/tokenizer.json
+ADD --chmod=0644 --checksum=sha256:69c6f10a6e1dc1d2a01ad69e6ca73ee2fa5cc6e32f0bbb9b043af0d25b5387d7 \
+    https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/README.md \
+    /app/SidechatModel/MODEL-CARD.md
+ADD --chmod=0644 --checksum=sha256:e31a733ecb79cbffafd5474e964e5eca15e0a0876a42b1d7253b51b198eb61aa \
+    https://raw.githubusercontent.com/pipecat-ai/pipecat/90dbf0dfacefcd9f5f7778402e4239bc5adcd538/LICENSE \
+    /app/SidechatModel/LICENSE
+# The scoped first-contact model is a small, quantized MiniLM cross-encoder on the same CPU runtime.
+ADD --chmod=0644 --checksum=sha256:c80a8b34256ea453093d612e3ac48d3d965a0c0a48c7906709af8b8e28461bf9 \
+    https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/onnx/model_quint8_avx2.onnx \
+    /app/SidechatFirstContactModel/model_quint8_avx2.onnx
+ADD --chmod=0644 --checksum=sha256:07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3 \
+    https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/vocab.txt \
+    /app/SidechatFirstContactModel/vocab.txt
+ADD --chmod=0644 --checksum=sha256:7c0ec39941d0d1d766ccde671f592971d82fe45b7eea550a80d1ea864ebc3baa \
+    https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/README.md \
+    /app/SidechatFirstContactModel/MODEL-CARD.md
+ADD --chmod=0644 --checksum=sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 \
+    https://www.apache.org/licenses/LICENSE-2.0.txt \
+    /app/SidechatFirstContactModel/LICENSE
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/sdk
 COPY --from=bash-parser /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/bash-parser
 COPY --from=cloak-adapter /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-adapter

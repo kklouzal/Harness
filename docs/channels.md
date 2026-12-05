@@ -482,33 +482,27 @@ observation uses Sidechat for the live model decision. Text, edited utterances, 
 utterances without the bridge observation use their existing admission path. Explicit name calls and voice stop
 phrases are handled before Sidechat.
 
-Start the pinned CPU scorer with the isolated setup in [voice-sidechat-setup.sh](../scripts/voice-sidechat-setup.sh).
-Set `HARNESS_SIDECHAT_API_KEY` on the scorer and supply the same secret to Harness as `Channels__Sidechat__ApiKey`.
-Set `Channels__Sidechat__Endpoint` to the scorer's origin and list the exact binding UUIDs in
-`Channels__Sidechat__BindingIds__0`, `Channels__Sidechat__BindingIds__1`, and so on. Use HTTPS with a trusted
-certificate whose IP subject alternative name matches the configured origin. For a private CA, mount its public CA
-certificate inside Harness and set `Channels__Sidechat__TrustedRootFile` to that PEM or DER file. This setting trusts
-that CA for the scorer connection. With the setting unset, the client uses system trust. Serve any intermediate
-certificates with the HTTPS leaf and keep the CA private key outside the container. A scorer on the same host may
-use HTTP on loopback. An empty binding list selects Audience for new decisions. With voice scoring still enabled,
-an unchanged utterance already waiting to be answered keeps its admission decision when the selected scorer changes.
+The server image carries the pinned Sidechat INT8 model alongside Audience. Both run in the server process on ONNX
+Runtime's CPU provider. List the exact binding UUIDs in `Channels__Sidechat__BindingIds__0`,
+`Channels__Sidechat__BindingIds__1`, and so on. The server loads the local models in the background for selected
+bindings. An empty binding list selects Audience for new decisions. With voice scoring still enabled, an unchanged
+utterance already waiting to be answered keeps its admission decision when the selected scorer changes.
 
 Sidechat uses the existing crowd, third-person mention and playback guards. A clear answer to the agent's question
 can pass immediately. For model scoring, there must be no bridge-reported overlapping speaker and confirmed playback
 to the same speaker within ten seconds, or within sixty seconds if none of the eight history lines contains another
 human speaker. Each model uses its separately evaluated score threshold.
 
-For voice admission before any confirmed recent playback, start the pinned loopback reranker with
-[voice-first-contact-reranker.sh](../scripts/voice-first-contact-reranker.sh) and point the Sidechat service at its port
-with `--first-contact-port`. Enable `Channels__Sidechat__FirstContactEnabled=true` in Harness to select this route.
-It scores utterances of at least 24 words only when room presence is known, nobody else spoke recently, nobody is
-speaking over the utterance, and the existing reference guards pass. The same shortcut and explicit-name rules take
-precedence. The reranker uses the last four prior utterances and returns a bounded score from its pinned weight digest.
-On the GB10, use the pinned CUDA build of llama.cpp. The tested CPU build missed the admission deadline. The launcher
-uses one native reranker slot because co-batching changed a decision at the frozen cutoff.
+`Channels__Sidechat__FirstContactEnabled=true` enables the packaged MiniLM INT8 CPU scorer before any confirmed recent
+playback. It uses one inference slot and scores utterances with at least 24 words and ten seconds of detected speech.
+Room presence must be known, nobody else can have spoken recently or be speaking over the utterance, and the existing
+reference guards must pass. The same shortcut and explicit-name rules take precedence. The scorer uses the last four
+prior utterances and records its pinned weight digest. Schema 51 retains the original bridge speech duration with the
+receipt. Older and edited receipts have an unknown duration and skip first-contact scoring.
 
-Each score has the existing live scene and model deadline, and failed or late inference leaves the name rule in
-charge. Sidechat records the decision and the emitter's model version separately from Audience's background addressee
+Each score has the existing live scene and model deadline, and warming, failed or late inference leaves the name rule in
+charge. A deadline does not free an inference slot while native work still occupies it. Sidechat records the decision and
+the model version separately from Audience's background addressee
 probabilities. The chatter view identifies a turn admitted by Sidechat. See the
 [offline replay guide](../scripts/voice-admission-replay.md).
 

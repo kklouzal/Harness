@@ -30,6 +30,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     ChannelMode = "voice",
                     VoiceOthersSpeaking = false,
+                    VoiceSpeechMilliseconds = 10_000,
                 }, token);
                 var receipt = Require(await inbox.ClaimAsync(token));
                 var first = new VoiceSidechatResult(true, "scored", 0.9, 42.5);
@@ -57,6 +58,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Null(await Read(owner.Id));
                 Assert.False(await Record(receipt with { BindingId = Guid.NewGuid() }, first));
                 Assert.False(await Record(receipt with { OwnerUserId = Guid.NewGuid() }, first));
+                Assert.False(await Record(receipt with { VoiceSpeechMilliseconds = 9_999 }, first));
+                Assert.False(await Record(receipt with { VoiceSpeechMilliseconds = null }, first));
                 Assert.True(await Record(receipt, first));
                 Assert.Equal(first, await Read(owner.Id));
                 Assert.Equal(VoiceSidechatAdmission.LiveReason, await ScalarAsync<string>(cs,
@@ -69,10 +72,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.False(await Record(nextClaim, new(false, "timeout")));
                 Assert.Equal(first, await Read(owner.Id));
 
-                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='Edited follow-up' WHERE id=@id", receipt.Id);
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET voice_speech_milliseconds=NULL WHERE id=@id", receipt.Id);
                 Assert.Null(await Read(owner.Id));
                 Assert.False(await Record(nextClaim, first));
-                var edited = nextClaim with { SourceMutationRevision = nextClaim.SourceMutationRevision + 1 };
+                var withoutSpeechLength = nextClaim with { VoiceSpeechMilliseconds = null };
+                Assert.True(await Record(withoutSpeechLength, first));
+
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='Edited follow-up' WHERE id=@id", receipt.Id);
+                Assert.Null(await Read(owner.Id));
+                Assert.False(await Record(withoutSpeechLength, first));
+                var edited = withoutSpeechLength with { SourceMutationRevision = withoutSpeechLength.SourceMutationRevision + 1 };
                 var digestResult = new VoiceSidechatResult(false, "scored", 0.05, 14, ModelRevision: new string('a', 64));
                 Assert.True(await Record(edited, digestResult));
                 Assert.Equal(digestResult, await Read(owner.Id));
