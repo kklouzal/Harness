@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -129,9 +130,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     var path = Path.Combine(directory, $"{Guid.NewGuid():D}.wav");
                     await File.WriteAllBytesAsync(path, WaveAudioValidationTests.Wave(), deadline.Token);
                     var eventKey = $"voice:{Guid.NewGuid():D}";
+                    bool? overlap = scenario switch { "allowed" => true, "history_rejected" => false, _ => null };
                     var utterance = new CloakVoiceUtterance(eventKey, eventKey, target.ScopeId,
                         target.ConversationId, speaker, "Recorded Speaker", path, "audio/wav", now,
-                        sessionId, now.AddMilliseconds(-250), now);
+                        sessionId, now.AddMilliseconds(-250), now,
+                        Turn: overlap is { } observed ? JsonSerializer.SerializeToElement(new { othersSpeaking = observed }) : null);
                     Assert.True(contexts.TryCapture(account, utterance, out var token));
                     Assert.NotNull(token);
                     Assert.True(queue.TryEnqueue(account, utterance, token));
@@ -200,7 +203,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     Assert.Equal(scenario == "history_rejected" ? 1L : 0L, snapshot.RejectedTranscripts);
 
                     await using var inbox = new NpgsqlCommand("""
-                        SELECT native_user_id,content,channel_mode
+                        SELECT native_user_id,content,channel_mode,voice_others_speaking
                         FROM channel_inbound_events
                         WHERE account_id=@account AND event_key=@event;
                         """, connection);
@@ -215,6 +218,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                         Assert.Equal(speaker, reader.GetString(0));
                         Assert.Equal(adapter.Text, reader.GetString(1));
                         Assert.Equal("voice", reader.GetString(2));
+                        Assert.Equal(overlap, reader.IsDBNull(3) ? null : reader.GetBoolean(3));
                         Assert.False(await reader.ReadAsync(deadline.Token));
                     }
                 }

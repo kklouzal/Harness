@@ -348,6 +348,13 @@ test('a message the Audience threshold admitted decodes with its live reason and
   assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
 })
 
+test('Sidechat admission is distinguished from the background Audience score', () => {
+  const admitted = item(6, { state: 'admitted', messageId: 'm6', score: score({
+    decisions: { live: 'respond', liveReason: 'sidechat' } }) })
+  assert.equal(admitted.score!.decisions.liveReason, 'sidechat')
+  assert.equal(LIVE_REASON_TEXT.sidechat, 'Sidechat voice admission')
+})
+
 test('a score carries where its people came from and whether the room was crowded', () => {
   assert.deepEqual(item(7).score!.roster, { source: 'presence', present: 3, speakers: 1, crowded: false })
   assert.equal(rosterText(item(7).score!.roster!), 'live, 3 present, 1 speaking')

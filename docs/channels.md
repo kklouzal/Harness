@@ -298,6 +298,8 @@ an addressee model that reads the line, who might be addressed and the last few 
 for each of them, whether it is unclear and whether it is for the whole group. A binding's
 [Audience threshold](#audience-threshold) acts on the score before admission decides; every other score is recorded after
 the decision and changes nothing. Each is shown in the conversation as [channel chatter](#channel-chatter).
+The [offline voice replay](../scripts/voice-admission-replay.md) compares self-hosted candidate models on the same retained
+voice sessions and independent labels.
 
 - **Runtime.** In the server, on the CPU with ONNX Runtime 1.31.1 (`Microsoft.ML.OnnxRuntime`): the 16-bit graphs
   `encoder_fp16.onnx` and `head_fp16.onnx`, `tokenizer.json` and `config.json` (temperatures person 1.0, unclear 1.45,
@@ -471,6 +473,40 @@ message anyway and the threshold does nothing.
   and people before it, and in voice, since the presence timeline keeps only 2 hours, the recent speakers around it). Admission takes a
   live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
   message: the first row stays.
+
+### Sidechat voice admission
+
+An operator can select Sidechat for specific multi-user Cloak voice bindings. A binding is eligible when it requires
+the agent's name and has the evaluated Audience setting of 99 percent. An original utterance with an overlap
+observation uses Sidechat for the live model decision. Text, edited utterances, other threshold settings, and voice
+utterances without the bridge observation use their existing admission path. Explicit name calls and voice stop
+phrases are handled before Sidechat.
+
+Start the pinned CPU scorer with the isolated setup in [voice-sidechat-setup.sh](../scripts/voice-sidechat-setup.sh).
+Set `HARNESS_SIDECHAT_API_KEY` on the scorer and supply the same secret to Harness as `Channels__Sidechat__ApiKey`.
+Set `Channels__Sidechat__Endpoint` to the scorer's origin and list the exact binding UUIDs in
+`Channels__Sidechat__BindingIds__0`, `Channels__Sidechat__BindingIds__1`, and so on. Use HTTPS with a trusted
+certificate on the private network. A scorer on the same host may use HTTP on loopback. An empty list selects the
+existing Audience path.
+
+Sidechat uses the existing crowd, third-person mention and playback guards. A clear answer to the agent's question
+can pass immediately. For model scoring, there must be no bridge-reported overlapping speaker and confirmed playback
+to the same speaker within ten seconds, or within sixty seconds if none of the eight history lines contains another
+human speaker. Each model uses its separately evaluated score threshold.
+
+For voice admission before any confirmed recent playback, start the pinned loopback reranker with
+[voice-first-contact-reranker.sh](../scripts/voice-first-contact-reranker.sh) and point the Sidechat service at its port
+with `--first-contact-port`. Enable `Channels__Sidechat__FirstContactEnabled=true` in Harness to select this route.
+It scores utterances of at least 24 words only when room presence is known, nobody else spoke recently, nobody is
+speaking over the utterance, and the existing reference guards pass. The same shortcut and explicit-name rules take
+precedence. The reranker uses the last four prior utterances and returns a bounded score from its pinned weight digest.
+On the GB10, use the pinned CUDA build of llama.cpp. The tested CPU build missed the admission deadline. The launcher
+uses one native reranker slot because co-batching changed a decision at the frozen cutoff.
+
+Each score has the existing live scene and model deadline, and failed or late inference leaves the name rule in
+charge. Sidechat records the decision and the emitter's model version separately from Audience's background addressee
+probabilities. The chatter view identifies a turn admitted by Sidechat. See the
+[offline replay guide](../scripts/voice-admission-replay.md).
 
 ### Channel chatter
 

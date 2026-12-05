@@ -19,12 +19,22 @@ internal sealed record CloakVoiceUtterance(
     string? NativeUserName = null,
     JsonElement? Turn = null)
 {
-    // What the voice models saw, kept only for the activity log's analysis. Diagnostics must never
-    // fail an utterance, so anything malformed or oversized is left out.
+    // What the voice models saw. Diagnostics must never fail an utterance, so malformed or oversized
+    // data is left out. Only the speaker overlap flag is also used by admission.
     private const int MaximumTurnCharacters = 2_048;
     private static JsonElement? ReadTurn(JsonElement value) =>
         value.TryGetProperty("turn", out var turn) && turn.ValueKind == JsonValueKind.Object
             && turn.GetRawText().Length <= MaximumTurnCharacters ? turn.Clone() : null;
+
+    internal bool? OthersSpeaking => Turn is { ValueKind: JsonValueKind.Object } turn
+        && turn.TryGetProperty("othersSpeaking", out var overlap)
+            ? overlap.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null,
+            }
+            : null;
 
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
@@ -434,7 +444,8 @@ internal sealed class ChannelVoiceIngressWorker(
                         new(utterance.ScopeId, utterance.ConversationId, null),
                         utterance.NativeUserId, utterance.NativeUserDisplayName,
                         utterance.NativeMessageId, null, transcription.Text,
-                        utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName), requestToken);
+                        utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName,
+                        VoiceOthersSpeaking: utterance.OthersSpeaking), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);

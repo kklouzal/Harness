@@ -32,7 +32,7 @@ internal static class RowLevelSecurity
         "active_memory_calibrations", "team_members", "team_messages", "team_message_deliveries",
         "team_waits", "team_board_reads", "team_notices",
         "skill_signatures", "skill_aliases", "skill_uses", "skill_usage_reviews", "skill_observations",
-        "skill_curator_state", "skill_curator_events", "channel_addressee_scores",
+        "skill_curator_state", "skill_curator_events", "channel_addressee_scores", "channel_voice_sidechat_scores",
     ];
 
     // Table, its foreign key column, parent table, parent key column.

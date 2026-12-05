@@ -91,7 +91,8 @@ internal sealed class ChannelAudienceAdmission(
     UserNotificationBroadcaster notifications,
     TimeProvider clock,
     ILogger<ChannelAudienceAdmission> logger,
-    AudienceRoster roster)
+    AudienceRoster roster,
+    VoiceSidechatAdmission? sidechat = null)
 {
     internal const string LiveReason = "audience";
     internal const string RangeError = "The Audience threshold must be greater than 0 and at most 1 (a share: 0.98 is 98%), or null to turn it off.";
@@ -154,6 +155,9 @@ internal sealed class ChannelAudienceAdmission(
     /// <summary>Whether the message is being scored live now: its row is written when its admission is decided.</summary>
     internal bool IsScoring(Guid eventId) => _scoring.ContainsKey(eventId);
 
+    internal bool SelectsSidechat(Guid bindingId, ChannelInboundReceipt receipt, double? threshold) =>
+        sidechat?.Selects(bindingId, receipt, threshold) == true;
+
     /// <summary>
     /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
     /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
@@ -174,17 +178,23 @@ internal sealed class ChannelAudienceAdmission(
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, cancellationToken))
             candidate = await ReadCandidateAsync(ownerDb.Connection, receipt, bindingId, cancellationToken);
         if (candidate is null) return null;
+        var selectsSidechat = SelectsSidechat(bindingId, receipt, candidate.Threshold);
         var binding = new ChannelAddresseeShadowWorker.Binding(receipt.ChannelMode, candidate.AgentName, conversationId, candidate.BotId,
             candidate.Room, candidate.AgentGender);
         var addressed = receipt.ChannelMode == "text"
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName, speech: true) == ChannelNameUse.Called;
         if (addressed) return null;
+        // Only a durably addressed turn keeps a Sidechat decision across claims. Its marker is written by the
+        // accepted admission, so a diagnostic write failure or an older audit cannot change the decision here.
+        if (selectsSidechat && candidate.StoredDispositionDetail == VoiceSidechatAdmission.LiveReason)
+            return new(this, receipt, bindingId, binding, candidate, true, null, null, null, null, null,
+                Registered: false, Sidechat: new(true, "recorded_wake"));
         // A requeued message (it waited for a busy conversation) keeps a threshold decision its row records, even when the
         // threshold changed meanwhile. A row that says it passed for another reason (a pending question) records a
         // condition of the conversation, which admission checks again: the threshold then applies to the stored score as
         // it would have at the first claim. A row whose decision does not hold is rewritten by the shadow worker.
-        if (candidate.ScoredReason is { } scored)
+        if (!selectsSidechat && candidate.ScoredReason is { } scored)
             return new(this, receipt, bindingId, binding, candidate,
                 scored == LiveReason || await StoredAdmitsAsync(receipt, bindingId, binding, candidate, cancellationToken),
                 null, null, null, null, null, Registered: false);
@@ -192,9 +202,16 @@ internal sealed class ChannelAudienceAdmission(
         // Another claim of the same message (a lease recovered while the first still runs) is scoring it: this one
         // leaves it to the name rule and writes nothing.
         if (!_scoring.TryAdd(receipt.Id, 0))
-            return new(this, receipt, bindingId, binding, candidate, false, null, null, null, null, null, Registered: false);
+            return new(this, receipt, bindingId, binding, candidate, false, null, null, null, null, null, Registered: false,
+                Sidechat: selectsSidechat ? new(false, "busy") : null);
         try
         {
+            if (selectsSidechat)
+            {
+                var result = await sidechat!.DecideAsync(receipt, bindingId, binding, candidate.Content, candidate.At, Timeout, cancellationToken);
+                return new(this, receipt, bindingId, binding, candidate, result.Admits, null, null, null, null, null,
+                    Registered: true, Sidechat: result);
+            }
             var (scene, request, answer, latency, error) = await AnswerAsync(receipt, bindingId, binding, candidate, cancellationToken);
             var admits = answer is not null && scene is not null
                 && Admits(scene, answer.Probabilities[0], answer.Probabilities.Skip(1).All(other => other <= answer.Probabilities[0]), candidate.Threshold);
@@ -312,7 +329,8 @@ internal sealed class ChannelAudienceAdmission(
     /// <param name="StoredAgentTop">Whether no other person of that row was more likely than the agent.</param>
     /// <param name="StoredCrowded">Whether that row's room was crowded (as scored then).</param>
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
-        double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room, string? AgentGender);
+        double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room, string? AgentGender,
+        string? StoredDispositionDetail);
 
     // The binding's threshold where it applies, the agent's name and gender, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
@@ -327,7 +345,7 @@ internal sealed class ChannelAudienceAdmission(
                    s.people IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM jsonb_array_elements(s.people) person
                        WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability),
-                   COALESCE(s.crowded, true), agent.gender
+                   COALESCE(s.crowded, true), agent.gender, e.disposition_detail
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -347,7 +365,7 @@ internal sealed class ChannelAudienceAdmission(
             reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(10) ? null : reader.GetDouble(10),
             !reader.IsDBNull(11) && reader.GetBoolean(11), reader.GetBoolean(12),
             AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetString(9)), reader.IsDBNull(13) ? null : reader.GetString(13));
+                reader.GetString(9)), reader.IsDBNull(13) ? null : reader.GetString(13), reader.IsDBNull(14) ? null : reader.GetString(14));
     }
 
     /// <summary>
@@ -357,7 +375,7 @@ internal sealed class ChannelAudienceAdmission(
     internal sealed record Verdict(
         ChannelAudienceAdmission Owner, ChannelInboundReceipt Receipt, Guid BindingId, ChannelAddresseeShadowWorker.Binding Binding,
         Candidate Message, bool Admits, ShadowScene? Scene, AudienceRequest? Request, AudienceAnswer? Answer, double? Latency,
-        string? Error, bool Registered) : IDisposable
+        string? Error, bool Registered, VoiceSidechatResult? Sidechat = null) : IDisposable
     {
         private int _recorded;
 
@@ -372,22 +390,24 @@ internal sealed class ChannelAudienceAdmission(
         /// </summary>
         internal async Task RecordAsync(bool responded, string? detail, CancellationToken cancellationToken)
         {
-            if (!Registered || Scene is null || Request is null || Interlocked.Exchange(ref _recorded, 1) == 1) return;
+            if (!Registered || (Sidechat is null && (Scene is null || Request is null)) || Interlocked.Exchange(ref _recorded, 1) == 1) return;
             var live = new ShadowLive(responded,
                 responded ? detail == LiveReason ? LiveReason : "always" : detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none");
             try
             {
                 await using var ownerDb = await OwnerDb.ScopeAsync(Owner._connectionString, Receipt.OwnerUserId, cancellationToken);
-                if (!await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
-                        Receipt.TurnRevision, Binding.ConversationId, Message.At, Scene, Request, Answer, Latency, live, Error,
-                        cancellationToken))
+                var recorded = Sidechat is { } sidechatDecision
+                    ? await VoiceSidechatScoreStore.RecordAsync(ownerDb.Connection, Receipt, sidechatDecision, responded, detail, cancellationToken)
+                    : await ChannelAddresseeShadowWorker.InsertAsync(ownerDb.Connection, Receipt.OwnerUserId, BindingId, Binding, Receipt.Id,
+                        Receipt.TurnRevision, Binding.ConversationId, Message.At, Scene!, Request!, Answer, Latency, live, Error, cancellationToken);
+                if (!recorded)
                     return;
                 await ownerDb.CommitAsync(cancellationToken);
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
             {
                 if (Owner._logger.IsEnabled(LogLevel.Warning))
-                    Owner._logger.LogWarning(exception, "The live Audience score of channel event {EventId} was not saved; background scoring retries it",
+                    Owner._logger.LogWarning(exception, "The live model decision of channel event {EventId} was not saved",
                         Receipt.Id);
                 return;
             }

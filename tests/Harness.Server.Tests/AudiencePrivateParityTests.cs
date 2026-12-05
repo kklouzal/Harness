@@ -110,6 +110,88 @@ public sealed class AudiencePrivateParityTests
         Assert.Empty(mismatched);
     }
 
+    /// <summary>Replay the current admission rule against stored Audience scores on private voice scenes.</summary>
+    [Fact]
+    public void ExportVoiceReplayBaseline()
+    {
+        var scenesPath = Environment.GetEnvironmentVariable("HARNESS_VOICE_REPLAY_SCENES");
+        var referencePath = Environment.GetEnvironmentVariable("HARNESS_VOICE_REPLAY_REFERENCE");
+        var outputPath = Environment.GetEnvironmentVariable("HARNESS_VOICE_REPLAY_BASELINE");
+        Assert.SkipWhen(string.IsNullOrEmpty(scenesPath) || string.IsNullOrEmpty(referencePath) || string.IsNullOrEmpty(outputPath),
+            "Set HARNESS_VOICE_REPLAY_SCENES, HARNESS_VOICE_REPLAY_REFERENCE and HARNESS_VOICE_REPLAY_BASELINE to private files.");
+        var rawThreshold = Environment.GetEnvironmentVariable("HARNESS_VOICE_REPLAY_THRESHOLD");
+        Assert.True(double.TryParse(rawThreshold, System.Globalization.CultureInfo.InvariantCulture, out var threshold)
+            && threshold is > 0 and <= 1, "Set HARNESS_VOICE_REPLAY_THRESHOLD to the applicable binding threshold.");
+
+        var temporary = outputPath! + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.CreateNew };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try
+        {
+            using (var output = new StreamWriter(temporary, options))
+            using (var referenceRows = File.ReadLines(referencePath!).GetEnumerator())
+            {
+                var count = 0;
+                foreach (var line in File.ReadLines(scenesPath!))
+                {
+                    Assert.True(referenceRows.MoveNext(), "The scene file has more lines than the reference file.");
+                    using var sceneDocument = JsonDocument.Parse(line);
+                    using var referenceDocument = JsonDocument.Parse(referenceRows.Current);
+                    var source = sceneDocument.RootElement;
+                    var reference = referenceDocument.RootElement;
+                    var id = source.GetProperty("id").GetGuid();
+                    var at = source.GetProperty("at").GetDateTimeOffset();
+                    Assert.True(id == reference.GetProperty("id").GetGuid() && at == reference.GetProperty("at").GetDateTimeOffset(),
+                        $"Scene and reference event or timestamp differs at line {count + 1}.");
+                    var (reason, guardsPass, questionShortcut) = ReplayVoiceDecision(source, reference.GetProperty("reference"), threshold);
+                    output.WriteLine(JsonSerializer.Serialize(new { id, baseline = reason == "none" ? "ignore" : "respond", reason,
+                        guards_pass = guardsPass, question_shortcut = questionShortcut }));
+                    count++;
+                }
+                Assert.False(referenceRows.MoveNext(), "The reference file has more lines than the scene file.");
+                Assert.True(count > 0, "The replay requires at least one scene.");
+            }
+            File.Move(temporary, outputPath!);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
+
+    private static (string Reason, bool GuardsPass, bool QuestionShortcut) ReplayVoiceDecision(
+        JsonElement row, JsonElement reference, double threshold)
+    {
+        var scene = row.GetProperty("scene");
+        var text = scene.GetProperty("utterance").GetString()!;
+        var agent = scene.GetProperty("agent").GetString()!;
+        if (ChannelAgentNameMatcher.Classify(text, agent, speech: true) == ChannelNameUse.Called)
+            return ("call", true, false);
+
+        var at = row.GetProperty("at").GetDateTime();
+        DateTime? At(JsonElement item, string property) => item.GetProperty(property).ValueKind == JsonValueKind.Number
+            ? at.AddSeconds(-item.GetProperty(property).GetDouble()) : null;
+        ShadowReply? reply = null;
+        if (reference.GetProperty("last_reply") is { ValueKind: JsonValueKind.Object } last)
+            reply = new(last.GetProperty("addressed_to").GetString(), At(last, "ended_seconds_ago") ?? at,
+                At(last, "started_seconds_ago"), ShadowReply.AsksQuestion(last.GetProperty("text").GetString()!));
+        var earlier = reference.GetProperty("earlier").EnumerateArray().Select(line =>
+            new ShadowLine(At(line, "seconds_ago")!.Value, line.GetProperty("speaker").GetString(), "")).ToList();
+        // Older score rows have no recorded crowd decision. The reconstruction assumes they were eligible.
+        var crowd = new ShadowCrowd(null, 0, scene.GetProperty("room").GetProperty("crowded").ValueKind == JsonValueKind.True);
+        var candidate = new ShadowScene("voice", agent, scene.GetProperty("speaker").GetString()!, text, at, [], earlier, reply,
+            Crowd: crowd, AgentGender: reference.GetProperty("agent_gender").GetString());
+        // Extreme scores isolate the deterministic guards and the question shortcut in the real admission rule.
+        var guardsPass = ChannelAudienceAdmission.Admits(candidate, 1, true, threshold);
+        var questionShortcut = ChannelAudienceAdmission.Admits(candidate, 0, false, threshold);
+        var answer = row.GetProperty("audience");
+        var admits = answer.ValueKind == JsonValueKind.Object && answer.GetProperty("probability").ValueKind == JsonValueKind.Number
+            && ChannelAudienceAdmission.Admits(candidate, answer.GetProperty("probability").GetDouble(),
+                answer.GetProperty("agent_top").ValueKind == JsonValueKind.True, threshold);
+        return (admits ? ChannelAudienceAdmission.LiveReason : "none", guardsPass, questionShortcut);
+    }
+
     /// <summary>
     /// Latency and memory, by hand: HARNESS_AUDIENCE_BENCHMARK names an output file; the requests are the parity dump's
     /// first 1,400 lines, each scored with cards cached, at 1 and 4 intra-op threads in this process.

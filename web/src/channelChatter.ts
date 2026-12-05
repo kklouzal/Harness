@@ -25,7 +25,7 @@ export type ChatterScore = {
   people: ChatterPerson[]
   decisions: {
     live: ChatterDecision
-    liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'none'
+    liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'sidechat' | 'none'
   }
   /** Where the people came from and how crowded the room was; null on scores recorded before it was kept (schema 37). */
   roster: ChatterRoster | null
@@ -63,7 +63,7 @@ export const CHATTER_MAX_HELD = 1_000
 
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
 const DECISIONS = ['respond', 'ignore'] as const
-const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'none'] as const
+const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'sidechat', 'none'] as const
 const MAX_PEOPLE = 8
 const ROSTER_SOURCES = ['presence', 'recent_speakers', 'activity'] as const
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -469,7 +469,8 @@ export function formatProbability(value: number): string {
 }
 
 export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveReason'], string>> = {
-  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold', none: 'not addressed',
+  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold',
+  sidechat: 'Sidechat voice admission', none: 'not addressed',
 }
 
 export const ROSTER_SOURCE_TEXT: Readonly<Record<ChatterRoster['source'], string>> = {

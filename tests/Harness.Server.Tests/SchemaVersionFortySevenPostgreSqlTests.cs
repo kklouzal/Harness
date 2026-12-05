@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionFortySevenPostgreSqlTests
 {
-    internal const string RestoreSchemaFortySixSql = """
+    internal const string RestoreSchemaFortySixSql = SchemaVersionFortyEightPostgreSqlTests.RestoreSchemaFortySevenSql + """
         DO $restore46$ DECLARE f record; BEGIN
             IF EXISTS (SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass(format('%I.team_waits', current_schema())) AND attname='members' AND NOT attisdropped) THEN
