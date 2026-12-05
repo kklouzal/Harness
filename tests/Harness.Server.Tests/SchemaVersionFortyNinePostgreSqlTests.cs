@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 /// <summary>Schema 49 adds Sidechat outcomes and identifies Sidechat-driven admissions in existing diagnostics.</summary>
 public sealed class SchemaVersionFortyNinePostgreSqlTests
 {
-    internal const string RestoreSchemaFortyEightSql = """
+    internal const string RestoreSchemaFortyEightSql = SchemaVersionFiftyPostgreSqlTests.RestoreSchemaFortyNineSql + """
         DO $restore48$ BEGIN
             IF to_regclass(format('%I.channel_voice_sidechat_scores', current_schema())) IS NOT NULL THEN
                 DROP TRIGGER channel_inbound_events_retire_voice_sidechat_score ON channel_inbound_events;

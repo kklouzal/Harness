@@ -17,7 +17,9 @@ internal readonly record struct VoiceSidechatPlayback(string? TriggeredBy, DateT
 internal static class VoiceSidechatPolicy
 {
     internal const double Threshold = 0.116563;
+    internal const double FirstContactThreshold = 0.1663823351264;
     internal const int HistoryLimit = 8;
+    private const int MinimumFirstContactWords = 24;
     private static readonly TimeSpan GroupWindow = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan SoloWindow = TimeSpan.FromSeconds(60);
 
@@ -42,6 +44,25 @@ internal static class VoiceSidechatPolicy
             return true;
         return !modelHistory.TakeLast(HistoryLimit).Any(line => line.NativeUserId is { } human && human != reference.SpeakerNativeUserId);
     }
+
+    /// <summary>The quiet-room eligibility screen, after the existing guards and before any model call.</summary>
+    internal static bool IsFirstContactCandidate(ShadowScene reference)
+    {
+        if (reference.RosterSource != AudienceRosterSource.Presence
+            || reference.CrowdOrNone.Present is null || reference.CrowdOrNone.Speakers != 0)
+            return false;
+
+        var wordCount = 0;
+        var inWord = false;
+        foreach (var character in reference.Text)
+        {
+            var wordCharacter = !PythonText.IsSpace(character);
+            if (wordCharacter && !inWord && ++wordCount == MinimumFirstContactWords)
+                return true;
+            inWord = wordCharacter;
+        }
+        return false;
+    }
 }
 
 internal sealed record VoiceSidechatLine(string Speaker, string Text, string Role);
@@ -53,9 +74,12 @@ internal sealed record VoiceSidechatRequest(string Agent, string Speaker, string
 internal sealed class VoiceSidechatClient : IDisposable
 {
     internal const string ModelRevision = "06f691ec63b3a4b6a522116d555156ac81e2e31f";
+    internal const string FirstContactModelRevision = "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48";
     internal const string ScorePath = "/v1/voice-admission/score";
+    internal const string FirstContactPath = "/v1/voice-admission/first-contact";
 
     private readonly Uri _destination;
+    private readonly Uri _firstContactDestination;
     private readonly AuthenticationHeaderValue _authorization;
     private readonly HttpClient _http;
 
@@ -71,6 +95,7 @@ internal sealed class VoiceSidechatClient : IDisposable
             throw new ArgumentException("Sidechat requires an API key of up to 4096 visible ASCII characters.", nameof(apiKey));
 
         _destination = new Uri(endpoint, ScorePath);
+        _firstContactDestination = new Uri(endpoint, FirstContactPath);
         _authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         _http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
         {
@@ -80,14 +105,16 @@ internal sealed class VoiceSidechatClient : IDisposable
     }
 
     /// <summary>Call only within a bounded admission cancellation scope, including response decoding.</summary>
-    internal async Task<double> ScoreAsync(VoiceSidechatRequest scene, CancellationToken cancellationToken)
+    internal async Task<double> ScoreAsync(VoiceSidechatRequest scene, bool firstContact, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, _destination) { Content = JsonContent.Create(scene) };
+        var address = firstContact ? _firstContactDestination : _destination;
+        using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(scene) };
         request.Headers.Authorization = _authorization;
         using var response = await _http.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
         var answer = await response.Content.ReadFromJsonAsync<ScoreResponse>(cancellationToken);
-        if (answer is null || answer.ModelRevision != ModelRevision || !double.IsFinite(answer.Score) || answer.Score is < 0 or > 1)
+        var revision = firstContact ? FirstContactModelRevision : ModelRevision;
+        if (answer is null || answer.ModelRevision != revision || !double.IsFinite(answer.Score) || answer.Score is < 0 or > 1)
             throw new InvalidDataException("Sidechat returned an incompatible score or model revision.");
         cancellationToken.ThrowIfCancellationRequested();
         return answer.Score;

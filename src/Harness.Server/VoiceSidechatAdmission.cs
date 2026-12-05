@@ -3,7 +3,8 @@ using System.Text.Json;
 using Npgsql;
 
 
-internal sealed record VoiceSidechatResult(bool Admits, string Decision, double? Score = null, double? InferenceMs = null);
+internal sealed record VoiceSidechatResult(bool Admits, string Decision, double? Score = null, double? InferenceMs = null,
+    string ModelRevision = VoiceSidechatClient.ModelRevision);
 
 /// <summary>
 /// Scoring for opt-in voice bindings at the reference policy's operating point. The database scope ends before the
@@ -16,6 +17,7 @@ internal sealed class VoiceSidechatAdmission : IDisposable
 
     private readonly HashSet<Guid> _bindings = [];
     private readonly VoiceSidechatClient? _client;
+    private readonly bool _firstContactEnabled;
     private readonly string _connectionString;
     private readonly AudienceRoster _roster;
     private readonly TimeProvider _clock;
@@ -38,6 +40,9 @@ internal sealed class VoiceSidechatAdmission : IDisposable
             return;
         if (!Uri.TryCreate(section["Endpoint"], UriKind.Absolute, out var endpoint) || section["ApiKey"] is not { } apiKey)
             throw new InvalidOperationException("Channels:Sidechat requires an endpoint and API key when a binding is selected.");
+        if (section["FirstContactEnabled"] is { } firstContactEnabled
+            && !bool.TryParse(firstContactEnabled, out _firstContactEnabled))
+            throw new InvalidOperationException("Channels:Sidechat:FirstContactEnabled must be true or false.");
         _client = new VoiceSidechatClient(endpoint, apiKey);
     }
 
@@ -54,6 +59,7 @@ internal sealed class VoiceSidechatAdmission : IDisposable
         bounded.CancelAfter(budget);
         VoiceSidechatScene? scene = null;
         VoiceSidechatResult? early;
+        var firstContact = false;
         try
         {
             await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, bounded.Token,
@@ -63,13 +69,15 @@ internal sealed class VoiceSidechatAdmission : IDisposable
                     bindingId, binding, receipt.Id, receipt.NativeUserId, content, at, bounded.Token);
                 bounded.Token.ThrowIfCancellationRequested();
                 var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
+                var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
+                    && _firstContactEnabled && VoiceSidechatPolicy.IsFirstContactCandidate(reference);
                 early = decision switch
                 {
                     VoiceSidechatDecision.Respond => new(true, "question_shortcut"),
                     VoiceSidechatDecision.Listen => new(false, "reference_guard"),
                     _ when receipt.VoiceOthersSpeaking != false => new(false, "overlap"),
                     // A confirmed Sidechat playback also meets the reference query's playback filter.
-                    _ when reference.LastReply is null => new(false, "outside_continuation"),
+                    _ when reference.LastReply is null && !maySeekFirstContact => new(false, "outside_continuation"),
                     _ => null,
                 };
                 if (early is null)
@@ -78,6 +86,8 @@ internal sealed class VoiceSidechatAdmission : IDisposable
                         reference, bounded.Token);
                     if (scene is null)
                         early = new(false, "source_unavailable");
+                    else if (scene.Playback is null && maySeekFirstContact)
+                        firstContact = true;
                     else if (!VoiceSidechatPolicy.InContinuation(reference, scene.History, scene.Playback))
                         early = new(false, "outside_continuation");
                 }
@@ -95,21 +105,23 @@ internal sealed class VoiceSidechatAdmission : IDisposable
             return new(false, "scene_unavailable");
         }
 
+        var revision = firstContact ? VoiceSidechatClient.FirstContactModelRevision : VoiceSidechatClient.ModelRevision;
         if (!_inferences.Wait(0))
-            return new(false, "busy");
+            return new(false, "busy", ModelRevision: revision);
         try
         {
             var started = _clock.GetTimestamp();
-            var score = await _client!.ScoreAsync(scene!.Request, bounded.Token);
-            return new(score >= VoiceSidechatPolicy.Threshold, "scored", score, _clock.GetElapsedTime(started).TotalMilliseconds);
+            var score = await _client!.ScoreAsync(scene!.Request, firstContact, bounded.Token);
+            var threshold = firstContact ? VoiceSidechatPolicy.FirstContactThreshold : VoiceSidechatPolicy.Threshold;
+            return new(score >= threshold, "scored", score, _clock.GetElapsedTime(started).TotalMilliseconds, revision);
         }
         catch (OperationCanceledException) when (bounded.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            return new(false, "timeout");
+            return new(false, "timeout", ModelRevision: revision);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException)
         {
-            return new(false, "inference_unavailable");
+            return new(false, "inference_unavailable", ModelRevision: revision);
         }
         finally
         {

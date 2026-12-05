@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -73,6 +74,39 @@ public sealed class VoiceSidechatPolicyTests
         Assert.Equal(VoiceSidechatDecision.Listen,
             VoiceSidechatPolicy.ReferenceDecision(Reference(reply: playing)));
     }
+
+    [Theory]
+    [InlineData("presence", 2, 0, true)]
+    [InlineData("presence", 0, 0, true)]
+    [InlineData("presence", null, 0, false)]
+    [InlineData("presence", 2, 1, false)]
+    [InlineData("recent_speakers", null, 0, false)]
+    [InlineData("activity", null, 0, false)]
+    public void FirstContactRequiresKnownPresenceAndNoOtherRecentSpeakers(string rosterSource, int? present,
+        int others, bool eligible)
+    {
+        var scene = Reference(string.Join(' ', Enumerable.Repeat("word", 24))) with
+        {
+            RosterSource = rosterSource,
+            Crowd = new(present, others, false),
+        };
+
+        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene));
+    }
+
+    [Theory]
+    [InlineData(23, "\u2003", false)]
+    [InlineData(24, "\u2003", true)]
+    [InlineData(24, "\u00A0", true)]
+    [InlineData(24, "\u001C", true)]
+    [InlineData(24, "\u200B", false)]
+    public void FirstContactWordCutoffUsesPythonWhitespace(int words, string separator, bool eligible)
+    {
+        var text = "\t " + string.Join(separator + separator, Enumerable.Repeat("word", words)) + " \n";
+        var scene = Reference(text) with { RosterSource = AudienceRosterSource.Presence, Crowd = new(0, 0, false) };
+
+        Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene));
+    }
 }
 
 public sealed class VoiceSidechatClientConfigurationTests
@@ -96,4 +130,20 @@ public sealed class VoiceSidechatClientConfigurationTests
     [InlineData("https://192.168.1.50/#fragment")]
     public void RejectsOriginsOutsideTheTransportContract(string origin) =>
         Assert.Throws<ArgumentException>("endpoint", () => new VoiceSidechatClient(new Uri(origin), "test-key"));
+
+    [Fact]
+    public async Task FirstContactRejectsTheContinuationModelsRevision()
+    {
+        await using var server = await LoopbackHttpServer.StartAsync(context => context.Response.WriteAsJsonAsync(new
+        {
+            score = 0.9,
+            model_revision = VoiceSidechatClient.ModelRevision,
+        }, context.RequestAborted));
+        using var client = new VoiceSidechatClient(server.BaseAddress, "test-key");
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bounded.CancelAfter(TimeSpan.FromSeconds(2));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            client.ScoreAsync(new("Claudia", "h1", "Could you check that?", [], false), firstContact: true, bounded.Token));
+    }
 }

@@ -27,19 +27,25 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 using var client = factory.CreateClient();
                 var selected = await PostgresTestSupport.CreateConversation(client);
                 var unselected = await PostgresTestSupport.CreateConversation(client);
+                var firstContact = await PostgresTestSupport.CreateConversation(client);
                 var selectedAccount = Guid.NewGuid();
                 var unselectedAccount = Guid.NewGuid();
+                var firstContactAccount = Guid.NewGuid();
                 var selectedBinding = Guid.NewGuid();
                 var unselectedBinding = Guid.NewGuid();
+                var firstContactBinding = Guid.NewGuid();
                 await InsertRoutingAsync(connectionString, owner.Id, selectedAccount, selectedBinding, selected.AgentId, selected.Id,
                     channelMode: "voice", requireAgentName: true, multiUser: true);
                 await InsertRoutingAsync(connectionString, owner.Id, unselectedAccount, unselectedBinding, unselected.AgentId, unselected.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                await InsertRoutingAsync(connectionString, owner.Id, firstContactAccount, firstContactBinding, firstContact.AgentId, firstContact.Id,
                     channelMode: "voice", requireAgentName: true, multiUser: true);
                 await ExecuteAsync(connectionString, """
                     UPDATE agents SET name='Nova' WHERE id=@id;
                     UPDATE channel_bindings SET audience_threshold=0.99 WHERE agent_id=@id;
                     """, selected.AgentId);
                 await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", unselectedBinding);
+                await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", firstContactBinding);
 
                 const string key = "test-sidechat-token";
                 var requests = new ConcurrentQueue<(string Method, string? Path, string Authorization, JsonElement Body)>();
@@ -48,32 +54,42 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
                     requests.Enqueue((context.Request.Method, context.Request.Path.Value,
                         context.Request.Headers.Authorization.ToString(), body.RootElement.Clone()));
+                    var isFirstContact = context.Request.Path == VoiceSidechatClient.FirstContactPath;
                     await context.Response.WriteAsJsonAsync(new
                     {
-                        score = VoiceSidechatPolicy.Threshold,
-                        model_revision = VoiceSidechatClient.ModelRevision,
+                        score = isFirstContact ? VoiceSidechatPolicy.FirstContactThreshold : VoiceSidechatPolicy.Threshold,
+                        model_revision = isFirstContact ? VoiceSidechatClient.FirstContactModelRevision : VoiceSidechatClient.ModelRevision,
                     }, context.RequestAborted);
                 });
-                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                IConfiguration GateConfiguration(bool enableFirstContact) => new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Postgres"] = connectionString,
                     ["Channels:Audience:LiveTimeoutMilliseconds"] = "2000",
                     ["Channels:Sidechat:BindingIds:0"] = selectedBinding.ToString("D"),
+                    ["Channels:Sidechat:BindingIds:1"] = firstContactBinding.ToString("D"),
                     ["Channels:Sidechat:Endpoint"] = scorer.BaseAddress.ToString(),
                     ["Channels:Sidechat:ApiKey"] = key,
+                    ["Channels:Sidechat:FirstContactEnabled"] = enableFirstContact ? "true" : "false",
                 }).Build();
-                var roster = factory.Services.GetRequiredService<AudienceRoster>();
+                var configuration = GateConfiguration(true);
+                var disabledConfiguration = GateConfiguration(false);
+                // The target speaker and a silent listener are present. Only the target has a receipt.
+                var roster = Roster(new FakeVoicePresence { Answer = (_, _) => new HashSet<string> { "allowed", "quiet" } });
                 using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System);
+                using var sidechatWithoutFirstContact = new VoiceSidechatAdmission(disabledConfiguration, roster, TimeProvider.System);
                 var legacy = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, 0.999, 0.01) };
-                var audience = new ChannelAudienceAdmission(configuration, legacy,
+                ChannelAudienceAdmission Admission(IConfiguration settings, VoiceSidechatAdmission voiceGate) => new(settings, legacy,
                     factory.Services.GetRequiredService<UserNotificationBroadcaster>(), TimeProvider.System,
-                    NullLogger<ChannelAudienceAdmission>.Instance, roster, sidechat);
+                    NullLogger<ChannelAudienceAdmission>.Instance, roster, voiceGate);
+                var audience = Admission(configuration, sidechat);
                 var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
                 var worker = CreateAudienceInboxWorker(factory, inbox, audience);
                 // The synthetic audio sequence starts after the route generations created above. Give each event
                 // its logical timestamp so process speed cannot accidentally exhaust the continuation window.
                 var epoch = DateTime.UtcNow;
-                async Task<ChannelInboundReceipt> SayAsync(Guid accountId, string id, string text, int milliseconds, bool overlap)
+                async Task<ChannelInboundReceipt> SayAsync(Guid accountId, string id, string text, int milliseconds, bool overlap,
+                    ChannelInboxWorker? processor = null)
                 {
                     var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
                         JsonSerializer.SerializeToElement(new { }));
@@ -86,7 +102,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     var receipt = Require(await inbox.ClaimAsync(token));
                     Assert.Equal(accountId, receipt.AccountId);
                     Assert.Equal(overlap, receipt.VoiceOthersSpeaking);
-                    await worker.ProcessAsync(receipt, token);
+                    await (processor ?? worker).ProcessAsync(receipt, token);
                     return receipt;
                 }
 
@@ -166,6 +182,30 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await worker.ProcessAsync(retried, token);
                 Assert.Equal("admitted/sidechat", await Status(connectionString, waiting.Id));
                 Assert.Equal(2, requests.Count);
+                Assert.Equal(1, legacy.Calls);
+
+                const string cold = "Could you please tell me what time the nearby library opens tomorrow morning and whether it has a quiet room available for study sessions?";
+                var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
+                    CreateAudienceInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)));
+                Assert.Equal("ignored/-", await Status(connectionString, disabled.Id));
+                Assert.Equal("outside_continuation/false/false/-", await Decision(connectionString, disabled.Id));
+                Assert.Equal(2, requests.Count);
+
+                var enabled = await SayAsync(firstContactAccount, "first-contact-enabled", cold, 11, false);
+                Assert.Equal("admitted/sidechat", await Status(connectionString, enabled.Id));
+                Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, enabled.Id));
+                Assert.Equal(VoiceSidechatClient.FirstContactModelRevision, await ScalarAsync<string>(connectionString,
+                    "SELECT model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id", enabled.Id));
+                Assert.Equal(VoiceSidechatPolicy.FirstContactThreshold, await ScalarAsync<double>(connectionString,
+                    "SELECT score FROM channel_voice_sidechat_scores WHERE event_id=@id", enabled.Id));
+                Assert.Equal(3, requests.Count);
+                var directRequest = requests.Last();
+                Assert.Equal(("POST", VoiceSidechatClient.FirstContactPath, "Bearer " + key),
+                    (directRequest.Method, directRequest.Path, directRequest.Authorization));
+                Assert.Equal(cold, directRequest.Body.GetProperty("utterance").GetString());
+                Assert.Equal(JsonValueKind.False, directRequest.Body.GetProperty("alone").ValueKind);
+                Assert.Single(directRequest.Body.GetProperty("history").EnumerateArray(),
+                    turn => turn.GetProperty("role").GetString() == "human");
                 Assert.Equal(1, legacy.Calls);
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }

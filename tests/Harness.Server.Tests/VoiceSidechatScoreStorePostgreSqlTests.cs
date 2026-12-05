@@ -38,13 +38,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     await using var db = await OwnerDb.ScopeAsync(cs, scopedOwner, token);
                     await using var command = new NpgsqlCommand("""
-                        SELECT admits, decision, score, inference_ms FROM channel_voice_sidechat_scores WHERE event_id=@id
+                        SELECT admits, decision, score, inference_ms, model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id
                         """, db.Connection);
                     command.Parameters.AddWithValue("id", receipt.Id);
                     await using var reader = await command.ExecuteReaderAsync(token);
                     return await reader.ReadAsync(token)
                         ? new(reader.GetBoolean(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetDouble(2),
-                            reader.IsDBNull(3) ? null : reader.GetDouble(3)) : null;
+                            reader.IsDBNull(3) ? null : reader.GetDouble(3), reader.GetString(4)) : null;
                 }
 
                 async Task<bool> Record(ChannelInboundReceipt source, VoiceSidechatResult result)
@@ -73,7 +73,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Null(await Read(owner.Id));
                 Assert.False(await Record(nextClaim, first));
                 var edited = nextClaim with { SourceMutationRevision = nextClaim.SourceMutationRevision + 1 };
-                Assert.True(await Record(edited, new(false, "outside_continuation")));
+                var digestResult = new VoiceSidechatResult(false, "scored", 0.05, 14, ModelRevision: new string('a', 64));
+                Assert.True(await Record(edited, digestResult));
+                Assert.Equal(digestResult, await Read(owner.Id));
                 await ExecuteAsync(cs, "UPDATE channel_inbound_events SET disposition='message_deleted' WHERE id=@id", receipt.Id);
                 Assert.False(await Record(edited, first));
                 Assert.Equal(0L, await ScalarAsync<long>(cs,

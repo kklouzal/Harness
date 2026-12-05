@@ -57,6 +57,19 @@ internal static class VoiceSidechatScoreStore
             EXECUTE FUNCTION harness_retire_voice_sidechat_score();
         """;
 
+    // The original classifier records its 40-hex release. A scorer pinned to a SHA-256 artifact records the full
+    // 64-hex digest, without discarding the identity of any existing decision.
+    internal const string WeightDigestSql = """
+        DO $sidechat_weight_digest$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_voice_sidechat_scores'::regclass
+                AND conname='channel_voice_sidechat_scores_model_revision_digest_check') THEN
+                ALTER TABLE channel_voice_sidechat_scores DROP CONSTRAINT channel_voice_sidechat_scores_model_revision_check;
+                ALTER TABLE channel_voice_sidechat_scores ADD CONSTRAINT channel_voice_sidechat_scores_model_revision_digest_check
+                    CHECK (model_revision ~ '^[0-9a-f]{40}([0-9a-f]{24})?$');
+            END IF;
+        END $sidechat_weight_digest$;
+        """;
+
     // A receipt can outlive its claim, payload or route. Bind the audit write to the current source, then retain the
     // first recorded diagnostic for that generation. The event's admission disposition is the authority on retry.
     internal static async Task<bool> RecordAsync(NpgsqlConnection connection, ChannelInboundReceipt receipt,
@@ -89,7 +102,7 @@ internal static class VoiceSidechatScoreStore
         command.Parameters.AddWithValue("turn", receipt.TurnRevision);
         command.Parameters.AddWithValue("source", receipt.SourceMutationRevision);
         command.Parameters.Add("overlap", NpgsqlDbType.Boolean).Value = (object?)receipt.VoiceOthersSpeaking ?? DBNull.Value;
-        command.Parameters.AddWithValue("model", VoiceSidechatClient.ModelRevision);
+        command.Parameters.AddWithValue("model", result.ModelRevision);
         command.Parameters.AddWithValue("decision", result.Decision);
         command.Parameters.AddWithValue("admits", result.Admits);
         command.Parameters.Add("score", NpgsqlDbType.Double).Value = (object?)result.Score ?? DBNull.Value;

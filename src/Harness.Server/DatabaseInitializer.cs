@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 49;
+    internal const int SchemaVersion = 50;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3924,6 +3924,9 @@ internal sealed class DatabaseInitializer(
         // Schema 49: keep sparse Sidechat outcomes apart from the Audience score contract.
         await using (var sidechatScores = new NpgsqlCommand(VoiceSidechatScoreStore.SchemaSql, connection, transaction))
             await sidechatScores.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 50: record full SHA-256 scorer artifacts alongside existing Sidechat releases.
+        await using (var sidechatWeightDigest = new NpgsqlCommand(VoiceSidechatScoreStore.WeightDigestSql, connection, transaction))
+            await sidechatWeightDigest.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
