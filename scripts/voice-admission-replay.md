@@ -4,6 +4,12 @@ Run the commands from the repository root using PostgreSQL's `psql` and Python 3
 
 ## Freeze the scenes and labels
 
+Schema 52 exports actual admission decisions and any stored Sidechat score. It exposes recorded overlap and original
+speech duration when available. Room presence is process-local, so a historical export leaves the room observation
+unknown. Keep any pre-migration Audience comparisons as private replay artifacts rather than copying earlier
+per-person probabilities into a Sidechat score.
+
+
 Configure `psql` for the authorized database and specify the owner and binding UUIDs and a UTC interval. The export uses a read-only snapshot. Create the capture outside the checkout with restrictive permissions. Keep each binding in its own scene file so that session counts have a single time line.
 
 ```sh
@@ -78,7 +84,8 @@ HARNESS_VOICE_REPLAY_SCENES="$replay_dir/scenes.jsonl" \
   --filter-method 'Harness.Server.Tests.AudiencePrivateParityTests.ExportVoiceReplayBaseline'
 ```
 
-Pass `--baseline "$replay_dir/audience-current.jsonl"` to both `tune` and `compare` for this comparison. The exporter applies the current name matcher and admission rules to the stored Audience scores, playback history, and agent settings. A missing Audience score leaves the name rule in charge. Timing, presence, and room history are reconstructed from the retained records. Report this retrospective estimate separately from observed decisions.
+The legacy native Audience oracle and its source are in commit `9761417a`. Use a detached worktree and a securely scoped pre-migration export when reproducing historical comparisons. The current exporter reads committed decisions directly.
+
 
 To evaluate a model-only replacement, use `--policy reference` with this native baseline. It applies the existing crowd, playback, and third-person guards to the candidate and preserves the question shortcut when inference succeeds. Use `--policy reference-first` to evaluate moving that shortcut before inference, including when a continuation limit skips scoring. Use `--policy reference-gates` to measure the candidate with the same guards and without the shortcut. Keep the chosen policy fixed for the holdout.
 

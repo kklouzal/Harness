@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 /// <summary>Schema 51 attaches detected speech duration to the original voice inbox receipt.</summary>
 public sealed class SchemaVersionFiftyOnePostgreSqlTests
 {
-    internal const string RestoreSchemaFiftySql = """
+    internal const string RestoreSchemaFiftySql = SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql + """
         DO $restore50$ BEGIN
             IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_inbound_events'::regclass
                     AND attname='voice_speech_milliseconds' AND NOT attisdropped) THEN

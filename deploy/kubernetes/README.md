@@ -441,6 +441,14 @@ Back the key up with the database: replacing it ends every session and makes sav
 
 The `harness-tools-wk-01` PV/PVC in `worker-storage.yaml` uses `/srv/harness/tools` on `k8s-wk-01`. The permission initializer makes it `1654:1654` mode `0755`. The server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`). Each owner Pod mounts it **read-only** at `/opt/harness-tools` in the execution container, where the command sandbox grants read and execute for the language servers, formatters and toolchains. Install packs from **Settings → Language packs**. The server verifies each artifact's size and SHA-256, extracts it into `.staging/` on the same volume and publishes it by rename. The volume holds only verified upstream release files. Apply the server and exec images built from the same commit because the execution runtime's language endpoints and the server's language tools ship together. [Language packs](../../docs/language-packs.md)
 
+## Sidechat cutover (schema 52)
+
+Deploy the server and web images from the same reviewed release. Schema 52 requires the new server, and the web image expects the new binding settings and Chatter response. Record the currently deployed image digests and database schema version before the cutover.
+
+Pause ingress and let active runs, owner jobs, and channel deliveries settle. Stop the serving process and quiesce any other application database writers before taking and verifying a restorable backup. Run the schema migration with the release's migration credentials. It keeps canonical messages, conversation destinations, and recorded reply decisions. Existing non-null Audience thresholds become Sidechat enablement. The numeric thresholds and Audience score diagnostics are removed. The final server image carries the pinned Sidechat models. The independent Audience reference, including its weight-fetch instructions, remains available at commit `9761417a` for historical replay.
+
+Verify schema 52, both application images, channel admission and Chatter before reopening traffic. To return to the previous release, restore the matching pre-cutover database and both prior application images. An image-only rollback leaves an incompatible schema. If the new release has taken writes or delivered replies, preserve that database and account for those effects before authorizing a restore. A pre-cutover backup alone would discard newer writes. Use forward recovery when the newer state must be retained.
+
 ## Release notes
 
 What each recent rollout applied; the records are in the `review/` folders named.

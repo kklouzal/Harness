@@ -36,6 +36,7 @@ public sealed class SchemaVersionThirtyFivePostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema35-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
 
         var (agent, account, conversation, binding, inbound) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """

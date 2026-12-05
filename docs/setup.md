@@ -71,7 +71,7 @@ dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status
 
 The editor holds the agent's name, optional [gender](api.md#agent-gender) (Not set,
 Female (she/her) or Male (he/him); the
-[Audience threshold](channels.md#audience-threshold) uses it in voice channels to
+[Sidechat reply decisions](channels.md#sidechat-reply-decisions) uses it in voice channels to
 tell talk about the agent from talk to it), system prompt (up to 48 KiB) and optional
 [step limit](providers.md#run-loop-recovery-and-limits), and its
 [Active memory](memory.md) settings. An `AGENTS.md` in the agent's workspace is

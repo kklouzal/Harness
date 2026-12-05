@@ -39,7 +39,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     await using var db = await OwnerDb.ScopeAsync(cs, scopedOwner, token);
                     await using var command = new NpgsqlCommand("""
-                        SELECT admits, decision, score, inference_ms, model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id
+                        SELECT admits, decision, score, inference_ms, model_revision FROM channel_sidechat_scores WHERE event_id=@id
                         """, db.Connection);
                     command.Parameters.AddWithValue("id", receipt.Id);
                     await using var reader = await command.ExecuteReaderAsync(token);
@@ -52,7 +52,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     await using var db = await OwnerDb.ScopeAsync(cs, owner.Id, token);
                     return await VoiceSidechatScoreStore.RecordAsync(db.Connection, source, result, result.Admits,
-                        result.Admits ? VoiceSidechatAdmission.LiveReason : null, token);
+                        result.Admits ? ChannelReplyAdmission.ModelReason : null, token);
                 }
 
                 Assert.Null(await Read(owner.Id));
@@ -62,8 +62,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.False(await Record(receipt with { VoiceSpeechMilliseconds = null }, first));
                 Assert.True(await Record(receipt, first));
                 Assert.Equal(first, await Read(owner.Id));
-                Assert.Equal(VoiceSidechatAdmission.LiveReason, await ScalarAsync<string>(cs,
-                    "SELECT disposition_detail FROM channel_voice_sidechat_scores WHERE event_id=@id", receipt.Id));
+                Assert.Equal(ChannelReplyAdmission.ModelReason, await ScalarAsync<string>(cs,
+                    "SELECT disposition_detail FROM channel_sidechat_scores WHERE event_id=@id", receipt.Id));
                 Assert.Null(await Read(Guid.NewGuid()));
 
                 await ExecuteAsync(cs, "UPDATE channel_inbound_events SET attempt_count=attempt_count+1 WHERE id=@id", receipt.Id);
@@ -88,7 +88,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await ExecuteAsync(cs, "UPDATE channel_inbound_events SET disposition='message_deleted' WHERE id=@id", receipt.Id);
                 Assert.False(await Record(edited, first));
                 Assert.Equal(0L, await ScalarAsync<long>(cs,
-                    "SELECT count(*) FROM channel_voice_sidechat_scores WHERE event_id=@id", receipt.Id));
+                    "SELECT count(*) FROM channel_sidechat_scores WHERE event_id=@id", receipt.Id));
             }
             finally
             {

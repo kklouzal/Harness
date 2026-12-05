@@ -338,6 +338,8 @@ spec:
             # helper derives its own node's addresses at mount time and is authoritative.
             - name: ProjectStorage__NodeAddresses
               value: 172.16.0.10,172.16.0.11,172.16.0.12,172.16.0.101
+            - name: Channels__Sidechat__FirstContactEnabled
+              value: "true"
             - name: Channels__Cloak__VoiceTurnDetection
               value: live
             - name: Channels__Cloak__StatePath
@@ -366,8 +368,6 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
             failureThreshold: 3
-          # The Audience model adds about 270 MB once loaded (measured in-process: 215 MB loaded,
-          # about 50 MB more once scoring; docs/channels.md "Audience scoring"), hence 512 Mi more than before.
           resources:
             requests:
               cpu: 500m

@@ -1,45 +1,6 @@
 using System.Text;
 
 /// <summary>
-/// What the Audience addressee model reads (Pipecat Audience rc2.1, contracts/schemas/addressee.py and person_card.py of
-/// its reference runtime): the line, the people it could be for (one card each, at most <see cref="MaxPresent"/>) and up
-/// to <see cref="MaxHistory"/> earlier lines, oldest first. Harness always asks as "the player" (the human who spoke is
-/// the speaker and has no card) and never sends spatial facts (measured: no gain), so this port carries neither a
-/// character speaker nor facts; every rule that reads them sees them unknown, exactly as the reference does without them.
-/// </summary>
-internal sealed record AudienceRequest(string Text, IReadOnlyList<AudienceCard> Present, IReadOnlyList<AudienceHistoryLine> History)
-{
-    internal const string Player = "player";
-    internal const int MaxPresent = 8;
-    internal const int MaxHistory = 4;
-    /// <summary>A line's and a history line's longest text, in code points (the reference's LineText).</summary>
-    internal const int MaxTextCodePoints = 400;
-    /// <summary>A card label's longest text, in code points (the reference's Label).</summary>
-    internal const int MaxLabelCodePoints = 40;
-
-    internal IEnumerable<string> Ids => Present.Select(card => card.Id);
-}
-
-/// <summary>A person who might be addressed. <see cref="Id"/> is a handle the model never reads.</summary>
-internal sealed record AudienceCard(string Id, string Label, IReadOnlyList<string> Aliases, IReadOnlyList<AudienceFeature> Features)
-{
-    internal IEnumerable<string> Names => Aliases.Prepend(Label);
-}
-
-/// <summary>An open <c>key: value</c> fact about what the speaker can see of someone.</summary>
-internal sealed record AudienceFeature(string Key, string Value)
-{
-    // The reference's Feature.visible: "hidden" and "unknown" are not seen.
-    internal bool Visible => PythonText.Lower(Value) is not ("hidden" or "unknown");
-}
-
-/// <summary>An earlier line: who said it, to whom (empty: the room, or not known) and what.</summary>
-internal sealed record AudienceHistoryLine(string Speaker, IReadOnlyList<string> To, string Text);
-
-/// <summary>What the model returns: per person in request order, then whether the line is unclear or for the group.</summary>
-internal sealed record AudienceAnswer(IReadOnlyList<double> Probabilities, double Unclear, double ToGroup);
-
-/// <summary>
 /// Python's string semantics where the reference runtime depends on them: code point lengths, <c>str.lower()</c>,
 /// <c>str.isspace()</c> and the Unicode <c>\w</c> of its regular expressions (letters and numbers of every script and
 /// the underscore; not combining marks, unlike .NET's <c>\w</c>).

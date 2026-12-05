@@ -398,7 +398,8 @@ internal static class RunSteeringStore
         """ + SchemaTwentyPromotionSql;
 
     // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes.
-    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "");
+    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "",
+        IReadOnlyList<ChannelChatterChange>? Chatter = null);
 
     // Called at a tool-group boundary of the active run. Requests that no longer
     // fit the run's input message stay pending and become the next turn instead.
@@ -437,13 +438,16 @@ internal static class RunSteeringStore
         // Text-channel input waiting behind this run, still first in its inbox and
         // still authorized and routed to this conversation. Order is per address.
         var channel = new List<(Guid Id, DateTime CreatedAt, string Receipt, string Content, Guid BindingId, string Label,
-            string? ReplyLabel)>();
+            string? ReplyLabel, ChannelChatterChange[] Chatter)>();
         await using (var select = new NpgsqlCommand("""
             SELECT e.id, e.created_at, e.turn_revision, e.content, e.native_reply_message_id,
                    e.native_reply_user_id, e.native_reply_content, b.id,
                    e.sender_label, b.multi_user, e.native_user_display_name, u.display_name,
                    e.reply_label, e.native_reply_user_display_name, ru.display_name, e.native_user_name,
-                   e.native_reply_user_name
+                   e.native_reply_user_name,
+                   CASE WHEN a.type='cloak' AND b.multi_user AND e.conversation_kind='group'
+                       THEN COALESCE(h.conversation_id, @conversation) END,
+                   peers.event_ids, peers.conversation_ids
             FROM channel_inbound_events e
             INNER JOIN channel_accounts a ON a.id=e.account_id
             INNER JOIN channel_bindings b ON b.id=e.steering_binding_id
@@ -455,6 +459,17 @@ internal static class RunSteeringStore
             LEFT JOIN channel_binding_subconversations sc ON sc.binding_id=b.id
                 AND sc.owner_user_id=b.owner_user_id AND sc.native_subconversation_id=e.native_thread_id
                 AND b.routing_mode='subconversation'
+            LEFT JOIN channel_chatter_history h ON h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired
+            LEFT JOIN LATERAL (
+                SELECT array_agg(peer.id ORDER BY peer.id) AS event_ids,
+                    array_agg(COALESCE(ph.conversation_id, peer.conversation_id, @conversation) ORDER BY peer.id) AS conversation_ids
+                FROM channel_inbound_events peer
+                LEFT JOIN channel_chatter_history ph ON ph.event_id=peer.id AND ph.owner_user_id=peer.owner_user_id AND NOT ph.retired
+                WHERE peer.context_event_id=e.id AND peer.owner_user_id=e.owner_user_id
+                    AND peer.kind='message' AND peer.conversation_kind='group'
+                    AND (peer.status='admitted' OR (peer.status='ignored'
+                        AND peer.disposition IN ('agent_name_not_present', 'message_deleted')))
+            ) peers ON a.type='cloak' AND b.multi_user AND e.conversation_kind='group'
             WHERE e.owner_user_id=@owner AND e.steering_run_id=@run AND e.status='received'
               AND e.kind='message' AND e.channel_mode='text' AND e.content IS NOT NULL
               AND e.question_id IS NULL AND e.native_attachments='[]'::jsonb
@@ -497,19 +512,30 @@ internal static class RunSteeringStore
                         reader.IsDBNull(16) ? null : reader.GetString(16),
                         reader.IsDBNull(14) ? null : reader.GetString(14))
                     : reader.GetString(12);
-                channel.Add((reader.GetGuid(0), reader.GetDateTime(1), $"channel:{reader.GetGuid(0):N}:{reader.GetInt32(2)}",
+                var eventId = reader.GetGuid(0);
+                ChannelChatterChange[] chatter = [];
+                if (!reader.IsDBNull(17))
+                {
+                    var conversation = reader.GetGuid(17);
+                    chatter = reader.IsDBNull(18) ? [new(conversation, eventId)] :
+                        [new(conversation, eventId), .. reader.GetFieldValue<Guid[]>(18).Zip(reader.GetFieldValue<Guid[]>(19),
+                            (peer, peerConversation) => new ChannelChatterChange(peerConversation, peer))];
+                }
+                channel.Add((eventId, reader.GetDateTime(1), $"channel:{eventId:N}:{reader.GetInt32(2)}",
                     ChannelInboundContent.Project(reader.GetString(3), label, replyMessageId,
                         reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
                         replyLabel),
-                    reader.GetGuid(7), label, replyLabel));
+                    reader.GetGuid(7), label, replyLabel, chatter));
             }
         }
         var ordered = pending.Select(request => (request.CreatedAt, Web: (Guid?)request.Id, Channel: (Guid?)null,
-                Receipt: request.RequestId, request.Content, BindingId: Guid.Empty, Label: "", ReplyLabel: (string?)null))
+                Receipt: request.RequestId, request.Content, BindingId: Guid.Empty, Label: "", ReplyLabel: (string?)null,
+                Chatter: Array.Empty<ChannelChatterChange>()))
             .Concat(channel.Select(item => (item.CreatedAt, Web: (Guid?)null, Channel: (Guid?)item.Id,
-                item.Receipt, item.Content, item.BindingId, item.Label, item.ReplyLabel)))
+                item.Receipt, item.Content, item.BindingId, item.Label, item.ReplyLabel, item.Chatter)))
             .OrderBy(item => item.CreatedAt).ToArray();
         var delivered = new List<string>();
+        var chatterChanges = new List<ChannelChatterChange>();
         string? firstReceipt = null;
         foreach (var request in ordered)
         {
@@ -551,6 +577,7 @@ internal static class RunSteeringStore
             if (await mark.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("A pending steering request changed during boundary delivery.");
             delivered.Add(request.Content);
+            chatterChanges.AddRange(request.Chatter);
             firstReceipt ??= request.Receipt;
         }
         if (delivered.Count == 0)
@@ -563,7 +590,8 @@ internal static class RunSteeringStore
         var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
             claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
-        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared, firstReceipt!);
+        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared, firstReceipt!,
+            chatterChanges);
     }
 
     private static void AddRun(NpgsqlCommand command, RunWorker.RunClaim claim)

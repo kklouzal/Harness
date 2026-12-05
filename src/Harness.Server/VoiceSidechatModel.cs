@@ -25,7 +25,7 @@ internal sealed class VoiceSidechatModel : IVoiceSidechatModel
 
     private readonly InferenceSession _contextModel;
     private readonly InferenceSession _lineModel;
-    private readonly AudienceTokenizer _tokenizer;
+    private readonly EttinTokenizer _tokenizer;
     private readonly double _respondTemperature;
     private readonly object _cacheGate = new();
     private readonly Dictionary<string, LinkedListNode<(string Text, EncodedContext Context)>> _cache = new(StringComparer.Ordinal);
@@ -35,7 +35,7 @@ internal sealed class VoiceSidechatModel : IVoiceSidechatModel
 
     internal sealed record ModelInput(string ContextText, long[] ContextIds, string LineText, long[] LineIds, float[] Features);
 
-    private VoiceSidechatModel(InferenceSession contextModel, InferenceSession lineModel, AudienceTokenizer tokenizer, double respondTemperature) =>
+    private VoiceSidechatModel(InferenceSession contextModel, InferenceSession lineModel, EttinTokenizer tokenizer, double respondTemperature) =>
         (_contextModel, _lineModel, _tokenizer, _respondTemperature) = (contextModel, lineModel, tokenizer, respondTemperature);
 
     internal static VoiceSidechatModel Load(string directory)
@@ -54,7 +54,7 @@ internal sealed class VoiceSidechatModel : IVoiceSidechatModel
             || root.GetProperty("ctx_len").GetInt32() != ContextLength || root.GetProperty("line_len").GetInt32() != LineLength)
             throw new InvalidDataException("Sidechat model input format does not match its pinned renderer.");
         var temperature = root.GetProperty("temperatures").GetProperty("respond").GetDouble();
-        var tokenizer = AudienceTokenizer.Load(Path.Combine(directory, TokenizerFile));
+        var tokenizer = EttinTokenizer.Load(Path.Combine(directory, TokenizerFile));
         using var options = new Microsoft.ML.OnnxRuntime.SessionOptions
         {
             IntraOpNumThreads = 1,

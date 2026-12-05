@@ -25,8 +25,7 @@ export function parseAgentStepLimit(text: string): { value: number | null } | { 
     : { error: `Enter a whole number from ${AGENT_STEP_LIMIT_MIN} to ${AGENT_STEP_LIMIT_MAX.toLocaleString()}, or leave it blank for no limit.` }
 }
 
-// AgentGender on the server ('female', 'male' or null: not set). The Audience threshold reads it to tell a voice line
-// that speaks about the agent ("she"/"her" or "he"/"him") from one said to it.
+// AgentGender on the server ('female', 'male' or null when unset) helps identify third-person references in voice.
 export type AgentGender = 'female' | 'male'
 export const AGENT_GENDER_OPTIONS: readonly { value: AgentGender | null; label: string }[] = [
   { value: null, label: 'Not set' }, { value: 'female', label: 'Female (she/her)' }, { value: 'male', label: 'Male (he/him)' }]

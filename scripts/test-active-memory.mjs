@@ -164,7 +164,7 @@ const groupBinding = { id: bindingId, accountId, accountName: 'Primary', channel
   projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true,
   nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp,
   allowedUsers: [{ id: 'allowed-0', nativeUserId: 'member', displayName: null, enabled: true, createdAt: stamp, updatedAt: stamp }],
-  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null }
+  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, sidechatEnabled: false }
 
 let server, browser, ownsHtml = false
 const results = []

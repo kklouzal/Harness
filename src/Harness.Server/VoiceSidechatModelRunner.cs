@@ -40,7 +40,7 @@ internal sealed class VoiceSidechatModelRunner : IAsyncDisposable
             return Task.FromResult<double?>(null);
         lock (_gate)
         {
-            if (_stopping || _running == ChannelAudienceAdmission.MaxInferences || firstContact && _firstContactRunning)
+            if (_stopping || _running == ChannelReplyAdmission.MaxInferences || firstContact && _firstContactRunning)
                 return null;
             _running++;
             if (firstContact) _firstContactRunning = true;

@@ -2,7 +2,7 @@ using System.Text.Json;
 
 /// <summary>
 /// An agent's gender (<c>agents.gender</c>, schema 40; docs/api.md "agent gender"): <see cref="Female"/>,
-/// <see cref="Male"/> or null (not set). The Audience threshold reads it to tell a voice line that speaks of the agent in
+/// <see cref="Male"/> or null (not set). The voice reply policy reads it to tell a voice line that speaks of the agent in
 /// the third person (<see cref="ThirdPersonWords"/>); an agent without one has no such gate.
 /// </summary>
 internal static class AgentGender

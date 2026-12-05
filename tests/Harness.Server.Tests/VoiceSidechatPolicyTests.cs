@@ -8,7 +8,7 @@ public sealed class VoiceSidechatPolicyTests
 
     private static ShadowScene Reference(string text = "Could you check that?", ShadowReply? reply = null,
         IReadOnlyList<ShadowLine>? earlier = null, bool crowded = false) =>
-        new("voice", "Claudia", "speaker", text, At, [], earlier ?? [], reply,
+        new("voice", "Claudia", "speaker", text, At, earlier ?? [], reply,
             Crowd: new(null, 0, crowded), AgentGender: AgentGender.Female);
 
     private static VoiceSidechatPlayback Playback(int ageMilliseconds = 1_000, string? target = "speaker") =>

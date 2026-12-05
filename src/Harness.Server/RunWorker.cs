@@ -1948,6 +1948,9 @@ internal sealed class RunWorker(
                 messages.Add(HarnessMessage.User(steeredNote is null ? steered.Content : steeredNote + "\n\n" + steered.Content));
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
+                    foreach (var change in chatter)
+                        notificationBroadcaster.NotifyChannelChatter(claim.OwnerUserId, change.ConversationId, change.EventId);
                 if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
                 ledgerRefresh?.Request();
             }

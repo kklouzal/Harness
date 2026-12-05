@@ -20,6 +20,6 @@ src/Harness.Companion/target
 TestResults
 # Review evidence remains in source archives, not the application build context.
 review
-# Local copies of the Audience model (scripts/fetch-audience-model); the image downloads its own, pinned.
+# Legacy model copies left by older checkouts must not enter the image.
 src/Harness.Server/AudienceModel/*.onnx
 src/Harness.Server/AudienceModel/*.json

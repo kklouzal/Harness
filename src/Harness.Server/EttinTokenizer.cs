@@ -3,15 +3,14 @@ using System.Text;
 using System.Text.Json;
 
 /// <summary>
-/// The Audience tokenizer (Ettin's <c>tokenizer.json</c>: NFC, byte-level BPE with GPT-2 pre-tokenization, added tokens,
+/// The Ettin tokenizer (Ettin's <c>tokenizer.json</c>: NFC, byte-level BPE with GPT-2 pre-tokenization, added tokens,
 /// <c>[CLS] … [SEP]</c>), implemented as the Hugging Face tokenizers library runs it, with exact ids and offsets: added
 /// tokens are split out first (special ones on the original text, the others on the normalized text, leftmost-longest),
 /// the rest is pre-tokenized, encoded byte by byte and merged by rank, and truncation keeps the first tokens so that the
 /// special ones fit. Offsets are UTF-16 ranges of the original text; a character NFC composed is aligned to the first
-/// character it was composed from, as the library aligns it. tests/Harness.Server.Tests/AudienceParityTests.cs compares
-/// it with the library's output.
+/// character it was composed from, as the library aligns it. The native Sidechat replay verifies the model input and output against the reference runtime.
 /// </summary>
-internal sealed class AudienceTokenizer
+internal sealed class EttinTokenizer
 {
     private readonly Dictionary<string, int> _vocabulary;
     private readonly Dictionary<(string, string), int> _ranks;
@@ -23,7 +22,7 @@ internal sealed class AudienceTokenizer
 
     private sealed record AddedToken(string Content, int Id, bool LeftStrip);
 
-    private AudienceTokenizer(Dictionary<string, int> vocabulary, Dictionary<(string, string), int> ranks,
+    private EttinTokenizer(Dictionary<string, int> vocabulary, Dictionary<(string, string), int> ranks,
         AddedToken[] special, AddedToken[] normalizedAdded, int classify, int separator)
     {
         (_vocabulary, _ranks, _special, _normalizedAdded, _classify, _separator) =
@@ -31,7 +30,7 @@ internal sealed class AudienceTokenizer
     }
 
     /// <summary>Reads <c>tokenizer.json</c>; anything other than the shape this release ships is refused.</summary>
-    internal static AudienceTokenizer Load(string path)
+    internal static EttinTokenizer Load(string path)
     {
         using var stream = File.OpenRead(path);
         using var document = JsonDocument.Parse(stream);
@@ -72,7 +71,7 @@ internal sealed class AudienceTokenizer
 
     private static void Require(bool condition, string what)
     {
-        if (!condition) throw new InvalidDataException($"The Audience tokenizer.json is not the expected shape: it needs {what}.");
+        if (!condition) throw new InvalidDataException($"The Ettin tokenizer.json is not the expected shape: it needs {what}.");
     }
 
     /// <summary>
@@ -297,7 +296,7 @@ internal sealed class AudienceTokenizer
         foreach (var symbol in symbols)
         {
             if (!_vocabulary.TryGetValue(symbol.Text, out var id))
-                throw new InvalidDataException("A byte-level token is missing from the Audience vocabulary.");
+                throw new InvalidDataException("A byte-level token is missing from the Ettin vocabulary.");
             ids.Add(id);
             offsets.Add((alignment[source[symbol.First]].Start, alignment[source[symbol.Last]].End));
         }

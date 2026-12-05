@@ -59,6 +59,7 @@ public sealed class SchemaVersionFortySixPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema46-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
         const string ColumnsSql = """
             SELECT COALESCE(string_agg(attname, ',' ORDER BY attname), '') FROM pg_attribute
             WHERE attrelid='channel_addressee_scores'::regclass AND attname IN ('legacy_decision', 'shadow_decision', 'shadow_reason')
@@ -133,17 +134,20 @@ public sealed class SchemaVersionFortySixPostgreSqlTests
             Assert.Contains($"version is 45 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
-        // Up, twice: the columns go again with the rows kept (DROP COLUMN takes schema 35's check along), the catalog is a
-        // fresh schema's, and the second migration drops nothing more (nothing re-adds a column for the step to drop).
-        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        // Apply the historical step to verify its old schema, then upgrade through v52 and compare the current catalog.
+        await ExecuteAsync(cs, LegacyChannelAddresseeSchema.LiveOnlySql);
         var dropped = await ScalarAsync<long>(cs, DroppedSql);
-        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        await ExecuteAsync(cs, LegacyChannelAddresseeSchema.LiveOnlySql);
         Assert.Equal(dropped, await ScalarAsync<long>(cs, DroppedSql));
-        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("", await ScalarAsync<string>(cs, ColumnsSql));
-        Assert.Equal(3L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores"));
+        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT to_regclass('channel_addressee_scores') IS NULL"));
+        Assert.Equal("mention,model,none", await ScalarAsync<string>(cs, """
+            SELECT string_agg(h.live_reason, ',' ORDER BY e.event_key)
+            FROM channel_chatter_history h JOIN channel_inbound_events e ON e.id=h.event_id
+            """));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
-        // A fresh table never had the columns.
-        Assert.Equal(0L, await ScalarAsync<long>(fresh.ConnectionString, DroppedSql));
     }
 }

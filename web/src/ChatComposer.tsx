@@ -449,7 +449,7 @@ export const ChatComposer = memo(function ChatComposer({
           More
         </button>
         {showChatter !== null && <div className="composer-view-toggles"><label className="reasoning-expand-toggle"
-          title="Show the channel's other messages that did not reach the agent, and how Audience scored whom each message was for.">
+          title="Show other channel messages and the agent’s reply decisions.">
           <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
           Show channel chatter
         </label></div>}

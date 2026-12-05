@@ -1,6 +1,6 @@
 -- Export a private JSONL replay of one multi-user group voice binding with psql -X.
 -- Pass owner_id, binding_id, start_utc (inclusive), and end_utc (exclusive) as -v variables.
--- Pass reference_only=true for a sidecar of retrospective native Audience rule inputs, never model inputs.
+-- Pass reference_only=true for a sidecar of retrospective deterministic rule inputs, never model inputs.
 -- Pass include_display_names=true to add bounded, single-line native names from the individual human events.
 -- An optional nonempty target_ids PostgreSQL UUID array restricts the targets without restricting their history.
 -- Redirect stdout to a private file. Speaker aliases are stable within the binding, but the transcript can identify people.
@@ -75,7 +75,7 @@ WITH binding AS MATERIALIZED (
                    ' ', 'g')), 40)), '')
            END AS speaker_name,
            e.content, e.created_at, COALESCE(e.occurred_at, e.created_at) AS at,
-           e.status, e.disposition_detail
+           e.status, e.disposition_detail, e.voice_others_speaking, e.voice_speech_milliseconds
     FROM channel_inbound_events e
     JOIN binding b ON b.id = e.binding_id AND b.owner_user_id = e.owner_user_id
     JOIN speakers sp ON sp.native_user_id = e.native_user_id
@@ -94,27 +94,21 @@ SELECT CASE WHEN :'reference_only'::boolean THEN jsonb_build_object(
 ELSE jsonb_build_object(
     'id', t.id,
     'at', t.at,
-    'baseline', COALESCE(s.live_decision, CASE WHEN t.status = 'admitted' THEN 'respond' ELSE 'ignore' END),
-    'reason', COALESCE(s.live_reason, CASE
-        WHEN t.status = 'ignored' THEN 'none'
-        WHEN t.disposition_detail = 'audience' THEN 'audience'
-        ELSE 'unrecorded' END),
-    'audience', CASE WHEN s.event_id IS NOT NULL THEN jsonb_build_object(
-        'release', s.release, 'scored_at', s.scored_at, 'latency_ms', s.latency_ms,
-        'probability', s.agent_probability,
-        'agent_top', CASE WHEN s.agent_probability IS NOT NULL AND s.people IS NOT NULL THEN
-            NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.people) person
-                WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability)
-            END,
-        'has_error', s.error IS NOT NULL) END,
+    'baseline', CASE WHEN t.status = 'admitted' THEN 'respond' ELSE 'ignore' END,
+    'reason', COALESCE(t.disposition_detail, historical.live_reason, 'none'),
+    'others_speaking', t.voice_others_speaking,
+    'speech_milliseconds', t.voice_speech_milliseconds,
+    'sidechat', CASE WHEN s.event_id IS NOT NULL THEN jsonb_build_object(
+        'model_revision', s.model_revision, 'decided_at', s.decided_at, 'inference_ms', s.inference_ms,
+        'score', s.score, 'outcome', s.decision) END,
     'scene', jsonb_build_object(
         'agent', t.agent, 'speaker', t.speaker, 'utterance', t.content,
         'history', ctx.history, 'playback', ctx.playback,
-        'room', jsonb_build_object('roster_source', s.roster_source, 'present_count', s.present_count,
-            'active_speakers', s.active_speakers, 'crowded', s.crowded))
+        'room', '{}'::jsonb)
         || jsonb_strip_nulls(jsonb_build_object('speaker_name', t.speaker_name))) END
 FROM targets t
-LEFT JOIN channel_addressee_scores s ON s.event_id = t.id AND s.binding_id = t.binding_id AND s.owner_user_id = t.owner_user_id
+LEFT JOIN channel_chatter_history historical ON historical.event_id=t.id AND historical.owner_user_id=t.owner_user_id
+LEFT JOIN channel_sidechat_scores s ON s.event_id=t.id AND s.owner_user_id=t.owner_user_id
 CROSS JOIN LATERAL (
     -- Keep the production voice lookback and its individual bounds for human and agent lines. A first-audio marker
     -- records handoff to the bridge, which can still wait for a quiet room. Only confirmed playback with no partial

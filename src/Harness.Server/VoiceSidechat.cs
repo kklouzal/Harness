@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 internal enum VoiceSidechatDecision
 {
     Listen,
@@ -17,14 +19,21 @@ internal static class VoiceSidechatPolicy
     private const int MinimumFirstContactSpeechMilliseconds = 10_000;
     private static readonly TimeSpan GroupWindow = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan SoloWindow = TimeSpan.FromSeconds(60);
+    private static readonly Regex SecondPerson = new(@"\b(you|your|yours|yourself|ya)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static VoiceSidechatDecision ReferenceDecision(ShadowScene reference)
     {
-        // At threshold one, a perfect top-person score isolates the existing entry guards. No model score isolates
-        // its separate question shortcut, so the two routes share the same authority as Audience.
-        if (!ChannelAudienceAdmission.Admits(reference, 1, true, 1))
+        if (reference.CrowdOrNone.Crowded) return VoiceSidechatDecision.Listen;
+        if (reference.ChannelMode == "text") return VoiceSidechatDecision.Score;
+        if (AgentGender.Mentioned(reference.Text, reference.AgentGender) && !SecondPerson.IsMatch(reference.Text))
             return VoiceSidechatDecision.Listen;
-        return ChannelAudienceAdmission.Admits(reference, 0, false, 1) ? VoiceSidechatDecision.Respond : VoiceSidechatDecision.Score;
+        var reply = reference.LastReply;
+        if (reply is not null && reply.EndedAt >= reference.At) return VoiceSidechatDecision.Listen;
+        return reply is { AskedQuestion: true } && reply.TriggeredBy == reference.SpeakerNativeUserId
+            && reference.At - reply.EndedAt <= GroupWindow
+            && !reference.Earlier.Any(line => line.NativeUserId is { } other && other != reference.SpeakerNativeUserId
+                && line.At > (reply.StartedAt ?? reply.EndedAt) && line.At < reference.At)
+            ? VoiceSidechatDecision.Respond : VoiceSidechatDecision.Score;
     }
 
     internal static bool InContinuation(ShadowScene reference, IReadOnlyList<ShadowLine> modelHistory, VoiceSidechatPlayback? playback)

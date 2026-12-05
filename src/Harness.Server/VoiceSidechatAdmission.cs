@@ -6,16 +6,12 @@ internal sealed record VoiceSidechatResult(bool Admits, string Decision, double?
     string ModelRevision = VoiceSidechatPolicy.ModelRevision);
 
 /// <summary>
-/// Scoring for opt-in voice bindings at the reference policy's operating point. The database scope ends before
+/// Scoring for enabled group bindings. The database scope ends before
 /// native inference, which owns its slot until the local computation completes.
 /// </summary>
 internal sealed class VoiceSidechatAdmission : IAsyncDisposable
 {
-    internal const string LiveReason = "sidechat";
-    internal const double AudienceReferenceThreshold = 0.99;
-
-    private readonly HashSet<Guid> _bindings = [];
-    private readonly VoiceSidechatModelRunner? _models;
+    private readonly VoiceSidechatModelRunner _models;
     private readonly VoiceSidechatModelSpec _continuation;
     private readonly VoiceSidechatModelSpec? _firstContact;
     private readonly string _connectionString;
@@ -39,14 +35,6 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
         _clock = clock;
         _continuation = continuation;
         var section = configuration.GetSection("Channels:Sidechat");
-        foreach (var binding in section.GetSection("BindingIds").GetChildren())
-        {
-            if (!Guid.TryParse(binding.Value, out var id) || id == Guid.Empty || !_bindings.Add(id))
-                throw new InvalidOperationException("Channels:Sidechat:BindingIds must contain distinct non-empty binding IDs.");
-        }
-
-        if (_bindings.Count == 0 || !ChannelAudienceAdmission.IsEnabled(configuration))
-            return;
         if (section["FirstContactEnabled"] is { } firstContactEnabled)
         {
             if (!bool.TryParse(firstContactEnabled, out var enabled))
@@ -57,18 +45,10 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
         _models = new VoiceSidechatModelRunner(_continuation.Load, _firstContact?.Load, logger);
     }
 
-    internal Task WarmupCompletion => _models?.WarmupCompletion ?? Task.CompletedTask;
-
-    /// <summary>Recheck against the locked binding before using a decision from outside the admission transaction.</summary>
-    internal bool Selects(Guid bindingId, ChannelInboundReceipt receipt, double? audienceThreshold) =>
-        Supports(receipt) && audienceThreshold == AudienceReferenceThreshold && _bindings.Contains(bindingId);
-
-    internal static bool Supports(ChannelInboundReceipt receipt) =>
-        receipt.ChannelMode == "voice" && receipt.ConversationKind == "group" && receipt.TurnRevision == 0
-        && receipt.VoiceOthersSpeaking.HasValue;
+    internal Task WarmupCompletion => _models.WarmupCompletion;
 
     internal async Task<VoiceSidechatResult> DecideAsync(ChannelInboundReceipt receipt, Guid bindingId,
-        ChannelAddresseeShadowWorker.Binding binding, string content, DateTime at, TimeSpan budget,
+        ChannelReplySceneReader.Binding binding, string content, DateTime at, TimeSpan budget,
         CancellationToken cancellationToken)
     {
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -81,31 +61,46 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
             await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, bounded.Token,
                 IsolationLevel.RepeatableRead))
             {
-                var reference = await ChannelAddresseeShadowWorker.ReadSceneAsync(ownerDb.Connection, _roster, receipt.OwnerUserId,
-                    bindingId, binding, receipt.Id, receipt.NativeUserId, content, at, bounded.Token);
-                bounded.Token.ThrowIfCancellationRequested();
-                var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
-                var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
-                    && _firstContact is not null && VoiceSidechatPolicy.IsFirstContactCandidate(reference, receipt.VoiceSpeechMilliseconds);
-                early = decision switch
+                if (receipt.ChannelMode == "text")
                 {
-                    VoiceSidechatDecision.Respond => new(true, "question_shortcut"),
-                    VoiceSidechatDecision.Listen => new(false, "reference_guard"),
-                    _ when receipt.VoiceOthersSpeaking != false => new(false, "overlap"),
-                    // A confirmed Sidechat playback also meets the reference query's playback filter.
-                    _ when reference.LastReply is null && !maySeekFirstContact => new(false, "outside_continuation"),
-                    _ => null,
-                };
-                if (early is null)
+                    var (source, crowd) = await _roster.ReadCrowdAsync(ownerDb.Connection, receipt.OwnerUserId, bindingId, binding,
+                        receipt.NativeUserId, at, bounded.Token);
+                    early = crowd.Crowded ? new(false, "reference_guard") : null;
+                    if (early is null)
+                    {
+                        var reference = new ShadowScene("text", binding.AgentName, receipt.NativeUserId, content, at, [], null,
+                            source, crowd, binding.AgentGender);
+                        scene = await VoiceSidechatScene.ReadAsync(ownerDb.Connection, bindingId, receipt, binding, reference, bounded.Token);
+                        if (scene is null) early = new(false, "source_unavailable");
+                    }
+                }
+                else
                 {
-                    scene = await VoiceSidechatScene.ReadAsync(ownerDb.Connection, receipt.OwnerUserId, bindingId, receipt.Id,
-                        reference, bounded.Token);
-                    if (scene is null)
-                        early = new(false, "source_unavailable");
-                    else if (scene.Playback is null && maySeekFirstContact)
-                        firstContact = true;
-                    else if (!VoiceSidechatPolicy.InContinuation(reference, scene.History, scene.Playback))
-                        early = new(false, "outside_continuation");
+                    var reference = await ChannelReplySceneReader.ReadSceneAsync(ownerDb.Connection, _roster, receipt.OwnerUserId,
+                        bindingId, binding, receipt.Id, receipt.NativeUserId, content, at, bounded.Token);
+                    bounded.Token.ThrowIfCancellationRequested();
+                    var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
+                    var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
+                        && _firstContact is not null && VoiceSidechatPolicy.IsFirstContactCandidate(reference, receipt.VoiceSpeechMilliseconds);
+                    early = decision switch
+                    {
+                        VoiceSidechatDecision.Respond => new(true, "question_shortcut"),
+                        VoiceSidechatDecision.Listen => new(false, "reference_guard"),
+                        _ when receipt.VoiceOthersSpeaking != false => new(false, "overlap"),
+                        // A confirmed Sidechat playback also meets the reference query's playback filter.
+                        _ when reference.LastReply is null && !maySeekFirstContact => new(false, "outside_continuation"),
+                        _ => null,
+                    };
+                    if (early is null)
+                    {
+                        scene = await VoiceSidechatScene.ReadAsync(ownerDb.Connection, bindingId, receipt, binding, reference, bounded.Token);
+                        if (scene is null)
+                            early = new(false, "source_unavailable");
+                        else if (scene.Playback is null && maySeekFirstContact)
+                            firstContact = true;
+                        else if (!VoiceSidechatPolicy.InContinuation(reference, scene.History, scene.Playback))
+                            early = new(false, "outside_continuation");
+                    }
                 }
             }
             bounded.Token.ThrowIfCancellationRequested();
@@ -123,7 +118,7 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
 
         var model = firstContact ? _firstContact! : _continuation;
         var started = _clock.GetTimestamp();
-        var inference = _models!.TryStart(scene!.Request, firstContact, bounded.Token);
+        var inference = _models.TryStart(scene!.Request, firstContact, bounded.Token);
         if (inference is null)
             return new(false, "busy", ModelRevision: model.Revision);
         try
@@ -140,5 +135,5 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync() => _models?.DisposeAsync() ?? ValueTask.CompletedTask;
+    public ValueTask DisposeAsync() => _models.DisposeAsync();
 }

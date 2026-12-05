@@ -162,7 +162,7 @@ export type Agent = {
   systemPrompt: string
   /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
   stepLimit: number | null
-  /** The Audience threshold's third-person check in voice channels ("she"/"her" or "he"/"him"); null: not set, no check. */
+  /** Pronouns used to identify third-person references in voice; null when unset. */
   gender: 'female' | 'male' | null
 }
 

@@ -42,6 +42,7 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema36-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
 
         var (agent, account, conversation, binding, inbound) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
@@ -109,11 +110,11 @@ public sealed class SchemaVersionThirtySixPostgreSqlTests
             Assert.Contains($"version is 35 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
-        // Up again, twice: the binding has no threshold (off) and the catalog is a fresh schema's.
+        // Up again, twice: the older binding remains off and the catalog is a fresh schema's.
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.True(await ScalarAsync<bool>(cs, "SELECT audience_threshold IS NULL FROM channel_bindings WHERE id=@binding", ("binding", binding)));
+        Assert.False(await ScalarAsync<bool>(cs, "SELECT sidechat_enabled FROM channel_bindings WHERE id=@binding", ("binding", binding)));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 }

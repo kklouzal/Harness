@@ -1,14 +1,10 @@
-# Audience addressee model
-
-The model files here (`encoder_fp16.onnx`, `head_fp16.onnx`, `tokenizer.json`, `config.json`) come from outside this
-repository. The image build downloads them, pinned by revision and SHA-256 (`src/Harness.Server/Dockerfile`). For local
-runs and tests, run `scripts/fetch-audience-model`.
+# Shared channel name cues and tokenizer
 
 ## Pipecat Audience rc2.1
 
 https://huggingface.co/pipecat-ai/audience, revision `979a299867fffd08093bcfb52ab821f5688c48cd` (pipecat-ai, Daily).
-The Harness classes in `src/Harness.Server/Audience/` port its reference runtime (`runtime/harness/addressee/rules.py`,
-`evidence.py`, `features.py`, `render.py` and `classifier.py`) to C#.
+Harness retains the deterministic name-call cues ported from its reference `rules.py`. The shared
+Ettin tokenizer is used by the local Sidechat model.
 
 Licensed under the Apache License, Version 2.0 (the text follows the Ettin notice below).
 

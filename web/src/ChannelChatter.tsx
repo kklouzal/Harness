@@ -1,48 +1,24 @@
 import { memo, type ReactElement } from 'react'
 import {
-  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, formatProbability, rosterText,
-  type ChannelChatterItem, type ChatterPlacement, type ChatterScore, type ChatterView,
+  CHATTER_STATE_TEXT, LIVE_REASON_TEXT, formatProbability,
+  type ChannelChatterItem, type ChatterPlacement, type ChatterView,
 } from './channelChatter.ts'
 import { formatDateTime, formatTime } from './dateTime.ts'
 import type { TranscriptInterleave } from './transcriptView.ts'
 
-/** How Audience scored one message: whom it was for and what Harness did, with every person's probability on expand. */
-export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { score: ChatterScore | null }) {
-  if (score === null) return <p className="chatter-score chatter-score-none">Not scored</p>
-  const { decisions } = score
-  const people = [...score.people].sort((left, right) => right.probability - left.probability)
+/** The live decision is available even when no Sidechat score was recorded. */
+const ChatterDecisionLine = memo(function ChatterDecisionLine({ decision, score }: Pick<ChannelChatterItem, 'decision' | 'score'>) {
+  const live = <><span className="chatter-decision" data-decision={decision.live}>Live: {decision.live}</span>
+    {' '}{LIVE_REASON_TEXT[decision.reason]}</>
+  if (score === null) return <p className="chatter-score">{live}</p>
   return <details className="chatter-score">
-    <summary>
-      {score.error !== null && <span className="chatter-score-error">Scoring failed</span>}
-      {score.top && <span className="chatter-score-top" title="Whom Audience thinks the message was addressed to">
-        For {score.top.label}{score.top.isAgent ? ' (agent)' : ''} {formatProbability(score.top.probability)}</span>}
-      {score.agentProbability !== null && <span title="Probability that the message was addressed to the agent">
-        agent {formatProbability(score.agentProbability)}</span>}
-      {score.unclear !== null && <span title="Probability that the addressee is unclear">unclear {formatProbability(score.unclear)}</span>}
-      {score.toGroup !== null && <span title="Probability that the message was addressed to the whole group">group {formatProbability(score.toGroup)}</span>}
-      <span className="chatter-decision" data-decision={decisions.live}>
-        Live: {decisions.live}{decisions.liveReason === 'audience' && <span className="chatter-decision-reason"> (Audience)</span>}
-        {decisions.liveReason === 'sidechat' && <span className="chatter-decision-reason"> (Sidechat)</span>}
-      </span>
-      {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: its threshold does not admit such a message">crowded</span>}
-    </summary>
-    <div className="chatter-score-details">
-      {people.length > 0 && <table>
-        <caption className="visually-hidden">Probability per person</caption>
-        <thead><tr><th scope="col">Person</th><th scope="col">Probability</th></tr></thead>
-        <tbody>{people.map((person, index) => <tr key={index}>
-          <th scope="row">{person.label}{person.isAgent && <span className="chatter-agent-tag"> (agent)</span>}</th>
-          <td>{formatProbability(person.probability)}</td>
-        </tr>)}</tbody>
-      </table>}
-      <dl>
-        <div><dt>Live</dt><dd>{decisions.live} ({LIVE_REASON_TEXT[decisions.liveReason]})</dd></div>
-        {score.roster !== null && <div><dt>Roster</dt><dd>{rosterText(score.roster)}</dd></div>}
-        <div><dt>Latency</dt><dd>{score.latencyMs === null ? 'none' : `${score.latencyMs.toFixed(1)} ms`}</dd></div>
-        <div><dt>Release</dt><dd>{score.release}</dd></div>
-        {score.error !== null && <div><dt>Error</dt><dd>{score.error}</dd></div>}
-      </dl>
-    </div>
+    <summary>{live}</summary>
+    <dl className="chatter-score-details">
+      <div><dt>Sidechat outcome</dt><dd>{score.outcome.replaceAll('_', ' ')}</dd></div>
+      {score.probability !== null && <div><dt>Reply probability</dt><dd>{formatProbability(score.probability)}</dd></div>}
+      {score.inferenceMs !== null && <div><dt>Inference time</dt><dd>{score.inferenceMs.toFixed(1)} ms</dd></div>}
+      <div><dt>Model revision</dt><dd>{score.modelRevision}</dd></div>
+    </dl>
   </details>
 })
 
@@ -57,21 +33,21 @@ export const ChatterBubble = memo(function ChatterBubble({ item }: { item: Chann
       <time dateTime={item.occurredAt}>{formatDateTime(item.occurredAt)}</time>
     </div>
     {item.text === null ? <p className="chatter-pruned">Text no longer kept</p> : <p className="plain-message-body">{item.text}</p>}
-    <ChatterScoreLine score={item.score} />
+    <ChatterDecisionLine decision={item.decision} score={item.score} />
   </article>
 })
 
-/** The score of an admitted message, under the bubble it became. */
+/** The decision for an admitted message, under the bubble it became. */
 const ChatterAttached = memo(function ChatterAttached({ item }: { item: ChannelChatterItem }) {
-  return <div className="chatter-attached" role="group" aria-label={`Audience score of ${item.speaker || 'this message'}`}>
-    <span className="chatter-attached-label">Audience · <time dateTime={item.occurredAt}>{formatTime(item.occurredAt)}</time></span>
-    <ChatterScoreLine score={item.score} />
+  return <div className="chatter-attached" role="group" aria-label={`Reply decision for ${item.speaker || 'this message'}`}>
+    <span className="chatter-attached-label"><time dateTime={item.occurredAt}>{formatTime(item.occurredAt)}</time></span>
+    <ChatterDecisionLine decision={item.decision} score={item.score} />
   </div>
 })
 
 const entry = (key: string, child: ReactElement) => <div data-transcript-key={key} key={key}>{child}</div>
 
-/** The chatter's history entries for renderTranscript: bubbles at their time, score lines after their messages, Load
+/** The chatter's history entries for renderTranscript: bubbles at their time, reply decisions below their messages, Load
  * earlier before the oldest shown bubble, and the read's status first. */
 export function chatterInterleave(placement: ChatterPlacement, view: ChatterView): TranscriptInterleave {
   const standalone = (item: ChannelChatterItem) => entry(`chatter:${item.eventId}`, <ChatterBubble item={item} />)

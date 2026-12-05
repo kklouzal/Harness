@@ -5,39 +5,24 @@ import { compareText, compareTimestamps } from './timestampOrder.ts'
 
 // Channel chatter (docs/channels.md, round 26): in a multi-user conversation bound to a Cloak channel, the other people's
 // messages that did not reach the model ("dormant"), those carried later as context into an addressed turn, and the
-// Audience addressee scores of every scored message, admitted ones included. GET
+// live reply decisions and available Sidechat scores, admitted messages included. GET
 // /api/conversations/{id}/channel-chatter?after=&before=&beforeEventId=&limit= answers the newest `limit` items of the range
 // (both bounds exclusive; with beforeEventId the upper bound is the exact (occurredAt, eventId) position, so a page that
 // ends inside a run of equal times continues exactly) and whether older ones exist in it; a `channel-chatter` user event
 // names a newly recorded or scored item.
 
-export type ChatterDecision = 'respond' | 'ignore'
-export type ChatterPerson = { label: string; isAgent: boolean; probability: number }
-export type ChatterScore = {
-  release: string
-  /** Null only with an `error`: the model did not produce the value. */
-  latencyMs: number | null
-  error: string | null
-  agentProbability: number | null
-  unclear: number | null
-  toGroup: number | null
-  top: ChatterPerson | null
-  people: ChatterPerson[]
-  decisions: {
-    live: ChatterDecision
-    liveReason: 'call' | 'mention' | 'native' | 'always' | 'audience' | 'sidechat' | 'none'
-  }
-  /** Where the people came from and how crowded the room was; null on scores recorded before it was kept (schema 37). */
-  roster: ChatterRoster | null
+const DECISIONS = ['respond', 'ignore'] as const
+const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'model', 'none'] as const
+
+type ChatterDecision = {
+  live: (typeof DECISIONS)[number]
+  reason: (typeof LIVE_REASONS)[number]
 }
-export type ChatterRoster = {
-  source: 'presence' | 'recent_speakers' | 'activity'
-  /** People in the voice room besides the bot and the speaker; null unless the source is presence. */
-  present: number | null
-  /** People besides the speaker who spoke in the 5 minutes before the line. */
-  speakers: number
-  /** Too many people for Audience: its threshold does not admit (recorded whether or not the binding has one). */
-  crowded: boolean
+type ChatterScore = {
+  modelRevision: string
+  outcome: string
+  probability: number | null
+  inferenceMs: number | null
 }
 export type ChannelChatterItem = {
   eventId: string
@@ -49,6 +34,7 @@ export type ChannelChatterItem = {
   state: 'dormant' | 'admitted' | 'carried'
   /** The transcript message an admitted item became; null otherwise. */
   messageId: string | null
+  decision: ChatterDecision
   score: ChatterScore | null
 }
 export type ChannelChatterPage = { items: ChannelChatterItem[]; hasMoreBefore: boolean }
@@ -62,60 +48,29 @@ export const CHATTER_LIVE_PAGES = 3
 export const CHATTER_MAX_HELD = 1_000
 
 const INVALID = 'Channel chatter returned an invalid response; refresh the page.'
-const DECISIONS = ['respond', 'ignore'] as const
-const LIVE_REASONS = ['call', 'mention', 'native', 'always', 'audience', 'sidechat', 'none'] as const
-const MAX_PEOPLE = 8
-const ROSTER_SOURCES = ['presence', 'recent_speakers', 'activity'] as const
-const count = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
-
-function decodeRoster(value: unknown): ChatterRoster | null {
-  if (value === null) return null
-  if (!isRecord(value) || !isOneOf(ROSTER_SOURCES, value.source) || !count(value.speakers) || typeof value.crowded !== 'boolean'
-    || !(value.source === 'presence' ? count(value.present) : value.present === null)) throw new Error(INVALID)
-  return { source: value.source, present: value.present as number | null, speakers: value.speakers, crowded: value.crowded }
-}
-
 const text = (value: unknown): value is string => typeof value === 'string'
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const instant = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 const probability = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
 const nullable = <T>(check: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || check(value)
 
-function decodePerson(value: unknown): ChatterPerson {
-  if (!isRecord(value) || !text(value.label) || typeof value.isAgent !== 'boolean' || !probability(value.probability)) throw new Error(INVALID)
-  return { label: value.label, isAgent: value.isAgent, probability: value.probability }
-}
+const inferenceDuration = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
 
 function decodeScore(value: unknown): ChatterScore {
-  if (!isRecord(value) || !nonEmpty(value.release) || !nullable(text)(value.error) || !isRecord(value.decisions)
-    || !Array.isArray(value.people) || value.people.length > MAX_PEOPLE) throw new Error(INVALID)
-  const failed = value.error !== null
-  // A failed score may lack what the model would have produced; a successful one has all of it.
-  const measured = (check: (value: unknown) => boolean, field: unknown) => check(field) || failed && field === null
-  const d = value.decisions
-  if (!measured((latency) => typeof latency === 'number' && Number.isFinite(latency) && latency >= 0, value.latencyMs)
-    || !measured(probability, value.agentProbability) || !measured(probability, value.unclear) || !measured(probability, value.toGroup)
-    // No top without people: a failed score, or one whose people retention pruned with the event's text.
-    || !(value.top === null ? failed || value.people.length === 0 : isRecord(value.top) && value.people.length > 0)
-    || !isOneOf(DECISIONS, d.live) || !isOneOf(LIVE_REASONS, d.liveReason))
-    throw new Error(INVALID)
-  return {
-    release: value.release, latencyMs: value.latencyMs as number | null, error: value.error,
-    agentProbability: value.agentProbability as number | null, unclear: value.unclear as number | null, toGroup: value.toGroup as number | null,
-    top: value.top === null ? null : decodePerson(value.top), people: value.people.map(decodePerson),
-    decisions: { live: d.live, liveReason: d.liveReason },
-    roster: decodeRoster(value.roster),
-  }
+  if (!isRecord(value) || !nonEmpty(value.modelRevision) || !nonEmpty(value.outcome)
+    || !nullable(probability)(value.probability) || !nullable(inferenceDuration)(value.inferenceMs)) throw new Error(INVALID)
+  return { modelRevision: value.modelRevision, outcome: value.outcome, probability: value.probability, inferenceMs: value.inferenceMs }
 }
 
 function decodeItem(value: unknown): ChannelChatterItem {
   if (!isRecord(value) || !nonEmpty(value.eventId) || !instant(value.occurredAt) || !isOneOf(['voice', 'text'] as const, value.channelMode)
     || !text(value.speaker) || !nullable(text)(value.text) || !isOneOf(['dormant', 'admitted', 'carried'] as const, value.state)
     || !nullable(nonEmpty)(value.messageId) || value.messageId !== null && value.state !== 'admitted'
-    || !(value.score === null || isRecord(value.score)))
+    || !isRecord(value.decision) || !isOneOf(DECISIONS, value.decision.live) || !isOneOf(LIVE_REASONS, value.decision.reason))
     throw new Error(INVALID)
   return { eventId: value.eventId, occurredAt: value.occurredAt, channelMode: value.channelMode, speaker: value.speaker, text: value.text,
-    state: value.state, messageId: value.messageId, score: value.score === null ? null : decodeScore(value.score) }
+    state: value.state, messageId: value.messageId, decision: { live: value.decision.live, reason: value.decision.reason },
+    score: value.score === null ? null : decodeScore(value.score) }
 }
 
 export const compareChatter = (left: ChannelChatterItem, right: ChannelChatterItem) =>
@@ -468,22 +423,9 @@ export function formatProbability(value: number): string {
   return `${Math.round(percent)}%`
 }
 
-export const LIVE_REASON_TEXT: Readonly<Record<ChatterScore['decisions']['liveReason'], string>> = {
-  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'always passes', audience: 'Audience at or above threshold',
-  sidechat: 'Sidechat voice admission', none: 'not addressed',
-}
-
-export const ROSTER_SOURCE_TEXT: Readonly<Record<ChatterRoster['source'], string>> = {
-  presence: 'live', recent_speakers: 'recent speakers', activity: 'week\'s writers',
-}
-
-/** The roster line of a score's details: "live, 3 present, 1 speaking", and "crowded" when Audience could not admit. */
-export function rosterText(roster: ChatterRoster): string {
-  const parts = [ROSTER_SOURCE_TEXT[roster.source]]
-  if (roster.present !== null) parts.push(`${roster.present} present`)
-  parts.push(`${roster.speakers} speaking`)
-  if (roster.crowded) parts.push('crowded')
-  return parts.join(', ')
+export const LIVE_REASON_TEXT: Readonly<Record<ChatterDecision['reason'], string>> = {
+  call: 'name called', mention: 'name only mentioned', native: 'mention or reply', always: 'respond to all',
+  model: 'model decision', none: 'not addressed',
 }
 
 export const CHATTER_STATE_TEXT: Readonly<Record<ChannelChatterItem['state'], string>> = {

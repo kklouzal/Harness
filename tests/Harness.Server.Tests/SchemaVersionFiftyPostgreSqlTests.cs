@@ -30,6 +30,8 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
         var cs = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(cs, $"schema50-{Guid.NewGuid():N}", "Sidechat digest migration");
         var owner = await TestDatabase.InitializeAsync(configuration, token);
+        var freshCatalog = await CatalogAsync(cs);
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
         var (account, release, digest) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var weights = new string('a', 64);
         await ExecuteAsync(cs, """
@@ -60,7 +62,6 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
             """, ("revision", new string('a', 63)), ("id", digest)));
         Assert.Equal(PostgresErrorCodes.CheckViolation, unsupportedWidth.SqlState);
 
-        var freshCatalog = await CatalogAsync(cs);
         await ExecuteAsync(cs, RestoreSchemaFortyNineSql);
         await ExecuteAsync(cs, RestoreSchemaFortyNineSql);
         Assert.Equal(49, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
@@ -76,8 +77,10 @@ public sealed class SchemaVersionFiftyPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(freshCatalog, await CatalogAsync(cs));
-        Assert.Equal(VoiceSidechatPolicy.ModelRevision, await ScalarAsync<string>(cs, readRevision, ("id", release)));
-        await ExecuteAsync(cs, insertDigest, ("event", digest), ("owner", owner.Id), ("weights", weights));
-        Assert.Equal(weights, await ScalarAsync<string>(cs, readRevision, ("id", digest)));
+        const string currentRevision = "SELECT model_revision FROM channel_sidechat_scores WHERE event_id=@id";
+        Assert.Equal(VoiceSidechatPolicy.ModelRevision, await ScalarAsync<string>(cs, currentRevision, ("id", release)));
+        await ExecuteAsync(cs, insertDigest.Replace("channel_voice_sidechat_scores", "channel_sidechat_scores", StringComparison.Ordinal)
+            .Replace("'sidechat'", "'model'", StringComparison.Ordinal), ("event", digest), ("owner", owner.Id), ("weights", weights));
+        Assert.Equal(weights, await ScalarAsync<string>(cs, currentRevision, ("id", digest)));
     }
 }

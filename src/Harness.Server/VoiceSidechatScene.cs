@@ -3,18 +3,19 @@ using Npgsql;
 using NpgsqlTypes;
 
 
-/// <summary>The model's causal view, separate from the existing Audience guard and shortcut inputs.</summary>
+/// <summary>The model's causal view, separate from the reply guards and shortcut inputs.</summary>
 internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnlyList<ShadowLine> History, VoiceSidechatPlayback? Playback)
 {
     // Both history sources are bounded by the binding/creation indexes and the replay's lookback. Select the
     // most recent playback before filtering for completion: newer unconfirmed audio must not expose an older
     // completed reply as the latest one. Human context may only use a receipt available when the target arrived.
-    private static readonly string SceneSql = $"""
+    private static readonly string VoiceSceneSql = $"""
         WITH target AS (
             SELECT e.created_at
             FROM channel_inbound_events e
             WHERE e.id=@event AND e.owner_user_id=@owner AND e.binding_id=@binding AND e.native_user_id=@speaker
               AND e.kind='message' AND e.channel_mode='voice' AND e.conversation_kind='group' AND e.turn_revision=0
+              AND e.status='processing' AND e.attempt_count=@attempt AND e.source_mutation_revision=@source
               AND e.content=@utterance AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND COALESCE(e.occurred_at, e.created_at)=@at
         ), recent_replies AS MATERIALIZED (
@@ -59,17 +60,65 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
         ORDER BY h.at, h.role_order, h.id;
         """;
 
-    internal static async Task<VoiceSidechatScene?> ReadAsync(NpgsqlConnection connection, Guid owner, Guid binding,
-        Guid eventId, ShadowScene reference, CancellationToken cancellationToken)
+    // Text keeps sibling threads out of the model and only sees deliveries available when the focal receipt arrived.
+    private static readonly string TextSceneSql = $"""
+        WITH target AS (
+            SELECT e.created_at
+            FROM channel_inbound_events e
+            WHERE e.id=@event AND e.owner_user_id=@owner AND e.binding_id=@binding AND e.native_user_id=@speaker
+              AND e.kind='message' AND e.channel_mode='text' AND e.conversation_kind='group' AND e.turn_revision=@turn
+              AND e.status='processing' AND e.attempt_count=@attempt AND e.source_mutation_revision=@source
+              AND e.content=@utterance AND e.disposition IS DISTINCT FROM 'message_deleted'
+              AND COALESCE(e.occurred_at, e.created_at)=@at
+        ), recent_replies AS (
+            SELECT o.id, o.dispatched_at AS at, 0 AS role_order, NULL::text AS speaker, o.content
+            FROM target t
+            JOIN channel_inbound_events origin ON origin.binding_id=@binding AND origin.owner_user_id=@owner
+            JOIN channel_outbox o ON o.source_event_id=origin.id AND o.owner_user_id=origin.owner_user_id
+            WHERE origin.conversation_id=@conversation AND origin.kind='message' AND origin.channel_mode='text'
+              AND origin.created_at >= @from - interval '1 hour' AND origin.created_at <= t.created_at
+              AND o.status='sent' AND o.source_run_id IS NOT NULL AND o.dispatched_at >= @from
+              AND o.dispatched_at < @at AND o.dispatched_at <= t.created_at
+            ORDER BY o.dispatched_at DESC, o.id DESC LIMIT {VoiceSidechatPolicy.HistoryLimit}
+        ), earlier_humans AS (
+            SELECT e.id, COALESCE(e.occurred_at, e.created_at) AS at, 1 AS role_order, e.native_user_id AS speaker, e.content
+            FROM target t
+            JOIN channel_inbound_events e ON e.binding_id=@binding AND e.owner_user_id=@owner
+            WHERE e.conversation_id=@conversation AND e.kind='message' AND e.channel_mode='text' AND e.conversation_kind='group'
+              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
+              AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
+              AND e.created_at >= @from - interval '10 minutes' AND e.created_at <= t.created_at
+              AND COALESCE(e.occurred_at, e.created_at) >= @from AND COALESCE(e.occurred_at, e.created_at) < @at
+            ORDER BY at DESC, e.id DESC LIMIT {VoiceSidechatPolicy.HistoryLimit}
+        ), model_history AS (
+            SELECT * FROM (SELECT * FROM recent_replies UNION ALL SELECT * FROM earlier_humans) prior
+            ORDER BY at DESC, role_order DESC, id DESC LIMIT {VoiceSidechatPolicy.HistoryLimit}
+        )
+        SELECT h.at, h.speaker, h.content, NULL::text, NULL::timestamptz, NULL::text
+        FROM target t LEFT JOIN model_history h ON true
+        ORDER BY h.at, h.role_order, h.id;
+        """;
+
+    internal static async Task<VoiceSidechatScene?> ReadAsync(NpgsqlConnection connection, Guid bindingId, ChannelInboundReceipt receipt,
+        ChannelReplySceneReader.Binding binding, ShadowScene reference, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand(SceneSql, connection);
-        command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("binding", binding);
-        command.Parameters.AddWithValue("event", eventId);
+        var voice = reference.ChannelMode == "voice";
+        await using var command = new NpgsqlCommand(voice ? VoiceSceneSql : TextSceneSql, connection);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("event", receipt.Id);
+        command.Parameters.AddWithValue("attempt", receipt.AttemptCount);
+        command.Parameters.AddWithValue("source", receipt.SourceMutationRevision);
+        if (!voice)
+        {
+            command.Parameters.AddWithValue("conversation", binding.ConversationId);
+            command.Parameters.AddWithValue("turn", receipt.TurnRevision);
+        }
         command.Parameters.AddWithValue("speaker", reference.SpeakerNativeUserId);
         command.Parameters.AddWithValue("utterance", reference.Text);
         command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, reference.At);
-        command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, reference.At - ChannelAddresseeRequests.VoiceHistoryWindow);
+        var window = voice ? ChannelReplySceneReader.VoiceHistoryWindow : ChannelReplySceneReader.TextHistoryWindow;
+        command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, reference.At - window);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
