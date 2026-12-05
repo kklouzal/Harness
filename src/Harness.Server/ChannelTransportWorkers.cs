@@ -1021,7 +1021,7 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label, created_at
+                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -1029,6 +1029,7 @@ internal sealed class ChannelInboxWorker(
         var turnRevision = 0;
         string? senderLabel;
         string? replyLabel;
+        string? recordedReason;
         DateTime createdAt;
         await using (var source = new NpgsqlCommand(sourceSql, connection, transaction))
         {
@@ -1042,7 +1043,9 @@ internal sealed class ChannelInboxWorker(
             turnRevision = reader.GetInt32(2);
             if (reader.GetInt32(4) != receipt.AttemptCount)
                 return new(ConversationTurnAdmissionStatus.SourceChanged);
-            if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision)
+            var overlap = reader.IsDBNull(10) ? (bool?)null : reader.GetBoolean(10);
+            if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision
+                || overlap != receipt.VoiceOthersSpeaking)
             {
                 await reader.DisposeAsync();
                 return await RequeueChangedSourceAsync();
@@ -1051,6 +1054,8 @@ internal sealed class ChannelInboxWorker(
             senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
             replyLabel = reader.IsDBNull(6) ? null : reader.GetString(6);
             createdAt = reader.GetDateTime(7);
+            recordedReason = ChannelAudienceAdmission.RecordedWakeReason(
+                reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9));
         }
         Guid bindingId;
         Guid conversationId;
@@ -1129,13 +1134,22 @@ internal sealed class ChannelInboxWorker(
                 : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called;
             if (!addressed && modelVerdict is not null && audienceThreshold is not null)
             {
-                var usesSidechat = modelVerdict.Sidechat is not null;
-                var stillSelectsSidechat = audienceAdmission?.SelectsSidechat(bindingId, receipt, audienceThreshold) == true;
-                if (usesSidechat != stillSelectsSidechat || usesSidechat
-                    && (modelVerdict.Message.AgentName != agentName || modelVerdict.Message.AgentGender != agentGender))
-                    return await RequeueChangedSourceAsync();
-                if (modelVerdict.Admits)
-                    admittedDetail = usesSidechat ? VoiceSidechatAdmission.LiveReason : ChannelAudienceAdmission.LiveReason;
+                if (modelVerdict.RecordedReason is { } acceptedReason)
+                {
+                    if (acceptedReason != recordedReason)
+                        return await RequeueChangedSourceAsync();
+                    admittedDetail = acceptedReason;
+                }
+                else
+                {
+                    var usesSidechat = modelVerdict.Sidechat is not null;
+                    var stillSelectsSidechat = audienceAdmission?.SelectsSidechat(bindingId, receipt, audienceThreshold) == true;
+                    if (usesSidechat != stillSelectsSidechat || usesSidechat
+                        && (modelVerdict.Message.AgentName != agentName || modelVerdict.Message.AgentGender != agentGender))
+                        return await RequeueChangedSourceAsync();
+                    if (modelVerdict.Admits)
+                        admittedDetail = usesSidechat ? VoiceSidechatAdmission.LiveReason : ChannelAudienceAdmission.LiveReason;
+                }
             }
             if (!addressed && admittedDetail is null)
             {

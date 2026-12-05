@@ -48,8 +48,11 @@ internal sealed class VoiceSidechatAdmission : IDisposable
 
     /// <summary>Recheck against the locked binding before using a decision from outside the admission transaction.</summary>
     internal bool Selects(Guid bindingId, ChannelInboundReceipt receipt, double? audienceThreshold) =>
+        Supports(receipt) && audienceThreshold == AudienceReferenceThreshold && _bindings.Contains(bindingId);
+
+    internal static bool Supports(ChannelInboundReceipt receipt) =>
         receipt.ChannelMode == "voice" && receipt.ConversationKind == "group" && receipt.TurnRevision == 0
-        && receipt.VoiceOthersSpeaking.HasValue && audienceThreshold == AudienceReferenceThreshold && _bindings.Contains(bindingId);
+        && receipt.VoiceOthersSpeaking.HasValue;
 
     internal async Task<VoiceSidechatResult> DecideAsync(ChannelInboundReceipt receipt, Guid bindingId,
         ChannelAddresseeShadowWorker.Binding binding, string content, DateTime at, TimeSpan budget,

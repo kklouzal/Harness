@@ -158,6 +158,12 @@ internal sealed class ChannelAudienceAdmission(
     internal bool SelectsSidechat(Guid bindingId, ChannelInboundReceipt receipt, double? threshold) =>
         sidechat?.Selects(bindingId, receipt, threshold) == true;
 
+    // Only the admission worker's wait states attest that the source was addressed. An edit can
+    // leave an older detail on the event, and a diagnostic score can predate the wait decision.
+    internal static string? RecordedWakeReason(string? disposition, string? detail) =>
+        disposition is ("waiting_for_active_run" or "waiting_for_steering_boundary" or "waiting_for_conversation_compaction"
+            or "waiting_for_conversation_wake") && detail is (LiveReason or VoiceSidechatAdmission.LiveReason) ? detail : null;
+
     /// <summary>
     /// The verdict for a claimed message before admission decides, or null when the binding's threshold does not apply
     /// (no threshold, the name requirement off, the message addresses the agent anyway, a command or an answer). A
@@ -185,11 +191,12 @@ internal sealed class ChannelAudienceAdmission(
             ? ChannelAddressedTurns.Addresses(receipt with { Content = candidate.Content }, candidate.AgentName, candidate.BotId)
             : ChannelAgentNameMatcher.Classify(candidate.Content, candidate.AgentName, speech: true) == ChannelNameUse.Called;
         if (addressed) return null;
-        // Only a durably addressed turn keeps a Sidechat decision across claims. Its marker is written by the
-        // accepted admission, so a diagnostic write failure or an older audit cannot change the decision here.
-        if (selectsSidechat && candidate.StoredDispositionDetail == VoiceSidechatAdmission.LiveReason)
+        // Switching scorers affects fresh turns. An unchanged voice turn already waiting on an accepted wake keeps
+        // that decision and reason, regardless of whether its diagnostic score was saved.
+        if (VoiceSidechatAdmission.Supports(receipt) && candidate.RecordedReason is { } recordedReason
+            && (selectsSidechat || recordedReason == VoiceSidechatAdmission.LiveReason))
             return new(this, receipt, bindingId, binding, candidate, true, null, null, null, null, null,
-                Registered: false, Sidechat: new(true, "recorded_wake"));
+                Registered: false, RecordedReason: recordedReason);
         // A requeued message (it waited for a busy conversation) keeps a threshold decision its row records, even when the
         // threshold changed meanwhile. A row that says it passed for another reason (a pending question) records a
         // condition of the conversation, which admission checks again: the threshold then applies to the stored score as
@@ -330,7 +337,7 @@ internal sealed class ChannelAudienceAdmission(
     /// <param name="StoredCrowded">Whether that row's room was crowded (as scored then).</param>
     internal sealed record Candidate(string AgentName, string? BotId, double Threshold, string Content, DateTime At, string? ScoredReason,
         double? StoredAgentProbability, bool StoredAgentTop, bool StoredCrowded, ChannelVoiceRoom? Room, string? AgentGender,
-        string? StoredDispositionDetail);
+        string? RecordedReason);
 
     // The binding's threshold where it applies, the agent's name and gender, the bot, and the claimed message as stored with its score
     // when it has one. A plain read: admission takes the verdict only while the locked binding still has a threshold, and
@@ -345,7 +352,7 @@ internal sealed class ChannelAudienceAdmission(
                    s.people IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM jsonb_array_elements(s.people) person
                        WHERE NOT (person->>'isAgent')::boolean AND (person->>'probability')::double precision > s.agent_probability),
-                   COALESCE(s.crowded, true), agent.gender, e.disposition_detail
+                   COALESCE(s.crowded, true), agent.gender, e.disposition, e.disposition_detail
             FROM channel_bindings b
             JOIN channel_accounts a ON a.id=b.account_id
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -365,7 +372,8 @@ internal sealed class ChannelAudienceAdmission(
             reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(10) ? null : reader.GetDouble(10),
             !reader.IsDBNull(11) && reader.GetBoolean(11), reader.GetBoolean(12),
             AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(6), reader.GetGuid(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                reader.GetString(9)), reader.IsDBNull(13) ? null : reader.GetString(13), reader.IsDBNull(14) ? null : reader.GetString(14));
+                reader.GetString(9)), reader.IsDBNull(13) ? null : reader.GetString(13),
+            RecordedWakeReason(reader.IsDBNull(14) ? null : reader.GetString(14), reader.IsDBNull(15) ? null : reader.GetString(15)));
     }
 
     /// <summary>
@@ -375,7 +383,7 @@ internal sealed class ChannelAudienceAdmission(
     internal sealed record Verdict(
         ChannelAudienceAdmission Owner, ChannelInboundReceipt Receipt, Guid BindingId, ChannelAddresseeShadowWorker.Binding Binding,
         Candidate Message, bool Admits, ShadowScene? Scene, AudienceRequest? Request, AudienceAnswer? Answer, double? Latency,
-        string? Error, bool Registered, VoiceSidechatResult? Sidechat = null) : IDisposable
+        string? Error, bool Registered, VoiceSidechatResult? Sidechat = null, string? RecordedReason = null) : IDisposable
     {
         private int _recorded;
 

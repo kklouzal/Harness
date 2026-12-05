@@ -81,23 +81,28 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         model_revision = isFirstContact ? VoiceSidechatClient.FirstContactModelRevision : VoiceSidechatClient.ModelRevision,
                     }, context.RequestAborted);
                 });
-                IConfiguration GateConfiguration(bool enableFirstContact) => new ConfigurationBuilder()
-                    .AddInMemoryCollection(new Dictionary<string, string?>
+                IConfiguration GateConfiguration(bool enableFirstContact, params Guid[] bindings)
+                {
+                    var settings = new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Postgres"] = connectionString,
                     ["Channels:Audience:LiveTimeoutMilliseconds"] = "2000",
-                    ["Channels:Sidechat:BindingIds:0"] = selectedBinding.ToString("D"),
-                    ["Channels:Sidechat:BindingIds:1"] = firstContactBinding.ToString("D"),
                     ["Channels:Sidechat:Endpoint"] = scorer.BaseAddress.ToString(),
                     ["Channels:Sidechat:ApiKey"] = key,
                     ["Channels:Sidechat:FirstContactEnabled"] = enableFirstContact ? "true" : "false",
-                }).Build();
-                var configuration = GateConfiguration(true);
-                var disabledConfiguration = GateConfiguration(false);
+                    };
+                    for (var index = 0; index < bindings.Length; index++)
+                        settings[$"Channels:Sidechat:BindingIds:{index}"] = bindings[index].ToString("D");
+                    return new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+                }
+                var configuration = GateConfiguration(true, selectedBinding, firstContactBinding);
+                var disabledConfiguration = GateConfiguration(false, selectedBinding, firstContactBinding);
+                var audienceOnlyConfiguration = GateConfiguration(true);
                 // The target speaker and a silent listener are present. Only the target has a receipt.
                 var roster = Roster(new FakeVoicePresence { Answer = (_, _) => new HashSet<string> { "allowed", "quiet" } });
                 using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System);
                 using var sidechatWithoutFirstContact = new VoiceSidechatAdmission(disabledConfiguration, roster, TimeProvider.System);
+                using var sidechatWithoutBindings = new VoiceSidechatAdmission(audienceOnlyConfiguration, roster, TimeProvider.System);
                 var legacy = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, 0.999, 0.01) };
                 ChannelAudienceAdmission Admission(IConfiguration settings, VoiceSidechatAdmission voiceGate,
                     IAudienceLiveModel? audienceModel = null) => new(settings, audienceModel ?? legacy,
@@ -106,6 +111,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var audience = Admission(configuration, sidechat);
                 var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
                 var worker = CreateAudienceInboxWorker(factory, inbox, audience);
+                var audienceOnly = CreateAudienceInboxWorker(factory, inbox, Admission(audienceOnlyConfiguration, sidechatWithoutBindings));
                 // The synthetic audio sequence starts after the route generations created above. Give each event
                 // its logical timestamp so process speed cannot accidentally exhaust the continuation window.
                 var epoch = DateTime.UtcNow;
@@ -200,10 +206,27 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await CompleteRunAsync(connectionString, followedRun, owner.Id, selected.Id, "Sunny tomorrow.");
                 var retried = Require(await inbox.ClaimAsync(token));
                 Assert.Equal(waiting.Id, retried.Id);
-                await worker.ProcessAsync(retried, token);
+                await audienceOnly.ProcessAsync(retried, token);
                 Assert.Equal("admitted/sidechat", await Status(connectionString, waiting.Id));
                 Assert.Equal(2, requests.Count);
                 Assert.Equal(1, legacy.Calls);
+
+                var audienceWaiting = await SayAsync(selectedAccount, "audience-waiting", "And on Saturday as well?", 10, false, audienceOnly);
+                Assert.Equal("received/audience", await Status(connectionString, audienceWaiting.Id));
+                Assert.Equal(2, legacy.Calls);
+                await ExecuteAsync(connectionString, """
+                    DELETE FROM channel_addressee_scores WHERE event_id=@id;
+                    UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id;
+                    """, audienceWaiting.Id);
+                var waitingRun = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", waiting.Id);
+                await CompleteRunAsync(connectionString, waitingRun, owner.Id, selected.Id, "Sunny next week too.");
+                var audienceRetried = Require(await inbox.ClaimAsync(token));
+                Assert.Equal(audienceWaiting.Id, audienceRetried.Id);
+                await worker.ProcessAsync(audienceRetried, token);
+                Assert.Equal("admitted/audience", await Status(connectionString, audienceWaiting.Id));
+                Assert.Equal(2, requests.Count);
+                Assert.Equal(2, legacy.Calls);
 
                 var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
                     CreateAudienceInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)));
@@ -249,7 +272,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("admitted/sidechat", await Status(connectionString, recovered.Id));
                 Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, recovered.Id));
                 Assert.Equal(6, requests.Count);
-                Assert.Equal(1, legacy.Calls);
+                Assert.Equal(2, legacy.Calls);
 
                 // The legacy shadow row still carries the durable live reason for chatter if its probabilities are unavailable.
                 var shadow = factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>();
