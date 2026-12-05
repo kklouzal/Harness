@@ -23,7 +23,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 connectionString, $"voice-sidechat-{Guid.NewGuid():N}", "Voice Sidechat"), token);
             try
             {
-                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                var missingModel = new AudienceModelHost(Path.Combine(Path.GetTempPath(), $"missing-audience-{Guid.NewGuid():N}"),
+                    1, TimeProvider.System);
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner,
+                    configureServices: services => services.AddSingleton(missingModel));
                 using var client = factory.CreateClient();
                 var selected = await PostgresTestSupport.CreateConversation(client);
                 var unselected = await PostgresTestSupport.CreateConversation(client);
@@ -96,7 +99,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System);
                 using var sidechatWithoutFirstContact = new VoiceSidechatAdmission(disabledConfiguration, roster, TimeProvider.System);
                 var legacy = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, 0.999, 0.01) };
-                ChannelAudienceAdmission Admission(IConfiguration settings, VoiceSidechatAdmission voiceGate) => new(settings, legacy,
+                ChannelAudienceAdmission Admission(IConfiguration settings, VoiceSidechatAdmission voiceGate,
+                    IAudienceLiveModel? audienceModel = null) => new(settings, audienceModel ?? legacy,
                     factory.Services.GetRequiredService<UserNotificationBroadcaster>(), TimeProvider.System,
                     NullLogger<ChannelAudienceAdmission>.Instance, roster, voiceGate);
                 var audience = Admission(configuration, sidechat);
@@ -236,11 +240,30 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("timeout/false/false/-", await Decision(connectionString, expired.Id));
                 await deadlineReachedScorer.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
 
-                var recovered = await SayAsync(firstContactAccount, "first-contact-recovered", cold, 14, false);
+                var (model, error) = missingModel.Get();
+                Assert.Null(model);
+                Assert.StartsWith("model_unavailable:", error, StringComparison.Ordinal);
+                var unavailableAudience = factory.Services.GetRequiredService<IAudienceLiveModel>();
+                var recovered = await SayAsync(firstContactAccount, "first-contact-recovered", cold, 14, false,
+                    CreateAudienceInboxWorker(factory, inbox, Admission(configuration, sidechat, unavailableAudience)));
                 Assert.Equal("admitted/sidechat", await Status(connectionString, recovered.Id));
                 Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, recovered.Id));
                 Assert.Equal(6, requests.Count);
                 Assert.Equal(1, legacy.Calls);
+
+                // The legacy shadow row still carries the durable live reason for chatter if its probabilities are unavailable.
+                var shadow = factory.Services.GetRequiredService<ChannelAddresseeShadowWorker>();
+                await shadow.ScoreBindingAsync(owner.Id, firstContactBinding, token);
+                using var chatter = await client.GetAsync($"/api/conversations/{firstContact.Id}/channel-chatter", token);
+                chatter.EnsureSuccessStatusCode();
+                using var payload = JsonDocument.Parse(await chatter.Content.ReadAsStringAsync(token));
+                var item = Assert.Single(payload.RootElement.GetProperty("items").EnumerateArray(),
+                    candidate => candidate.GetProperty("eventId").GetGuid() == recovered.Id);
+                Assert.Equal("admitted", item.GetProperty("state").GetString());
+                var score = item.GetProperty("score");
+                Assert.StartsWith("model_unavailable:", score.GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Equal(JsonValueKind.Null, score.GetProperty("agentProbability").ValueKind);
+                Assert.Equal("sidechat", score.GetProperty("decisions").GetProperty("liveReason").GetString());
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
