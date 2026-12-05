@@ -207,7 +207,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("outside_continuation/false/false/none", await Decision(connectionString, disabled.Id));
                 Assert.Equal(2, requests.Count);
 
-                var unverified = await SayAsync(firstContactAccount, "first-contact-missing-overlap", cold, 10, null,
+                const string unverifiedText = cold + " Specifically for tomorrow.";
+                var unverified = await SayAsync(firstContactAccount, "first-contact-missing-overlap", unverifiedText, 10, null,
                     speechMilliseconds: firstContactSpeechMilliseconds);
                 Assert.Equal("ignored/none", await Status(connectionString, unverified.Id));
                 Assert.Equal(0L, await ScalarAsync<long>(connectionString,
@@ -227,7 +228,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.True(directRequest.FirstContact);
                 Assert.Equal(cold, directRequest.Scene.Utterance);
                 Assert.False(directRequest.Scene.Alone);
-                Assert.Single(directRequest.Scene.History, turn => turn.Role == "human");
+                // Missing overlap blocks a live score for that turn, but it remains valid prior human context.
+                Assert.Equal([cold, unverifiedText], directRequest.Scene.History.Where(turn => turn.Role == "human").Select(turn => turn.Text));
 
                 var firstContactRun = await ScalarAsync<Guid>(connectionString,
                     "SELECT run_id FROM channel_inbound_events WHERE id=@id", enabled.Id);
