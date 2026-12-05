@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Serialization;
 
 
@@ -82,8 +83,9 @@ internal sealed class VoiceSidechatClient : IDisposable
     private readonly Uri _firstContactDestination;
     private readonly AuthenticationHeaderValue _authorization;
     private readonly HttpClient _http;
+    private readonly X509Certificate2? _trustedRoot;
 
-    internal VoiceSidechatClient(Uri endpoint, string apiKey)
+    internal VoiceSidechatClient(Uri endpoint, string apiKey, string? trustedRootFile = null)
     {
         var address = endpoint.IsAbsoluteUri && IPAddress.TryParse(endpoint.IdnHost, out var parsed) ? parsed : null;
         if (address is null || !IsLocal(address) || endpoint.Scheme is not ("http" or "https")
@@ -93,11 +95,27 @@ internal sealed class VoiceSidechatClient : IDisposable
             throw new ArgumentException("Sidechat endpoint must use HTTPS on the private network or HTTP on loopback.", nameof(endpoint));
         if (string.IsNullOrWhiteSpace(apiKey) || apiKey.Length > 4_096 || apiKey.Any(character => character <= ' ' || character > '~'))
             throw new ArgumentException("Sidechat requires an API key of up to 4096 visible ASCII characters.", nameof(apiKey));
+        if (trustedRootFile is not null && (endpoint.Scheme != "https" || string.IsNullOrWhiteSpace(trustedRootFile)))
+            throw new ArgumentException("Sidechat's trusted root file requires an HTTPS endpoint and a certificate path.", nameof(trustedRootFile));
 
         _destination = new Uri(endpoint, ScorePath);
         _firstContactDestination = new Uri(endpoint, FirstContactPath);
         _authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        _http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
+        _trustedRoot = trustedRootFile is null ? null : LoadTrustedRoot(trustedRootFile);
+        var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false };
+        if (_trustedRoot is not null)
+        {
+            // Scope this private CA to the scorer. SslStream still checks the origin's IP address, certificate lifetime,
+            // and server usage. The server must supply its intermediates without an external certificate download.
+            handler.SslOptions.CertificateChainPolicy = new X509ChainPolicy
+            {
+                TrustMode = X509ChainTrustMode.CustomRootTrust,
+                CustomTrustStore = { _trustedRoot },
+                RevocationMode = X509RevocationMode.NoCheck,
+                DisableCertificateDownloads = true,
+            };
+        }
+        _http = new HttpClient(handler)
         {
             Timeout = Timeout.InfiniteTimeSpan,
             MaxResponseContentBufferSize = 4_096,
@@ -133,7 +151,29 @@ internal sealed class VoiceSidechatClient : IDisposable
             : (bytes[0] & 0xfe) == 0xfc;
     }
 
-    public void Dispose() => _http.Dispose();
+    private static X509Certificate2 LoadTrustedRoot(string path)
+    {
+        const int MaxCertificateBytes = 64 * 1024;
+        using var file = File.OpenRead(path);
+        var length = file.Length;
+        if (length is <= 0 or > MaxCertificateBytes)
+            throw new InvalidDataException("Sidechat's trusted root must be a single certificate of up to 64 KiB.");
+        var bytes = new byte[(int)length];
+        file.ReadExactly(bytes);
+        if (file.ReadByte() != -1)
+            throw new InvalidDataException("Sidechat's trusted root file changed during the read.");
+        var certificate = X509CertificateLoader.LoadCertificate(bytes);
+        if (certificate.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault() is { CertificateAuthority: true })
+            return certificate;
+        certificate.Dispose();
+        throw new InvalidDataException("Sidechat's trusted root must be a CA certificate.");
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        _trustedRoot?.Dispose();
+    }
 
     private sealed record ScoreResponse(
         [property: JsonRequired] double Score,
