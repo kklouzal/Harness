@@ -148,7 +148,7 @@ spec:
     # A false host namespace field is left out of the object, so has() is the check.
     - expression: "object.spec.shareProcessNamespace == false && !has(object.spec.hostNetwork) && !has(object.spec.hostPID) && !has(object.spec.hostIPC)"
       message: Owner Pods use separate process namespaces and no host namespaces.
-    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03' && !has(object.spec.nodeName)"
+    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-wk-01' && !has(object.spec.nodeName)"
       message: Owner Pods run on the storage node.
     - expression: >-
         !has(object.spec.hostAliases) && !has(object.spec.runtimeClassName) && !has(object.spec.dnsConfig)
@@ -311,4 +311,5 @@ spec:
         - 172.16.0.10/32
         - 172.16.0.11/32
         - 172.16.0.12/32
+        - 172.16.0.101/32
         - 169.254.169.254/32

@@ -12,7 +12,7 @@ The manifests define one Harness server Pod and one web replica in namespace `ha
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `embeddinggemma2`, and returns 768-dimensional vectors. These settings seed the default embedding provider on a fresh database only; afterwards the provider registry (Settings → Providers) is authoritative.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
 - This site selects `active` goal-ledger mode unless a saved runtime override takes precedence. Settings → Runtime can switch between Disabled, Shadow and Active without a restart. Its explicit `GoalLedger__*` provider points to the generation-capable Gemma endpoint on port `18080`; observations are persisted and inspectable, and active mode supplies goal guidance at the awaited observation boundaries. Goal failures produce visible run warnings instead of stopping main work. Rollout and canary semantics are documented in [Goal ledger](../../docs/goals-and-skills.md#observer-lifecycle-and-modes) and should be assessed using live results.
-- Node `k8s-cp-03` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB beneath `/srv/harness/channels`, and `/srv/harness/web-search`, and 10 GiB beneath `/srv/harness/tools` for language packs (all four packs use about 1 GiB installed; an upgrade needs room for two versions of a pack while it is published). The static hostPath PVs pin the server there and retain data after PVC deletion.
+- Node `k8s-wk-01` has space for the workspace, channel, web-search, storage-credential, tools and native trees under `/srv/harness`. Size the backing filesystem for the measured data and growth. The four language packs use about 1 GiB installed, and upgrades need room for two versions during publication. The five static hostPath PVs in `worker-storage.yaml` pin the server to the worker and use `Retain`.
 - Codex CLI `0.164.0` and Claude Code `2.1.311` are pinned in the native-worker image only. Each owner's worker mounts its own `/srv/harness/native/<owner>` at `/var/lib/harness/native`, created by the server with mode `0700`, UID/GID `1654`; the server image has neither CLI.
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. Owner Pods do not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
 - `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
@@ -22,7 +22,7 @@ The manifests define one Harness server Pod and one web replica in namespace `ha
 - Kubernetes provides `ValidatingAdmissionPolicy` (v1.36.6 here). The policies are cluster-scoped objects, each bound to the namespace it guards (`harness`, or `harness-execution` for owner Pods) and matching one ServiceAccount.
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer and Certificate objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. Owner Pods receive neither that token nor any Kubernetes API permission.
-- This site's manifest explicitly selects the API origin of the server's node, `https://172.16.0.12:6443/` (k8s-cp-03; a Pod here reaches only its own node's API address), for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Historical October 6 evidence is in the [release report](../../review/end-to-end-release-20261006/REPORT.md). Current rollout receipts are in the [subscription release receipt](../../review/subscription-provider-auth-20261011/release-receipt.json).
+- This site's server uses `https://172.16.0.12:6443/` on `k8s-cp-03` for managed HTTPS and owner Pod operations. Before moving the server, a probe Pod on `k8s-wk-01` reached that endpoint with the projected CA and the Harness service account. Other deployments retain the generic in-cluster default unless they configure a verified HTTPS API origin. The October 6 audit recorded earlier service-VIP timeouts. [October 6 release report](../../review/end-to-end-release-20261006/REPORT.md)
 - The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. Each owner's execution container separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`. The server has a `4608Mi` memory limit (4 GiB plus 512 MiB for the [Audience model](../../docs/channels.md#audience-scoring)) and the execution container a `4Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that container, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
 ## Time zone
@@ -76,7 +76,7 @@ before changing those pins. Build/test success is not a live encrypted-audio tes
 
 ## Provisioning owner Pods
 
-Everything runs on one storage node, `k8s-cp-03`: the server, the storage helper and every owner Pod. Host paths are provisioned by the operator, and the manifests use hostPath type `Directory`, so a missing store stops a Pod rather than creating an empty tree. On `k8s-cp-03`, as root, once the real filesystem is mounted:
+The server, the storage helper and every owner Pod run on the same storage node, `k8s-wk-01`. The operator provisions the host paths. The manifests use hostPath type `Directory` so a missing store stops the Pod. On `k8s-wk-01`, as root, once the real filesystem is mounted:
 
 ```bash
 install -d -o root -g 1654 -m 1770 /srv/harness/workspaces /srv/harness/workspaces/users
@@ -90,7 +90,7 @@ Two new Secrets in `harness`, each with keys `host`, `port`, `database`, `userna
 
 The storage helper is required, not optional, wherever owner Pods run: an owner's root-owned directories can only be removed through it, so an account purge stays blocked with `storage_unavailable` until the helper of the same release is running. Apply `storage-helper.yaml` with each release, even when the helper's own files look unchanged.
 
-Image selection is the same as for every other image: `execution.yaml`'s admission policy and `Execution__ExecutionImage`/`Execution__NativeImage` in `server.yaml` name `harness-exec-runtime:<tag>` and `harness-native-worker:<tag>` literally, and the release step rewrites every `harness-*:<tag>` across `*.yaml`, so build `--target native-worker` with the others and import both on `k8s-cp-03`. The node name appears in `Execution__Node`, the admission policy, the storage PVs and the helper; `DeploymentConfigurationTests` fails if they disagree.
+The admission policy in `execution.yaml` and the variables `Execution__ExecutionImage` and `Execution__NativeImage` in `server.yaml` pin the owner images. The release step rewrites every `harness-*:<tag>` across `*.yaml`. Build `--target native-worker` with the other images and import both owner images on `k8s-wk-01`. `DeploymentConfigurationTests` checks that `Execution__Node`, the admission policy, the active PVs and the helper agree.
 
 `execution.yaml`'s admission policy admits exactly two shapes, told apart by the `harness.kklouzal.com/role` label: `owner` and `native-sign-in`. `Execution__MaximumSignInPods` (default 2) bounds concurrent sign-in Pods apart from `Execution__MaximumActivePods`; each is 1 CPU and 1 GiB, so raise it only with node memory to spare. To see one: `kubectl -n harness-execution get pods -l harness.kklouzal.com/role=native-sign-in`.
 
@@ -342,7 +342,7 @@ canonical Harness Service. A different owner is a hard stop:
 )
 ```
 
-Create the host directories on `k8s-cp-03` as root (`install -d -m 1770 -g 1654 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image, except that the workspace root stays `root:1654` mode `1770` (see [Remote storage](../../docs/remote-storage.md), "Workspace layout"). Keep the native, channel-state, web-search and storage-credential directories private and back them up as credential-bearing state. Existing deployments apply the updated Deployments and preserve every PV/PVC spec, identity and binding; prepare and review the Deployment objects before applying:
+For an initial installation, create the host directories on `k8s-wk-01` as root (`install -d -m 1770 -g 1654 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`). The init container uses UID/GID `1654` for these mounts, with the workspace root at `root:1654` mode `1770`. Keep the native, channel-state, web-search and storage-credential directories private and back them up as credential-bearing state. For a routine release, apply the reviewed Deployment objects with the existing PV/PVC identities and bindings. [Remote storage layout](../../docs/remote-storage.md#workspace-layout)
 
 The first release with the web proxy key needs the `harness-proxy-key` Secret ([Prepare operational secrets](#prepare-operational-secrets)) before the Deployments, and the network policy, which takes effect without a restart: `kubectl -n harness get secret harness-proxy-key` must succeed, then `kubectl apply -f deploy/kubernetes/network-policy.yaml`.
 
@@ -365,16 +365,24 @@ Do not use that full-set command to update existing storage.
 
 Open <https://harness.ad.kklouzal.com/> from a LAN workstation that trusts the CA. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
 
+## Moving the existing cp-03 installation to the worker
+
+The five original `k8s-cp-03` PV/PVC pairs in `workspace-storage.yaml` and `storage-credentials.yaml` are retained rollback storage. This cluster leaves the alpha `MutablePVNodeAffinity` feature disabled. The separate prebound pairs in `worker-storage.yaml` preserve the original identities and give the worker its own local backing. Apply only the worker storage file at this step.
+
+Verify the existing images and API/database reachability from `k8s-wk-01`. With the server and owner runtimes quiesced, finish and verify the copy of all six trees, including `/srv/harness/native`, preserving ownership, modes, extended attributes and `.harness-backing` markers. Recreate the runtime socket directories through the existing Pod initialization. Coordinate the server claim references and `Execution__Node`, the owner admission policy and the helper placement as one cutover. Verify the worker server Pod, the helper socket, HTTPS and an owner runtime before returning the service to use.
+
+Keep the source PV/PVC pairs and their files intact through the rollback window. Before returning to the source after the worker has accepted writes, quiesce again and synchronize the worker changes back. Then restore the original server claims, owner placement and helper placement together.
+
 ## Brave Web Search state
 
-The updated storage manifest includes the server-only `harness-web-search-state` PV/PVC under `/srv/harness/web-search` using this deployment’s existing node-affinity pattern. Apply the storage definition before the updated server deployment; adapt the path/node for another site. The permission initializer and server mount it; owner Pods do not. Build and select the new image rather than assuming the recorded image digest contains this feature. Keys are entered through **Settings → Web Search**, never committed to this manifest. Review the [feature and storage guide](../../docs/web-search.md) before activation.
+The server-only `harness-web-search-state-wk-01` PV/PVC in `worker-storage.yaml` uses `/srv/harness/web-search`. Apply the storage definition before the updated server deployment and adapt the path and node for another site. The permission initializer and server mount it. Verify that the server image supports this feature before activation. Enter keys through **Settings → Web Search**. [Feature and storage guide](../../docs/web-search.md)
 
 ## Remote project storage
 
 Optional per-project NFS/SMB shares ([contract and measurements](../../docs/remote-storage.md)) add
 three things: the privileged storage-mount helper DaemonSet (`storage-helper.yaml`, namespace
-`harness-storage`, pinned to `k8s-cp-03`, host network, Unix socket in `/run/harness-storage`), the
-server-only SMB credential volume (`storage-credentials.yaml`, `/srv/harness/storage-credentials`),
+`harness-storage`, pinned to `k8s-wk-01`, host network, Unix socket in `/run/harness-storage`), the
+server-only SMB credential volume (`worker-storage.yaml`, `/srv/harness/storage-credentials`),
 and `mountPropagation: HostToContainer` on the workspace mounts of the server (`server.yaml`) and of
 each owner Pod's execution container (its template), so shares mounted later appear in both without a restart. Local projects need
 none of it; without the helper every remote project is offline.
@@ -384,15 +392,15 @@ uses `Recreate`, so schedule it: it interrupts live voice sessions):
 
 1. Build `harness-storage-helper:<tag>` with
    `docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:<tag> .` beside
-   the other images, import it on `k8s-cp-03`, and use the same `<tag>` in
+   the other images, import it on `k8s-wk-01`, and use the same `<tag>` in
    `storage-helper.yaml` and `server.yaml`.
-2. On `k8s-cp-03`, confirm the prerequisites: `findmnt -o TARGET,PROPAGATION /` and
-   `findmnt -T /srv/harness/workspaces -o TARGET,PROPAGATION` report `shared`;
-   `modinfo -F filename nfs nfsv4 cifs` succeeds; then `install -d -m 0700 /srv/harness/storage-credentials`.
+2. On `k8s-wk-01`, verify `findmnt -o TARGET,PROPAGATION /` and
+   `findmnt -T /srv/harness/workspaces -o TARGET,PROPAGATION` both report `shared`.
+   Confirm `modinfo -F filename nfs nfsv4 cifs` succeeds, then run `install -d -m 0700 /srv/harness/storage-credentials`.
 3. Confirm the cluster's Pod Security admission allows the `harness-storage` namespace label
    `pod-security.kubernetes.io/enforce: privileged` (Bidirectional propagation requires a
    privileged container). Nothing else in `harness` becomes privileged.
-4. Apply only the new resources: `kubectl apply -f deploy/kubernetes/storage-credentials.yaml`, then
+4. Verify the `harness-storage-credentials-wk-01` claim is already bound, then run
    `kubectl apply -f deploy/kubernetes/storage-helper.yaml` and
    `kubectl -n harness-storage rollout status daemonset/harness-storage-helper --timeout=2m`.
    On the node, `ls -l /run/harness-storage` must show `helper.sock` (`0660 root:1654`) and `token`
@@ -431,7 +439,7 @@ Back the key up with the database: replacing it ends every session and makes sav
 
 ## Language-pack tools volume
 
-The storage manifest includes the `harness-tools` PV/PVC under `/srv/harness/tools` on `k8s-cp-03`, using the same node-affinity pattern. The permission initializer makes it `1654:1654` mode `0755`; the server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`), and each owner Pod's execution container mounts it **read-only** at `/opt/harness-tools`, where the command sandbox already grants read and execute (`/opt` is in the launcher's fixed read/execute list), so language servers, formatters and pack toolchains such as `dotnet` run without any write access to the packs. Packs are installed from **Settings → Language packs**; the server downloads each pinned artifact, verifies its size and sha256, extracts it into `.staging/` on the same volume and publishes it by rename, so an execution container never sees a partial pack. The volume holds only verified upstream release files and no credentials. For an existing deployment, add the `harness-tools` PV/PVC alone (do not re-apply the other storage objects), create the host directory, then apply the reviewed server Deployment with the new mounts and a server/exec image pair built from the same commit: the execution runtime's language endpoints and the server's language tools ship together. See [Language packs](../../docs/language-packs.md).
+The `harness-tools-wk-01` PV/PVC in `worker-storage.yaml` uses `/srv/harness/tools` on `k8s-wk-01`. The permission initializer makes it `1654:1654` mode `0755`. The server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`). Each owner Pod mounts it **read-only** at `/opt/harness-tools` in the execution container, where the command sandbox grants read and execute for the language servers, formatters and toolchains. Install packs from **Settings → Language packs**. The server verifies each artifact's size and SHA-256, extracts it into `.staging/` on the same volume and publishes it by rename. The volume holds only verified upstream release files. Apply the server and exec images built from the same commit because the execution runtime's language endpoints and the server's language tools ship together. [Language packs](../../docs/language-packs.md)
 
 ## Release notes
 
