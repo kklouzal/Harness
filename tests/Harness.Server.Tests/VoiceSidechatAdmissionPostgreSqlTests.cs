@@ -48,12 +48,29 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", firstContactBinding);
 
                 const string key = "test-sidechat-token";
+                const string cold = "Could you please tell me what time the nearby library opens tomorrow morning and whether it has a quiet room available for study sessions?";
+                const string unavailable = cold + " I'd appreciate it.";
+                const string delayed = cold + " It would help me plan.";
+                var deadlineReachedScorer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 var requests = new ConcurrentQueue<(string Method, string? Path, string Authorization, JsonElement Body)>();
                 await using var scorer = await LoopbackHttpServer.StartAsync(async context =>
                 {
                     using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
                     requests.Enqueue((context.Request.Method, context.Request.Path.Value,
                         context.Request.Headers.Authorization.ToString(), body.RootElement.Clone()));
+                    switch (body.RootElement.GetProperty("utterance").GetString())
+                    {
+                        case unavailable:
+                            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                            return;
+                        case delayed:
+                            try { await Task.Delay(Timeout.InfiniteTimeSpan, context.RequestAborted); }
+                            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+                            {
+                                deadlineReachedScorer.TrySetResult();
+                            }
+                            return;
+                    }
                     var isFirstContact = context.Request.Path == VoiceSidechatClient.FirstContactPath;
                     await context.Response.WriteAsJsonAsync(new
                     {
@@ -184,7 +201,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(2, requests.Count);
                 Assert.Equal(1, legacy.Calls);
 
-                const string cold = "Could you please tell me what time the nearby library opens tomorrow morning and whether it has a quiet room available for study sessions?";
                 var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
                     CreateAudienceInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)));
                 Assert.Equal("ignored/-", await Status(connectionString, disabled.Id));
@@ -206,6 +222,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(JsonValueKind.False, directRequest.Body.GetProperty("alone").ValueKind);
                 Assert.Single(directRequest.Body.GetProperty("history").EnumerateArray(),
                     turn => turn.GetProperty("role").GetString() == "human");
+
+                var firstContactRun = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", enabled.Id);
+                await CompleteRunAsync(connectionString, firstContactRun, owner.Id, firstContact.Id, "The library opens at nine.");
+
+                var failed = await SayAsync(firstContactAccount, "first-contact-unavailable", unavailable, 12, false);
+                Assert.Equal("ignored/-", await Status(connectionString, failed.Id));
+                Assert.Equal("inference_unavailable/false/false/-", await Decision(connectionString, failed.Id));
+
+                var expired = await SayAsync(firstContactAccount, "first-contact-delayed", delayed, 13, false);
+                Assert.Equal("ignored/-", await Status(connectionString, expired.Id));
+                Assert.Equal("timeout/false/false/-", await Decision(connectionString, expired.Id));
+                await deadlineReachedScorer.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+                var recovered = await SayAsync(firstContactAccount, "first-contact-recovered", cold, 14, false);
+                Assert.Equal("admitted/sidechat", await Status(connectionString, recovered.Id));
+                Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, recovered.Id));
+                Assert.Equal(6, requests.Count);
                 Assert.Equal(1, legacy.Calls);
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
