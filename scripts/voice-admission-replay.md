@@ -19,6 +19,8 @@ Keep only a successful export and record its digest and query inputs privately. 
 
 For a frozen training sample, pass `target_ids` as a PostgreSQL UUID array. This filters target events while retaining their prior conversation history. Verify every selected ID appears in the export. Use complete sessions to measure false wakes per room-hour.
 
+For a speaker-name experiment, add `-v include_display_names=true` and keep a separate scene file. This adds up to 40 code points of the native display name stored with each human utterance. The pseudonymous speaker and addressee identifiers still link turns, even when people have identical names or rename themselves. The export contains participant names and belongs on the private evaluation host.
+
 Use adjudicated labels in a private JSONL file with one object per event ID and a `label` of `respond`, `ignore`, or `unknown`. Use `respond` when the speaker was addressing the agent and expected it to take the next turn. Use `ignore` for human-to-human speech, room chatter, comments about the agent, and remarks that close an exchange. Use `unknown` for genuinely ambiguous turns. Keep the label source and review protocol with the results. An agent reply can be useful context for judging subsequent utterances, but its occurrence cannot establish that the original utterance warranted a reply.
 
 Choose development and holdout windows on whole-session boundaries before scoring or tuning. The reporting tool starts a new session after a gap longer than 20 minutes. The holdout should include sessions with genuine unnamed follow-ups and stretches of ordinary group conversation. Record the full interval and the session hours, including quiet portions of each session. Sparse positives or a single false-wake episode can leave the comparison inconclusive.
@@ -47,6 +49,15 @@ python3 scripts/voice-admission-replay.py compare \
 
 The flags above illustrate one candidate. Use development results to choose its prompt, context, option order, policy, and threshold, then freeze them before opening the holdout. An interaction scored with `--order mean` uses both orders. Review the score gap and count the added inference work. `--continuation-seconds` tests a policy that scores follow-ups after confirmed agent playback addressed to the same speaker. Batched local execution or concurrent HTTP tests offline throughput. A live replacement also needs singleton timing under concurrent room traffic with its actual request path, timeout, and failure behavior.
 
+For a pinned local Sidechat runtime and int8 checkpoint, use `score-sidechat`. Pass the same continuation limits to scoring and comparison. The adapter verifies the checkpoint manifest and uses ONNX Runtime's CPU provider. A longer solo window applies only when none of the last eight utterances came from another human.
+
+```sh
+python3 scripts/voice-admission-replay.py score-sidechat \
+  --scenes "$replay_dir/scenes.jsonl" --output "$replay_dir/sidechat.jsonl" \
+  --model "$sidechat_checkpoint" --identity "$runtime_and_model_revision" \
+  --context 8 --threads 1 --continuation-seconds 10 --solo-continuation-seconds 60
+```
+
 Compare the number of correct unnamed wakes and false wakes per room-hour at the frozen threshold. Explicit calls bypass the candidate and are excluded from these counts. Report unknown wakes and the session-level paired intervals alongside point results. The historical target for false wakes attributable to unnamed admission was under 0.1 per hour. Consider the uncertainty of both false-wake rates and recall. A confidence interval overlapping zero for the difference leaves parity unresolved.
 
 ### Compare with the current Audience rule
@@ -68,6 +79,23 @@ HARNESS_VOICE_REPLAY_SCENES="$replay_dir/scenes.jsonl" \
 ```
 
 Pass `--baseline "$replay_dir/audience-current.jsonl"` to both `tune` and `compare` for this comparison. The exporter applies the current name matcher and admission rules to the stored Audience scores, playback history, and agent settings. A missing Audience score leaves the name rule in charge. Timing, presence, and room history are reconstructed from the retained records. Report this retrospective estimate separately from observed decisions.
+
+To evaluate a model-only replacement, use `--policy reference` with this native baseline. It applies the existing crowd, playback, and third-person guards to the candidate and preserves the question shortcut when inference succeeds. Use `--policy reference-first` to evaluate moving that shortcut before inference, including when a continuation limit skips scoring. Use `--policy reference-gates` to measure the candidate with the same guards and without the shortcut. Keep the chosen policy fixed for the holdout.
+
+The preserved shortcut admits at every valid threshold, including 1.0. Tuning reports no feasible threshold if those wakes alone exceed the budget. With `--continuation-seconds`, the window narrows the candidate's score-based admissions and the native shortcut still applies.
+
+### Include the bridge's overlap observation
+
+For a policy that uses overlapping speech, export the flag from the same owner, binding, and UTC interval as the scenes. Keep the sidecar private and verify that its event IDs and timestamps match before comparison.
+
+```sh
+psql -X \
+  -v owner_id="$owner_id" -v binding_id="$binding_id" \
+  -v start_utc="$range_start" -v end_utc="$range_end" \
+  -f scripts/voice-admission-overlap.sql > "$replay_dir/speech-activity.jsonl"
+```
+
+The flag records whether another allowed speaker was talking when the target utterance ended. Missing telemetry stays `null` and duplicate activity matches cause an export error. `--speech-overlap "$replay_dir/speech-activity.jsonl"` requires complete Boolean evidence for the selected comparison. The bridge captures the flag before transcription and the server writes its activity log after storing the inbound receipt. A live admission policy would need the capture through the ingress path, where it can be available when the decision runs.
 
 ## Screen new sessions for adjudication
 

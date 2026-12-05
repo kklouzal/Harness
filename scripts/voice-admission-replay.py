@@ -82,10 +82,14 @@ def state_for(scene, context, form):
     # database identity stay with the replay. The current utterance is distinct from the history.
     state = {key: scene[key] for key in ("agent", "speaker", "utterance")}
     state["utterance"] = " ".join(state["utterance"].split())[:400]
+    if display := scene.get("speaker_name"):
+        state["speaker_name"] = " ".join(display.split())[:80]
     history = []
     for line in scene["history"][-context:] if context else []:
         entry = {"speaker": line["speaker"], "text": " ".join(line["text"].split())[:400]}
         entry["seconds_ago"] = line["seconds_ago"]
+        if display := line.get("speaker_name"):
+            entry["speaker_name"] = " ".join(display.split())[:80]
         if "addressed_to" in line:
             entry["addressed_to"] = line["addressed_to"]
         history.append(entry)
@@ -97,7 +101,10 @@ def state_for(scene, context, form):
         state["room"] = {key: room[key] for key in
                          ("roster_source", "present_count", "active_speakers", "crowded") if key in room}
     if form in {"dialogue", "target-first"}:
-        target_line = f"Current utterance from {state['speaker']}: {state['utterance']}"
+        def speaker_label(item):
+            return f"{item['speaker']} ({item['speaker_name']})" if item.get("speaker_name") else item["speaker"]
+
+        target_line = f"Current utterance from {speaker_label(state)}: {state['utterance']}"
         lines = [f"Voice agent: {state['agent']}"]
         if form == "target-first":
             lines.append(target_line)
@@ -107,7 +114,9 @@ def state_for(scene, context, form):
             lines.append("Earlier utterances, most recent first:")
         for entry in reversed(history) if form == "target-first" else history:
             target = entry.get("addressed_to")
-            speaker = f"{entry['speaker']} to {target}" if target else entry["speaker"]
+            speaker = speaker_label(entry)
+            if target:
+                speaker = f"{speaker} to {target}"
             lines.append(f"{entry['seconds_ago']} seconds earlier, {speaker}: {entry['text']}")
         if form == "dialogue":
             lines.append(target_line)
@@ -186,6 +195,89 @@ def native_scores(predict, questions, states):
         return values
     except (KeyError, TypeError, ValueError, RuntimeError) as error:
         return [type(error).__name__] * len(states)
+
+
+def sidechat_model(args):
+    import onnxruntime
+    from sidechat.runtime import load
+    from sidechat.schema import Agent, Facts, SidechatRequest, Turn
+
+    folder = args.model.resolve(strict=True)
+    manifest = json.loads((folder / "MANIFEST.json").read_bytes())
+    config = json.loads((folder / "config.json").read_bytes())
+    run_id = config["run_id"]
+    if not isinstance(run_id, str) or not run_id or manifest.get("run_id") != run_id:
+        raise ValueError("Sidechat manifest and checkpoint run IDs must match")
+    graphs = ("context-int8.onnx", "line-int8.onnx") if config["arch"] == "twotower" else ("model-int8.onnx",)
+    names = ("config.json", "tokenizer.json", *graphs)
+    for name in names:
+        record = manifest["files"][name]
+        path = folder / name
+        if path.stat().st_size != record["bytes"] or digest(path) != record["sha256"]:
+            raise ValueError(f"Sidechat checkpoint manifest does not match {name}")
+    model = load(folder, threads=args.threads, int8=True)
+    if model.session.get_providers() != ["CPUExecutionProvider"]:
+        raise ValueError("the offline Sidechat scorer requires the native CPU provider")
+
+    def predict(scene):
+        history = scene["history"][-args.context:] if args.context else []
+        room = scene.get("room") or {}
+        present = room.get("present_count")
+        alone = present == 0 if room.get("roster_source") == "presence" and present is not None else None
+        request = SidechatRequest(
+            agent=Agent(name=scene["agent"]), speaker=scene["speaker"], text=scene["utterance"],
+            history=[Turn(speaker=line["speaker"], text=line["text"], agent=line["role"] == "agent") for line in history],
+            facts=Facts(alone=alone),
+        )
+        answer = model.answer(request)
+        return {"score": answer.respond, "intent": answer.intent, "unclear": answer.unclear}
+
+    return predict, {"run_id": run_id, "input_version": config["input_version"],
+                     "onnxruntime": onnxruntime.__version__, "threads": args.threads,
+                     "manifest_sha256": digest(folder / "MANIFEST.json")}
+
+
+def score_sidechat(args):
+    if args.output.exists():
+        raise FileExistsError("prediction destination already exists")
+    source_hash = digest(args.scenes)
+    model, metadata = sidechat_model(args)
+    metadata.update(source_sha256=source_hash, candidate=args.identity, context=args.context,
+                    scorer_sha256=digest(__file__), continuation_seconds=args.continuation_seconds,
+                    solo_continuation_seconds=args.solo_continuation_seconds)
+    scored = skipped = 0
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            print(json.dumps({"metadata": metadata}), file=output)
+            for line_number, row in enumerate(json_lines(args.scenes), 1):
+                if not in_window(row, args):
+                    continue
+                scene = row["scene"]
+                if args.continuation_seconds is not None and (
+                        (scene.get("room") or {}).get("crowded") or not in_continuation(scene, args)):
+                    result = {"skipped": "outside_scoring_scope", "latency_ms": None}
+                    skipped += 1
+                else:
+                    started = time.perf_counter()
+                    try:
+                        result = model(scene)
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"Sidechat inference failed at scene line {line_number} ({type(error).__name__})"
+                        ) from None
+                    result["latency_ms"] = 1000 * (time.perf_counter() - started)
+                    scored += 1
+                print(json.dumps({"id": row["id"], **result}), file=output)
+            if not scored and not skipped:
+                raise ValueError("selected window contains no events")
+            if digest(args.scenes) != source_hash:
+                raise ValueError("replay scenes changed while scoring")
+            output.close()
+            os.link(temporary, args.output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    print(json.dumps({"scored": scored, "outside_scoring_scope": skipped}))
 
 
 def combine_orders(values):
@@ -312,7 +404,21 @@ def read_evaluation(args):
         for row in rows:
             baseline = reference[row["id"]]
             row.update(baseline=baseline["baseline"], reason=baseline["reason"])
+            if args.policy.startswith("reference"):
+                row["guards_pass"] = baseline["guards_pass"]
+                row["question_shortcut"] = baseline["question_shortcut"]
         metadata["baseline_sha256"] = digest(args.baseline)
+    if args.speech_overlap:
+        overlap = unique_rows(json_lines(args.speech_overlap))
+        for row in rows:
+            evidence = overlap[row["id"]]
+            if "at" in evidence and timestamp(evidence["at"]) != timestamp(row["at"]):
+                raise ValueError("speech overlap evidence timestamp does not match its scene")
+            value = evidence["others_speaking"]
+            if type(value) is not bool:
+                raise ValueError("speech overlap evidence must be a boolean for every selected event")
+            row["others_speaking"] = value
+        metadata["speech_overlap_sha256"] = digest(args.speech_overlap)
     sessions = defaultdict(list)
     session = 0
     for row in rows:
@@ -323,20 +429,39 @@ def read_evaluation(args):
     return metadata, sessions.values(), scores, labels
 
 
+def in_continuation(scene, args):
+    limit = args.continuation_seconds
+    if limit is None:
+        return True
+    speaker = scene["speaker"]
+    if args.solo_continuation_seconds is not None and not any(
+            line.get("role") == "human" and line["speaker"] != speaker for line in scene["history"][-8:]):
+        limit = args.solo_continuation_seconds
+    playback = scene.get("playback") or {}
+    elapsed = playback.get("ended_seconds_ago")
+    return (playback.get("state") == "completed" and playback.get("addressed_to") == speaker
+            and elapsed is not None and 0 <= elapsed <= limit)
+
+
 def permitted_score(row, result, args):
     scene = row["scene"]
-    playback = scene.get("playback") or {}
-    if args.policy == "guarded":
+    if args.policy.startswith("reference"):
+        if not row["guards_pass"]:
+            return None
+        if row["question_shortcut"] and (args.policy == "reference-first"
+                                        or args.policy == "reference" and result.get("score") is not None):
+            return 1.0
+    elif args.policy == "guarded":
         if (scene.get("room") or {}).get("crowded"):
             return None
-        if playback.get("state") == "in_progress_or_unconfirmed":
+        if (scene.get("playback") or {}).get("state") == "in_progress_or_unconfirmed":
             return None
-    if args.continuation_seconds is not None:
-        elapsed = playback.get("ended_seconds_ago")
-        if (playback.get("state") != "completed" or playback.get("addressed_to") != scene["speaker"]
-                or elapsed is None or not 0 <= elapsed <= args.continuation_seconds):
-            return None
-    return result.get("score")
+    if row.get("others_speaking") or not in_continuation(scene, args):
+        return None
+    value = result.get("score")
+    if value is None and "error" not in result:
+        raise ValueError("the comparison policy requires a score that the scoring run did not produce")
+    return value
 
 
 def evaluate_sessions(sessions, scores, labels, args):
@@ -381,7 +506,8 @@ def tune(args):
         candidate = (hits, -worst_wakes, threshold)
         if best is None or candidate > best:
             best = candidate
-    print(json.dumps({"metadata": metadata, "policy": args.policy, "continuation_seconds": args.continuation_seconds, "hours": hours,
+    print(json.dumps({"metadata": metadata, "policy": args.policy, "continuation_seconds": args.continuation_seconds,
+                      "solo_continuation_seconds": args.solo_continuation_seconds, "hours": hours,
                       "unnamed_positives": positive, "baseline_false_wakes": baseline_false,
                       "selected_threshold": best[2] if best else None,
                       "candidate_hits": best[0] if best else None}, indent=2))
@@ -413,7 +539,7 @@ def compare(args):
         "candidate": {"hits": new_hit, "false_wakes": new_wake, "false_wakes_per_hour": new_wake / hours if hours else None},
         "wakes_with_unknown_label": {"baseline": baseline_unknown, "candidate": candidate_unknown},
         "prediction_errors": errors, "threshold": args.threshold, "policy": args.policy,
-        "continuation_seconds": args.continuation_seconds,
+        "continuation_seconds": args.continuation_seconds, "solo_continuation_seconds": args.solo_continuation_seconds,
         "latency_ms_p50": statistics.median(latencies) if latencies else None,
         "latency_ms_p95": statistics.quantiles(latencies, n=20, method="inclusive")[-1] if len(latencies) > 1 else None,
         "choice_order_mean_probability_gap": statistics.mean(gaps) if gaps else None,
@@ -437,6 +563,12 @@ def main():
     scoring.add_argument("--order", choices=("forward", "reverse", "mean"), default="forward")
     scoring.add_argument("--form", choices=("dialogue", "target-first", "json"), default="target-first")
     scoring.add_argument("--batch-size", type=int, default=1, help="Local Laya batch size or concurrent HTTP requests")
+    sidechat = subcommands.add_parser("score-sidechat", help="Score with a local Sidechat int8 checkpoint")
+    sidechat.add_argument("--output", type=Path, required=True)
+    sidechat.add_argument("--model", type=Path, required=True, help="Local Sidechat checkpoint directory")
+    sidechat.add_argument("--identity", required=True, help="Pinned Sidechat runtime and checkpoint revisions")
+    sidechat.add_argument("--threads", type=int, choices=(1, 2, 4), default=1)
+    sidechat.add_argument("--context", type=int, choices=(0, 4, 8), default=8)
     tuning = subcommands.add_parser("tune", help="Select a threshold on a labelled development window")
     tuning.add_argument("--false-wakes-per-hour", type=float, default=0.1)
     comparison = subcommands.add_parser("compare")
@@ -445,22 +577,35 @@ def main():
         command.add_argument("--predictions", type=Path, required=True)
         command.add_argument("--labels", type=Path, required=True)
         command.add_argument("--baseline", type=Path, help="Optional current Audience rule replay for the same events")
-        command.add_argument("--policy", choices=("guarded", "score"), default="guarded")
-        command.add_argument("--continuation-seconds", type=int, choices=(10, 30, 120),
-                             help="Evaluate only follow-ups to agent playback addressed to the speaker")
-    for command in (scoring, tuning, comparison):
+        command.add_argument("--policy", choices=("guarded", "score", "reference-gates", "reference", "reference-first"),
+                             default="guarded", help="Use scene guards or preserve native guards and question handling")
+        command.add_argument("--speech-overlap", type=Path,
+                             help="Replay bridge overlap reports (id and others_speaking) as a guard on model-score wakes")
+    for command in (sidechat, tuning, comparison):
+        command.add_argument("--continuation-seconds", type=int, choices=(10, 30, 60, 120),
+                             help="Limit model wakes to follow-ups after playback addressed to this speaker")
+        command.add_argument("--solo-continuation-seconds", type=int, choices=(30, 60, 120),
+                             help="Extend the window if none of the last eight utterances came from another human")
+    for command in (scoring, sidechat, tuning, comparison):
         command.add_argument("--scenes", type=Path, required=True)
         command.add_argument("--start", type=timestamp)
         command.add_argument("--end", type=timestamp)
     args = parser.parse_args()
     if args.start is not None and args.end is not None and args.start >= args.end:
         parser.error("--start must be before --end")
+    if args.command in {"tune", "compare"} and args.policy.startswith("reference") and not args.baseline:
+        parser.error("reference policies require a native --baseline")
+    if args.command != "score" and args.solo_continuation_seconds is not None and (
+            args.continuation_seconds is None or args.solo_continuation_seconds < args.continuation_seconds):
+        parser.error("the solo window requires a continuation window at most as long")
     if args.command == "score":
         if not math.isfinite(args.timeout) or args.timeout <= 0:
             parser.error("timeout must be finite and positive")
         if not 1 <= args.batch_size <= (16 if args.endpoint else 64):
             parser.error("batch size must be 1–64 for local Laya and 1–16 for HTTP scoring")
         score(args)
+    elif args.command == "score-sidechat":
+        score_sidechat(args)
     elif args.command == "tune":
         if args.start is None or args.end is None:
             parser.error("tuning requires an explicit development window")

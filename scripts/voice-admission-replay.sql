@@ -1,6 +1,7 @@
 -- Export a private JSONL replay of one multi-user group voice binding with psql -X.
 -- Pass owner_id, binding_id, start_utc (inclusive), and end_utc (exclusive) as -v variables.
 -- Pass reference_only=true for a sidecar of retrospective native Audience rule inputs, never model inputs.
+-- Pass include_display_names=true to add bounded, single-line native names from the individual human events.
 -- An optional nonempty target_ids PostgreSQL UUID array restricts the targets without restricting their history.
 -- Redirect stdout to a private file. Speaker aliases are stable within the binding, but the transcript can identify people.
 -- This is a retained-data reconstruction. Current agent name and final event dispositions may differ from their historical
@@ -14,6 +15,10 @@
 \if :{?reference_only}
 \else
 \set reference_only false
+\endif
+\if :{?include_display_names}
+\else
+\set include_display_names false
 \endif
 \if :{?target_ids}
 \set replay_filter_targets true
@@ -64,6 +69,11 @@ WITH binding AS MATERIALIZED (
     GROUP BY e.native_user_id
 ), targets AS (
     SELECT e.id, b.id AS binding_id, b.owner_user_id, b.agent, b.agent_gender, sp.alias AS speaker,
+           CASE WHEN :'include_display_names'::boolean AND NOT :'reference_only'::boolean THEN
+               NULLIF(rtrim(left(btrim(regexp_replace(e.native_user_display_name COLLATE "C",
+                   U&'[\0001-\001F\007F-\009F\00A0\1680\2000-\200A\2028-\202F\205F\2066-\2069\3000]+',
+                   ' ', 'g')), 40)), '')
+           END AS speaker_name,
            e.content, e.created_at, COALESCE(e.occurred_at, e.created_at) AS at,
            e.status, e.disposition_detail
     FROM channel_inbound_events e
@@ -101,7 +111,8 @@ ELSE jsonb_build_object(
         'agent', t.agent, 'speaker', t.speaker, 'utterance', t.content,
         'history', ctx.history, 'playback', ctx.playback,
         'room', jsonb_build_object('roster_source', s.roster_source, 'present_count', s.present_count,
-            'active_speakers', s.active_speakers, 'crowded', s.crowded))) END
+            'active_speakers', s.active_speakers, 'crowded', s.crowded))
+        || jsonb_strip_nulls(jsonb_build_object('speaker_name', t.speaker_name))) END
 FROM targets t
 LEFT JOIN channel_addressee_scores s ON s.event_id = t.id AND s.binding_id = t.binding_id AND s.owner_user_id = t.owner_user_id
 CROSS JOIN LATERAL (
@@ -137,7 +148,12 @@ CROSS JOIN LATERAL (
         ORDER BY heard_at DESC, o.id DESC
         LIMIT 8
     ), earlier_humans AS (
-        SELECT e.id, COALESCE(e.occurred_at, e.created_at) AS at, sp.alias AS speaker, e.content
+        SELECT e.id, COALESCE(e.occurred_at, e.created_at) AS at, sp.alias AS speaker, e.content,
+               CASE WHEN :'include_display_names'::boolean AND NOT :'reference_only'::boolean THEN
+                   NULLIF(rtrim(left(btrim(regexp_replace(e.native_user_display_name COLLATE "C",
+                       U&'[\0001-\001F\007F-\009F\00A0\1680\2000-\200A\2028-\202F\205F\2066-\2069\3000]+',
+                       ' ', 'g')), 40)), '')
+               END AS speaker_name
         FROM channel_inbound_events e
         JOIN speakers sp ON sp.native_user_id = e.native_user_id
         WHERE e.binding_id = t.binding_id AND e.owner_user_id = t.owner_user_id
@@ -150,10 +166,10 @@ CROSS JOIN LATERAL (
         ORDER BY at DESC, e.id DESC
         LIMIT 16
     ), history AS (
-        SELECT h.id, h.at, h.speaker, h.content, 'human' AS role, NULL::text AS addressed_to
+        SELECT h.id, h.at, h.speaker, h.content, 'human' AS role, NULL::text AS addressed_to, h.speaker_name
         FROM earlier_humans h
         UNION ALL
-        SELECT r.id, r.heard_at, t.agent, r.content, 'agent', r.addressed_to
+        SELECT r.id, r.heard_at, t.agent, r.content, 'agent', r.addressed_to, NULL::text AS speaker_name
         FROM recent_replies r
         -- A stored terminal reply can exceed the renderer's 4,000 UTF-16 character speech budget. A UTF-8
         -- byte count at or below it proves this text alone could not exceed that budget.
@@ -162,7 +178,8 @@ CROSS JOIN LATERAL (
     )
     SELECT (SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
                     'speaker', h.speaker, 'text', h.content, 'seconds_ago', extract(epoch FROM t.at - h.at),
-                    'role', h.role, 'addressed_to', h.addressed_to)) ORDER BY h.at, h.role, h.id), '[]'::jsonb)
+                    'role', h.role, 'addressed_to', h.addressed_to, 'speaker_name', h.speaker_name))
+                ORDER BY h.at, h.role, h.id), '[]'::jsonb)
             FROM history h) AS history,
            (SELECT jsonb_build_object('state', playback_state,
                     'started_seconds_ago', extract(epoch FROM t.at - first_audio_at),

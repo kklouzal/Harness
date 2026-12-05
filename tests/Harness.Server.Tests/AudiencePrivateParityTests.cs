@@ -144,8 +144,9 @@ public sealed class AudiencePrivateParityTests
                     var at = source.GetProperty("at").GetDateTimeOffset();
                     Assert.True(id == reference.GetProperty("id").GetGuid() && at == reference.GetProperty("at").GetDateTimeOffset(),
                         $"Scene and reference event or timestamp differs at line {count + 1}.");
-                    var reason = ReplayVoiceReason(source, reference.GetProperty("reference"), threshold);
-                    output.WriteLine(JsonSerializer.Serialize(new { id, baseline = reason == "none" ? "ignore" : "respond", reason }));
+                    var (reason, guardsPass, questionShortcut) = ReplayVoiceDecision(source, reference.GetProperty("reference"), threshold);
+                    output.WriteLine(JsonSerializer.Serialize(new { id, baseline = reason == "none" ? "ignore" : "respond", reason,
+                        guards_pass = guardsPass, question_shortcut = questionShortcut }));
                     count++;
                 }
                 Assert.False(referenceRows.MoveNext(), "The reference file has more lines than the scene file.");
@@ -159,16 +160,14 @@ public sealed class AudiencePrivateParityTests
         }
     }
 
-    private static string ReplayVoiceReason(JsonElement row, JsonElement reference, double threshold)
+    private static (string Reason, bool GuardsPass, bool QuestionShortcut) ReplayVoiceDecision(
+        JsonElement row, JsonElement reference, double threshold)
     {
         var scene = row.GetProperty("scene");
         var text = scene.GetProperty("utterance").GetString()!;
         var agent = scene.GetProperty("agent").GetString()!;
         if (ChannelAgentNameMatcher.Classify(text, agent, speech: true) == ChannelNameUse.Called)
-            return "call";
-        var answer = row.GetProperty("audience");
-        if (answer.ValueKind != JsonValueKind.Object || answer.GetProperty("probability").ValueKind != JsonValueKind.Number)
-            return "none";
+            return ("call", true, false);
 
         var at = row.GetProperty("at").GetDateTime();
         DateTime? At(JsonElement item, string property) => item.GetProperty(property).ValueKind == JsonValueKind.Number
@@ -183,8 +182,14 @@ public sealed class AudiencePrivateParityTests
         var crowd = new ShadowCrowd(null, 0, scene.GetProperty("room").GetProperty("crowded").ValueKind == JsonValueKind.True);
         var candidate = new ShadowScene("voice", agent, scene.GetProperty("speaker").GetString()!, text, at, [], earlier, reply,
             Crowd: crowd, AgentGender: reference.GetProperty("agent_gender").GetString());
-        return ChannelAudienceAdmission.Admits(candidate, answer.GetProperty("probability").GetDouble(),
-            answer.GetProperty("agent_top").ValueKind == JsonValueKind.True, threshold) ? ChannelAudienceAdmission.LiveReason : "none";
+        // Extreme scores isolate the deterministic guards and the question shortcut in the real admission rule.
+        var guardsPass = ChannelAudienceAdmission.Admits(candidate, 1, true, threshold);
+        var questionShortcut = ChannelAudienceAdmission.Admits(candidate, 0, false, threshold);
+        var answer = row.GetProperty("audience");
+        var admits = answer.ValueKind == JsonValueKind.Object && answer.GetProperty("probability").ValueKind == JsonValueKind.Number
+            && ChannelAudienceAdmission.Admits(candidate, answer.GetProperty("probability").GetDouble(),
+                answer.GetProperty("agent_top").ValueKind == JsonValueKind.True, threshold);
+        return (admits ? ChannelAudienceAdmission.LiveReason : "none", guardsPass, questionShortcut);
     }
 
     /// <summary>
