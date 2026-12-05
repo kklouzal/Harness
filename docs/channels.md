@@ -490,7 +490,8 @@ certificate whose IP subject alternative name matches the configured origin. For
 certificate inside Harness and set `Channels__Sidechat__TrustedRootFile` to that PEM or DER file. This setting trusts
 that CA for the scorer connection. With the setting unset, the client uses system trust. Serve any intermediate
 certificates with the HTTPS leaf and keep the CA private key outside the container. A scorer on the same host may
-use HTTP on loopback. An empty binding list selects the existing Audience path.
+use HTTP on loopback. An empty binding list selects Audience for new decisions. With voice scoring still enabled,
+an unchanged utterance already waiting to be answered keeps its admission decision when the selected scorer changes.
 
 Sidechat uses the existing crowd, third-person mention and playback guards. A clear answer to the agent's question
 can pass immediately. For model scoring, there must be no bridge-reported overlapping speaker and confirmed playback
