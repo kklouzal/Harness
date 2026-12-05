@@ -298,6 +298,8 @@ an addressee model that reads the line, who might be addressed and the last few 
 for each of them, whether it is unclear and whether it is for the whole group. A binding's
 [Audience threshold](#audience-threshold) acts on the score before admission decides; every other score is recorded after
 the decision and changes nothing. Each is shown in the conversation as [channel chatter](#channel-chatter).
+The [offline voice replay](../scripts/voice-admission-replay.md) compares self-hosted candidate models on the same retained
+voice sessions and independent labels.
 
 - **Runtime.** In the server, on the CPU with ONNX Runtime 1.31.1 (`Microsoft.ML.OnnxRuntime`): the 16-bit graphs
   `encoder_fp16.onnx` and `head_fp16.onnx`, `tokenizer.json` and `config.json` (temperatures person 1.0, unclear 1.45,
