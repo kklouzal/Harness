@@ -147,13 +147,15 @@ internal static class ChannelAddressedTurns
         await using var command = new NpgsqlCommand(editedContent is null
             ? """
               UPDATE channel_inbound_events
-              SET content=NULL, native_attachments='[]'::jsonb, disposition='message_deleted', updated_at=clock_timestamp()
+              SET content=NULL, native_attachments='[]'::jsonb, voice_others_speaking=NULL,
+                  disposition='message_deleted', updated_at=clock_timestamp()
               WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND source_mutation_revision=@revision
               RETURNING source_mutation_revision;
               """
             : """
               UPDATE channel_inbound_events
-              SET content=@content, native_attachments=@attachments::jsonb, turn_revision=turn_revision + 1,
+              SET content=@content, native_attachments=@attachments::jsonb, voice_others_speaking=NULL,
+                  turn_revision=turn_revision + 1,
                   status='received', disposition='message_edited', available_at=clock_timestamp(), lease_until=NULL,
                   updated_at=clock_timestamp()
               WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND context_event_id IS NULL

@@ -474,6 +474,29 @@ message anyway and the threshold does nothing.
   live verdict only while the binding, locked, still has a threshold. Two server processes could still both score one
   message: the first row stays.
 
+### Sidechat voice admission
+
+An operator can select Sidechat for specific multi-user Cloak voice bindings. A binding is eligible when it requires
+the agent's name and has the evaluated Audience setting of 99 percent. An original utterance with an overlap
+observation uses Sidechat for the live model decision. Text, edited utterances, other threshold settings, and voice
+utterances without the bridge observation use their existing admission path. Explicit name calls and voice stop
+phrases are handled before Sidechat.
+
+Start the pinned CPU scorer with the isolated setup in [voice-sidechat-setup.sh](../scripts/voice-sidechat-setup.sh).
+Set `HARNESS_SIDECHAT_API_KEY` on the scorer and supply the same secret to Harness as `Channels__Sidechat__ApiKey`.
+Set `Channels__Sidechat__Endpoint` to the scorer's origin and list the exact binding UUIDs in
+`Channels__Sidechat__BindingIds__0`, `Channels__Sidechat__BindingIds__1`, and so on. Use HTTPS with a trusted
+certificate on the private network. A scorer on the same host may use HTTP on loopback. An empty list selects the
+existing Audience path.
+
+Sidechat uses the existing crowd, third-person mention and playback guards. A clear answer to the agent's question
+can pass immediately. For model scoring, there must be no bridge-reported overlapping speaker and confirmed playback
+to the same speaker within ten seconds, or within sixty seconds if none of the eight history lines contains another
+human speaker. The model uses its separately evaluated score threshold. Each score has the existing live scene and
+model deadline, and failed or late inference leaves the name rule in charge. Sidechat records its model decision and
+model version separately from Audience's background addressee probabilities. The chatter view identifies a turn
+admitted by Sidechat. See the [offline replay guide](../scripts/voice-admission-replay.md).
+
 ### Channel chatter
 
 In the web, a multi-user conversation bound to a Cloak channel can show the binding's other messages that did not reach

@@ -561,6 +561,7 @@ internal sealed class ChannelAddresseeShadowWorker(
                 var live = new ShadowLive(item.Admitted,
                     !item.Admitted ? item.Detail == ChannelAgentNameMatcher.NameMentionedDetail ? "mention" : "none"
                     : item.Detail == ChannelAudienceAdmission.LiveReason ? ChannelAudienceAdmission.LiveReason
+                    : item.Detail == VoiceSidechatAdmission.LiveReason ? VoiceSidechatAdmission.LiveReason
                     : item.Native ? "native"
                     : ChannelAgentNameMatcher.Classify(item.Content, binding.AgentName, speech: binding.ChannelMode == "voice") == ChannelNameUse.Called ? "call" : "always");
                 var request = ChannelAddresseeRequests.Build(scene);
@@ -683,7 +684,8 @@ internal sealed class ChannelAddresseeShadowWorker(
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND NOT EXISTS (SELECT 1 FROM channel_addressee_scores s WHERE s.event_id=e.id
                   AND (s.live_decision='respond') = (e.status='admitted')
-                  AND (s.live_reason='audience') = (e.status='admitted' AND e.disposition_detail IS NOT DISTINCT FROM 'audience'))
+                  AND (s.live_reason='audience') = (e.status='admitted' AND e.disposition_detail IS NOT DISTINCT FROM 'audience')
+                  AND (s.live_reason='sidechat') = (e.status='admitted' AND e.disposition_detail IS NOT DISTINCT FROM 'sidechat'))
             ORDER BY e.created_at, e.id
             LIMIT @limit;
             """, connection);
@@ -813,7 +815,8 @@ internal sealed class ChannelAddresseeShadowWorker(
                 live_reason=EXCLUDED.live_reason, history_lines=EXCLUDED.history_lines, error=EXCLUDED.error,
                 roster_source=EXCLUDED.roster_source, present_count=EXCLUDED.present_count, active_speakers=EXCLUDED.active_speakers, crowded=EXCLUDED.crowded
             WHERE channel_addressee_scores.live_decision <> EXCLUDED.live_decision
-                OR (channel_addressee_scores.live_reason = 'audience') <> (EXCLUDED.live_reason = 'audience');
+                OR (channel_addressee_scores.live_reason = 'audience') <> (EXCLUDED.live_reason = 'audience')
+                OR (channel_addressee_scores.live_reason = 'sidechat') <> (EXCLUDED.live_reason = 'sidechat');
             """, connection);
         command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("text", scene.Text);

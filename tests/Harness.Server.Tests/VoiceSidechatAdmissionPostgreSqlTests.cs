@@ -1,0 +1,182 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using NpgsqlTypes;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class ChannelTransportPostgreSqlTests
+{
+    public sealed class VoiceSidechatAdmissionPostgreSqlTests
+    {
+        [PostgreSqlFact]
+        public async Task SidechatReplacesTheSelectedVoiceGateAndRecordsItsOwnDecision()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"voice-sidechat-{Guid.NewGuid():N}", "Voice Sidechat"), token);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var selected = await PostgresTestSupport.CreateConversation(client);
+                var unselected = await PostgresTestSupport.CreateConversation(client);
+                var selectedAccount = Guid.NewGuid();
+                var unselectedAccount = Guid.NewGuid();
+                var selectedBinding = Guid.NewGuid();
+                var unselectedBinding = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, selectedAccount, selectedBinding, selected.AgentId, selected.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                await InsertRoutingAsync(connectionString, owner.Id, unselectedAccount, unselectedBinding, unselected.AgentId, unselected.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, """
+                    UPDATE agents SET name='Nova' WHERE id=@id;
+                    UPDATE channel_bindings SET audience_threshold=0.99 WHERE agent_id=@id;
+                    """, selected.AgentId);
+                await ExecuteAsync(connectionString, "UPDATE channel_bindings SET audience_threshold=0.99 WHERE id=@id", unselectedBinding);
+
+                const string key = "test-sidechat-token";
+                var requests = new ConcurrentQueue<(string Method, string? Path, string Authorization, JsonElement Body)>();
+                await using var scorer = await LoopbackHttpServer.StartAsync(async context =>
+                {
+                    using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+                    requests.Enqueue((context.Request.Method, context.Request.Path.Value,
+                        context.Request.Headers.Authorization.ToString(), body.RootElement.Clone()));
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        score = VoiceSidechatPolicy.Threshold,
+                        model_revision = VoiceSidechatClient.ModelRevision,
+                    }, context.RequestAborted);
+                });
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString,
+                    ["Channels:Audience:LiveTimeoutMilliseconds"] = "2000",
+                    ["Channels:Sidechat:BindingIds:0"] = selectedBinding.ToString("D"),
+                    ["Channels:Sidechat:Endpoint"] = scorer.BaseAddress.ToString(),
+                    ["Channels:Sidechat:ApiKey"] = key,
+                }).Build();
+                var roster = factory.Services.GetRequiredService<AudienceRoster>();
+                using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System);
+                var legacy = new FakeAudienceModel { Respond = request => FakeAudienceModel.Answer(request, 0.999, 0.01) };
+                var audience = new ChannelAudienceAdmission(configuration, legacy,
+                    factory.Services.GetRequiredService<UserNotificationBroadcaster>(), TimeProvider.System,
+                    NullLogger<ChannelAudienceAdmission>.Instance, roster, sidechat);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = CreateAudienceInboxWorker(factory, inbox, audience);
+                // The synthetic audio sequence starts after the route generations created above. Give each event
+                // its logical timestamp so process speed cannot accidentally exhaust the continuation window.
+                var epoch = DateTime.UtcNow;
+                async Task<ChannelInboundReceipt> SayAsync(Guid accountId, string id, string text, int milliseconds, bool overlap)
+                {
+                    var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                        JsonSerializer.SerializeToElement(new { }));
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text) with
+                    {
+                        ChannelMode = "voice",
+                        OccurredAt = epoch.AddMilliseconds(milliseconds),
+                        VoiceOthersSpeaking = overlap,
+                    }, token);
+                    var receipt = Require(await inbox.ClaimAsync(token));
+                    Assert.Equal(accountId, receipt.AccountId);
+                    Assert.Equal(overlap, receipt.VoiceOthersSpeaking);
+                    await worker.ProcessAsync(receipt, token);
+                    return receipt;
+                }
+
+                var called = await SayAsync(selectedAccount, "named", "Nova, what's the weather?", 0, false);
+                Assert.Equal("admitted/-", await Status(connectionString, called.Id));
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_voice_sidechat_scores WHERE event_id=@id", called.Id));
+                Assert.Empty(requests);
+                Assert.Equal(0, legacy.Calls);
+                var run = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", called.Id);
+                const string playedReply = "The weather is sunny.";
+                await CompleteRunAsync(connectionString, run, owner.Id, selected.Id, playedReply);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync(token);
+                    await using var command = new NpgsqlCommand("""
+                        INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                            native_scope_id, native_conversation_id, content, status, first_audio_at, completed_at, created_at)
+                        SELECT gen_random_uuid(), owner_user_id, account_id, binding_id, id, run_id,
+                            native_scope_id, native_conversation_id, @reply, 'played',
+                            @at + interval '2 milliseconds', @at + interval '3 milliseconds', @at + interval '1 millisecond'
+                        FROM channel_inbound_events WHERE id=@id;
+                        """, connection);
+                    command.Parameters.AddWithValue("id", called.Id);
+                    command.Parameters.AddWithValue("reply", playedReply);
+                    command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, epoch);
+                    Assert.Equal(1, await command.ExecuteNonQueryAsync(token));
+                }
+
+                var overlapped = await SayAsync(selectedAccount, "overlap", "Maybe elsewhere.", 5, true);
+                Assert.Equal("ignored/-", await Status(connectionString, overlapped.Id));
+                Assert.Equal("overlap/false/false/-", await Decision(connectionString, overlapped.Id));
+                Assert.Empty(requests);
+
+                const string followup = "What about tomorrow?";
+                var followed = await SayAsync(selectedAccount, "follow", followup, 7, false);
+                Assert.Equal("admitted/sidechat", await Status(connectionString, followed.Id));
+                Assert.Equal("scored/true/true/sidechat", await Decision(connectionString, followed.Id));
+                Assert.Equal(VoiceSidechatClient.ModelRevision, await ScalarAsync<string>(connectionString,
+                    "SELECT model_revision FROM channel_voice_sidechat_scores WHERE event_id=@id", followed.Id));
+                Assert.Equal(VoiceSidechatPolicy.Threshold, await ScalarAsync<double>(connectionString,
+                    "SELECT score FROM channel_voice_sidechat_scores WHERE event_id=@id", followed.Id));
+                var request = Assert.Single(requests);
+                Assert.Equal(("POST", VoiceSidechatClient.ScorePath, "Bearer " + key), (request.Method, request.Path, request.Authorization));
+                Assert.Equal("Nova", request.Body.GetProperty("agent").GetString());
+                Assert.Equal(followup, request.Body.GetProperty("utterance").GetString());
+                var speaker = request.Body.GetProperty("speaker").GetString();
+                Assert.NotEqual("allowed", speaker);
+                var history = request.Body.GetProperty("history").EnumerateArray().ToArray();
+                Assert.Equal(new[] { "human", "agent", "human" }, history.Select(turn => turn.GetProperty("role").GetString()));
+                Assert.Equal(playedReply, history[1].GetProperty("text").GetString());
+                Assert.Equal(speaker, history[0].GetProperty("speaker").GetString());
+                Assert.Equal(speaker, history[2].GetProperty("speaker").GetString());
+                Assert.Equal(0, legacy.Calls);
+
+                var preserved = await SayAsync(unselectedAccount, "legacy", "Anyone here?", 8, false);
+                Assert.Equal("admitted/audience", await Status(connectionString, preserved.Id));
+                Assert.Equal(1, legacy.Calls);
+                Assert.Single(requests);
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_voice_sidechat_scores WHERE event_id=@id", preserved.Id));
+
+                var waiting = await SayAsync(selectedAccount, "waiting", "Is it sunny next week too?", 9, false);
+                Assert.Equal("received/sidechat", await Status(connectionString, waiting.Id));
+                Assert.Equal(2, requests.Count);
+                // An earlier claim can record a model decline while an explicit address admitted the
+                // turn. That first audit must not override a later committed Sidechat wake on retry.
+                await ExecuteAsync(connectionString, """
+                    UPDATE channel_voice_sidechat_scores SET admits=FALSE, score=0.01, disposition_detail=NULL WHERE event_id=@id;
+                    UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id;
+                    """, waiting.Id);
+                var followedRun = await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", followed.Id);
+                await CompleteRunAsync(connectionString, followedRun, owner.Id, selected.Id, "Sunny tomorrow.");
+                var retried = Require(await inbox.ClaimAsync(token));
+                Assert.Equal(waiting.Id, retried.Id);
+                await worker.ProcessAsync(retried, token);
+                Assert.Equal("admitted/sidechat", await Status(connectionString, waiting.Id));
+                Assert.Equal(2, requests.Count);
+                Assert.Equal(1, legacy.Calls);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        private static Task<string> Status(string connectionString, Guid id) => ScalarAsync<string>(connectionString,
+            "SELECT status || '/' || COALESCE(disposition_detail, '-') FROM channel_inbound_events WHERE id=@id", id);
+
+        private static Task<string> Decision(string connectionString, Guid id) => ScalarAsync<string>(connectionString, """
+            SELECT decision || '/' || admits::text || '/' || responded::text || '/' || COALESCE(disposition_detail, '-')
+            FROM channel_voice_sidechat_scores WHERE event_id=@id;
+            """, id);
+    }
+}

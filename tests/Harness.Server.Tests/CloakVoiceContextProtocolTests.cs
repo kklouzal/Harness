@@ -48,6 +48,18 @@ public sealed class CloakVoiceContextProtocolTests
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData("false", null)]
+    [InlineData(null, null)]
+    public void VoiceOverlapDistinguishesObservedQuietFromMissingEvidence(object? value, bool? expected)
+    {
+        var input = Envelope();
+        if (value is not null) input["turn"] = new { othersSpeaking = value };
+        Assert.Equal(expected, CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).OthersSpeaking);
+    }
+
+    [Theory]
     [InlineData("live")]
     [InlineData("shadow")]
     [InlineData("off")]

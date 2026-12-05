@@ -22,6 +22,7 @@ export const ChatterScoreLine = memo(function ChatterScoreLine({ score }: { scor
       {score.toGroup !== null && <span title="Probability that the message was addressed to the whole group">group {formatProbability(score.toGroup)}</span>}
       <span className="chatter-decision" data-decision={decisions.live}>
         Live: {decisions.live}{decisions.liveReason === 'audience' && <span className="chatter-decision-reason"> (Audience)</span>}
+        {decisions.liveReason === 'sidechat' && <span className="chatter-decision-reason"> (Sidechat)</span>}
       </span>
       {score.roster?.crowded && <span className="chatter-score-crowded" title="Too many people for Audience: its threshold does not admit such a message">crowded</span>}
     </summary>

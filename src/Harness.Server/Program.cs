@@ -261,6 +261,7 @@ builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddSingleton(sp => AudienceModelHost.FromConfiguration(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<IAudienceLiveModel, AudienceLiveModel>();
+builder.Services.AddSingleton<VoiceSidechatAdmission>();
 builder.Services.AddSingleton<ChannelAudienceAdmission>();
 builder.Services.AddSingleton<ChannelAddresseeShadowWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelAddresseeShadowWorker>());

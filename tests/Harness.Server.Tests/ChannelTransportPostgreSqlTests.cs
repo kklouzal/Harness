@@ -1693,8 +1693,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     JsonSerializer.SerializeToElement(new { }));
                 var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
                 await inbox.ReceiveAsync(account, Envelope("transcript-edit", "allowed", "Runner, please help") with
-                { ChannelMode = "voice" }, CancellationToken.None);
+                { ChannelMode = "voice", VoiceOthersSpeaking = false }, CancellationToken.None);
                 var stale = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(false, stale.VoiceOthersSpeaking);
                 await factory.Services.GetRequiredService<ChannelMessageMutationService>().ReceiveAsync(account,
                     new("transcript-edit:mutation", "edit", "transcript-edit", "server", "channel", "ordinary speech"),
                     CancellationToken.None);
@@ -1702,6 +1703,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await worker.ProcessAsync(stale, CancellationToken.None);
                 var current = Require(await inbox.ClaimAsync(CancellationToken.None));
                 Assert.True(current.TurnRevision > stale.TurnRevision);
+                Assert.Null(current.VoiceOthersSpeaking);
                 await worker.ProcessAsync(current, CancellationToken.None);
                 Assert.Equal("agent_name_not_present", await ScalarAsync<string>(connectionString,
                     "SELECT disposition FROM channel_inbound_events WHERE id=@id", current.Id));
@@ -1776,12 +1778,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var account = new ChannelAccountContext(accountId, owner.Id,
                     CloakChannelAdapter.Type,
                     System.Text.Json.JsonSerializer.SerializeToElement(new { }));
-                await inbox.ReceiveAsync(account,
-                    Envelope("utterance", "allowed", "hello from voice") with
-                    {
-                        ChannelMode = "voice"
-                    }, CancellationToken.None);
+                var utterance = Envelope("utterance", "allowed", "hello from voice") with
+                {
+                    ChannelMode = "voice",
+                    VoiceOthersSpeaking = true,
+                };
+                await inbox.ReceiveAsync(account, utterance, CancellationToken.None);
+                // A duplicate observation cannot rewrite the first accepted overlap evidence.
+                await inbox.ReceiveAsync(account, utterance with { VoiceOthersSpeaking = false }, CancellationToken.None);
                 var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(true, receipt.VoiceOthersSpeaking);
                 await worker.ProcessAsync(receipt, CancellationToken.None);
                 var runId = await ScalarAsync<Guid>(connectionString,
                     "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
@@ -1808,6 +1814,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         ChannelMode = "voice"
                     }, CancellationToken.None);
                 var secondReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.Null(secondReceipt.VoiceOthersSpeaking);
                 await worker.ProcessAsync(secondReceipt, CancellationToken.None);
                 var secondRunId = await ScalarAsync<Guid>(connectionString,
                     "SELECT run_id FROM channel_inbound_events WHERE id=@id", secondReceipt.Id);
