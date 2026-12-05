@@ -1,6 +1,6 @@
 # Storage-mount helper (docs/remote-storage.md): the only privileged Harness component.
 # It mounts per-project NFS/SMB shares at /srv/harness/workspaces/users/<owner>/projects/<project-id>
-# on k8s-cp-03 for the Harness server Pod and that owner's Pod on the same node, which see them through
+# on k8s-wk-01 for the Harness server Pod and that owner's Pod on the same node, which see them through
 # HostToContainer propagation. It has no network listener, no Kubernetes API access and no
 # Service; the server reaches it over the Unix socket in /run/harness-storage on the node.
 apiVersion: v1
@@ -55,7 +55,7 @@ spec:
     spec:
       # The node holding the workspace hostPath (workspace-storage.yaml) and the server Pod.
       nodeSelector:
-        kubernetes.io/hostname: k8s-cp-03
+        kubernetes.io/hostname: k8s-wk-01
       serviceAccountName: harness-storage-helper
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -81,7 +81,7 @@ spec:
             # own addresses are derived from the helper's interfaces at mount time; listing all nodes
             # here also refuses shares that name another node.
             - name: HARNESS_STORAGE_NODE_ADDRESSES
-              value: 172.16.0.10,172.16.0.11,172.16.0.12
+              value: 172.16.0.10,172.16.0.11,172.16.0.12,172.16.0.101
           resources:
             requests:
               cpu: 10m
