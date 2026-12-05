@@ -43,7 +43,7 @@ internal sealed class VoiceSidechatAdmission : IDisposable
         if (section["FirstContactEnabled"] is { } firstContactEnabled
             && !bool.TryParse(firstContactEnabled, out _firstContactEnabled))
             throw new InvalidOperationException("Channels:Sidechat:FirstContactEnabled must be true or false.");
-        _client = new VoiceSidechatClient(endpoint, apiKey);
+        _client = new VoiceSidechatClient(endpoint, apiKey, section["TrustedRootFile"]);
     }
 
     /// <summary>Recheck against the locked binding before using a decision from outside the admission transaction.</summary>

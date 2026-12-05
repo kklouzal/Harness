@@ -486,8 +486,11 @@ Start the pinned CPU scorer with the isolated setup in [voice-sidechat-setup.sh]
 Set `HARNESS_SIDECHAT_API_KEY` on the scorer and supply the same secret to Harness as `Channels__Sidechat__ApiKey`.
 Set `Channels__Sidechat__Endpoint` to the scorer's origin and list the exact binding UUIDs in
 `Channels__Sidechat__BindingIds__0`, `Channels__Sidechat__BindingIds__1`, and so on. Use HTTPS with a trusted
-certificate on the private network. A scorer on the same host may use HTTP on loopback. An empty list selects the
-existing Audience path.
+certificate whose IP subject alternative name matches the configured origin. For a private CA, mount its public CA
+certificate inside Harness and set `Channels__Sidechat__TrustedRootFile` to that PEM or DER file. This setting trusts
+that CA for the scorer connection. With the setting unset, the client uses system trust. Serve any intermediate
+certificates with the HTTPS leaf and keep the CA private key outside the container. A scorer on the same host may
+use HTTP on loopback. An empty binding list selects the existing Audience path.
 
 Sidechat uses the existing crowd, third-person mention and playback guards. A clear answer to the agent's question
 can pass immediately. For model scoring, there must be no bridge-reported overlapping speaker and confirmed playback
