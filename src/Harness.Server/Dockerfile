@@ -452,6 +452,8 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
 COPY --from=build /app .
 COPY --from=bash-parser /opt/harness-bash-parser/libharness_bash.so /app/libharness_bash.so
 # The pinned Sidechat continuation model uses the server's existing ONNX Runtime CPU provider.
+# Create the directories before ADD applies its file mode.
+RUN install -d -m 0755 /app/SidechatModel /app/SidechatFirstContactModel
 ADD --chmod=0644 --checksum=sha256:2d5f6336d8f712745d038a7915d38f324605da2a83345d9da34ad11ccacc7710 \
     https://huggingface.co/pipecat-ai/sidechat/resolve/06f691ec63b3a4b6a522116d555156ac81e2e31f/agent-1x/config.json \
     /app/SidechatModel/config.json
