@@ -26,6 +26,7 @@ public sealed class EsphomeVoiceRuntimeTests
     [InlineData("https://private@harness.example/", false)]
     [InlineData("https://harness.example/subpath", false)]
     [InlineData("https://harness.example/?secret=abc", false)]
+    [InlineData("https://[fd00::1]/", false)]
     public void PlaybackRequiresAnHttpsOrigin(string address, bool accepted) =>
         Assert.Equal(accepted, EsphomeReplyAudio.ReadBaseUri(address) is not null);
 
@@ -41,7 +42,7 @@ public sealed class EsphomeVoiceRuntimeTests
     }
 
     [Fact]
-    public void ReplyTicketIsSingleUseAndScopedToTheDeviceRevision()
+    public void ReplyTicketAllowsFirmwareRetriesAndIsScopedToTheDeviceRevision()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["VoiceDevices:PlaybackBaseUrl"] = "https://harness.example/" }).Build();
@@ -49,14 +50,21 @@ public sealed class EsphomeVoiceRuntimeTests
         var device = new EsphomeVoiceRegistration(Guid.NewGuid(), Guid.NewGuid(), "Echo", "192.168.1.4", 6053,
             Guid.NewGuid(), Guid.NewGuid(), true, [], false, "agent", ["stop"], [], Guid.NewGuid());
         var turn = Guid.NewGuid();
-        var url = replies.Publish(device, turn, [42]);
+        var run = Guid.NewGuid();
+        var url = replies.Publish(device, turn, run, [42]);
         Assert.NotNull(url);
         var token = new Uri(url).Segments[^1];
         replies.Revoke(device.Id, Guid.NewGuid(), turn);
-        Assert.Equal(device.OwnerUserId, replies.Take(token)?.Owner);
-        Assert.Null(replies.Take(token));
-        var next = new Uri(replies.Publish(device, turn, [43])!).Segments[^1];
+        for (var attempt = 0; attempt < 7; attempt++)
+        {
+            var reply = Assert.IsType<EsphomeReplyAudio.Reply>(replies.TryFetch(token));
+            Assert.Equal(device.OwnerUserId, reply.Owner);
+            Assert.Equal(run, reply.Run);
+        }
+        Assert.Null(replies.TryFetch(token));
+        var next = new Uri(replies.Publish(device, turn, run, [43])!).Segments[^1];
+        Assert.NotNull(replies.TryFetch(next));
         replies.Revoke(device.Id, device.Revision, turn);
-        Assert.Null(replies.Take(next));
+        Assert.Null(replies.TryFetch(next));
     }
 }

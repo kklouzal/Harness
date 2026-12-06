@@ -21,19 +21,22 @@ internal sealed class EsphomeVoiceRuntime(
     // Registered before RunWorker. A voice turn has no transport session to reply to across a server restart.
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        await turns.RetireOrphansAsync(cancellationToken);
+        await turns.RetireUnsettledAsync(starting: true, cancellationToken);
         await base.StartAsync(cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!audio.Configured) return;
         try
         {
             using var timer = new PeriodicTimer(ReconcileInterval);
             do
             {
-                try { await ReconcileAsync(stoppingToken); }
+                try
+                {
+                    if (audio.Configured) await ReconcileAsync(stoppingToken);
+                    await turns.RetireUnsettledAsync(starting: false, stoppingToken);
+                }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     logger.LogWarning("ESPHome voice reconciliation failed ({FailureType}).", e.GetType().Name);
@@ -49,7 +52,7 @@ internal sealed class EsphomeVoiceRuntime(
     {
         var desired = new Dictionary<Guid, EsphomeVoiceRegistration>();
         var observed = new HashSet<Guid>();
-        foreach (var owner in await AccountDirectory.ActiveOwnersAsync(_connectionString, token))
+        foreach (var owner in await AccountDirectory.OwnersWithEnabledEsphomeVoiceAsync(_connectionString, token))
         {
             foreach (var device in await devices.ReadEnabledAsync(owner, token))
             {
@@ -159,7 +162,18 @@ internal sealed class EsphomeVoiceRuntime(
                         presence.Set(device.Id, device.Revision, state, state == "offline" ? "ESPHome is disconnected." : null);
                         break;
                     case "utterance":
-                        if (!ready || turn is not null) throw new InvalidDataException("Unexpected ESPHome turn.");
+                        if (!ready) throw new InvalidDataException("Unexpected ESPHome turn.");
+                        // The peer clears its cancelled turn before our database cleanup necessarily finishes.
+                        // Settle the old turn before either task can write to the bridge's input.
+                        if (turn is not null)
+                        {
+                            await turnLifetime!.CancelAsync();
+                            await turn;
+                            turnLifetime.Dispose();
+                            turnLifetime = null;
+                            turn = null;
+                        }
+                        audio.Revoke(device.Id, device.Revision, currentTurn);
                         currentTurn = message.GetProperty("turnId").GetGuid();
                         var pcm = message.GetProperty("pcm").GetBytesFromBase64();
                         if (currentTurn == Guid.Empty || pcm.Length is 0 or > EsphomeVoiceTurns.MaximumPcmBytes || (pcm.Length & 1) != 0)
@@ -203,8 +217,8 @@ internal sealed class EsphomeVoiceRuntime(
     {
         try
         {
-            var wav = await turns.ReplyAsync(device, turnId, pcm, work);
-            if (wav is not null && audio.Publish(device, turnId, wav) is { } url)
+            var reply = await turns.ReplyAsync(device, turnId, pcm, work);
+            if (reply is not null && audio.Publish(device, turnId, reply.RunId, reply.Wave) is { } url)
             {
                 work.ThrowIfCancellationRequested();
                 await SendAsync(input, new { type = "reply", turnId, url }, work);
@@ -298,6 +312,8 @@ internal sealed class EsphomeVoiceRuntime(
 internal sealed class EsphomeReplyAudio(IConfiguration configuration)
 {
     private const int Capacity = 16;
+    // LibreEcho retries the entire GET up to six times after a read stall.
+    private const int MaximumFetches = 7;
     private readonly object _gate = new();
     private readonly Dictionary<string, Reply> _pending = new(StringComparer.Ordinal);
     private readonly Uri? _baseUri = ReadBaseUri(configuration["VoiceDevices:PlaybackBaseUrl"]);
@@ -306,11 +322,12 @@ internal sealed class EsphomeReplyAudio(IConfiguration configuration)
 
     internal static Uri? ReadBaseUri(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        uri.HostNameType is UriHostNameType.Dns or UriHostNameType.IPv4 &&
         uri.AbsolutePath == "/" && string.IsNullOrEmpty(uri.UserInfo) &&
         string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment) && uri.AbsoluteUri.Length <= 800
             ? uri : null;
 
-    internal string? Publish(EsphomeVoiceRegistration device, Guid turn, byte[] bytes)
+    internal string? Publish(EsphomeVoiceRegistration device, Guid turn, Guid run, byte[] bytes)
     {
         if (_baseUri is null || bytes.Length is 0 or > EsphomeVoiceTurns.MaximumReplyBytes) return null;
         lock (_gate)
@@ -319,7 +336,8 @@ internal sealed class EsphomeReplyAudio(IConfiguration configuration)
                 _pending.Remove(expired);
             if (_pending.Count >= Capacity) return null;
             var ticket = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            _pending.Add(ticket, new(device.OwnerUserId, device.Id, device.Revision, turn, bytes, DateTimeOffset.UtcNow.AddSeconds(30)));
+            _pending.Add(ticket, new(device.OwnerUserId, device.Id, device.Revision, turn, run, bytes,
+                DateTimeOffset.UtcNow.AddSeconds(120)));
             return new Uri(_baseUri, $"{ApiProxyKeyGate.VoiceDeviceAudioFamily}/{ticket}").AbsoluteUri;
         }
     }
@@ -334,11 +352,20 @@ internal sealed class EsphomeReplyAudio(IConfiguration configuration)
         }
     }
 
-    internal Reply? Take(string ticket)
+    internal Reply? TryFetch(string ticket)
     {
         if (ticket.Length != 64) return null;
         lock (_gate)
-            return _pending.Remove(ticket, out var result) && result.Expires > DateTimeOffset.UtcNow ? result : null;
+        {
+            if (!_pending.TryGetValue(ticket, out var result)) return null;
+            if (result.Expires <= DateTimeOffset.UtcNow)
+            {
+                _pending.Remove(ticket);
+                return null;
+            }
+            if (++result.Fetches == MaximumFetches) _pending.Remove(ticket);
+            return result;
+        }
     }
 
     internal static void MapEsphomeReplyAudio(WebApplication app)
@@ -349,14 +376,17 @@ internal sealed class EsphomeReplyAudio(IConfiguration configuration)
             http.Response.Headers.CacheControl = "no-store";
             http.Response.Headers["Referrer-Policy"] = "no-referrer";
             if (!http.Request.IsHttps) return Results.NotFound();
-            var reply = audio.Take(ticket);
+            var reply = audio.TryFetch(ticket);
             if (reply is null) return Results.NotFound();
             var turns = http.RequestServices.GetRequiredService<EsphomeVoiceTurns>();
-            return await turns.CurrentAsync(reply.Owner, reply.Device, reply.Revision, token)
+            return await turns.CurrentReplyAsync(reply.Owner, reply.Device, reply.Revision, reply.Run, token)
                 ? Results.File(reply.Bytes, "audio/wav")
                 : Results.NotFound();
         }).AllowAnonymous();
     }
 
-    internal sealed record Reply(Guid Owner, Guid Device, Guid Revision, Guid Turn, byte[] Bytes, DateTimeOffset Expires);
+    internal sealed record Reply(Guid Owner, Guid Device, Guid Revision, Guid Turn, Guid Run, byte[] Bytes, DateTimeOffset Expires)
+    {
+        internal int Fetches { get; set; }
+    }
 }

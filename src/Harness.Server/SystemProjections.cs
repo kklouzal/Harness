@@ -106,6 +106,21 @@ internal static class SystemProjections
                 WHERE device_id IS NOT NULL AND status='running' AND device_job_id IS NOT NULL)
             ORDER BY account.id
             $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_enabled_esphome_voice() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT DISTINCT voice.owner_user_id FROM esphome_voice_devices voice
+            JOIN users account ON account.id=voice.owner_user_id AND account.state='active'
+            WHERE voice.enabled
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_unsettled_esphome_voice(p_starting boolean) RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT DISTINCT r.owner_user_id FROM runs r
+            WHERE r.esphome_voice_device_id IS NOT NULL AND r.status IN ('queued','running')
+              AND ((p_starting AND r.request_id LIKE 'esphome:%') OR
+                   NOT harness_esphome_voice_current(r.owner_user_id,r.esphome_voice_device_id,r.esphome_voice_revision))
+            $fn$;
         DO $definers$
         DECLARE definer regprocedure;
         BEGIN
@@ -117,7 +132,8 @@ internal static class SystemProjections
                       'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
                       'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
                       'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices',
-                      'harness_owners_with_wiki_passage_jobs', 'harness_owners_with_active_memory')
+                      'harness_owners_with_wiki_passage_jobs', 'harness_owners_with_active_memory',
+                      'harness_owners_with_enabled_esphome_voice', 'harness_owners_with_unsettled_esphome_voice')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);

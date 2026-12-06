@@ -35,6 +35,7 @@ const enrollmentId = '55555555-5555-4555-8555-555555555555'
 const bindingAccountId = '66666666-6666-4666-8666-666666666666'
 const voiceDeviceId = '66666666-6666-4666-8666-666666666667'
 const voiceRevision = '66666666-6666-4666-8666-666666666668'
+const laterVoiceRevision = '66666666-6666-4666-8666-666666666669'
 const sshKeyId = 'abababab-0000-4000-8000-000000000001'
 const sshHostId = 'cdcdcdcd-0000-4000-8000-000000000001'
 const sshHost2Id = 'cdcdcdcd-0000-4000-8000-000000000002'
@@ -1104,12 +1105,48 @@ try {
         activeMemory: false, activeMemorySummarize: 'agent', stopPhrases: ['stop'], encryptionKey,
       })
       assert.equal(await form.getByLabel('ESPHome encryption key').inputValue(), '')
+      s.voiceDevices[0] = { ...s.voiceDevices[0], name: 'Updated elsewhere', revision: laterVoiceRevision }
+      await form.getByLabel('Name', { exact: true }).fill('Stale edit')
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await form.getByText('The saved binding changed.', { exact: false }).waitFor()
+      assert.equal(await form.getByRole('button', { name: 'Save binding' }).isDisabled(), true)
+      assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Stale edit')
+      await form.getByRole('button', { name: 'Reload binding', exact: true }).click()
+      await form.getByRole('button', { name: 'Confirm binding reload' }).click({ delay: 550 })
+      assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Updated elsewhere')
       await form.getByLabel('Name', { exact: true }).fill('Library Echo')
       await form.getByRole('button', { name: 'Save binding' }).click()
       await page.getByRole('table', { name: 'Voice satellites and their bindings' }).getByRole('button', { name: 'Library Echo' }).waitFor()
-      const update = s.writes.find(write => write.pathname === `/api/devices/voice/${voiceDeviceId}` && write.method === 'PUT')
-      assert.equal(update?.body.expectedRevision, voiceRevision)
+      const update = s.writes.findLast(write => write.pathname === `/api/devices/voice/${voiceDeviceId}` && write.method === 'PUT')
+      assert.equal(update?.body.expectedRevision, laterVoiceRevision)
       assert.equal(Object.hasOwn(update.body, 'encryptionKey'), false)
+
+      await page.getByRole('table', { name: 'Voice satellites and their bindings' }).getByRole('button', { name: 'Library Echo' }).click()
+      let releaseSave
+      const holdSave = new Promise(resolve => { releaseSave = resolve })
+      await page.route(`**/api/devices/voice/${voiceDeviceId}`, async (route) => {
+        if (route.request().method() === 'PUT') await holdSave
+        await route.fallback()
+      })
+      try {
+        await form.getByLabel('Name', { exact: true }).fill('Saved while leaving')
+        await form.getByRole('button', { name: 'Save binding' }).click()
+        await form.getByRole('button', { name: 'Saving…' }).waitFor()
+        assert.equal(await form.getByLabel('Stop word 1', { exact: true }).isDisabled(), true)
+        assert.equal(await form.getByRole('checkbox', { name: /Read files/ }).isDisabled(), true)
+        await page.getByRole('button', { name: /Add voice satellite/ }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard' }).click()
+        await form.getByRole('heading', { name: 'New private voice binding' }).waitFor()
+        await form.getByLabel('Name', { exact: true }).fill('Another satellite')
+        const response = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/devices/voice/${voiceDeviceId}`)
+        releaseSave()
+        await response
+        await form.getByRole('button', { name: 'Cancel' }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+        assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Another satellite')
+      } finally {
+        releaseSave()
+      }
       assert.equal(await noPageOverflow(page), true)
       assert.deepEqual(s.errors, [])
     } finally {

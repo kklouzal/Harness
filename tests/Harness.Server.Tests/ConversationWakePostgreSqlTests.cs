@@ -7,6 +7,89 @@ namespace Harness.Server.Tests;
 public sealed class ConversationWakePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task VoiceWakeKeepsItsOriginAndRetiresAfterTheBindingChanges()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
+        var config = PostgresTestSupport.Configuration(cs, $"voice-wake-{Guid.NewGuid():N}", "Voice wake owner");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        using var cancellation = new RunCancellationCoordinator();
+        using var deltas = new AssistantDeltaBroadcaster();
+        var store = new ConversationWakeStore(config, signal);
+        var voice = new EsphomeVoiceTurns(config, null!, null!, cancellation, deltas, null!);
+        var (run, tool, conversation, agent, device, revision) =
+            (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+
+        await InsertRunningToolAsync(cs, owner.Id, agent, conversation, run, tool);
+        var child = await CreateChildAsync(config, cs, run, tool);
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            INSERT INTO esphome_voice_devices (id,owner_user_id,agent_id,conversation_id,name,host,port,
+                enabled,disabled_tools,active_memory,active_memory_summarize,stop_phrases,encryption_key,revision)
+            VALUES (@device,@owner,@agent,@conversation,'Echo','192.168.241.201',6053,TRUE,
+                ARRAY['exec'],FALSE,'off',ARRAY['stop'],'\x00',@revision);
+            UPDATE runs SET status='succeeded',completed_at=clock_timestamp(),esphome_voice_device_id=@device,
+                esphome_voice_revision=@revision,esphome_voice_active_memory=FALSE,
+                esphome_voice_active_memory_summarize='off',disabled_tools=ARRAY['exec'] WHERE id=@run;
+            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+            VALUES (gen_random_uuid(),@owner,@conversation,'timer',@tool,'Voice task follow-up',clock_timestamp());
+            """, ("device", device), ("owner", owner.Id), ("agent", agent), ("conversation", conversation),
+            ("revision", revision), ("run", run), ("tool", tool));
+
+        Assert.True(await voice.CurrentReplyAsync(owner.Id, device, revision, run, token));
+        var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
+        Assert.Equal(run, due.VoiceOriginRunId);
+        var continuation = Assert.IsType<ConversationWakeQueuedRun>(await store.TryQueueDueRunAsync(
+            owner.Id, conversation, due.ProviderType, due.ChannelOriginEventId, DateTime.UtcNow,
+            token, due.ExecutionScopeId, due.VoiceOriginRunId));
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync(token);
+        await using var check = new NpgsqlCommand("""
+            SELECT status, esphome_voice_revision, disabled_tools, esphome_voice_active_memory,
+                   esphome_voice_active_memory_summarize, harness_activation_live(@child),
+                   r.autonomous_epoch=scope.autonomous_epoch
+            FROM runs r JOIN execution_scopes scope ON scope.id=r.execution_scope_id WHERE r.id=@continuation
+            """, connection);
+        check.Parameters.AddWithValue("child", child);
+        check.Parameters.AddWithValue("continuation", continuation.RunId);
+        await using (var reader = await check.ExecuteReaderAsync(token))
+        {
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(revision, reader.GetGuid(1));
+            Assert.Equal(new[] { "exec" }, reader.GetFieldValue<string[]>(2));
+            Assert.False(reader.GetBoolean(3));
+            Assert.Equal("off", reader.GetString(4));
+            Assert.True(reader.GetBoolean(5));
+        }
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            UPDATE esphome_voice_devices SET revision=gen_random_uuid() WHERE id=@device;
+            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+            VALUES (gen_random_uuid(),@owner,@conversation,'runtime',@continuation,'Stale follow-up',clock_timestamp());
+            """, ("device", device), ("owner", owner.Id), ("conversation", conversation),
+            ("continuation", continuation.RunId));
+        Assert.False(await voice.CurrentReplyAsync(owner.Id, device, revision, run, token));
+        await using (var stale = new NpgsqlCommand($"""
+            SELECT {ConversationWakeStore.UnsuppressedWakeSql} FROM conversation_wakes wake
+            WHERE wake.source_id=@source
+            """, connection))
+        {
+            stale.Parameters.AddWithValue("source", continuation.RunId);
+            Assert.Equal(false, await stale.ExecuteScalarAsync(token));
+        }
+        await voice.RetireUnsettledAsync(starting: false, token);
+        await using (var reader = await check.ExecuteReaderAsync(token))
+        {
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal("cancelled", reader.GetString(0));
+            Assert.False(reader.GetBoolean(5));
+            Assert.True(reader.GetBoolean(6));
+        }
+        Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+    }
+
+    [PostgreSqlFact]
     public async Task SubagentReportPreservesLongSummaryAndIsDeliveredOnceAtBoundary()
     {
         await using var schema = new PrivatePostgresSchema();

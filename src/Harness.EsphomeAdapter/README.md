@@ -23,11 +23,16 @@ in output. The parent authorizes the endpoint before launching the adapter.
 | `playback` | `turnId` and `state` (`finished` or `failed`) from the device's playback acknowledgement |
 
 For an utterance, the parent sends `{"type":"reply","turnId":"…","url":"…"}`
-or `{"type":"fail","turnId":"…"}`. The URL names a temporary WAV the device can
-fetch over the trusted network. ESPHome doesn't supply browser credentials or
-custom headers. The parent can also send `{"type":"cancel","turnId":"…"}` to stop
-an in-flight turn. Responses with stale turn IDs are ignored. A device disconnect
-retires its turn and exits the adapter; the parent owns retry and backoff.
+or `{"type":"fail","turnId":"…"}`. The HTTPS URL names a temporary WAV the device
+can fetch using an IPv4 literal or a hostname with a reachable IPv4 DNS A record.
+The device must trust the certificate and have an accurate clock. ESPHome sends
+neither browser credentials nor custom headers. LibreEcho can re-fetch the
+same URL after a stall and locally skip the incomplete transfer's prior bytes.
+The parent can also send `{"type":"cancel","turnId":"…"}` to stop an in-flight
+turn. A failure for the current reply also clears playback if the reply was
+already delivered before the parent reported a failed write. Responses with
+stale turn IDs are ignored. A device disconnect retires its turn and exits the
+adapter. The parent owns retry and backoff.
 
 The bridge implements the native API audio path used by LibreEcho 0.14.6.
 Each admitted turn starts from the Echo's wake request, without requesting
@@ -36,9 +41,12 @@ mono 16 kHz audio. WebRTC VAD detects speech and trailing silence on fixed 20 ms
 frames. The bridge asks LibreEcho to close capture using `STT_VAD_END` and waits
 for the device's end marker before sending the utterance. An unsolicited end
 while capturing is treated as a mute or privacy interruption, and its audio is
-discarded. The socket sends `TTS_START`, `TTS_END`, and `RUN_END` to play a reply.
-LibreEcho confirms playback after draining the speaker.
+discarded. If a wake arrives during the encrypted subscription handshake's final
+readiness probe, the bridge buffers that turn and publishes readiness before
+the utterance. The socket sends `TTS_START`, `TTS_END`, and `RUN_END` to play a
+reply. LibreEcho confirms playback after draining the speaker.
 
-Run `python -m unittest -v` in this directory for the hardware-free checks.
-Real device interoperability still needs a test with a compatible, reachable
-ESPHome voice endpoint and reply server.
+Run `python -m unittest -v` in this directory for the hardware-free checks,
+including an encrypted loopback turn through the pinned SDK. Real device
+interoperability still needs a test with a compatible, reachable ESPHome
+voice endpoint and reply server.

@@ -42,15 +42,15 @@ internal static class EsphomeVoiceEndpoints
         Results.Ok(new { devices = (await store.ListAsync(identity.User.Id, token)).Select(item => View(item, presence)) });
 
     private static Task<IResult> CreateAsync(SaveEsphomeVoiceDeviceRequest request, CurrentIdentity identity,
-        EsphomeVoiceStore store, EsphomeVoicePresence presence, AccountStore accounts, CancellationToken token) =>
-        SaveAsync(Guid.NewGuid(), request, identity.User.Id, create: true, store, presence, accounts, token);
+        EsphomeVoiceStore store, EsphomeVoicePresence presence, CancellationToken token) =>
+        SaveAsync(Guid.NewGuid(), request, identity.User.Id, create: true, store, presence, token);
 
     private static Task<IResult> UpdateAsync(Guid id, SaveEsphomeVoiceDeviceRequest request, CurrentIdentity identity,
-        EsphomeVoiceStore store, EsphomeVoicePresence presence, AccountStore accounts, CancellationToken token) =>
-        SaveAsync(id, request, identity.User.Id, create: false, store, presence, accounts, token);
+        EsphomeVoiceStore store, EsphomeVoicePresence presence, CancellationToken token) =>
+        SaveAsync(id, request, identity.User.Id, create: false, store, presence, token);
 
     private static async Task<IResult> SaveAsync(Guid id, SaveEsphomeVoiceDeviceRequest request, Guid owner, bool create,
-        EsphomeVoiceStore store, EsphomeVoicePresence presence, AccountStore accounts, CancellationToken token)
+        EsphomeVoiceStore store, EsphomeVoicePresence presence, CancellationToken token)
     {
         byte[]? plaintext = null;
         try
@@ -62,8 +62,6 @@ internal static class EsphomeVoiceEndpoints
                 plaintext = EsphomeVoiceStore.ParseKey(request.EncryptionKey);
             var row = await store.SaveAsync(owner, id, input, plaintext, create, request.ExpectedRevision, token);
             if (row is null) return ApiErrors.NotFound("voice device");
-            await accounts.AuditAsync(owner, create ? "voice_device.create" : "voice_device.update",
-                owner, "voice_device", "success", new { deviceId = id, row.Enabled }, token);
             return create
                 ? Results.Json(View(row, presence), statusCode: StatusCodes.Status201Created)
                 : Results.Ok(View(row, presence));
@@ -118,12 +116,11 @@ internal static class EsphomeVoiceEndpoints
     }
 
     private static async Task<IResult> DeleteAsync(Guid id, CurrentIdentity identity, EsphomeVoiceStore store,
-        EsphomeVoicePresence presence, AccountStore accounts, CancellationToken token)
+        EsphomeVoicePresence presence, CancellationToken token)
     {
         var owner = identity.User.Id;
         if (!await store.DeleteAsync(owner, id, token)) return ApiErrors.NotFound("voice device");
         presence.Remove(id);
-        await accounts.AuditAsync(owner, "voice_device.delete", owner, "voice_device", "success", new { deviceId = id }, token);
         return Results.NoContent();
     }
 }

@@ -251,6 +251,10 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
                 ? "That ESPHome address already has an enabled voice registration."
                 : "That conversation already has a voice device binding.");
         }
+        if (saved is null) return null;
+        await AccountStore.AuditAsync(scope.Connection, scope.Transaction, owner,
+            create ? "voice_device.create" : "voice_device.update", owner, "voice_device", "success",
+            new { deviceId = id, saved.Enabled }, token);
         await scope.CommitAsync(token);
         return saved;
     }
@@ -263,9 +267,11 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
             "DELETE FROM esphome_voice_devices WHERE owner_user_id=@owner AND id=@id", scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("id", id);
-        var deleted = await command.ExecuteNonQueryAsync(token) != 0;
+        if (await command.ExecuteNonQueryAsync(token) == 0) return false;
+        await AccountStore.AuditAsync(scope.Connection, scope.Transaction, owner, "voice_device.delete",
+            owner, "voice_device", "success", new { deviceId = id }, token);
         await scope.CommitAsync(token);
-        return deleted;
+        return true;
     }
 
     private static async Task<bool> LockActiveOwnerAsync(OwnerTransaction scope, Guid owner, CancellationToken token)

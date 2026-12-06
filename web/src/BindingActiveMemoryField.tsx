@@ -4,18 +4,19 @@
 import { useId } from 'react'
 import { bindingActiveMemoryAvailability, type BindingSummarize } from './activeMemory.ts'
 
-export function BindingActiveMemoryField({ multiUser, allowMemoryLookups, disabledTools, activeMemory, summarize, onChange }: {
+export function BindingActiveMemoryField({ multiUser, allowMemoryLookups, disabledTools, activeMemory, summarize, onChange, disabled = false }: {
   multiUser: boolean
   allowMemoryLookups: boolean
   disabledTools: readonly string[]
   activeMemory: boolean
   summarize: BindingSummarize
   onChange: (value: { activeMemory: boolean; activeMemorySummarize: BindingSummarize }) => void
+  disabled?: boolean
 }) {
   const id = useId()
   const availability = bindingActiveMemoryAvailability({ multiUser, allowMemoryLookups, disabledTools })
   const unavailable = !availability.available
-  return <fieldset aria-describedby={`${id}-help`} className="channel-binding-active-memory">
+  return <fieldset aria-describedby={`${id}-help`} className="channel-binding-active-memory" disabled={disabled}>
     <legend>Active memory</legend>
     <small id={`${id}-help`}>Adds a short hidden note from the agent’s memory to a message when something relevant is found. Off by default.</small>
     {unavailable && <p className="muted" id={`${id}-reason`}>{availability.reason}</p>}

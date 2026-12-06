@@ -732,6 +732,68 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     }
 
     [PostgreSqlFact]
+    public async Task VoiceBindingChangeAfterClaimSettlesJobWithoutDispatching()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        using var broadcasts = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        try
+        {
+            var device = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(token);
+            await using (var register = new NpgsqlCommand("""
+                INSERT INTO esphome_voice_devices (id, owner_user_id, name, host, port, agent_id, conversation_id,
+                    enabled, disabled_tools, active_memory, active_memory_summarize, stop_phrases, encryption_key, revision)
+                VALUES (@device, @owner, 'Exec voice fixture', '192.168.213.249', 6053, @agent, @conversation,
+                    true, '{}', false, 'agent', '{stop}', decode('00','hex'), @revision);
+                UPDATE runs SET esphome_voice_device_id=@device, esphome_voice_revision=@revision WHERE id=@run;
+                """, connection))
+            {
+                register.Parameters.AddWithValue("device", device);
+                register.Parameters.AddWithValue("owner", fixture.UserId);
+                register.Parameters.AddWithValue("agent", fixture.AgentId);
+                register.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                register.Parameters.AddWithValue("revision", Guid.NewGuid());
+                register.Parameters.AddWithValue("run", fixture.RunId);
+                await register.ExecuteNonQueryAsync(token);
+            }
+            var dispatches = 0;
+            using var worker = Worker(fixture, workspace, new ExecJobWakeSignal(), cancellations, broadcasts,
+                runtime: new TestExecRuntime(workspace, fileExecution: _ =>
+                {
+                    Interlocked.Increment(ref dispatches);
+                    return Task.FromResult(new ExecFileResult("succeeded", 0, null, 0, 0));
+                }));
+            var id = await InsertJob(fixture, "Pure test fixture; no command should reach the runtime");
+            var claim = await worker.ClaimAsync(token);
+            Assert.Equal(id, claim?.Id);
+            await using (var revise = new NpgsqlCommand(
+                "UPDATE esphome_voice_devices SET revision=@revision WHERE id=@device", connection))
+            {
+                revise.Parameters.AddWithValue("device", device);
+                revise.Parameters.AddWithValue("revision", Guid.NewGuid());
+                Assert.Equal(1, await revise.ExecuteNonQueryAsync(token));
+            }
+
+            await worker.RunAsync(claim!, token);
+
+            Assert.Equal(0, dispatches);
+            Assert.Equal("cancelled", (await ReadJob(fixture.ConnectionString, id)).Status);
+            Assert.True(await Scalar<bool>(fixture.ConnectionString, """
+                SELECT process_settled_at IS NOT NULL AND execution_runtime_instance_id IS NULL FROM exec_jobs WHERE id=@id
+                """, id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(workspace.ManagedRootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public Task ReturnedDiagnosticCannotPreventTerminalJobPersistence() =>
         CheckDiagnosticPersistenceAsync(throwFromRuntime: false);
 

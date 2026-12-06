@@ -23,7 +23,8 @@ internal sealed record ConversationWakeCandidate(
     IReadOnlyList<ConversationWakeRecord> Wakes,
     Guid ExecutionScopeId,
     // The active run's snapshot, otherwise the conversation's provider now, as ProviderType.
-    ProviderUseFor ProviderUseFor = ProviderUseFor.Both);
+    ProviderUseFor ProviderUseFor = ProviderUseFor.Both,
+    Guid? VoiceOriginRunId = null);
 
 internal sealed record ConversationWakeQueuedRun(
     Guid RunId,
@@ -94,6 +95,12 @@ internal sealed class ConversationWakeStore(
               -- Likewise a report to a member (a nested parent).
               AND (wake.kind <> 'subagent' OR harness_activation_live((SELECT report_task.parent_run_id FROM subagent_tasks report_task
                   WHERE report_task.id=wake.source_id))))
+        AND NOT EXISTS (
+            SELECT 1 FROM runs voice_origin WHERE voice_origin.id=
+        """ + EsphomeVoiceLineage.WakeOriginSql + """
+
+              AND (voice_origin.status='cancelled' OR NOT harness_esphome_voice_current(voice_origin.owner_user_id,
+                  voice_origin.esphome_voice_device_id, voice_origin.esphome_voice_revision)))
         """;
     // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it, by
     // its own wait's timeout, by its own children's reports or by the completion of its own background job (unless its
@@ -437,6 +444,7 @@ internal sealed class ConversationWakeStore(
                 SELECT run.id, run.owner_user_id, run.conversation_id,
                        run.status, run.provider_type, run.execution_scope_id,
                        run.channel_origin_event_id, run.provider_configuration->>'useFor' AS provider_use_for,
+                       harness_esphome_run_origin(run.id,run.owner_user_id) AS voice_origin_run_id,
                        message.user_message_bytes
                 FROM runs run
                 INNER JOIN LATERAL (
@@ -448,6 +456,7 @@ internal sealed class ConversationWakeStore(
                 WHERE run.owner_user_id=@owner AND run.status IN ('queued','running')
             ), candidate AS (
                 SELECT wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id,
+                       {{EsphomeVoiceLineage.WakeOriginSql}} AS voice_origin_run_id,
                        MIN(wake.wake_at) AS first_wake_at
                 FROM conversation_wakes wake
                 INNER JOIN conversations conversation
@@ -471,13 +480,16 @@ internal sealed class ConversationWakeStore(
                   AND (active.id IS NULL
                        OR wake.channel_origin_event_id
                           IS NOT DISTINCT FROM active.channel_origin_event_id)
+                  AND (active.id IS NULL OR
+                       {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM active.voice_origin_run_id)
                   AND (active.id IS NULL OR wake.kind <> 'exec_job' OR EXISTS (
                       SELECT 1 FROM exec_jobs job
                       WHERE job.id=wake.source_id
                         AND job.owner_user_id=wake.owner_user_id
                         AND job.conversation_id=wake.conversation_id
                         AND job.steer_on_complete))
-                GROUP BY wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id
+                GROUP BY wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id,
+                         {{EsphomeVoiceLineage.WakeOriginSql}}
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
                 LIMIT 1
             )
@@ -487,13 +499,15 @@ internal sealed class ConversationWakeStore(
                    wake.kind, wake.content, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
                    wake.channel_origin_event_id, wake.execution_scope_id,
-                   CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END
+                   CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END,
+                   candidate.voice_origin_run_id
             FROM candidate
             INNER JOIN conversation_wakes wake
                 ON wake.conversation_id=candidate.conversation_id
                AND wake.execution_scope_id=candidate.execution_scope_id
                AND wake.channel_origin_event_id
                    IS NOT DISTINCT FROM candidate.channel_origin_event_id
+               AND {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM candidate.voice_origin_run_id
                AND wake.delivered_at IS NULL AND wake.wake_at <= @now
             INNER JOIN conversations conversation
                 ON conversation.id=wake.conversation_id
@@ -533,6 +547,7 @@ internal sealed class ConversationWakeStore(
         Guid? activeRunId = null;
         string? activeStatus = null;
         long? activeUserMessageBytes = null;
+        Guid? voiceOriginRunId = null;
         var wakes = new List<ConversationWakeRecord>();
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -545,6 +560,7 @@ internal sealed class ConversationWakeStore(
                 activeRunId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
                 activeStatus = reader.IsDBNull(5) ? null : reader.GetString(5);
                 activeUserMessageBytes = reader.IsDBNull(10) ? null : reader.GetInt64(10);
+                voiceOriginRunId = reader.IsDBNull(14) ? null : reader.GetGuid(14);
             }
             wakes.Add(new(
                 reader.GetGuid(0), reader.GetString(6), reader.GetString(7),
@@ -556,7 +572,7 @@ internal sealed class ConversationWakeStore(
             ? null
             : new(ownerUserId, conversationId, providerType!, activeRunId,
                 activeStatus, activeUserMessageBytes,
-                wakes[0].ChannelOriginEventId, wakes.AsReadOnly(), executionScopeId, providerUseFor);
+                wakes[0].ChannelOriginEventId, wakes.AsReadOnly(), executionScopeId, providerUseFor, voiceOriginRunId);
     }
 
     // A timed-out steering waiter does not retract an already queued provider offer.
@@ -573,6 +589,8 @@ internal sealed class ConversationWakeStore(
               AND wake.owner_user_id=run.owner_user_id AND wake.conversation_id=run.conversation_id
               AND wake.channel_origin_event_id IS NOT DISTINCT FROM run.channel_origin_event_id
               AND wake.execution_scope_id=run.execution_scope_id
+              AND {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM
+                  harness_esphome_run_origin(run.id,run.owner_user_id)
             WHERE run.id=@run AND run.owner_user_id=@owner AND run.status='running' AND wake.delivered_at IS NULL
               AND {{UnsuppressedWakeSql}}
             FOR UPDATE OF run;
@@ -692,7 +710,8 @@ internal sealed class ConversationWakeStore(
         Guid? channelOriginEventId,
         DateTime utcNow,
         CancellationToken cancellationToken,
-        Guid? executionScopeId = null)
+        Guid? executionScopeId = null,
+        Guid? voiceOriginRunId = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -763,7 +782,7 @@ internal sealed class ConversationWakeStore(
         if (executionScopeId is null)
         {
             await using var scope = new NpgsqlCommand($$"""
-                SELECT wake.execution_scope_id FROM conversation_wakes wake
+                SELECT wake.execution_scope_id, {{EsphomeVoiceLineage.WakeOriginSql}} FROM conversation_wakes wake
                 WHERE wake.owner_user_id=@owner AND wake.conversation_id=@conversation
                   AND wake.delivered_at IS NULL AND wake.wake_at <= @now
                   AND wake.channel_origin_event_id IS NOT DISTINCT FROM @origin
@@ -774,8 +793,10 @@ internal sealed class ConversationWakeStore(
             scope.Parameters.AddWithValue("conversation", conversationId);
             scope.Parameters.AddWithValue("now", utcNow);
             scope.Parameters.Add("origin", NpgsqlDbType.Uuid).Value = (object?)channelOriginEventId ?? DBNull.Value;
-            executionScopeId = await scope.ExecuteScalarAsync(cancellationToken) as Guid?;
-            if (executionScopeId is null) return null;
+            await using var reader = await scope.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            executionScopeId = reader.GetGuid(0);
+            voiceOriginRunId = reader.IsDBNull(1) ? null : reader.GetGuid(1);
         }
 
         await using (var scopeLock = new NpgsqlCommand("""
@@ -799,6 +820,7 @@ internal sealed class ConversationWakeStore(
               AND delivered_at IS NULL AND wake_at <= @now
               AND channel_origin_event_id IS NOT DISTINCT FROM @channel_origin_event_id
               AND wake.execution_scope_id=@scope
+              AND {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM @voice_origin_run_id
               AND {{AutonomousWakeSql}}
             ORDER BY wake_at, created_at, id
             FOR UPDATE
@@ -812,6 +834,8 @@ internal sealed class ConversationWakeStore(
             due.Parameters.AddWithValue("limit", MaximumBatchSize);
             due.Parameters.Add("channel_origin_event_id", NpgsqlDbType.Uuid).Value =
                 (object?)channelOriginEventId ?? DBNull.Value;
+            due.Parameters.Add("voice_origin_run_id", NpgsqlDbType.Uuid).Value =
+                (object?)voiceOriginRunId ?? DBNull.Value;
             await using var reader = await due.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -829,15 +853,20 @@ internal sealed class ConversationWakeStore(
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
-                channel_origin_event_id, execution_scope_id)
+                channel_origin_event_id, execution_scope_id, esphome_voice_device_id, esphome_voice_revision,
+                esphome_voice_active_memory, esphome_voice_active_memory_summarize, disabled_tools)
             SELECT @run_id, conversation.owner_user_id, conversation.id,
-                   @request_id, 'queued', @channel_origin_event_id, @scope
+                   @request_id, 'queued', @channel_origin_event_id, @scope,
+                   voice.esphome_voice_device_id, voice.esphome_voice_revision,
+                   voice.esphome_voice_active_memory, voice.esphome_voice_active_memory_summarize, voice.disabled_tools
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
                AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
+            LEFT JOIN runs voice ON voice.id=@voice_origin_run_id AND voice.owner_user_id=conversation.owner_user_id
             WHERE conversation.id=@conversation_id
               AND conversation.owner_user_id=@owner_user_id
+              AND (@voice_origin_run_id IS NULL OR voice.id IS NOT NULL)
               AND provider.enabled;
 
             INSERT INTO messages (
@@ -881,6 +910,8 @@ internal sealed class ConversationWakeStore(
                 wakes.Min(wake => wake.WakeAt));
             queue.Parameters.Add("channel_origin_event_id", NpgsqlDbType.Uuid).Value =
                 (object?)channelOriginEventId ?? DBNull.Value;
+            queue.Parameters.Add("voice_origin_run_id", NpgsqlDbType.Uuid).Value =
+                (object?)voiceOriginRunId ?? DBNull.Value;
             var affected = await queue.ExecuteNonQueryAsync(cancellationToken);
             if (affected != 2 + wakes.Count
                 && affected != 3 + wakes.Count)
@@ -946,8 +977,10 @@ internal sealed class ConversationWakeStore(
               AND (NOT @passive_only OR NOT {{AutonomousWakeSql}})
               -- Housekeeping without a channel event (a runtime notice with no source run, a cancelled timer's among them)
               -- answers no event and never starts a run, so any turn takes it.
-              AND (wake.channel_origin_event_id IS NOT DISTINCT FROM (
+              AND ((wake.channel_origin_event_id IS NOT DISTINCT FROM (
                   SELECT channel_origin_event_id FROM runs WHERE id=@run_id)
+                  AND {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM
+                      harness_esphome_run_origin(@run_id,@owner_user_id))
                   OR (wake.kind='runtime' AND wake.channel_origin_event_id IS NULL
                       AND NOT EXISTS (SELECT 1 FROM runs housekeeping_source WHERE housekeeping_source.id=wake.source_id)))
               AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
@@ -1293,7 +1326,7 @@ internal sealed class ConversationWakeWorker(
                 candidate.ProviderType,
                 candidate.ChannelOriginEventId,
                 timeProvider.GetUtcNow().UtcDateTime,
-                stoppingToken, candidate.ExecutionScopeId);
+                stoppingToken, candidate.ExecutionScopeId, candidate.VoiceOriginRunId);
             if (queued is null)
             {
                 blockedConversations.Add(candidate.ConversationId);

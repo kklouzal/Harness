@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -108,6 +109,8 @@ public sealed class EsphomeVoiceManagementTests
 
             using var crossOwner = await otherClient.DeleteAsync($"/api/devices/voice/{id}", token);
             Assert.Equal(HttpStatusCode.NotFound, crossOwner.StatusCode);
+            using var foreignConversation = await otherClient.PostAsJsonAsync("/api/devices/voice", create, token);
+            Assert.Equal(HttpStatusCode.BadRequest, foreignConversation.StatusCode);
             using var conflictingAddress = await otherClient.PostAsJsonAsync("/api/devices/voice", create with
             {
                 AgentId = otherConversation.AgentId,
@@ -119,10 +122,36 @@ public sealed class EsphomeVoiceManagementTests
             using var updated = await ownerClient.PutAsJsonAsync($"/api/devices/voice/{id}", edit, token);
             Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
             var changed = await updated.Content.ReadFromJsonAsync<JsonElement>(token);
-            Assert.NotEqual(revision, changed.GetProperty("revision").GetGuid());
+            var editedRevision = changed.GetProperty("revision").GetGuid();
+            Assert.NotEqual(revision, editedRevision);
             using var stale = await ownerClient.PutAsJsonAsync($"/api/devices/voice/{id}", edit, token);
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
             Assert.Equal(material, store.DecryptKey(Assert.Single(await store.ReadEnabledAsync(owner.Id, token))));
+
+            var auditConstraint = $"voice_audit_test_{Guid.NewGuid():N}";
+            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, $"""
+                ALTER TABLE account_audit_events ADD CONSTRAINT {auditConstraint}
+                CHECK (target_user_id <> '{owner.Id:D}' OR action <> 'voice_device.update') NOT VALID;
+                """);
+            try
+            {
+                var input = EsphomeVoiceEndpoints.Normalize(edit with { Name = "Refused edit" });
+                var rejected = await Assert.ThrowsAsync<PostgresException>(() =>
+                    store.SaveAsync(owner.Id, id, input, null, create: false, editedRevision, token));
+                Assert.Equal(auditConstraint, rejected.ConstraintName);
+                var unchanged = Assert.Single(await store.ReadEnabledAsync(owner.Id, token));
+                Assert.Equal(editedRevision, unchanged.Revision);
+                Assert.Equal("Desk Echo", unchanged.Name);
+            }
+            finally
+            {
+                await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs,
+                    $"ALTER TABLE account_audit_events DROP CONSTRAINT {auditConstraint}");
+            }
+
+            using var deleted = await ownerClient.DeleteAsync($"/api/conversations/{conversation.Id}", token);
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+            Assert.Empty(await store.ListAsync(owner.Id, token));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id, other.Id); }
 

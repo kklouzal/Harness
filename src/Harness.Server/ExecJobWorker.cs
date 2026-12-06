@@ -203,7 +203,8 @@ internal sealed class ExecJobWorker(
             UPDATE exec_jobs job SET status = 'running', started_at = clock_timestamp()
             FROM candidate WHERE job.id = candidate.id
             RETURNING job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command,
-                      job.timeout_policy, job.timeout_seconds;
+                      job.timeout_policy, job.timeout_seconds,
+                      harness_esphome_run_origin(job.originating_run_id,job.owner_user_id);
             """;
 
     // One claim per call: the rotation gives the next free lane to the next owner with a job waiting.
@@ -236,7 +237,8 @@ internal sealed class ExecJobWorker(
         await using var reader = await command.ExecuteReaderAsync(token);
         JobClaim? claim = await reader.ReadAsync(token)
             ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
-                reader.GetString(4), reader.GetString(5), reader.GetInt32(6))
+                reader.GetString(4), reader.GetString(5), reader.GetInt32(6),
+                reader.IsDBNull(7) ? null : reader.GetGuid(7))
             : null;
         await reader.DisposeAsync();
         await transaction.CommitAsync(token);
@@ -272,6 +274,9 @@ internal sealed class ExecJobWorker(
         var timeoutWasApplied = false;
         try
         {
+            if (claim.VoiceOriginRunId is { } voiceOrigin &&
+                !await VoiceAuthorityCurrentAsync(claim.OwnerId, voiceOrigin, jobToken))
+                throw new ExecJobDispatchRevokedException();
             int? timeoutSeconds = timeoutOverride is null ? claim.TimeoutSeconds : null;
             var unlimited = timeoutOverride is null && timeoutSeconds == -1;
             appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
@@ -286,8 +291,8 @@ internal sealed class ExecJobWorker(
             lease = await owners.AcquireAsync(claim.OwnerId, OwnerRuntimePurpose.Job, jobToken);
             fence = lease.Runtime.FileExecutionFence
                 ?? throw new InvalidOperationException("Background execution has no confirmed runtime generation; command was not dispatched.");
-            await PersistOutputPathsAsync(
-                claim, stdoutRelative, stderrRelative, fence, lease.Generation, jobToken);
+            if (!await PersistOutputPathsAsync(claim, stdoutRelative, stderrRelative, fence, lease.Generation, jobToken))
+                throw new ExecJobDispatchRevokedException();
             dispatched = true;
             var result = await lease.Runtime.ExecuteBackgroundAsync(
                 root.Descriptor,
@@ -307,6 +312,11 @@ internal sealed class ExecJobWorker(
             if (result.Fence != fence || result.ExecutionId != claim.Id)
                 throw new InvalidOperationException("Background result does not match its execution fence; settlement remains unconfirmed.");
             processSettled = result.ProcessSettlementConfirmed;
+        }
+        catch (ExecJobDispatchRevokedException)
+        {
+            status = "cancelled";
+            error = "Background command no longer had authority to start.";
         }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested)
         {
@@ -370,7 +380,19 @@ internal sealed class ExecJobWorker(
         }
     }
 
-    private async Task PersistOutputPathsAsync(
+    private async Task<bool> VoiceAuthorityCurrentAsync(Guid owner, Guid origin, CancellationToken token)
+    {
+        await using var db = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {EsphomeVoiceLineage.RunCurrentSql("origin")}
+            FROM runs origin WHERE origin.id=@origin AND origin.owner_user_id=@owner AND origin.status<>'cancelled'
+            """, db.Connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("origin", origin);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    private async Task<bool> PersistOutputPathsAsync(
         JobClaim claim,
         string stdoutRelativePath,
         string stderrRelativePath,
@@ -380,13 +402,18 @@ internal sealed class ExecJobWorker(
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerId, token);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            UPDATE exec_jobs
+        // A revoked voice generation still gets claimed and settled so it cannot occupy the queue indefinitely.
+        await using var command = new NpgsqlCommand($"""
+            UPDATE exec_jobs job
             SET stdout_path=@stdout_path, stderr_path=@stderr_path,
                 execution_runtime_instance_id=@instance,execution_runtime_generation=@generation,
                 execution_lifecycle_generation=@lifecycle
-            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
-              AND status='running';
+            WHERE job.id=@id AND job.owner_user_id=@owner AND job.conversation_id=@conversation
+              AND job.status='running' AND (@voice_origin IS NULL OR EXISTS (
+                  SELECT 1 FROM runs origin
+                  WHERE origin.id=@voice_origin AND origin.owner_user_id=job.owner_user_id
+                    AND origin.status<>'cancelled'
+                    AND {EsphomeVoiceLineage.RunCurrentSql("origin")}));
             """, connection);
         command.Parameters.AddWithValue("id", claim.Id);
         command.Parameters.AddWithValue("owner", claim.OwnerId);
@@ -396,10 +423,13 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("instance", fence.RuntimeInstanceId);
         command.Parameters.AddWithValue("generation", fence.Generation);
         command.Parameters.AddWithValue("lifecycle", lifecycleGeneration);
+        command.Parameters.Add("voice_origin", NpgsqlTypes.NpgsqlDbType.Uuid).Value =
+            (object?)claim.VoiceOriginRunId ?? DBNull.Value;
         if (await command.ExecuteNonQueryAsync(token) != 1)
-            throw new OperationCanceledException("Background job is no longer active; no command was dispatched.", token);
+            return false;
         await ownerDb.CommitAsync(token);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
+        return true;
     }
 
     private async Task RunObservedAsync(JobClaim claim, CancellationToken token)
@@ -482,7 +512,8 @@ internal sealed class ExecJobWorker(
     private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
-        string TimeoutPolicy, int TimeoutSeconds);
+        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null);
+    private sealed class ExecJobDispatchRevokedException : Exception;
     private sealed record CompletedJob(
         Guid Id,
         Guid OwnerUserId,

@@ -32,6 +32,10 @@ MAX_CHUNK_BYTES = 32_768
 TURN_TIMEOUT = 115
 CAPTURE_TIMEOUT = 65
 END_TIMEOUT = 3
+TURN_ID_PATTERN = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+DNS_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class ProtocolError(Exception):
@@ -89,19 +93,21 @@ def valid_audio_url(value):
     if (
         not isinstance(value, str)
         or not 1 <= len(value) <= 1023
-        or not value.startswith(("http://", "https://"))
-        or "\\" in value
+        or not value.startswith("https://")
+        or any(character in value for character in "@\\#")
         or any(not 33 <= ord(character) <= 126 for character in value)
     ):
         return False
     try:
         parsed = urlsplit(value)
+        host = parsed.hostname
+        # The pinned device downloader supports IPv4 literals and DNS A records,
+        # and parses a single optional colon-delimited port.
         return (
-            parsed.scheme in {"http", "https"}
-            and bool(parsed.hostname and parsed.path)
-            and parsed.username is None
-            and parsed.password is None
-            and not parsed.fragment
+            bool(host and parsed.path)
+            and len(host) <= 253
+            and all(DNS_LABEL_PATTERN.fullmatch(label) for label in host.split("."))
+            and not parsed.netloc.endswith(":")
             and (parsed.port is None or parsed.port > 0)
         )
     except ValueError:
@@ -155,11 +161,12 @@ class Turn:
 class VoiceSession:
     """Single event-loop owner of the voice turn and its timers."""
 
-    def __init__(self, client, output=emit):
+    def __init__(self, client, output):
         self.client = client
         self.output = output
         self.loop = asyncio.get_running_loop()
         self.turn = None
+        self.accepting = False
         self.ready = False
 
     def notify(self, kind, turn, **fields):
@@ -200,9 +207,21 @@ class VoiceSession:
         if self.turn is not None and self.turn.id == turn_id:
             self.cancel(signal_device=True)
 
+    def publish_ready(self):
+        self.output({"type": "status", "state": "ready"})
+        self.ready = True
+        if self.turn is not None and self.turn.phase == "pending":
+            self.publish_turn(self.turn)
+
+    def publish_turn(self, turn):
+        turn.phase = "reply"
+        pcm = base64.b64encode(turn.pcm[:turn.processed]).decode("ascii")
+        turn.pcm.clear()
+        self.notify("utterance", turn, pcm=pcm)
+
     async def start(self, _conversation, flags, _audio_settings, _wake_phrase):
         # Never authorize server-side wake: that mode streams ambient audio.
-        if not self.ready or self.turn is not None or flags & ~int(VoiceAssistantCommandFlag.USE_VAD):
+        if not self.accepting or self.turn is not None or flags & ~int(VoiceAssistantCommandFlag.USE_VAD):
             return None
         self.turn = turn = Turn(deadline=self.loop.time() + TURN_TIMEOUT)
         self.set_timeout(turn, CAPTURE_TIMEOUT)
@@ -237,11 +256,13 @@ class VoiceSession:
             # LibreEcho can send an unrequested EOS when privacy/mute interrupts capture.
             self.cancel(signal_device=True)
         elif turn.phase == "ending":
-            turn.phase = "reply"
             self.set_timeout(turn, TURN_TIMEOUT)
-            pcm = base64.b64encode(turn.pcm[:turn.processed]).decode("ascii")
-            turn.pcm.clear()
-            self.notify("utterance", turn, pcm=pcm)
+            if self.ready:
+                self.publish_turn(turn)
+            else:
+                # Voice callbacks can run while the ordered subscription probe is
+                # still awaiting its response. Send readiness before the utterance.
+                turn.phase = "pending"
 
     async def announcement_finished(self, result):
         turn = self.turn
@@ -255,12 +276,14 @@ class VoiceSession:
         if kind not in ("reply", "fail", "cancel") or set(message) != fields:
             raise ProtocolError("Invalid ESPHome turn response.")
         turn_id = message["turnId"]
-        if not isinstance(turn_id, str) or re.fullmatch(r"[a-f0-9-]{36}", turn_id) is None:
+        if not isinstance(turn_id, str) or TURN_ID_PATTERN.fullmatch(turn_id) is None:
             raise ProtocolError("Invalid ESPHome turn identifier.")
         turn = self.turn
         if turn is None or turn.id != turn_id:
             return
-        if kind == "cancel" or (kind == "fail" and turn.phase == "reply"):
+        # A failed/cancelled parent write can already have delivered a complete
+        # reply frame before it reports failure. Stop any playback it started.
+        if kind == "cancel" or (kind == "fail" and turn.phase in {"reply", "playback"}):
             self.cancel(notify=False, signal_device=True)
         elif kind == "reply" and turn.phase == "reply":
             url = message["url"]
@@ -320,9 +343,10 @@ async def run(host, port, key):
     # No time-sync privilege is needed by a voice transport.
     client = APIClient(host, port, noise_psk=key, client_info="Harness ESPHome Voice", provide_time=False)
     closed = asyncio.Event()
-    session = VoiceSession(client)
+    session = VoiceSession(client, emit)
 
     async def disconnected(_expected):
+        session.accepting = False
         session.ready = False
         session.cancel()
         closed.set()
@@ -339,13 +363,13 @@ async def run(host, port, key):
                 handle_start=session.start, handle_stop=session.stop, handle_audio=session.audio,
                 handle_announcement_finished=session.announcement_finished,
             )
+            session.accepting = True
             # This ordered round trip catches a peer that closes on subscription, for example
             # because another controller already owns its voice session.
             await client.device_info()
             if closed.is_set():
                 raise ProtocolError("The ESPHome device closed the voice subscription.")
-        session.ready = True
-        emit({"type": "status", "state": "ready"})
+        session.publish_ready()
         tasks = {asyncio.create_task(commands(session)), asyncio.create_task(closed.wait())}
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -359,6 +383,7 @@ async def run(host, port, key):
         if closed.is_set():
             emit({"type": "status", "state": "offline", "error": "The ESPHome device disconnected."})
     finally:
+        session.accepting = False
         session.ready = False
         session.cancel(notify=False, signal_device=True)
         client.force_disconnect()

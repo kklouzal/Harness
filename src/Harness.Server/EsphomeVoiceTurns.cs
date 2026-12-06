@@ -19,21 +19,20 @@ internal sealed class EsphomeVoiceTurns(
     internal const int MaximumPcmBytes = SampleRate * 2 * 60;
     internal const int MaximumReplyCharacters = 1_200;
     internal const int MaximumReplyBytes = 8 * 1024 * 1024;
-    internal const string OriginCurrentSql = """
-        (r.esphome_voice_device_id IS NULL OR EXISTS (
-            SELECT 1 FROM esphome_voice_devices voice
-            WHERE voice.id=r.esphome_voice_device_id AND voice.owner_user_id=r.owner_user_id
-              AND voice.revision=r.esphome_voice_revision AND voice.enabled
-              AND voice.conversation_id=r.conversation_id))
-        """;
-
-    internal async Task<byte[]?> ReplyAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, CancellationToken token)
+    internal async Task<Reply?> ReplyAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, CancellationToken token)
     {
         using var scope = await fence.EnterActiveAsync(device.OwnerUserId, token);
         token = scope.Token;
         if (!await CurrentAsync(device.OwnerUserId, device.Id, device.Revision, token)) return null;
-        using var input = new MemoryStream(ToWave(pcm), writable: false);
-        var transcript = (await speech.TranscribeAsync(device.OwnerUserId, new(input, "audio/wav"), token)).Text.Trim();
+        var wave = ToWave(pcm);
+        CryptographicOperations.ZeroMemory(pcm);
+        string transcript;
+        try
+        {
+            using var input = new MemoryStream(wave, writable: false);
+            transcript = (await speech.TranscribeAsync(device.OwnerUserId, new(input, "audio/wav"), token)).Text.Trim();
+        }
+        finally { CryptographicOperations.ZeroMemory(wave); }
         if (transcript.Length is 0 or > 8_000 || IsStop(transcript, device.StopPhrases)) return null;
 
         Guid? runId = null;
@@ -53,10 +52,10 @@ internal sealed class EsphomeVoiceTurns(
             }
             using var output = new BoundedReplyStream(MaximumReplyBytes);
             await speech.SynthesizeAsync(device.OwnerUserId, new(spoken), output, token);
-            if (!await CurrentAsync(device.OwnerUserId, device.Id, device.Revision, token)) return null;
+            if (!await CurrentReplyAsync(device.OwnerUserId, device.Id, device.Revision, run, token)) return null;
             var wav = output.ToArray();
             ValidatePlaybackWave(wav);
-            return wav;
+            return new(run, wav);
         }
         finally
         {
@@ -72,7 +71,8 @@ internal sealed class EsphomeVoiceTurns(
         Action<Guid> recordBeforeCommit, CancellationToken token)
     {
         await using var db = await OwnerDb.BeginAsync(_connectionString, device.OwnerUserId, token);
-        // Account, device, then conversation. The generation cannot be replaced between proof and admission.
+        // The account lock serializes device edits. Conversation deletion takes the conversation
+        // lock before cascading to the device, so don't lock the device row before admission.
         await using (var owner = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner AND state='active' FOR NO KEY UPDATE", db.Connection, db.Transaction))
         {
@@ -81,7 +81,7 @@ internal sealed class EsphomeVoiceTurns(
         }
         await using (var proof = new NpgsqlCommand("""
             SELECT 1 FROM esphome_voice_devices
-            WHERE id=@id AND owner_user_id=@owner AND revision=@revision AND enabled FOR SHARE
+            WHERE id=@id AND owner_user_id=@owner AND revision=@revision AND enabled
             """, db.Connection, db.Transaction))
         {
             proof.Parameters.AddWithValue("id", device.Id);
@@ -116,18 +116,29 @@ internal sealed class EsphomeVoiceTurns(
         return run;
     }
 
-    internal async Task<bool> CurrentAsync(Guid owner, Guid device, Guid revision, CancellationToken token)
+    internal Task<bool> CurrentAsync(Guid owner, Guid device, Guid revision, CancellationToken token)
+        => CurrentAsync(owner, device, revision, null, token);
+
+    internal Task<bool> CurrentReplyAsync(Guid owner, Guid device, Guid revision, Guid run, CancellationToken token)
+        => CurrentAsync(owner, device, revision, run, token);
+
+    private async Task<bool> CurrentAsync(Guid owner, Guid device, Guid revision, Guid? run, CancellationToken token)
     {
         await using var db = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS (
                 SELECT 1 FROM esphome_voice_devices voice JOIN users u ON u.id=voice.owner_user_id
                 WHERE voice.owner_user_id=@owner AND voice.id=@id AND voice.revision=@revision
-                  AND voice.enabled AND u.state='active')
-            """, db.Connection);
+                  AND voice.enabled AND u.state='active'
+                  AND (@run IS NULL OR EXISTS (SELECT 1 FROM runs r
+                      WHERE r.id=@run AND r.owner_user_id=voice.owner_user_id
+                        AND r.esphome_voice_device_id=voice.id AND r.esphome_voice_revision=voice.revision
+                        AND r.status='succeeded' AND r.transcript_hidden_by IS NULL)))
+        """, db.Connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("id", device);
         command.Parameters.AddWithValue("revision", revision);
+        command.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)run ?? DBNull.Value;
         return await command.ExecuteScalarAsync(token) is true;
     }
 
@@ -145,12 +156,13 @@ internal sealed class EsphomeVoiceTurns(
     private async Task<(string? Status, string? Text)> ReadRunAsync(Guid owner, Guid run, CancellationToken token)
     {
         await using var db = await OwnerDb.ScopeAsync(_connectionString, owner, token);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT r.status, CASE WHEN r.status='succeeded' THEN (
                 SELECT m.content FROM messages m
                 WHERE m.run_id=r.id AND m.owner_user_id=r.owner_user_id AND m.role='assistant'
                 ORDER BY m.created_at DESC,m.id DESC LIMIT 1) ELSE NULL END
             FROM runs r WHERE r.owner_user_id=@owner AND r.id=@run
+                AND r.transcript_hidden_by IS NULL AND {EsphomeVoiceLineage.RunCurrentSql("r")}
             """, db.Connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("run", run);
@@ -160,11 +172,12 @@ internal sealed class EsphomeVoiceTurns(
             : (null, null);
     }
 
-    internal async Task CancelAsync(Guid owner, Guid run, CancellationToken token)
+    private async Task CancelAsync(Guid owner, Guid run, CancellationToken token)
     {
         await using var db = await OwnerDb.BeginAsync(_connectionString, owner, token);
+        // Deferred work checks this voice origin's status. Other turns share the conversation's epoch.
         var result = await RunCancellationPersistence.CancelInTransactionAsync(
-            db.Connection, db.Transaction, owner, run, token, suppressAutonomousWakes: true,
+            db.Connection, db.Transaction, owner, run, token,
             reason: "The voice device turn ended before its reply was delivered.");
         if (result is null) return;
         await db.Transaction.CommitAsync(token);
@@ -172,27 +185,32 @@ internal sealed class EsphomeVoiceTurns(
         deltas.NotifyDurableStateChanged(owner, result.ConversationId);
     }
 
-    internal async Task RetireOrphansAsync(CancellationToken token)
+    internal async Task RetireUnsettledAsync(bool starting, CancellationToken token)
     {
-        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+        var owners = await AccountDirectory.ReadAsync(_connectionString,
+            starting ? "SELECT harness_owners_with_unsettled_esphome_voice(TRUE)"
+                : "SELECT harness_owners_with_unsettled_esphome_voice(FALSE)", token);
+        foreach (var owner in owners)
         {
             while (true)
             {
-                Guid[] runs;
+                var runs = new List<Guid>();
                 await using (var db = await OwnerDb.ScopeAsync(_connectionString, owner, token))
-                await using (var command = new NpgsqlCommand("""
-                    SELECT id FROM runs WHERE owner_user_id=@owner AND esphome_voice_device_id IS NOT NULL
-                        AND status IN ('queued','running') ORDER BY created_at,id LIMIT 32
+                await using (var command = new NpgsqlCommand($"""
+                    SELECT r.id FROM runs r WHERE r.owner_user_id=@owner AND r.esphome_voice_device_id IS NOT NULL
+                        AND r.status IN ('queued','running')
+                        AND ((@starting AND r.request_id LIKE 'esphome:%') OR NOT {EsphomeVoiceLineage.RunCurrentSql("r")})
+                    ORDER BY r.created_at,r.id LIMIT 32
                     """, db.Connection))
                 {
                     command.Parameters.AddWithValue("owner", owner);
-                    var batch = new List<Guid>();
+                    command.Parameters.AddWithValue("starting", starting);
                     await using var reader = await command.ExecuteReaderAsync(token);
-                    while (await reader.ReadAsync(token)) batch.Add(reader.GetGuid(0));
-                    runs = batch.ToArray();
+                    while (await reader.ReadAsync(token)) runs.Add(reader.GetGuid(0));
                 }
-                if (runs.Length == 0) break;
+                if (runs.Count == 0) break;
                 foreach (var run in runs) await CancelAsync(owner, run, token);
+                if (!starting) break;
             }
         }
     }
@@ -232,20 +250,32 @@ internal sealed class EsphomeVoiceTurns(
         frames.Complete();
         if (!frames.IsUncompressed || frames.Channels is < 1 or > 2 || frames.SampleRate is < 8_000 or > 48_000)
             throw new InvalidDataException("The reply format is not supported by the voice device.");
+        var pcmFormat = false;
+        var data = false;
         for (var offset = 12; offset <= wav.Length - 8;)
         {
             var chunk = wav[offset..];
             var size = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
-            if (chunk[..4].SequenceEqual("fmt "u8) && size is >= 16 and <= 64 && chunk.Length >= 24
-                && BinaryPrimitives.ReadUInt16LittleEndian(chunk[8..]) == 1
-                && BinaryPrimitives.ReadUInt16LittleEndian(chunk[22..]) == 16)
-                return;
+            if (chunk[..4].SequenceEqual("fmt "u8))
+            {
+                pcmFormat = size is >= 16 and <= 64 && chunk.Length >= 24
+                    && BinaryPrimitives.ReadUInt16LittleEndian(chunk[8..]) == 1
+                    && BinaryPrimitives.ReadUInt16LittleEndian(chunk[22..]) == 16;
+            }
+            if (chunk[..4].SequenceEqual("data"u8))
+            {
+                if (data || !pcmFormat || offset > 64 * 1024)
+                    throw new InvalidDataException("The voice device requires one PCM16 audio chunk and a bounded WAV header.");
+                data = true;
+            }
             var next = offset + 8L + size + (size & 1);
             if (next > wav.Length) break;
             offset = (int)next;
         }
-        throw new InvalidDataException("The voice device requires a PCM16 WAV reply.");
+        if (!data) throw new InvalidDataException("The voice device requires a PCM16 WAV reply.");
     }
+
+    internal sealed record Reply(Guid RunId, byte[] Wave);
 
     private sealed class BoundedReplyStream(int maximum) : MemoryStream
     {

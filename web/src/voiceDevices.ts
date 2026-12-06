@@ -48,14 +48,14 @@ export function decodeVoiceDevices(value: unknown): VoiceDevice[] {
   return devices
 }
 
-export function voiceDeviceStatus(device: VoiceDevice): { label: string; tone: 'good' | 'warn' | 'muted' } {
-  if (!device.enabled) return { label: 'Disabled', tone: 'muted' }
+export function voiceDeviceStatus(device: VoiceDevice): { label: string; tone: 'reachable' | 'checking' | 'unavailable' | 'neutral' } {
+  if (!device.enabled) return { label: 'Disabled', tone: 'neutral' }
   switch (device.status) {
-    case 'ready': return { label: 'Ready', tone: 'good' }
-    case 'connecting': return { label: 'Connecting', tone: 'muted' }
-    case 'offline': return { label: 'Offline', tone: 'warn' }
-    case 'error': return { label: 'Error', tone: 'warn' }
-    case 'unavailable': return { label: 'Unavailable', tone: 'warn' }
-    default: return { label: 'Status unknown', tone: 'muted' }
+    case 'ready': return { label: 'Ready', tone: 'reachable' }
+    case 'connecting': return { label: 'Connecting', tone: 'checking' }
+    case 'offline': return { label: 'Offline', tone: 'unavailable' }
+    case 'error': return { label: 'Error', tone: 'unavailable' }
+    case 'unavailable': return { label: 'Unavailable', tone: 'unavailable' }
+    default: return { label: 'Status unknown', tone: 'neutral' }
   }
 }
