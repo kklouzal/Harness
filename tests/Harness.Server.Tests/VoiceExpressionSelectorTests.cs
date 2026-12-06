@@ -1,0 +1,118 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class VoiceExpressionSelectorTests
+{
+    private const string FirstReply = "Let's walk through it together.";
+    private const string ValidValence = "\"valence\":{\"type\":\"score\",\"score\":0.5}";
+    private const string ValidAnswers = """
+        {"answers":{
+          "valence":{"type":"score","score":0.5},
+          "arousal":{"type":"score","score":3.5,"confidence":0.9,"legend":{"0":"very subdued","1":"slightly subdued","2":"usual energy","3":"slightly energized","4":"clearly excited"},"probabilities":{"0":0,"1":0,"2":0,"3":0.5,"4":0.5}},
+          "projection":{"type":"score","score":2},
+          "pace":{"type":"score","score":2.5},
+          "chatty":{"type":"score","score":0},
+          "lively":{"type":"score","score":3},
+          "hesitant":{"type":"score","score":4},
+          "happy":{"type":"score","score":0},
+          "sad":{"type":"score","score":1.5},
+          "calm":{"type":"score","score":0.25},
+          "angry":{"type":"score","score":4},
+          "scared":{"type":"score","score":2.5},
+          "confused":{"type":"score","score":3.5}
+        }}
+        """;
+
+    [Fact]
+    public async Task AllThirteenOrdinalScoresMapToContinuousNativeStrengths()
+    {
+        var result = await EvaluateAsync(ValidAnswers, async (request, token) =>
+        {
+            Assert.Equal(new Uri("http://127.0.0.1:9000/v1/decision"), request.RequestUri);
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal("test-decision-model", payload.RootElement.GetProperty("model").GetString());
+            var state = payload.RootElement.GetProperty("state");
+            Assert.Equal("speech", Assert.Single(state.EnumerateObject()).Name);
+            Assert.Equal(FirstReply, state.GetProperty("speech").GetString());
+            var axes = payload.RootElement.GetProperty("questions").EnumerateObject().ToArray();
+            Assert.Equal(13, axes.Length);
+            Assert.All(axes, axis =>
+            {
+                Assert.Equal("score", axis.Value.GetProperty("type").GetString());
+                Assert.Equal(5, axis.Value.GetProperty("criteria").GetArrayLength());
+            });
+        });
+
+        Assert.Equal(new ProviderZonosExpression(Valence: -0.75, Arousal: 0.75, Projection: null, Pace: 0.25,
+            Chatty: -1, Lively: 0.5, Hesitant: 1, Happy: null, Sad: 0.375, Calm: 0.0625, Angry: 1,
+            Scared: 0.625, Confused: 0.875), result);
+    }
+
+    [Theory]
+    [InlineData("""{"unexpectedAxis":{"type":"score","score":0.5}}""")]
+    [InlineData("""{"valence":{"type":"select","score":0.5}}""")]
+    [InlineData("""{"valence":{"type":"\uD800","score":0.5}}""")]
+    [InlineData("""{"valence":{"type":"score"}}""")]
+    [InlineData("""{"valence":{"type":"score","score":"0.5"}}""")]
+    [InlineData("""{"valence":{"type":"score","score":null}}""")]
+    [InlineData("""{"valence":{"type":"score","score":-0.01}}""")]
+    [InlineData("""{"valence":{"type":"score","score":4.01}}""")]
+    [InlineData("""{"valence":{"type":"score","score":1e9999}}""")]
+    [InlineData("""{"valence":{"type":"score","score":0.5,"score":3.5}}""")]
+    [InlineData("""{"valence":{"type":"select","type":"score","score":0.5}}""")]
+    [InlineData("""{"valence":{"type":"score","score":0.5},"valence":{"type":"score","score":3.5}}""")]
+    public async Task MalformedAxisResponseKeepsTheBaseline(string replacementObject)
+    {
+        var result = await EvaluateAsync(ValidAnswers.Replace(ValidValence, replacementObject[1..^1], StringComparison.Ordinal));
+
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public async Task MissingAxesOrDuplicateAnswerMapsKeepTheBaseline()
+    {
+        Assert.Null(await EvaluateAsync("""{"answers":{"valence":{"type":"score","score":0.5}}}"""));
+        Assert.Null(await EvaluateAsync(ValidAnswers.Replace("\"answers\":{", "\"answers\":{},\"answers\":{", StringComparison.Ordinal)));
+    }
+
+    private static async Task<ProviderZonosExpression?> EvaluateAsync(string answer,
+        Func<HttpRequestMessage, CancellationToken, Task>? inspectRequest = null)
+    {
+        var token = TestContext.Current.CancellationToken;
+        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused",
+            ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
+            ["Channels:VoiceExpression:Model"] = "test-decision-model",
+        }).Build();
+        using var handler = new DecisionHandler(answer, inspectRequest);
+        var selector = new VoiceExpressionSelector(configuration, new DecisionClients(handler), new ChannelVoiceOutboxStore(configuration));
+        var item = new ChannelVoiceOutboxItem(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1,
+            new("server", "room"), FirstReply, BindingActive: true);
+        return await selector.SelectAsync(item, FirstReply, token);
+    }
+
+    private sealed class DecisionClients(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name)
+        {
+            Assert.Equal(VoiceExpressionSelector.HttpClientName, name);
+            return new HttpClient(handler, disposeHandler: false);
+        }
+    }
+
+    private sealed class DecisionHandler(string answer, Func<HttpRequestMessage, CancellationToken, Task>? inspectRequest)
+        : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (inspectRequest is not null) await inspectRequest(request, cancellationToken);
+            return new(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+        }
+    }
+}

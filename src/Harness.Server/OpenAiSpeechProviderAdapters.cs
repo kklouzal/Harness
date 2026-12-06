@@ -5,9 +5,11 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 {
     internal const string HttpClientName = "openai.speech";
     internal static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(3);
-    // A standalone request omits context_id rather than sending null.
-    private static readonly JsonSerializerOptions RequestJsonOptions =
-        new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
+    private static readonly JsonSerializerOptions RequestJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
 
     /// <summary>
     /// One <c>GET v1/models</c> with the provider's credential. The OpenAI speech API has no health route and many
@@ -116,13 +118,16 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             if (string.IsNullOrWhiteSpace(text))
                 throw new ArgumentException("Text-to-speech input contains no text after removing asterisks.", nameof(input));
         }
+        var expression = input.Expression is { HasValues: true } supplied
+            && OpenAiSpeechProviderConfiguration.ZonosExpressionEnabled(provider, configuration) ? supplied : null;
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model = provider.Model,
             input = text,
             voice,
             response_format = "wav",
-            context_id = input.ContextId
+            context_id = input.ContextId,
+            expression,
         }, RequestJsonOptions);
         if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
             throw new InvalidOperationException("Text-to-speech request exceeded the 4 MiB limit.");
@@ -219,6 +224,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 
 internal static class OpenAiSpeechProviderConfiguration
 {
+    internal const string ZonosExpressionKey = "zonosExpression";
+
     internal static readonly ProviderConfigurationFieldDescriptor BaseUrl = new(
         "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
         Required: true,
@@ -235,6 +242,11 @@ internal static class OpenAiSpeechProviderConfiguration
             ? value.GetString() ?? string.Empty
             : string.Empty;
     }
+
+    internal static bool ZonosExpressionEnabled(ProviderConfig provider, JsonElement? configuration = null) =>
+        provider.Type == ProviderTypes.OpenAiTextToSpeech
+        && (configuration ?? provider.Configuration).TryGetProperty(ZonosExpressionKey, out var value)
+        && value.ValueKind == JsonValueKind.True;
 }
 
 internal sealed class OpenAiSpeechToTextProviderAdapter(
@@ -282,7 +294,10 @@ internal sealed class OpenAiTextToSpeechProviderAdapter(
             new(
                 "removeAsterisks", "Remove asterisks from speech text", ProviderConfigurationFieldType.Boolean,
                 HelpText: "Remove only ASCII * characters from outgoing speech, for providers that read them aloud. " +
-                          "Preserve all other characters and the original message. Disabled by default.")
+                          "Preserve all other characters and the original message. Disabled by default."),
+            new(
+                OpenAiSpeechProviderConfiguration.ZonosExpressionKey, "Zonos speech expression", ProviderConfigurationFieldType.Boolean,
+                HelpText: "Allow Harness to send optional speech expression strengths to a Zonos-compatible endpoint. Disabled by default.")
         ]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;

@@ -26,7 +26,8 @@ internal sealed class ProviderSpeechService(
         Guid ownerUserId,
         ProviderTextToSpeechRequest request,
         Stream destination,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<ProviderZonosExpression?>>? selectExpression = null)
     {
         if (ownerUserId == Guid.Empty)
             throw new ArgumentException("Owner user ID is required.", nameof(ownerUserId));
@@ -41,6 +42,10 @@ internal sealed class ProviderSpeechService(
                 provider.Type, out var capability))
             throw new ProviderUnavailableException(
                 $"No enabled text-to-speech default provider is configured; no speech was synthesized. An Administrator can set one in {GenerationProviderFailures.Settings}.");
+
+        if (selectExpression is not null && provider.Type == ProviderTypes.OpenAiTextToSpeech
+            && OpenAiSpeechProviderConfiguration.ZonosExpressionEnabled(provider))
+            request = request with { Expression = await selectExpression(cancellationToken) };
 
         return ProviderSpeechContract.Validate(await capability!.SynthesizeAsync(
             provider, request, destination, cancellationToken));

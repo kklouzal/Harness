@@ -163,6 +163,9 @@ builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();
+builder.Services.AddSingleton<VoiceExpressionSelector>();
+builder.Services.AddHttpClient(VoiceExpressionSelector.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
 builder.Services.AddSingleton<Automatic1111Transport>();
 builder.Services.AddSingleton<GradioAudioTransport>();
 builder.Services.AddSingleton<LlamaCppRerankTransport>();

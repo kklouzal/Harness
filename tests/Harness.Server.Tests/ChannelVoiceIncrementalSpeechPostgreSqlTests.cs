@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,13 +15,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
 {
     // A voice turn whose run is "running", its stream, and a delivery worker that follows it.
     private sealed class LiveVoice(VoiceFixture voice, string root, Func<string, Task>? onPlay = null, string? failSynthesisOf = null,
-        bool live = true, string? providerType = null) : IDisposable
+        bool live = true, string? providerType = null, bool? zonosExpression = null, IHttpClientFactory? decisionClients = null) : IDisposable
     {
         internal AssistantDeltaBroadcaster Stream { get; } = new();
         internal ChannelVoiceLiveReplies? Replies { get; private set; }
         internal ChannelVoiceOutboxWorker Worker { get; private set; } = null!;
         internal RecordingVoicePlayer Player { get; private set; } = null!;
-        internal SpeechTextProvider Tts { get; } = new() { FailOn = failSynthesisOf };
+        internal SpeechTextProvider Tts { get; } = new(zonosExpression.HasValue ? ProviderTypes.OpenAiTextToSpeech : null)
+            { FailOn = failSynthesisOf };
         internal ChannelVoicePlaybackStops Stops { get; } = new((_, _) => Task.CompletedTask);
         internal Guid Run { get; private set; }
         internal VoiceFixture Voice => voice;
@@ -37,17 +40,25 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
         internal async Task<LiveVoice> StartAsync()
         {
-            var settings = _settings = new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(
-                new Dictionary<string, string?> { ["Channels:Cloak:MediaRootPath"] = root }).Build());
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Channels:Cloak:MediaRootPath"] = root,
+                ["ConnectionStrings:Postgres"] = voice.Cs,
+                ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
+                ["Channels:VoiceExpression:Model"] = "test-decision-model",
+            }).Build();
+            var settings = _settings = new CloakAdapterSettings(configuration);
             Player = new(new CloakSpoolOwnership(settings), onPlay ?? (_ => Task.CompletedTask)) { OnlyFirstWaitsForQuiet = false };
             if (live) Replies = new(new ChannelVoiceOutboxWakeSignal(), Stream);
             var speechProvider = new ProviderConfig(Guid.NewGuid(), null, "Speech", Tts.Descriptor.Type, null, "voice",
-                TimeSpan.FromSeconds(10), true, 0);
+                TimeSpan.FromSeconds(10), true, 0,
+                ConfigurationJson: zonosExpression is { } enabled ? JsonSerializer.Serialize(new { zonosExpression = enabled }) : "{}");
             Worker = new(voice.Outbox, new ChannelVoiceOutboxWakeSignal(), Player,
                 new ProviderSpeechService(new SpeechRegistry(speechProvider), new ProviderAdapterCatalog([Tts])), settings,
                 new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance,
                 voice.Services.GetRequiredService<ChannelVoiceActivityLog>(), Stops, Replies,
-                voice.Services.GetRequiredService<ProviderPluginDescriptorCatalog>())
+                voice.Services.GetRequiredService<ProviderPluginDescriptorCatalog>(),
+                expressions: decisionClients is null ? null : new VoiceExpressionSelector(configuration, decisionClients, voice.Outbox))
             { QuietAgainAfter = TimeSpan.FromHours(1) };
             Run = await voice.RunOfAsync(await voice.SayAsync($"live-{Guid.NewGuid():N}", "allowed", "james", "Nova, tell me about Everest."));
             await voice.StartAsync(Run, providerType);
@@ -101,17 +112,48 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     private static async Task WithLiveVoiceAsync(string name, Func<VoiceFixture, LiveVoice, Task> body,
-        Func<LiveVoice, string, Task>? onPlay = null, string? failSynthesisOf = null, bool live = true, string? providerType = null)
+        Func<LiveVoice, string, Task>? onPlay = null, string? failSynthesisOf = null, bool live = true, string? providerType = null,
+        bool? zonosExpression = null, IHttpClientFactory? decisionClients = null)
     {
         await WithVoiceFixtureAsync(name, async voice =>
         {
             LiveVoice? self = null;
             using var session = new LiveVoice(voice, Directory.CreateTempSubdirectory("harness-voice-live-").FullName,
-                onPlay is null ? null : played => onPlay(self!, played), failSynthesisOf, live, providerType);
+                onPlay is null ? null : played => onPlay(self!, played), failSynthesisOf, live, providerType, zonosExpression, decisionClients);
             self = session;
             await session.StartAsync();
             await body(voice, session);
         });
+    }
+
+    private sealed class VoiceExpressionProbe(bool fail) : HttpMessageHandler, IHttpClientFactory
+    {
+        internal List<(string? Input, string? Speech)> Requests { get; } = [];
+
+        public HttpClient CreateClient(string name)
+        {
+            Assert.Equal(VoiceExpressionSelector.HttpClientName, name);
+            return new HttpClient(this, disposeHandler: false);
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync(cancellationToken));
+            var state = payload.RootElement.GetProperty("state");
+            Requests.Add((state.GetProperty("message_being_answered").GetString(), state.GetProperty("speech").GetString()));
+            if (fail) return new(HttpStatusCode.ServiceUnavailable);
+
+            var answers = payload.RootElement.GetProperty("questions").EnumerateObject().ToDictionary(
+                axis => axis.Name,
+                axis => new { type = "score", score = axis.Name switch
+                {
+                    "valence" => 2.5,
+                    "happy" => 1,
+                    "sad" or "calm" or "angry" or "scared" or "confused" => 0,
+                    _ => 2,
+                } });
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { answers }) };
+        }
     }
 
     private static async Task UntilAsync(Func<bool> condition, string what)
@@ -175,6 +217,50 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         internal const string First = "Mount Everest is the tallest mountain on Earth.";
         private const string Second = "It sits in the Himalayas on the border of Nepal and Tibet.";
+
+        [PostgreSqlTheory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task VoiceDeliveryReusesOneOptionalExpressionAcrossSynthesisChunks(bool optedIn, bool decisionFails)
+        {
+            using var probe = new VoiceExpressionProbe(decisionFails);
+            var token = TestContext.Current.CancellationToken;
+            await WithLiveVoiceAsync("speech-expression", async (voice, session) =>
+            {
+                const string input = "Nova, tell me about Everest.";
+                session.Write(First + " It sits in");
+                var (item, delivery) = await session.DeliverAsync();
+                try
+                {
+                    var context = await voice.Outbox.ReadExpressionContextAsync(item, token);
+                    Assert.True(context.Current);
+                    Assert.Equal(input, context.Text);
+                    var otherOwner = await voice.Outbox.ReadExpressionContextAsync(item with { OwnerUserId = Guid.NewGuid() }, token);
+                    Assert.False(otherOwner.Current);
+                    Assert.Null(otherOwner.Text);
+                    await UntilAsync(() => session.Tts.Requests.Count == 1, "synthesis of the first chunk");
+                    session.Write(" the Himalayas on the border of Nepal and Tibet.");
+                    await voice.CompleteAsync(session.Run, $"{First} {Second}");
+                }
+                finally { session.EndStream(); }
+                await delivery.WaitAsync(TimeSpan.FromSeconds(30), token);
+
+                Assert.Equal([First, Second], session.Tts.Requests);
+                Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
+                Assert.Equal(Enumerable.Repeat<string?>(item.Id.ToString("N"), 2), session.Tts.ContextIds);
+                var expected = optedIn && !decisionFails ? new ProviderZonosExpression(Valence: 0.25, Happy: 0.25) : null;
+                Assert.Equal(Enumerable.Repeat(expected, 2), session.Tts.Expressions);
+                if (optedIn)
+                {
+                    var decision = Assert.Single(probe.Requests);
+                    Assert.Equal(input, decision.Input);
+                    Assert.Equal(First, decision.Speech);
+                }
+                else Assert.Empty(probe.Requests);
+                Assert.StartsWith("played|true||", await session.RowAsync(), StringComparison.Ordinal);
+            }, zonosExpression: optedIn, decisionClients: probe);
+        }
 
         [PostgreSqlFact]
         public Task TheFirstSentenceIsSpokenWhileTheRunStillWritesAndTheTurnCanNoLongerBeSuperseded() =>

@@ -1,0 +1,28 @@
+# Local Kev expression benchmark
+
+The tested checkpoint is [Kev 0.8B](https://huggingface.co/jaredpalmer/kev-0.8b/tree/9a45d25eb2ab761841196625383fa1dff0e56c1e) on the pinned [Qwen3.5-0.8B base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68). Use the [native Kev source revision](https://github.com/jaredpalmer/kev/tree/0588f85f17efe63b02b759afce26e2a40e5fad52). The launcher verifies the checkpoint hashes, scoped source checkout and tested package versions. It starts the upstream server on loopback over HTTP and leaves the native `/v1/systemone` request and response unchanged.
+
+The recorded run used x86-64 Linux, Python 3.12.13 and CUDA 12.8 wheels. Provision the packages checked in `serve_kev.py` in an isolated environment with the upstream serving dependencies. Fetch the base into a Hugging Face cache and download the adapter to its own directory. The launcher stays offline at runtime. The model retains its published calibration, with fused kernels enabled, CUDA graphs disabled and prefix caching disabled.
+
+```bash
+git clone https://github.com/jaredpalmer/kev.git "$KEV_CHECKOUT"
+git -C "$KEV_CHECKOUT" checkout --detach 0588f85f17efe63b02b759afce26e2a40e5fad52
+hf download Qwen/Qwen3.5-0.8B-Base \
+  --revision dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68 --cache-dir "$HF_CACHE"
+hf download jaredpalmer/kev-0.8b \
+  --revision 9a45d25eb2ab761841196625383fa1dff0e56c1e --local-dir "$KEV_ADAPTER"
+python scripts/zonos-expression/serve_kev.py \
+  --checkout "$KEV_CHECKOUT" --adapter "$KEV_ADAPTER" --hub-cache "$HF_CACHE" \
+  --triton-cache "$TRITON_CACHE" --port 46125
+```
+
+For a separate native timing check, run from the Harness checkout while the service is idle. The first request warms the input shape. The subsequent JSONL output records the exact returned scores, distributions, normalized axes and wall time. It uses the repository's application manifest and passes only `speech` and `message_being_answered` from each case. The cold or busy app path needs its own measurement.
+
+```bash
+python scripts/zonos-expression/score_native.py \
+  --endpoint http://127.0.0.1:46125/v1/systemone --model kev-latest \
+  --manifest src/Harness.Server/VoiceExpressionQuestions.json \
+  --input scripts/zonos-expression/dev.jsonl --output /tmp/kev-expression-dev.jsonl
+```
+
+Set `Channels:VoiceExpression:Endpoint` and `Channels:VoiceExpression:Model` to those endpoint and model values for the Harness integration. Calibration belongs in `Channels:VoiceExpression:Calibration`, where it maps the continuous scores after the model responds.

@@ -1,0 +1,17 @@
+{"id": "DC01", "first": "D01", "second": "D02", "axis": "happy", "margin": 0.14}
+{"id": "DC02", "first": "D01", "second": "D03", "axis": "valence", "margin": 0.14}
+{"id": "DC03", "first": "D05", "second": "D04", "axis": "arousal", "margin": 0.14}
+{"id": "DC04", "first": "D07", "second": "D08", "axis": "projection", "margin": 0.16}
+{"id": "DC05", "first": "D10", "second": "D11", "axis": "sad", "margin": 0.08}
+{"id": "DC06", "first": "D13", "second": "D14", "axis": "valence", "margin": 0.15}
+{"id": "DC07", "first": "D16", "second": "D17", "axis": "pace", "margin": 0.14}
+{"id": "DC08", "first": "D16", "second": "D18", "axis": "arousal", "margin": 0.12}
+{"id": "DC09", "first": "D23", "second": "D22", "axis": "pace", "margin": 0.14}
+{"id": "DC10", "first": "D24", "second": "D25", "axis": "confused", "margin": 0.12}
+{"id": "DC11", "first": "D24", "second": "D25", "axis": "hesitant", "margin": 0.1}
+{"id": "DC12", "first": "D27", "second": "D28", "axis": "calm", "margin": 0.08}
+{"id": "DC13", "first": "D30", "second": "D29", "axis": "angry", "margin": 0.12}
+{"id": "DC14", "first": "D32", "second": "D33", "axis": "chatty", "margin": 0.19}
+{"id": "DC15", "first": "D34", "second": "D35", "axis": "sad", "margin": 0.09}
+{"id": "DC16", "first": "D36", "second": "D37", "axis": "scared", "margin": 0.15}
+{"id": "DC17", "first": "D40", "second": "D39", "axis": "lively", "margin": 0.15}
