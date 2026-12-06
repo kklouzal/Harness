@@ -43,7 +43,7 @@ export function createBrowserSessionController(capability: CapabilityLink | null
     transport: sessionTransport,
     readState: () => api<unknown>('/api/auth/state', { cache: 'no-store' }),
     readBootstrap: () => api<unknown>(CLIENT_BOOTSTRAP_PATH),
-    postLogout: () => api<void>('/api/auth/logout', { method: 'POST' }),
+    postLogout: (binding) => api<void>('/api/auth/logout', { method: 'POST' }, undefined, binding),
     channel: {
       post: (change: SessionChange) => channel.postMessage(change),
       subscribe: (listener) => {

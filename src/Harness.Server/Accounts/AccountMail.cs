@@ -263,17 +263,20 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
         return true;
     }
 
-    internal async Task<string> BeginEmailChangeAsync(Guid userId, string email, CancellationToken cancellationToken)
+    internal async Task<string?> BeginEmailChangeAsync(Guid userId, string email, CancellationToken cancellationToken)
     {
         var capability = AccountCapability.Create();
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var retire = new NpgsqlCommand(
-            "UPDATE account_email_verifications SET consumed_at=clock_timestamp() WHERE user_id=@user AND consumed_at IS NULL", connection, transaction))
+        // Both issuing and confirming a link lock the account before taking verification row locks. A newer
+        // issuance cannot miss an older one that is still committing, and account deletion takes the same order.
+        await using (var owner = new NpgsqlCommand(
+            "SELECT 1 FROM users WHERE id=@user AND state='active' FOR NO KEY UPDATE", connection, transaction))
         {
-            retire.Parameters.AddWithValue("user", userId);
-            await retire.ExecuteNonQueryAsync(cancellationToken);
+            owner.Parameters.AddWithValue("user", userId);
+            if (await owner.ExecuteScalarAsync(cancellationToken) is null) return null;
         }
+        await RetireEmailChangesAsync(connection, transaction, userId, cancellationToken);
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO account_email_verifications (token_hash, user_id, normalized_email, expires_at)
             VALUES (@hash, @user, @email, @expires)
@@ -294,23 +297,40 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
     internal async Task<bool> CompleteEmailChangeAsync(string capability, CancellationToken cancellationToken)
     {
         if (!AccountCapability.IsWellFormed(capability)) return false;
+        var hash = AccountCapability.Hash(capability);
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         Guid userId;
-        string email;
-        await using (var claim = new NpgsqlCommand("""
-            UPDATE account_email_verifications SET consumed_at=clock_timestamp()
-            WHERE token_hash=@hash AND consumed_at IS NULL AND expires_at>@now
-            RETURNING user_id, normalized_email
+        await using (var owner = new NpgsqlCommand("""
+            SELECT id FROM users
+            WHERE state <> 'deleting' AND id = (
+                SELECT user_id FROM account_email_verifications WHERE token_hash=@hash AND consumed_at IS NULL)
+            FOR NO KEY UPDATE
             """, connection, transaction))
         {
-            claim.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
-            claim.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
-            await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return false;
-            userId = reader.GetGuid(0);
-            email = reader.GetString(1);
+            owner.Parameters.AddWithValue("hash", hash);
+            if (await owner.ExecuteScalarAsync(cancellationToken) is not Guid id) return false;
+            userId = id;
         }
+        string email;
+        await using (var claim = new NpgsqlCommand("""
+            UPDATE account_email_verifications v SET consumed_at=clock_timestamp()
+            WHERE v.token_hash=@hash AND v.user_id=@user AND v.consumed_at IS NULL AND v.expires_at>@now
+              AND NOT EXISTS (
+                  SELECT 1 FROM account_email_verifications newer
+                  WHERE newer.user_id=v.user_id AND newer.consumed_at IS NULL
+                    AND (newer.expires_at,newer.token_hash) > (v.expires_at,v.token_hash))
+            RETURNING v.normalized_email
+            """, connection, transaction))
+        {
+            claim.Parameters.AddWithValue("hash", hash);
+            claim.Parameters.AddWithValue("user", userId);
+            claim.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
+            if (await claim.ExecuteScalarAsync(cancellationToken) is not string claimedEmail) return false;
+            email = claimedEmail;
+        }
+        // Earlier releases could leave multiple pending rows. Expiry follows issue order for the fixed link lifetime.
+        await RetireEmailChangesAsync(connection, transaction, userId, cancellationToken);
         // A new concurrency stamp, so an account update read before this fails rather than writing the old address back.
         await using (var update = new NpgsqlCommand("""
             UPDATE users SET recovery_email=@email, normalized_recovery_email=lower(@email), recovery_email_confirmed=TRUE,
@@ -342,5 +362,15 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
         }
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    private static async Task RetireEmailChangesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, CancellationToken cancellationToken)
+    {
+        await using var retire = new NpgsqlCommand(
+            "UPDATE account_email_verifications SET consumed_at=clock_timestamp() WHERE user_id=@user AND consumed_at IS NULL",
+            connection, transaction);
+        retire.Parameters.AddWithValue("user", owner);
+        await retire.ExecuteNonQueryAsync(cancellationToken);
     }
 }

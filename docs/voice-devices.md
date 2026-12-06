@@ -10,13 +10,15 @@ Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web p
 
 Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
 
+Before upgrading an existing deployment to schema 49, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
+
 The server image includes the pinned ESPHome bridge. When running the server directly in development, install the bridge's locked dependencies in a separate Python environment and set `VoiceDevices__PythonPath` and `VoiceDevices__BridgePath` to the environment's interpreter and the bridge script.
 
 ### Compose development
 
 In Compose, set `HARNESS_VOICE_DEVICE_ALLOWED_NETWORKS` and `HARNESS_VOICE_DEVICE_PLAYBACK_BASE_URL`. The default Compose listeners support loopback development. For an Echo on the LAN, use a local Compose override to publish the web container's TLS port and mount a certificate the Echo trusts. Point both `HARNESS_PUBLIC_ORIGIN` and `HARNESS_VOICE_DEVICE_PLAYBACK_BASE_URL` to that published HTTPS origin, and add its hostname to `HARNESS_ALLOWED_HOSTS`.
 
-For an instance at `https://harness.example.internal:8443`, the following override publishes TLS on the host's LAN interface. The certificate directory contains `tls.crt` and `tls.key`. Provision the existing credential key as `./local-secrets/credential-key`. The web container's nginx user must be able to read its TLS files, and the server container's UID 1654 must be able to read the credential key file.
+For an instance at `https://harness.example.internal:8443`, the following override publishes TLS on the host's LAN interface. Store `tls.crt`, `tls.key`, and the existing credential key in a sibling directory outside the repository and Docker build context. The web container's nginx user must be able to read its TLS files, and the server container's UID 1654 must be able to read the credential key file.
 
 ```yaml
 services:
@@ -24,12 +26,12 @@ services:
     ports:
       - "192.168.1.10:8443:8443"
     volumes:
-      - ./local-secrets/voice-tls:/var/run/harness-tls-source:ro
+      - ../harness-local-secrets/voice-tls:/var/run/harness-tls-source:ro
   server:
     environment:
       Upstream__CredentialKeyPath: /run/secrets/harness-credential-key
     volumes:
-      - ./local-secrets/credential-key:/run/secrets/harness-credential-key:ro
+      - ../harness-local-secrets/credential-key:/run/secrets/harness-credential-key:ro
 ```
 
 Keep the local override and the secret files outside version control. Run Compose with `-f compose.yaml -f <local-override>` so it reads both files.

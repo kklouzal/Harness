@@ -24,6 +24,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
+import { sessionTransport } from './sessionTransport.ts'
 import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
 
 const accountPanels = [
@@ -226,6 +227,8 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const binding = sessionTransport.current()
+    if (!binding) return
     if (next !== repeat) {
       setError('The two new passwords differ.')
       return
@@ -240,9 +243,9 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
     setBusy(true)
     setError(null)
     try {
-      await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }))
+      await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }), undefined, binding)
       // The server ended every session of this account, this one included.
-      await controller.sessionEndedByServer('Your password changed, and every session ended. Sign in with the new one.')
+      await controller.sessionEndedByServer(binding, 'Your password changed, and every session ended. Sign in with the new one.')
     } catch (failure) {
       setBusy(false)
       setError(failureText(failure, 'Your password could not be changed.'))

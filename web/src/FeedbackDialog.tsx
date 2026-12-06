@@ -130,27 +130,53 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
   const [errors, setErrors] = useState<FeedbackFieldErrors>({})
   const [refusals, setRefusals] = useState<string[]>([])
   const [failure, setFailure] = useState<string | null>(null)
-  const [busy, setBusy] = useState<'capturing' | 'sending' | null>(null)
+  const [busy, setBusy] = useState<'adding' | 'capturing' | 'sending' | null>(null)
+  const operating = useRef(false)
   const [announcement, setAnnouncement] = useState('')
   const [sent, setSent] = useState(false)
   const anchor = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const addFilesButton = useRef<HTMLButtonElement>(null)
   const update = (change: Partial<FeedbackDraft>) => setDraft((current) => ({ ...current, ...change }))
-  const screenshots = useRef<readonly FeedbackScreenshot[]>(draft.screenshots)
-  useEffect(() => { screenshots.current = draft.screenshots }, [draft.screenshots])
+  const begin = (operation: Exclude<typeof busy, null>) => {
+    if (operating.current) return false
+    operating.current = true
+    setBusy(operation)
+    return true
+  }
+  const end = () => {
+    operating.current = false
+    setBusy(null)
+  }
+  const close = () => { if (!operating.current) onClose() }
 
-  async function add(blobs: { blob: Blob; name: string; source: FeedbackScreenshotSource }[]) {
-    const candidates = await Promise.all(blobs.map((item) => candidate(item.blob, item.name, item.source)))
-    // Admitted against the newest list (an earlier add may not have rendered yet), then recorded there at once.
-    const existing = screenshots.current
-    const result = admitScreenshots(existing, candidates)
-    screenshots.current = result.screenshots
-    setDraft((current) => ({ ...current, screenshots: result.screenshots }))
-    setRefusals(result.refusals)
+  async function appendScreenshots(blobs: { blob: Blob; name: string; source: FeedbackScreenshotSource }[]) {
+    let screenshots: readonly FeedbackScreenshot[] = draft.screenshots
+    const refusals: string[] = []
+    // Each read only needs the PNG header. Limit concurrent reads even when the picker supplies a large batch.
+    for (let index = 0; index < blobs.length; index += MAX_SCREENSHOTS) {
+      const candidates = await Promise.all(blobs.slice(index, index + MAX_SCREENSHOTS).map((item) => candidate(item.blob, item.name, item.source)))
+      const result = admitScreenshots(screenshots, candidates)
+      screenshots = result.screenshots
+      refusals.push(...result.refusals)
+    }
+    setDraft((current) => ({ ...current, screenshots }))
+    setRefusals(refusals)
     setErrors((current) => clearError(current, 'screenshots'))
-    const added = result.screenshots.length - existing.length
+    const added = screenshots.length - draft.screenshots.length
     if (added > 0) setAnnouncement(`${added === 1 ? 'Screenshot' : `${added} screenshots`} added.`)
+  }
+
+  async function add(blobs: Parameters<typeof appendScreenshots>[0]) {
+    if (blobs.length === 0 || !begin('adding')) return
+    setFailure(null)
+    try {
+      await appendScreenshots(blobs)
+    } catch (error) {
+      setFailure(failureText(error, 'The screenshot files could not be read.'))
+    } finally {
+      end()
+    }
   }
 
   const pasted = (event: ClipboardEvent) => {
@@ -167,25 +193,25 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
 
   async function takeScreenshot() {
     const dialog = anchor.current?.closest('dialog')
-    if (!dialog) return
+    if (!dialog || !begin('capturing')) return
     const restoreFocus = rememberFocus()
-    setBusy('capturing')
     setFailure(null)
     try {
       // The dialog and its backdrop are hidden (the class below) and left out of the rendering.
       await nextFrame()
       const { captureViewport } = await import('./feedbackCapture.ts')
       const shot = await captureViewport(dialog)
-      await add([{ blob: shot.blob, name: `Screenshot of ${context.route}`, source: 'capture' }])
+      await appendScreenshots([{ blob: shot.blob, name: `Screenshot of ${context.route}`, source: 'capture' }])
     } catch (error) {
       setFailure(failureText(error, 'The screenshot could not be taken.'))
     } finally {
-      setBusy(null)
+      end()
       restoreFocus()
     }
   }
 
   async function send() {
+    if (operating.current) return
     const found = validateFeedbackDraft(draft)
     setErrors(found)
     setFailure(null)
@@ -196,7 +222,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
       return
     }
     const restoreFocus = rememberFocus()
-    setBusy('sending')
+    if (!begin('sending')) return
     try {
       decodeFeedbackDetail(await api<unknown>(feedbackPaths.submit, { method: 'POST', body: feedbackForm(draft, context) }))
       setDraft(emptyFeedbackDraft)
@@ -210,7 +236,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
       }
       setFailure(failureText(error, 'Your feedback could not be sent. Your draft is kept; try again.'))
     } finally {
-      setBusy(null)
+      end()
       restoreFocus()
     }
   }
@@ -223,19 +249,22 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
   const total = feedbackBytes(draft.screenshots)
   const bodyLength = draft.body.trim().length
   const describedBy = (...values: (string | false | undefined)[]) => values.filter(Boolean).join(' ') || undefined
-  return <Dialog busy={busy !== null} className={`feedback-dialog${busy === 'capturing' ? ' feedback-capturing' : ''}`} onClose={onClose} size="large"
+  return <Dialog busy={busy !== null} className={`feedback-dialog${busy === 'capturing' ? ' feedback-capturing' : ''}`} onClose={close} size="large"
     title="Send feedback" description="Report a problem or suggest an improvement. Administrators read every submission."
     footer={<>
       {feedbackDraftHasContent(draft) && <ConfirmButton className="danger" confirmLabel="Confirm discard draft" disabled={busy !== null}
-        message="Discard this draft and its screenshots? This cannot be undone." onConfirm={() => { setDraft(emptyFeedbackDraft); setErrors({}); setRefusals([]); onClose() }}>
+        message="Discard this draft and its screenshots? This cannot be undone." onConfirm={() => {
+          if (operating.current) return
+          setDraft(emptyFeedbackDraft); setErrors({}); setRefusals([]); onClose()
+        }}>
         Discard draft</ConfirmButton>}
-      <button disabled={busy !== null} onClick={onClose} title="Close and keep the draft for later" type="button">Close</button>
+      <button disabled={busy !== null} onClick={close} title="Close and keep the draft for later" type="button">Close</button>
       <button className="primary-button" disabled={busy !== null} onClick={() => void send()} type="button">{busy === 'sending' ? 'Sending…' : 'Send feedback'}</button>
     </>}>
     <div className="feedback-form" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }} onDrop={dropped}
       onPaste={pasted} ref={anchor}>
       <fieldset aria-describedby={errors.category ? `${ids.category}-error` : undefined} aria-invalid={errors.category ? true : undefined}
-        className="feedback-categories">
+        className="feedback-categories" disabled={busy === 'sending'}>
         <legend>Category</legend>
         {FEEDBACK_CATEGORIES.map((category, index) => <label className="feedback-category" key={category.value}>
           <input aria-invalid={errors.category && index === 0 ? true : undefined} checked={draft.category === category.value} data-autofocus={index === 0 && draft.category === null ? '' : undefined}
@@ -248,7 +277,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
 
       <label htmlFor={ids.body}>Your feedback</label>
       <textarea aria-describedby={describedBy(ids.bodyHint, errors.body && `${ids.body}-error`)} aria-invalid={errors.body ? true : undefined}
-        data-autofocus={draft.category !== null ? '' : undefined} id={ids.body} onChange={(event) => { update({ body: event.target.value }); setErrors((current) => clearError(current, 'body')) }}
+        data-autofocus={draft.category !== null ? '' : undefined} disabled={busy === 'sending'} id={ids.body} onChange={(event) => { update({ body: event.target.value }); setErrors((current) => clearError(current, 'body')) }}
         placeholder="What happened, what you expected, or what would help." rows={7} value={draft.body} />
       <small className="feedback-hint" id={ids.bodyHint}>{bodyLength.toLocaleString('en-US')} / {MAX_FEEDBACK_BODY.toLocaleString('en-US')} characters. You can paste screenshots here.</small>
       {errors.body && <span className="field-error" id={`${ids.body}-error`}>{errors.body}</span>}
@@ -265,7 +294,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
           <button className="secondary-button" disabled={busy !== null || draft.screenshots.length >= MAX_SCREENSHOTS} onClick={() => fileInput.current?.click()} ref={addFilesButton} type="button">
             <Icon name="paperclip" /> Add PNG files
           </button>
-          <input accept="image/png,.png" aria-label="PNG screenshots" className="visually-hidden" id={ids.file} multiple onChange={(event) => {
+          <input accept="image/png,.png" aria-label="PNG screenshots" className="visually-hidden" disabled={busy !== null} id={ids.file} multiple onChange={(event) => {
             const files = Array.from(event.target.files ?? [])
             event.target.value = ''
             void add(files.map((file) => ({ blob: file, name: file.name, source: 'file' })))
@@ -291,7 +320,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
       </section>
 
       <section className="feedback-context">
-        <label className="checkbox-label"><input checked={draft.includeContext} onChange={(event) => update({ includeContext: event.target.checked })} type="checkbox" />
+        <label className="checkbox-label"><input checked={draft.includeContext} disabled={busy === 'sending'} onChange={(event) => update({ includeContext: event.target.checked })} type="checkbox" />
           <span>Include diagnostic details<small className="muted">Helps reproduce a problem. Nothing else about your work is sent.</small></span></label>
         <details>
           <summary>What is included</summary>

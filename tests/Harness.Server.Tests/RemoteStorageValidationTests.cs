@@ -49,7 +49,7 @@ public sealed class RemoteStorageValidationTests
 
         Assert.Equal("//files.lan/code/projects/app", storage.Source);
         Assert.Equal("cifs", storage.FileSystemType);
-        Assert.Equal("vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev",
+        Assert.Equal("vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev,nodfs",
             storage.OptionString);
         Assert.Same(Credential, storage.Credential);
         Assert.DoesNotContain(Credential.Password, storage.OptionString, StringComparison.Ordinal);
@@ -60,7 +60,7 @@ public sealed class RemoteStorageValidationTests
 
         var tuned = RemoteStorageValidation.Validate(Smb(options: ["seal", "vers=3.0", "cache=none", "file_mode=0660",
             "dir_mode=0750", "uid=1654", "gid=1654", "mfsymlinks", "echo_interval=5"]), Credential);
-        Assert.Equal("vers=3.0,seal,mfsymlinks,uid=1654,gid=1654,file_mode=0660,dir_mode=0750,cache=none,echo_interval=5,nosuid,nodev",
+        Assert.Equal("vers=3.0,seal,mfsymlinks,uid=1654,gid=1654,file_mode=0660,dir_mode=0750,cache=none,echo_interval=5,nosuid,nodev,nodfs",
             tuned.OptionString);
     }
 

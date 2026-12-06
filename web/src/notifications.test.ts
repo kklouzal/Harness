@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { sessionTransport } from './sessionTransport.ts'
+import { SessionEndedError, sessionTransport } from './sessionTransport.ts'
 import test, { type TestContext } from 'node:test'
 import {
   attentionSummary,
@@ -368,6 +368,23 @@ test('opening the Notifications panel inspects without saving the subscription a
   assert.equal(await inspectPushState(pushConfiguration, own), 'enabled')
   assert.equal(await inspectPushState(pushConfiguration, own), 'enabled')
   assert.deepEqual(browser.calls.filter((call) => call === 'save'), [])
+})
+
+test('a subscription lookup started by the previous account cannot change or save the new account’s subscription', async (context) => {
+  const browser = pushBrowser(context)
+  const original = sessionTransport.current()!
+  context.after(() => { sessionTransport.bind(original) })
+  const subscription = { ...browser.subscription, async unsubscribe() { assert.fail('The old account must not unsubscribe') } }
+  let finishLookup!: (value: typeof subscription) => void
+  const result = new Promise<typeof subscription>((resolve) => { finishLookup = resolve })
+  Object.assign(browser.serviceWorker, { getRegistration: async () => ({ pushManager: { getSubscription: () => result } }) })
+  const remove = disablePush(memoryStorage())
+  const update = updatePushPreferences(defaultPushPreferences, memoryStorage())
+  sessionTransport.bind({ sessionContext: 'replacement-context', userId: 'replacement-user' })
+  finishLookup(subscription)
+  await assert.rejects(remove, SessionEndedError)
+  await assert.rejects(update, SessionEndedError)
+  assert.equal(browser.calls.includes('save'), false)
 })
 
 test('push configuration follows the server contract: available exactly when a key is configured', () => {

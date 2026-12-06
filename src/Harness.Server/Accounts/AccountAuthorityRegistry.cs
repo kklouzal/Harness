@@ -8,7 +8,7 @@ using Npgsql;
 /// durable state at most five seconds apart, covering changes made outside this process; a failed
 /// recheck closes the affected work instead of extending cached permission.
 /// </summary>
-internal sealed class AccountAuthorityRegistry
+internal sealed class AccountAuthorityRegistry(ILogger<AccountAuthorityRegistry>? logger = null)
 {
     internal sealed record Handle(Guid SessionId, Guid UserId, CancellationTokenSource Cancellation);
 
@@ -52,14 +52,17 @@ internal sealed class AccountAuthorityRegistry
     private void Invalidate(Func<Handle, bool> matches)
     {
         Interlocked.Increment(ref _invalidations);
+        var failed = 0;
         foreach (var handle in _handles.Keys)
-            if (matches(handle)) Cancel(handle);
-    }
-
-    private static void Cancel(Handle handle)
-    {
-        try { handle.Cancellation.Cancel(); }
-        catch (ObjectDisposedException) { /* The request already finished. */ }
+        {
+            if (!matches(handle)) continue;
+            // The CTS is already cancelled if a callback throws. Continue fencing all the other requests.
+            try { handle.Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { /* The request already finished. */ }
+            catch (AggregateException) { failed++; }
+        }
+        if (failed > 0)
+            logger?.LogWarning("Session invalidation encountered cancellation callback failures in {RequestCount} requests.", failed);
     }
 }
 

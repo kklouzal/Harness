@@ -48,6 +48,7 @@ internal sealed class OwnerOriginGate
         var value = configuration[AccountAuthentication.PublicOriginSetting];
         if (string.IsNullOrWhiteSpace(value)) return null;
         if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) || origin.AbsolutePath != "/"
+            || origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0
             || (origin.Scheme != Uri.UriSchemeHttps && !(origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)))
             throw new InvalidOperationException(
                 $"Configuration '{AccountAuthentication.PublicOriginSetting}' must be an https origin, or http on a loopback address.");

@@ -296,8 +296,8 @@ async function runYtDlp(spawnChild, executable, args, { signal, timeoutMs, timeo
   signal?.throwIfAborted()
   const child = spawnChild(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: false })
   let stdout = '', stderr = '', spawnError = null
-  child.stdout.on('data', chunk => { if (stdout.length < maxOutput) stdout += chunk })
-  child.stderr.on('data', chunk => { if (stderr.length < MAX_ERROR_CHARS) stderr += chunk })
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk.slice(0, maxOutput - stdout.length) })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk.slice(0, MAX_ERROR_CHARS - stderr.length) })
   child.on('error', reason => { spawnError = reason })
   const joined = new Promise(resolve => child.once('close', (code, killedBy) => resolve({ code, killedBy })))
   let timedOut = false
@@ -445,7 +445,7 @@ export function createMusicDecoder(path, offsetSeconds, gain, { executable = 'ff
     '-i', path, '-vn', '-f', 's16le', '-ar', String(SAMPLE_RATE), '-ac', '1', 'pipe:1']
   const child = spawnChild(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: false })
   let stderr = '', spawnError = null, samples = 0, ended = false
-  child.stderr.on('data', chunk => { if (stderr.length < MAX_ERROR_CHARS) stderr += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk.slice(0, MAX_ERROR_CHARS - stderr.length) })
   child.on('error', reason => { spawnError = reason })
   const joined = new Promise(resolve => child.once('close', (code, killedBy) => resolve({ code, killedBy })))
   async function* pcm() {

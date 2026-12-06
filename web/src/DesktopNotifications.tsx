@@ -21,15 +21,18 @@ import {
 } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { sessionTransport } from './sessionTransport.ts'
 
 // Where local storage is blocked, choices last for this page.
 const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => window.localStorage, scope)
 
 /** At each sign-in: this browser's subscription is saved for the account, or retired if it is someone else's. */
 export async function reconcilePushDelivery(scope: StorageScope): Promise<void> {
-  const configuration = decodePushConfiguration(await api<unknown>('/api/push/configuration'))
+  const binding = sessionTransport.current()
+  if (!binding || binding.userId !== scope.userId) return
+  const configuration = decodePushConfiguration(await api<unknown>('/api/push/configuration', undefined, undefined, binding))
   const storage = pushStorage(scope)
-  await reconcilePushSubscription(configuration, readPushPreferences(storage), storage)
+  await reconcilePushSubscription(configuration, readPushPreferences(storage), storage, binding)
 }
 
 export function DesktopNotificationsCard() {

@@ -258,10 +258,10 @@ internal sealed class AudioSourceResolver(
         foreach (var argument in new[] { script, directory, kind, value }) start.ArgumentList.Add(argument);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(FetchTimeout);
-        using var stdout = new MemoryStream();
-        var (exit, _, _) = await RunAsync(start, stdout, MaxFetcherOutputBytes, timeout.Token, cancellationToken,
+        var (exit, stdout, overflow, _) = await RunAsync(start, MaxFetcherOutputBytes, timeout.Token, cancellationToken,
             "The download took too long.");
-        var output = System.Text.Encoding.UTF8.GetString(stdout.GetBuffer(), 0, (int)stdout.Length);
+        if (overflow) throw new AudioSourceException("The download returned an oversized response.");
+        var output = System.Text.Encoding.UTF8.GetString(stdout.Span);
         var line = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
         JsonDocument document;
         try { document = JsonDocument.Parse(line ?? "", new JsonDocumentOptions { MaxDepth = 4 }); }
@@ -360,30 +360,28 @@ internal sealed class AudioSourceResolver(
             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1" })
             start.ArgumentList.Add(argument);
         // The PCM, behind room for its header; one second over the cut is a bound ffmpeg never reaches.
-        var bound = 44 + (long)Math.Ceiling(seconds * SampleRate) * 2 * Channels + BytesPerSecond;
-        using var output = new MemoryStream(checked((int)bound));
-        output.Write(new byte[44]);
+        var bound = checked((int)(44 + (long)Math.Ceiling(seconds * SampleRate) * 2 * Channels + BytesPerSecond));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(DecodeTimeout);
-        var (exit, overflow, errors) = await RunAsync(start, output, (int)bound, timeout.Token, cancellationToken,
-            "Decoding the source took too long.");
+        var (exit, wave, overflow, errors) = await RunAsync(start, bound, timeout.Token, cancellationToken,
+            "Decoding the source took too long.", outputPrefixBytes: 44);
         if (exit != 0)
             throw new AudioSourceException("The source has no audio ffmpeg can read" +
                 (errors.Length > 0 ? ": " + TextBounds.BoundDiagnostic(errors.Trim().Split('\n')[^1], 200) : "") + ".");
-        var data = output.Length - 44;
+        var data = wave.Length - 44;
         if (overflow || data % (2 * Channels) != 0)
             throw new InvalidOperationException("Harness could not decode the source: ffmpeg wrote unexpected PCM.");
         if (data == 0) throw new AudioSourceException("The source has no audio.");
-        var wave = output.GetBuffer().AsMemory(0, (int)output.Length);
         WriteWaveHeader(wave.Span, SampleRate, Channels, (uint)data);
         return (wave, (double)data / BytesPerSecond);
     }
 
-    // Runs a child to its end: exit code, its standard output copied into output up to maxOutput bytes (overflow says
-    // whether it wrote more), and the tail of standard error. Cancellation or the deadline kills the process tree and
-    // waits for it.
-    private static async Task<(int Exit, bool Overflow, string Errors)> RunAsync(ProcessStartInfo start, Stream output, int maxOutput, CancellationToken deadline, CancellationToken cancellationToken, string timeoutMessage)
+    // Stream EOF can lag process exit when a descendant inherits the pipes. The operation deadline applies to both.
+    private static async Task<(int Exit, Memory<byte> Output, bool Overflow, string Errors)> RunAsync(
+        ProcessStartInfo start, int maxOutput, CancellationToken deadline, CancellationToken cancellationToken,
+        string timeoutMessage, int outputPrefixBytes = 0)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var process = new Process { StartInfo = start };
         try
         {
@@ -393,42 +391,64 @@ internal sealed class AudioSourceResolver(
         {
             throw new InvalidOperationException($"Harness could not start {Path.GetFileName(start.FileName)}: {exception.Message}", exception);
         }
-        var reading = CopyBoundedAsync(process.StandardOutput.BaseStream, output, maxOutput);
-        var errors = ReadTailAsync(process.StandardError, 4096);
+        using var stdout = process.StandardOutput;
+        using var stderr = process.StandardError;
+        var reading = ReadOutputAsync(stdout.BaseStream, maxOutput, outputPrefixBytes, deadline);
+        var errors = ReadTailAsync(stderr, 4096, deadline);
+        var exited = process.WaitForExitAsync();
+        var settled = Task.WhenAll(exited, reading, errors);
         try
         {
-            await process.WaitForExitAsync(deadline);
+            await settled.WaitAsync(deadline);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { /* It exited concurrently. */ }
-            await process.WaitForExitAsync(CancellationToken.None);
-            await Task.WhenAll(reading, errors);
+            if (!exited.IsCompleted)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { /* It exited concurrently. */ }
+            }
+            try { await settled.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (OperationCanceledException) when (settled.IsCanceled) { }
+            catch (TimeoutException)
+            {
+                // The outstanding reads own their buffers. Closing the pipes cannot race with caller storage.
+                _ = settled.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                const string pending = "The audio subprocess did not settle during cleanup.";
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(pending, cancellationToken);
+                throw new AudioSourceException($"{timeoutMessage} {pending}");
+            }
             cancellationToken.ThrowIfCancellationRequested();
             throw new AudioSourceException(timeoutMessage);
         }
-        return (process.ExitCode, await reading, await errors);
+        var (output, overflow) = await reading;
+        return (process.ExitCode, output, overflow, await errors);
     }
 
-    private static async Task<bool> CopyBoundedAsync(Stream source, Stream destination, int maximum)
+    private static async Task<(Memory<byte> Output, bool Overflow)> ReadOutputAsync(Stream source, int maximum,
+        int prefixBytes, CancellationToken cancellationToken)
     {
+        using var destination = prefixBytes == 0 ? new MemoryStream() : new MemoryStream(maximum);
+        destination.SetLength(prefixBytes);
+        destination.Position = prefixBytes;
         var buffer = new byte[81_920];
         var overflow = false;
-        while (await source.ReadAsync(buffer) is var read and > 0)
+        while (await source.ReadAsync(buffer, cancellationToken) is var read and > 0)
         {
             var keep = (int)Math.Min(read, Math.Max(0, maximum - destination.Length));
             if (keep < read) overflow = true;
             if (keep > 0) destination.Write(buffer, 0, keep);
         }
-        return overflow;
+        return (destination.GetBuffer().AsMemory(0, (int)destination.Length), overflow);
     }
 
-    private static async Task<string> ReadTailAsync(StreamReader reader, int maximum)
+    private static async Task<string> ReadTailAsync(StreamReader reader, int maximum, CancellationToken cancellationToken)
     {
         var buffer = new char[4096];
         var text = new System.Text.StringBuilder();
-        while (await reader.ReadAsync(buffer) is var read and > 0)
+        while (await reader.ReadAsync(buffer, cancellationToken) is var read and > 0)
         {
             text.Append(buffer, 0, read);
             if (text.Length > maximum) text.Remove(0, text.Length - maximum);

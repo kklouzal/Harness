@@ -7,12 +7,12 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
 {
     private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
     private readonly Lock _gate = new();
-    private readonly Dictionary<Guid, HashSet<CancellationTokenSource>> _live = [];
+    private readonly Dictionary<Guid, HashSet<OwnedCancellationSignal>> _live = [];
     private readonly Dictionary<Guid, TaskCompletionSource> _idle = [];
 
     internal Scope Enter(Guid owner, CancellationToken cancellationToken)
     {
-        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var source = new OwnedCancellationSignal(cancellationToken);
         lock (_gate)
         {
             if (!_live.TryGetValue(owner, out var sources)) _live[owner] = sources = [];
@@ -49,20 +49,22 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
         }
     }
 
-    internal void Cancel(Guid owner)
+    internal int Cancel(Guid owner)
     {
-        CancellationTokenSource[] sources;
+        OwnedCancellationSignal[] sources;
         lock (_gate)
         {
-            if (!_live.TryGetValue(owner, out var live)) return;
+            if (!_live.TryGetValue(owner, out var live)) return 0;
             sources = [.. live];
         }
         // Outside the lock: a cancellation callback may run arbitrary continuations, one of which may leave its scope.
+        var failedSignals = 0;
         foreach (var source in sources)
         {
             try { source.Cancel(); }
-            catch (ObjectDisposedException) { /* It finished meanwhile. */ }
+            catch (AggregateException) { failedSignals++; }
         }
+        return failedSignals;
     }
 
     /// <summary>Completes once none of this owner's work is live: what settlement waits for after cancelling it.</summary>
@@ -76,7 +78,7 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
         }
     }
 
-    private void Leave(Guid owner, CancellationTokenSource source)
+    private void Leave(Guid owner, OwnedCancellationSignal source)
     {
         TaskCompletionSource? idle = null;
         lock (_gate)
@@ -91,7 +93,7 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
         idle?.TrySetResult();
     }
 
-    internal sealed class Scope(OwnerWorkFence fence, Guid owner, CancellationTokenSource source) : IDisposable
+    internal sealed class Scope(OwnerWorkFence fence, Guid owner, OwnedCancellationSignal source) : IDisposable
     {
         private int _disposed;
         internal CancellationToken Token { get; } = source.Token;

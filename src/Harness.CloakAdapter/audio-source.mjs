@@ -6,7 +6,8 @@
 // { error } and exits 1, having removed what it downloaded. The link rule, the download and its
 // limits (no live streams, at most 2 hours and 96 MiB, 10 minutes) are /play's own (voice-music.mjs),
 // so a link works here exactly when /play would play it. Core owns the directory and deletes the file.
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createYtDlpDownloader, createYtDlpPlaylistReader, playLinkVideo } from './voice-music.mjs'
 
 export async function fetchAudioSource({ directory, kind, value, signal, download, listPlaylist }) {
@@ -22,7 +23,7 @@ export async function fetchAudioSource({ directory, kind, value, signal, downloa
   return { path: file.path, title: file.title ?? title, duration: file.duration, videoId }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const [directory, kind, value] = process.argv.slice(2)
   const controller = new AbortController()
   for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort(new Error('Cancelled.')))

@@ -307,7 +307,9 @@ internal sealed record WebPushSettings(
             _ = key.ExportSubjectPublicKeyInfo();
             return true;
         }
-        catch (CryptographicException)
+        // Windows CNG can report an invalid named-curve import through a platform exception wrapping the crypto error.
+        catch (Exception error) when (error is CryptographicException
+            or PlatformNotSupportedException { InnerException: CryptographicException })
         {
             return false;
         }
@@ -328,7 +330,8 @@ internal sealed record WebPushSettings(
                 && CryptographicOperations.FixedTimeEquals(derived.X, publicKey![1..33])
                 && CryptographicOperations.FixedTimeEquals(derived.Y, publicKey[33..65]);
         }
-        catch (CryptographicException)
+        catch (Exception error) when (error is CryptographicException
+            or PlatformNotSupportedException { InnerException: CryptographicException })
         {
             return false;
         }

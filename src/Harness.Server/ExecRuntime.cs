@@ -376,8 +376,11 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     public async Task AcknowledgeLifecycleAsync(Guid instanceId, long through, CancellationToken cancellationToken)
     {
         await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.PostAsJsonAsync("v1/lifecycle/ack",
-            new RuntimeLifecycleAcknowledgement(instanceId, through), cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "v1/lifecycle/ack")
+        {
+            Content = JsonContent.Create(new RuntimeLifecycleAcknowledgement(instanceId, through))
+        };
+        using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
     }
 
@@ -683,10 +686,13 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         Action<JsonElement>? validateResponse = null)
     {
         await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
+        using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
+        using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         // Enforce the private wire bound even with an injected HttpClient. More
         // importantly, duplicate case aliases cannot turn conflicting cleanup
         // metadata into last-property-wins proof of physical settlement.
+        if (response.Content.Headers.ContentLength > MaximumRuntimeResponseBytes)
+            throw new HttpRequestException("Execution runtime response exceeded its size limit.");
         await response.Content.LoadIntoBufferAsync(MaximumRuntimeResponseBytes, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {

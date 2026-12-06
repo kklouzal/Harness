@@ -23,6 +23,21 @@ public sealed class OwnerOriginGateTests
     private static OwnerOriginGate Gate(IManagedHostnameSource? managed = null, params string[] allowed) =>
         new(allowed, managed ?? new Managed(new(true, "harness.example.test")), NullLogger.Instance);
 
+    [Theory]
+    [InlineData("https://harness.example.test/?mode=bootstrap")]
+    [InlineData("https://harness.example.test/#setup")]
+    [InlineData("https://user@harness.example.test/")]
+    public async Task AccountLinksAndTheRequestGateBothRejectValuesThatAreNotOrigins(string value)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [AccountAuthentication.PublicOriginSetting] = value,
+        }).Build();
+        Assert.Throws<InvalidOperationException>(() => OwnerOriginGate.ReadPublicOrigin(configuration));
+        var links = new AccountLinks(configuration, new Managed(new(true, "harness.example.test")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => links.ActivationAsync("example-capability", TestContext.Current.CancellationToken));
+    }
+
     private static async Task<(int Status, bool Reached, string Body)> Run(
         OwnerOriginGate gate, string method, string path, string host, string? fetchSite = null, string? origin = null, string proto = "https")
     {

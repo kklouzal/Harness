@@ -342,10 +342,10 @@ public static class RemoteStorageValidation
         var echo = Integer(parsed, "echo_interval", 5, 120, DefaultSmbEchoInterval);
         var options = new List<string> { $"vers={version}" };
         if (seal) options.Add("seal");
-        // mfsymlinks and the fixed identity keep git's symlinks working and every file owned by
-        // the workspace user; nosuid/nodev keep share content from carrying privilege or devices.
+        // Keep the approved server as the SMB endpoint by disabling DFS referrals. The fixed
+        // identity and mfsymlinks preserve workspace access and Git symlinks.
         options.AddRange(["mfsymlinks", $"uid={WorkspaceUid}", $"gid={WorkspaceGid}", $"file_mode={fileMode}",
-            $"dir_mode={directoryMode}", $"cache={cache}", $"echo_interval={echo}", "nosuid", "nodev"]);
+            $"dir_mode={directoryMode}", $"cache={cache}", $"echo_interval={echo}", "nosuid", "nodev", "nodfs"]);
         return options;
     }
 

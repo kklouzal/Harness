@@ -25,6 +25,9 @@ const nginxExecutable = process.env.HARNESS_TEST_NGINX_EXECUTABLE || 'nginx';
 const key = 'Kx9_-+/=' + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX';
 const audioTicket = 'A'.repeat(64);
 const failedAudioTicket = 'B'.repeat(64);
+const oauthCode = 'fixture-oauth-code';
+const oauthState = 'fixture-oauth-state';
+const failedOAuthCode = 'fixture-failed-oauth-code';
 const temporary = await mkdtemp(path.join(tmpdir(), 'harness-proxy-key-'));
 await chmod(temporary, 0o700);
 
@@ -50,7 +53,7 @@ const upstream = http.createServer((request, response) => {
   seen.push({ url: request.url, names, values, identity });
   request.resume();
   request.once('end', () => {
-    if (request.url.endsWith(failedAudioTicket)) {
+    if (request.url.endsWith(failedAudioTicket) || request.url.includes(`code=${failedOAuthCode}`)) {
       response.destroy();
       return;
     }
@@ -204,11 +207,19 @@ try {
     assert.deepEqual(seen.at(-1).identity, [], 'audio tickets cannot carry client-supplied machine identity');
   }
   assert.equal(await raw(port, `/api/voice-device-audio/${failedAudioTicket}`, []), 502);
+  for (const callback of ['/api/mcp/oauth/callback', '/API/MCP/OAUTH/CALLBACK/', '/api/mcp/oauth/%63allback']) {
+    const target = `${callback}?code=${oauthCode}&state=${oauthState}`;
+    assert.equal(await raw(port, target, forged), 200);
+    assert.equal(seen.at(-1).url, target, 'the OAuth callback query must reach its handler');
+    assert.deepEqual(seen.at(-1).values, [key], 'OAuth callbacks still pass the owner proxy gate');
+    assert.deepEqual(seen.at(-1).identity, [], 'OAuth callbacks cannot carry client-supplied machine identity');
+  }
+  assert.equal(await raw(port, `/api/mcp/oauth/callback?code=${failedOAuthCode}&state=${oauthState}`, []), 502);
   const accessLog = await readFile(path.join(temporary, 'access.log'), 'utf8');
   assert.match(accessLog, /\/api\/settings/, 'ordinary requests retain their access log');
-  for (const ticket of [audioTicket, failedAudioTicket]) {
-    assert.ok(!accessLog.includes(ticket), 'audio ticket leaked to the access log');
-    assert.ok(!diagnostics.includes(ticket), 'audio ticket leaked to the error log');
+  for (const credential of [audioTicket, failedAudioTicket, oauthCode, oauthState, failedOAuthCode]) {
+    assert.ok(!accessLog.includes(credential), 'private URL data leaked to the access log');
+    assert.ok(!diagnostics.includes(credential), 'private URL data leaked to the error log');
   }
   await assert.rejects(new Promise((resolve, reject) => {
     const socket = tls.connect({ host: '127.0.0.1', port: tlsPort, rejectUnauthorized: false });

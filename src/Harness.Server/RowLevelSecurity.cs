@@ -151,14 +151,14 @@ internal static class RowLevelSecurity
 
     private static PolicyDefinition[] Owned(string predicate) => [new("harness_owner", '*', predicate, predicate)];
 
-    // A policy is current when its command matches and its comment records the clauses it was created with, so a changed
-    // predicate replaces the policy on an upgraded schema too. Anything else on the table goes. The comment is written only
-    // here, by the migration role. Only a table whose state differs is touched: ALTER, CREATE and DROP POLICY take
-    // exclusive locks, so a repeated migration must not block work when nothing changed.
+    // The marker binds the intended clauses to the stored expression trees. ALTER POLICY preserves comments, so checking
+    // only the intended clauses would miss a catalog change. The expression fingerprint is local to this catalog and lets
+    // later migrations skip the exclusive policy locks when nothing changed.
     private static string Reconcile(string table, PolicyDefinition[] policies)
     {
+        const string fingerprint = "md5(json_build_array(polqual::text, polwithcheck::text)::text)";
         var sql = new System.Text.StringBuilder($$"""
-            DO $policy$ DECLARE stale name; BEGIN
+            DO $policy$ DECLARE stale name; stored_fingerprint text; BEGIN
                 IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '{{table}}'::regclass) THEN
                     ALTER TABLE {{table}} ENABLE ROW LEVEL SECURITY;
                 END IF;
@@ -172,10 +172,13 @@ internal static class RowLevelSecurity
             sql.Append($$"""
                     IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '{{table}}'::regclass AND polname = '{{policy.Name}}'
                         AND polcmd = '{{policy.Command}}' AND polpermissive AND polroles = '{0}'::oid[]
-                        AND obj_description(oid, 'pg_policy') = $clauses${{policy.Clauses}}$clauses$) THEN
+                        AND obj_description(oid, 'pg_policy') = ($clauses${{policy.Clauses}}$clauses$ || ':' || {{fingerprint}})) THEN
                         DROP POLICY IF EXISTS {{policy.Name}} ON {{table}};
                         CREATE POLICY {{policy.Name}} ON {{table}} {{policy.Clauses}};
-                        COMMENT ON POLICY {{policy.Name}} ON {{table}} IS $clauses${{policy.Clauses}}$clauses$;
+                        SELECT {{fingerprint}} INTO STRICT stored_fingerprint FROM pg_policy
+                        WHERE polrelid = '{{table}}'::regclass AND polname = '{{policy.Name}}';
+                        EXECUTE format('COMMENT ON POLICY %I ON %I IS %L', '{{policy.Name}}', '{{table}}',
+                            $clauses${{policy.Clauses}}$clauses$ || ':' || stored_fingerprint);
                     END IF;
 
                 """);

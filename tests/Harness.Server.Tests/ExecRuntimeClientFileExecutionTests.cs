@@ -45,6 +45,22 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         Assert.Equal(2, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
     }
 
+    [Fact]
+    public async Task InteractiveCleanupBoundsTheResponseBeforeReadingAnInjectedClientsFullBody()
+    {
+        var reply = CleanupProtocolReply("{\"closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}");
+        var oversized = reply[..^1] + new string(' ', 3 * ExecRuntimeClient.MaximumRuntimeResponseBytes) + "}";
+        using var stream = new ObservedReadStream(Encoding.UTF8.GetBytes(oversized));
+        using var fixture = new RuntimeFixture((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }),
+            responseBufferSize: 4 * ExecRuntimeClient.MaximumRuntimeResponseBytes);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => fixture.Client.CloseAllInteractiveSessionsAsync(default));
+        Assert.Equal(HttpMethod.Post, Assert.Single(fixture.Handler.Requests).Method);
+        Assert.True(stream.Disposed);
+        Assert.InRange(stream.BytesRead, ExecRuntimeClient.MaximumRuntimeResponseBytes, stream.Bytes.Length - 1);
+    }
+
     [Theory]
     [InlineData("{\"closed\":0}")]
     [InlineData("{\"closed\":0,\"foregroundClosed\":0}")]
@@ -828,7 +844,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             : this((request, _) => Task.FromResult(send(request))) { }
 
         internal RuntimeFixture(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send,
-            TimeProvider? clock = null)
+            TimeProvider? clock = null, int responseBufferSize = ExecRuntimeClient.MaximumRuntimeResponseBytes)
         {
             _tokenPath = Path.GetTempFileName();
             File.WriteAllText(_tokenPath, new string('t', 32)); // Owned non-secret fixture token only.
@@ -837,7 +853,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             {
                 BaseAddress = new Uri("http://fixture-runtime.invalid/"),
                 Timeout = Timeout.InfiniteTimeSpan,
-                MaxResponseContentBufferSize = 1_048_576
+                MaxResponseContentBufferSize = responseBufferSize
             }, _tokenPath, clock);
         }
 
