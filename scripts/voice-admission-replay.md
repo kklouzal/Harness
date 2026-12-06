@@ -57,12 +57,35 @@ python3 scripts/voice-admission-replay.py compare \
 
 The flags above illustrate one candidate. Use development results to choose its prompt, context, option order, policy, and threshold, then freeze them before opening the holdout. An interaction scored with `--order mean` uses both orders. Review the score gap and count the added inference work. `--continuation-seconds` tests a policy that scores follow-ups after confirmed agent playback addressed to the same speaker. Batched local execution or concurrent HTTP tests offline throughput. A live replacement also needs singleton timing under concurrent room traffic with its actual request path, timeout, and failure behavior.
 
-For a pinned local Sidechat runtime and int8 checkpoint, use `score-sidechat`. Pass the same continuation limits to scoring and comparison. The adapter verifies the checkpoint manifest and uses ONNX Runtime's CPU provider. A longer solo window applies only when none of the last eight utterances came from another human.
+To reproduce the original Sidechat continuation benchmark, install its standalone Python reference and the `agent-1x` int8 checkpoint in the private replay directory. The production server embeds its own CPU scorer. The separate `voice-sidechat-setup.sh` prepares a Pipecat reference HTTP service with a different Python module layout. The following commands use Git, curl and uv from the Harness repository root:
 
 ```sh
-python3 scripts/voice-admission-replay.py score-sidechat \
+runtime_revision=d73b0d176a6c953c6762f7705510f2bbaf841cb4
+model_revision=06f691ec63b3a4b6a522116d555156ac81e2e31f
+sidechat_checkpoint="$replay_dir/agent-1x"
+(
+  set -eu
+  git init -q "$replay_dir/sidechat-runtime"
+  git -C "$replay_dir/sidechat-runtime" fetch --depth 1 https://github.com/pipecat-ai/sidechat.git "$runtime_revision"
+  git -C "$replay_dir/sidechat-runtime" checkout -q --detach "$runtime_revision"
+  uv venv --python 3.12 "$replay_dir/venv"
+  uv pip install --python "$replay_dir/venv/bin/python" "$replay_dir/sidechat-runtime" \
+    'onnxruntime==1.31.1' 'numpy==2.5.5' 'tokenizers==0.23.1'
+  mkdir -p "$sidechat_checkpoint"
+  for file in MANIFEST.json config.json tokenizer.json context-int8.onnx line-int8.onnx; do
+    curl -fsSL --retry 2 --max-time 180 \
+      "https://huggingface.co/pipecat-ai/sidechat/resolve/$model_revision/agent-1x/$file" \
+      -o "$sidechat_checkpoint/$file"
+  done
+)
+```
+
+After setup completes successfully, score locally with the same continuation limits used for comparison. The adapter verifies the manifest's file sizes and hashes and selects the CPU provider. The longer solo window applies when none of the last eight utterances came from another human.
+
+```sh
+"$replay_dir/venv/bin/python" scripts/voice-admission-replay.py score-sidechat \
   --scenes "$replay_dir/scenes.jsonl" --output "$replay_dir/sidechat.jsonl" \
-  --model "$sidechat_checkpoint" --identity "$runtime_and_model_revision" \
+  --model "$sidechat_checkpoint" --identity "$runtime_revision/$model_revision" \
   --context 8 --threads 1 --continuation-seconds 10 --solo-continuation-seconds 60
 ```
 
