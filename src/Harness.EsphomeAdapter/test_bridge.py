@@ -15,7 +15,7 @@ from aioesphomeapi.model import VoiceAssistantCommandFlag, VoiceAssistantSubscri
 from noise.connection import NoiseConnection
 
 import bridge
-from bridge import Event, FRAME_BYTES, ProtocolError, VoiceSession, valid_audio_url, validate_configuration
+from bridge import Event, FRAME_BYTES, TRAILING_SILENCE_FRAMES, ProtocolError, VoiceSession, valid_audio_url, validate_configuration
 
 
 class FakeClient:
@@ -43,7 +43,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
     async def feed_utterance(self):
         silence = bytes(FRAME_BYTES)
         speech = b"\1" + bytes(FRAME_BYTES - 1)
-        for frame in [silence] * 15 + [speech] * 12 + [silence] * 45:
+        for frame in [silence] * 15 + [speech] * 12 + [silence] * TRAILING_SILENCE_FRAMES:
             await self.session.audio(frame, None)
 
     async def start(self):
@@ -65,7 +65,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.session.stop(False)
         self.assertEqual(self.output[0]["type"], "utterance")
         self.assertEqual(self.output[0]["turnId"], turn_id)
-        self.assertEqual(len(base64.b64decode(self.output[0]["pcm"])), 72 * FRAME_BYTES)
+        self.assertEqual(len(base64.b64decode(self.output[0]["pcm"])), (27 + TRAILING_SILENCE_FRAMES) * FRAME_BYTES)
         self.session.command({"type": "reply", "turnId": turn_id, "url": "https://harness.local/audio/token"})
         self.assertEqual(
             self.client.events[-3:],
@@ -128,7 +128,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output, [{"type": "status", "state": "listening"}])
         self.assertFalse(self.session.turn.pcm)
         self.assertEqual(len(self.session.turn.ambient.preroll), 15)
-        for frame in [speech] * 12 + [quiet] * 45:
+        for frame in [speech] * 12 + [quiet] * TRAILING_SILENCE_FRAMES:
             await self.session.audio(frame, None)
         self.assertEqual(self.client.events, [(Event.VOICE_ASSISTANT_STT_VAD_END, None)])
         self.assertEqual(len(self.output), 1)
@@ -136,7 +136,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output[1], {"type": "status", "state": "ready"})
         turn = self.output[2]
         self.assertEqual((turn["type"], turn["turnId"], turn["ambient"]), ("utterance", turn_id, True))
-        self.assertEqual(base64.b64decode(turn["pcm"]), quiet * 12 + speech * 12 + quiet * 45)
+        self.assertEqual(base64.b64decode(turn["pcm"]), quiet * 12 + speech * 12 + quiet * TRAILING_SILENCE_FRAMES)
 
     async def test_ambient_privacy_abort_clears_partial_speech_and_allows_fresh_capture(self):
         turn_id = await self.start_ambient()
@@ -348,7 +348,10 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
                 speech = b"\1" + bytes(FRAME_BYTES - 1)
                 for turn_number in range(2 if ambient else 1):
                     self.assertEqual(await receive(api_pb2.VoiceAssistantResponse), api_pb2.VoiceAssistantResponse(port=0))
-                    for frame in [silence] * (65 if ambient else 15) + [speech] * 12 + [silence] * 45:
+                    # A pause of 1.5 seconds belongs to the same utterance.
+                    frames = [silence] * (65 if ambient else 15) + [speech] * 12 + [silence] * 75
+                    frames += [speech] * 12 + [silence] * TRAILING_SILENCE_FRAMES
+                    for frame in frames:
                         send(api_pb2.VoiceAssistantAudio(data=frame))
                     end = await receive(api_pb2.VoiceAssistantEventResponse)
                     self.assertEqual(end.event_type, Event.VOICE_ASSISTANT_STT_VAD_END)
@@ -410,7 +413,7 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(events.index({"type": "status", "state": "ready"}), events.index(utterances[0]))
         for utterance in utterances:
             self.assertEqual(utterance.get("ambient", False), ambient)
-            self.assertEqual(len(base64.b64decode(utterance["pcm"])), (69 if ambient else 72) * FRAME_BYTES)
+            self.assertEqual(len(base64.b64decode(utterance["pcm"])), ((24 if ambient else 27) + 75 + 12 + TRAILING_SILENCE_FRAMES) * FRAME_BYTES)
         if ambient:
             self.assertEqual(
                 [item["state"] for item in events if item["type"] == "status"],
