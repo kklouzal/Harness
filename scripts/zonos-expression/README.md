@@ -59,3 +59,25 @@ When all six calibrated unipolar strengths are zero and all seven signed
 strengths are within 0.10 of neutral, the Jev2 variant uses the voice profile's
 settings. Any stronger signed or positive unipolar adjustment keeps the
 calibrated expression.
+
+The evaluation launcher checks the model files and installed packages before
+starting the native BF16 CUDA server on loopback. Provision an isolated Python
+environment with the versions in `serve_jev2.py` and fetch the pinned snapshot.
+Use the untouched snapshot and trusted package installs. The launcher checks the
+manifest and every listed runtime file. The package checks and native server
+use Python isolation, which ignores
+`PYTHONPATH` and user-site packages.
+CUDA graphs are off in the measured configuration.
+
+```bash
+hf download chaoliangUNSW/Jev-Style-2B-Decision-v4 \
+  --revision c9504148dae7f7a43d67a5782f12a015a4b4022c --local-dir "$JEV2_MODEL_DIR"
+python -I scripts/zonos-expression/serve_jev2.py \
+  --model-dir "$JEV2_MODEL_DIR" --triton-cache "$JEV2_TRITON_CACHE" --port 46126
+```
+
+Both FLA 0.6.0 packages can be present in this environment to use the tested
+fused Gated DeltaNet path. Keep the Triton cache across restarts. Warm the
+decision endpoint with a synthetic request using the embedded Jev2 questions
+before routing voice replies to it. Cold kernel compilation can exceed the
+voice decision deadline, which leaves the reply on its voice profile.
