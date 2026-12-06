@@ -22,7 +22,10 @@ public sealed class SchemaVersionFortySevenPostgreSqlTests
                 -- schema-46 form, which an older step's down-SQL may re-create.
                 FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace
                     AND p.prosrc LIKE '%held_wait.members%' LOOP
-                    EXECUTE replace(replace(pg_get_functiondef(f.oid), E'held_wait.conversation_id=wake.conversation_id\n       AND (held_wait.mode=''all'' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source\n           WHERE held_source.id=wake.source_id AND held_source.member_id=ANY(held_wait.members))))', E'held_wait.conversation_id=wake.conversation_id AND held_wait.mode=''all'''), E'\n             AND (held_wait.members IS NULL OR held_child.id=ANY(held_wait.members))', '');
+                    EXECUTE replace(replace(replace(pg_get_functiondef(f.oid), E'\r\n', E'\n'),
+                        E'held_wait.conversation_id=wake.conversation_id\n       AND (held_wait.mode=''all'' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source\n           WHERE held_source.id=wake.source_id AND held_source.member_id=ANY(held_wait.members))))',
+                        E'held_wait.conversation_id=wake.conversation_id AND held_wait.mode=''all'''),
+                        E'\n             AND (held_wait.members IS NULL OR held_child.id=ANY(held_wait.members))', '');
                 END LOOP;
                 ALTER TABLE team_waits DROP COLUMN members;
             END IF;

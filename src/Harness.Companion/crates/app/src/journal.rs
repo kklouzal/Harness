@@ -8,7 +8,7 @@ use crate::paths::{ensure_private_dir, write_private};
 use harness_companion_protocol::ErrorBody;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,6 +85,8 @@ struct Inner {
     /// file, so appends through it would be lost. The next append reopens, or fails and refuses its work.
     log: Option<std::fs::File>,
     log_bytes: u64,
+    // A failed append may have left an unterminated tail. Only an atomic rewrite can make appending safe again.
+    log_requires_rewrite: bool,
 }
 
 pub struct Journal {
@@ -118,12 +120,15 @@ impl Journal {
     pub fn open(dir: &Path, now: i64) -> Result<Self, Failure> {
         ensure_private_dir(dir)?;
         let mut records: HashMap<String, Record> = HashMap::new();
-        match std::fs::read(log_path(dir)) {
-            Ok(bytes) => {
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    if let Ok(record) = serde_json::from_slice::<Record>(line) {
-                        records.insert(record.call_id.clone(), record);
-                    }
+        match std::fs::File::open(log_path(dir)) {
+            Ok(file) => {
+                let mut reader = BufReader::new(file);
+                let mut frame = Vec::new();
+                while reader.read_until(b'\n', &mut frame).map_err(|e| Failure::io("journal", e))? != 0 {
+                    let Some(line) = frame.strip_suffix(b"\n") else { break };
+                    let record = serde_json::from_slice::<Record>(line).map_err(|e| Failure::io("journal record", e))?;
+                    records.insert(record.call_id.clone(), record);
+                    frame.clear();
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -158,7 +163,7 @@ impl Journal {
         }
         let journal = Self {
             dir: dir.to_path_buf(),
-            inner: Mutex::new(Inner { log: Some(open_log(dir)?), records, log_bytes: 0 }),
+            inner: Mutex::new(Inner { log: Some(open_log(dir)?), records, log_bytes: 0, log_requires_rewrite: false }),
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -172,6 +177,9 @@ impl Journal {
     }
 
     fn append(&self, inner: &mut Inner, record: &Record) -> Result<(), Failure> {
+        if inner.log_requires_rewrite {
+            return Err(Failure::io("journal", "a failed append must be repaired before writing another record"));
+        }
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Failure::io("journal", "injected write failure"));
@@ -182,8 +190,10 @@ impl Journal {
             Some(log) => log,
             empty => empty.insert(self.reopen()?),
         };
-        log.write_all(&line).map_err(|e| Failure::io("journal", e))?;
-        log.sync_data().map_err(|e| Failure::io("journal", e))?;
+        if let Err(error) = log.write_all(&line).and_then(|()| log.sync_data()) {
+            inner.log_requires_rewrite = true;
+            return Err(Failure::io("journal", error));
+        }
         inner.log_bytes += line.len() as u64;
         Ok(())
     }
@@ -198,6 +208,7 @@ impl Journal {
         }
         write_private(&log_path(&self.dir), &bytes)?;
         inner.log_bytes = bytes.len() as u64;
+        inner.log_requires_rewrite = false;
         inner.log = None;
         inner.log = Some(self.reopen()?);
         Ok(())
@@ -221,7 +232,7 @@ impl Journal {
             }
             return Ok(Reservation::Duplicate(Box::new(existing.clone())));
         }
-        if inner.records.len() >= MAX_RECORDS || inner.log_bytes >= MAX_LOG_BYTES {
+        if inner.log_requires_rewrite || inner.records.len() >= MAX_RECORDS || inner.log_bytes >= MAX_LOG_BYTES {
             self.compact(&mut inner, now)?;
             if inner.records.len() >= MAX_RECORDS {
                 return Err(Failure::retryable(codes::OVERLOAD, "The execution journal is full of records still needed for duplicate suppression."));
@@ -308,7 +319,7 @@ impl Journal {
     /// Bounded maintenance: drops terminal records past their retention window.
     pub fn maintain(&self, now: i64) -> Result<(), Failure> {
         let mut inner = self.inner.lock().expect("journal lock");
-        if inner.records.values().any(|r| evictable(r, now)) && inner.log_bytes > MAX_LOG_BYTES / 4 {
+        if inner.log_requires_rewrite || inner.log_bytes > MAX_LOG_BYTES / 4 && inner.records.values().any(|r| evictable(r, now)) {
             self.compact(&mut inner, now)?;
         }
         Ok(())
@@ -445,6 +456,23 @@ mod tests {
         assert!(journal.inspect("job").unwrap().job_open, "the job association survives until the job is terminal");
         // The duplicate rule still holds after restart: nothing can run these again.
         assert!(matches!(journal.reserve("started", "d", "m", 200, 110).unwrap(), Reservation::Duplicate(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_complete_record_is_preserved_and_prevents_startup() {
+        let dir = dir();
+        let journal = Journal::open(&dir, 100).unwrap();
+        journal.reserve("known", "d", "m", 200, 100).unwrap();
+        journal.mark_started("known").unwrap();
+        drop(journal);
+        let path = log_path(&dir);
+        let mut original = std::fs::read(&path).unwrap();
+        original.extend_from_slice(b"{\"call_id\":\"corrupt\"\n");
+        write_private(&path, &original).unwrap();
+
+        assert!(Journal::open(&dir, 110).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

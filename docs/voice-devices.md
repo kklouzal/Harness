@@ -1,0 +1,46 @@
+# ESPHome voice devices
+
+Devices → Voice connects an ESPHome voice satellite directly to Harness. LibreEcho on the Echo 2 is a target. The device detects its wake word locally and controls the microphone, mute, listening indicator and speaker. Harness transcribes the subsequent utterance, runs the selected agent in the selected private conversation and delivers a spoken reply. Live room context, named speakers, music controls and Cloak account settings are outside this connection.
+
+## Deployment
+
+Set `VoiceDevices__AllowedNetworks` to the approved private IPv4 CIDRs for this deployment. Prefer the Echo's reserved address as a `/32`. The Harness server must reach the Echo directly on TCP 6053. The allowlist starts empty. Provision the existing [credential key](configuration.md#credential-key) so Harness can store the ESPHome Noise key.
+
+Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web proxy, such as `https://harness.example.internal/`. Give the Echo a hostname that resolves to a reachable IPv4 address, a correct clock, and trust in the web proxy's certificate. The Echo fetches each spoken reply directly from the web proxy. The short-lived URL grants access only to that turn's audio and requires no browser session.
+
+Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
+
+Before upgrading an existing deployment to schema 53, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
+
+The server image includes the pinned ESPHome bridge. When running the server directly in development, install the bridge's locked dependencies in a separate Python environment and set `VoiceDevices__PythonPath` and `VoiceDevices__BridgePath` to the environment's interpreter and the bridge script.
+
+### Compose development
+
+In Compose, set `HARNESS_VOICE_DEVICE_ALLOWED_NETWORKS` and `HARNESS_VOICE_DEVICE_PLAYBACK_BASE_URL`. The default Compose listeners support loopback development. For an Echo on the LAN, use a local Compose override to publish the web container's TLS port and mount a certificate the Echo trusts. Point both `HARNESS_PUBLIC_ORIGIN` and `HARNESS_VOICE_DEVICE_PLAYBACK_BASE_URL` to that published HTTPS origin, and add its hostname to `HARNESS_ALLOWED_HOSTS`.
+
+For an instance at `https://harness.example.internal:8443`, the following override publishes TLS on the host's LAN interface. Store `tls.crt`, `tls.key`, and the existing credential key in a sibling directory outside the repository and Docker build context. The web container's nginx user must be able to read its TLS files, and the server container's UID 1654 must be able to read the credential key file.
+
+```yaml
+services:
+  web:
+    ports:
+      - "192.168.1.10:8443:8443"
+    volumes:
+      - ../harness-local-secrets/voice-tls:/var/run/harness-tls-source:ro
+  server:
+    environment:
+      Upstream__CredentialKeyPath: /run/secrets/harness-credential-key
+    volumes:
+      - ../harness-local-secrets/credential-key:/run/secrets/harness-credential-key:ro
+```
+
+Keep the local override and the secret files outside version control. Run Compose with `-f compose.yaml -f <local-override>` so it reads both files.
+
+## Connect the Echo
+
+1. On LibreEcho, select the Home Assistant / ESPHome voice pipeline and keep wake detection local. This setting names the ESPHome protocol. A separate Home Assistant server is unnecessary. Keep the existing Claudia model selected.
+2. In Harness, choose Devices → Voice → Add voice satellite. Set the Echo address, its ESPHome encryption key, and a conversation of the agent that should answer. Use a dedicated private conversation for the speaker. The key is encrypted and cannot be read back.
+3. Select the built-in tools the binding should have. A new voice device starts with these tools switched off. Spoken activation identifies the device and could come from anyone within earshot. Like a Cloak binding, the tool restrictions apply to work in its bound conversation and are inherited by subagents. The selected conversation still controls its model and MCP configuration. Active memory can be chosen for voice-origin turns.
+4. Wait for the device to show Ready. Say the wake word, make a request, and check the conversation for that turn. Web Chat still answers in Web Chat. To stop playback in progress, use the device's own cancel control. A standalone configured stop phrase is consumed without beginning a run.
+
+Replies use the instance's configured speech providers. LibreEcho requires a PCM16 WAV reply with one or two channels at 8–48 kHz. It can retry briefly if the audio fetch stalls. A device disconnect or expired turn can end playback. Runtime operation keeps short turns in memory and admits their transcripts to the selected conversation. Removing or editing a device fences that connection's old turns. Restart cancels leftover device turns before new sessions start.

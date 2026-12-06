@@ -188,9 +188,17 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         foreach (var (table, definitions) in expected)
         {
             Assert.True(tables.TryGetValue(table, out var enabled) && enabled, table);
-            Assert.Equal(
-                definitions.Select(policy => (policy.Name, policy.Command, policy.Clauses)).OrderBy(policy => policy.Name),
-                policies.Where(policy => policy.Table == table).Select(policy => (policy.Name, policy.Command, policy.Comment!)));
+            var ordered = definitions.OrderBy(policy => policy.Name).ToArray();
+            var actual = policies.Where(policy => policy.Table == table).ToArray();
+            Assert.Equal(ordered.Select(policy => (policy.Name, policy.Command)),
+                actual.Select(policy => (policy.Name, policy.Command)));
+            foreach (var (definition, policy) in ordered.Zip(actual))
+            {
+                var prefix = definition.Clauses + ":";
+                Assert.NotNull(policy.Comment);
+                Assert.StartsWith(prefix, policy.Comment, StringComparison.Ordinal);
+                Assert.Matches("^[0-9a-f]{32}$", policy.Comment[prefix.Length..]);
+            }
         }
         foreach (var table in unprotected.Where(tables.ContainsKey))
         {
@@ -211,7 +219,8 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
 
     // Production's schema predates the reconciliation: its policies carry no record of their clauses, its mixed-scope tables
     // one all-commands policy, and a table can have lost its owner column, and with it its policy, while security stayed on.
-    // Migration brings that to exactly what a fresh schema gets, and a second run changes nothing.
+    // A changed predicate can also have left the migration's comment in place. Migration repairs those differences and a
+    // second run changes nothing.
     [PostgreSqlFact]
     public async Task AnUpgradedSchemaConvergesOnTheCurrentPoliciesAndFunction()
     {
@@ -220,7 +229,7 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         await ExecuteAsOwnerRoleAsync("""
             DO $production$ DECLARE policy record; BEGIN
                 FOR policy IN SELECT p.polname, c.relname FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
-                    WHERE c.relnamespace = current_schema()::regnamespace LOOP
+                    WHERE c.relnamespace = current_schema()::regnamespace AND c.relname <> 'agents' LOOP
                     EXECUTE format('COMMENT ON POLICY %I ON %I IS NULL', policy.polname, policy.relname);
                 END LOOP;
             END $production$;
@@ -228,8 +237,7 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             DROP POLICY harness_update ON providers; DROP POLICY harness_delete ON providers;
             CREATE POLICY harness_owner ON providers USING (owner_user_id IS NULL OR owner_user_id = harness_current_owner())
                 WITH CHECK (owner_user_id IS NULL OR owner_user_id = harness_current_owner());
-            DROP POLICY harness_owner ON agents;
-            CREATE POLICY harness_owner ON agents USING (true) WITH CHECK (true);
+            ALTER POLICY harness_owner ON agents USING (true) WITH CHECK (true);
             ALTER TABLE channel_accounts ENABLE ROW LEVEL SECURITY;
             ALTER TABLE channel_routes ENABLE ROW LEVEL SECURITY;
             CREATE POLICY harness_owner ON channel_routes USING (false);

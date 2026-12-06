@@ -36,6 +36,8 @@ services:
       ApiAccess__AllowedHosts: ${HARNESS_ALLOWED_HOSTS:-}
       # The origin browsers use. Anything but loopback must be https, which this file does not terminate (docs/setup.md).
       Accounts__PublicOrigin: ${HARNESS_PUBLIC_ORIGIN:-http://localhost:${HARNESS_PORT:-8080}}
+      VoiceDevices__AllowedNetworks: ${HARNESS_VOICE_DEVICE_ALLOWED_NETWORKS:-}
+      VoiceDevices__PlaybackBaseUrl: ${HARNESS_VOICE_DEVICE_PLAYBACK_BASE_URL:-}
       WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}
       WebPush__PrivateKey: ${HARNESS_WEB_PUSH_PRIVATE_KEY:-}
       WebPush__Subject: ${HARNESS_WEB_PUSH_SUBJECT:-}

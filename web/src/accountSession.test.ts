@@ -112,7 +112,7 @@ test('a 401 ends the session: requests abort, the app unmounts before drafts go,
   assert.equal(transport.current(), null)
   assert.equal(storage.entries.has(draftKey), false)
   assert.ok(log.includes('committed'))
-  assert.equal(posted.at(-1)?.event, 'ended')
+  assert.deepEqual(posted.at(-1), { type: 'harness-session-change', event: 'ended', sessionContext: 'c1' })
   const shown = view(controller)
   assert.equal(shown.phase, 'signed-out')
   assert.match((shown as { notice: string }).notice, /session has ended/)
@@ -247,7 +247,7 @@ test('signing out after the server already ended the session completes the sign-
     await controller.signOut()
     assert.equal(binding.signal.aborted, true, refusal.code!)
     assert.equal(view(controller).phase, 'signed-out')
-    assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: null }])
+    assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: 'c1' }])
   }
   // A refusal while the server still holds the session leaves it up, and says so by rejecting.
   const refused = fixture(signedIn('alice', 'c1'), { postLogout: async () => { throw new ApiError('Busy', 503) } })
@@ -270,8 +270,70 @@ test('sign-out retires delivery while authenticated, then ends everything and te
   assert.equal(binding.signal.aborted, true)
   assert.equal(storage.entries.has(draftKey), false)
   assert.ok(log.includes('route-cleared'), 'The next account does not land on this one’s view')
-  assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: null }])
+  assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: 'c1' }])
   assert.equal(view(controller).phase, 'signed-out')
+})
+
+test('sign-out never sends when another account takes over during browser cleanup', async () => {
+  let finishCleanup!: () => void
+  const cleanup = new Promise<void>((resolve) => { finishCleanup = resolve })
+  const { controller, state, log, posted } = fixture(signedIn('alice', 'c1'), { retirePushDelivery: () => cleanup })
+  await controller.start()
+  const signOut = controller.signOut()
+  state.current = signedIn('bob', 'c2')
+  await controller.revalidate()
+  finishCleanup()
+  await signOut
+  assert.equal(contextOf(controller), 'c2')
+  assert.equal(log.includes('logout'), false)
+  assert.deepEqual(posted, [])
+})
+
+test('a sign-out reply still ends its session after that session was refreshed', async () => {
+  let finishLogout!: () => void
+  const response = new Promise<void>((resolve) => { finishLogout = resolve })
+  const { controller, state, transport, posted } = fixture(signedIn('alice', 'c1'), {
+    postLogout: (binding) => {
+      assert.equal(binding.sessionContext, 'c1')
+      return response
+    },
+  })
+  await controller.start()
+  const binding = transport.current()!
+  const signOut = controller.signOut()
+  await settle()
+  await controller.revalidate()
+  state.current = signedOut()
+  finishLogout()
+  await signOut
+  assert.equal(binding.signal.aborted, true)
+  assert.equal(view(controller).phase, 'signed-out')
+  assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: 'c1' }])
+})
+
+test('a logout notification from another tab preserves a replacement session', async () => {
+  const { controller, transport, otherTab } = fixture(signedIn('bob', 'c2'))
+  await controller.start()
+  const binding = transport.current()
+  otherTab({ type: 'harness-session-change', event: 'ended', sessionContext: 'c1' })
+  assert.equal(transport.current(), binding)
+  assert.equal(contextOf(controller), 'c2')
+})
+
+test('a completed password change ends only the session that made it', async () => {
+  const { controller, transport, state, posted } = fixture(signedIn('alice', 'c1'))
+  await controller.start()
+  const original = transport.current()!
+  state.current = signedIn('bob', 'c2')
+  await controller.revalidate()
+  const replacement = transport.current()!
+  await controller.sessionEndedByServer(original, 'Alice changed her password.')
+  assert.equal(transport.current(), replacement)
+  assert.deepEqual(posted, [])
+  state.current = signedOut()
+  await controller.sessionEndedByServer(replacement, 'Bob changed his password.')
+  assert.deepEqual(view(controller), { phase: 'signed-out', emailRecovery: false, notice: 'Bob changed his password.' })
+  assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: 'c2' }])
 })
 
 test('a logout the server did not take leaves the session up, and says so by rejecting', async () => {

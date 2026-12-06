@@ -119,6 +119,7 @@ public sealed class AudioSourceTests : IDisposable
             const path = value.includes('escape') ? '/etc/passwd' : `${directory}/abc.webm`
             if (!value.includes('escape')) copyFileSync({{System.Text.Json.JsonSerializer.Serialize(Path.Combine(_root, "tone.ogg"))}}, path)
             console.log(JSON.stringify({ path, title: `Title of ${kind} ${value}`, duration: 4, videoId: 'dQw4w9WgXcQ' }))
+            if (value.includes('overflow')) console.log(' '.repeat(20_000))
             """, TestContext.Current.CancellationToken);
         var settings = new CloakAdapterSettings(Configuration(("Channels:Cloak:NodeExecutablePath", "node"),
             ("Channels:Cloak:BridgeScriptPath", Path.Combine(adapter, "bridge.mjs"))));
@@ -135,5 +136,57 @@ public sealed class AudioSourceTests : IDisposable
         var escaped = await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(Claim(), Workspace,
             Request(3, "https://youtu.be/escape"), TestContext.Current.CancellationToken));
         Assert.Contains("unexpected file", escaped.Message);
+        var overflow = await Assert.ThrowsAsync<AudioSourceException>(() => resolver.ResolveAsync(Claim(), Workspace,
+            Request(3, "https://youtu.be/overflow"), TestContext.Current.CancellationToken));
+        Assert.Contains("oversized response", overflow.Message);
+    }
+
+    [Fact]
+    public async Task ALinkDownloadRemainsCancelableWhenADescendantKeepsBothPipesOpenAfterItsParentExits()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var marker = Path.Combine(_root, "processes");
+        await File.WriteAllTextAsync(Path.Combine(_root, "audio-source.mjs"), $$"""
+            import { spawn } from 'node:child_process'
+            import { renameSync, writeFileSync } from 'node:fs'
+            const marker = {{System.Text.Json.JsonSerializer.Serialize(marker)}}
+            const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+              detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit']
+            })
+            child.once('spawn', () => {
+              writeFileSync(`${marker}.tmp`, `${process.pid}\n${child.pid}`)
+              renameSync(`${marker}.tmp`, marker)
+              process.exit(0)
+            })
+            """, token);
+        var settings = new CloakAdapterSettings(Configuration(("Channels:Cloak:NodeExecutablePath", "node"),
+            ("Channels:Cloak:BridgeScriptPath", Path.Combine(_root, "bridge.mjs"))));
+        var resolver = new AudioSourceResolver(Configuration(), settings);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var operation = resolver.ResolveAsync(Claim(), Workspace, Request(3, "https://youtu.be/dQw4w9WgXcQ"), caller.Token);
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(token);
+        startup.CancelAfter(TimeSpan.FromSeconds(10));
+        while (!File.Exists(marker)) await Task.Delay(20, startup.Token);
+        var ids = await File.ReadAllLinesAsync(marker, token);
+        using var descendant = Process.GetProcessById(int.Parse(ids[1], System.Globalization.CultureInfo.InvariantCulture));
+        try
+        {
+            Process? parent = null;
+            try { parent = Process.GetProcessById(int.Parse(ids[0], System.Globalization.CultureInfo.InvariantCulture)); }
+            catch (ArgumentException) { /* The download process has already exited. */ }
+            using (parent)
+                if (parent is not null) await parent.WaitForExitAsync(startup.Token);
+            Assert.False(descendant.HasExited);
+            Assert.False(operation.IsCompleted);
+
+            caller.Cancel();
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(4), token));
+            Assert.Equal(caller.Token, cancelled.CancellationToken);
+        }
+        finally
+        {
+            if (!descendant.HasExited) descendant.Kill();
+            await descendant.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 }

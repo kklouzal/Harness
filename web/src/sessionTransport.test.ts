@@ -33,11 +33,11 @@ test('every API request names its session, and an unsafe one its antiforgery tok
   assert.equal(requests[2]!.headers.get('X-Harness-Antiforgery'), 'token-1')
 })
 
-test('bootstrap routes that take no context carry none, and activity and reauthentication do', async () => {
+test('bootstrap routes carry no session context, but logout, activity and reauthentication do', async () => {
   const { transport, requests } = fixture()
   transport.setAntiforgeryToken('token-1')
   transport.bind(alice)
-  for (const path of ['/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate', '/api/auth/activate/check',
+  for (const path of ['/api/auth/state', '/api/auth/login', '/api/auth/activate', '/api/auth/activate/check',
     '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/password-reset/check', '/api/auth/recovery-email/verify'])
     await send(transport, path, { method: 'POST' })
   for (const request of requests) {
@@ -45,9 +45,11 @@ test('bootstrap routes that take no context carry none, and activity and reauthe
     assert.equal(request.headers.get('X-Harness-Antiforgery'), 'token-1', request.path)
   }
   requests.length = 0
+  await send(transport, '/api/auth/logout', { method: 'POST' })
   await send(transport, '/api/auth/activity', { method: 'POST' })
   await send(transport, '/api/auth/reauthenticate', { method: 'POST' })
-  assert.deepEqual(requests.map((request) => request.headers.get('X-Harness-Session-Context')), [alice.sessionContext, alice.sessionContext])
+  assert.deepEqual(requests.map((request) => request.headers.get('X-Harness-Session-Context')),
+    [alice.sessionContext, alice.sessionContext, alice.sessionContext])
 })
 
 test('no session headers ever leave for anything but a same-origin API path', async () => {
@@ -65,6 +67,26 @@ test('a session-bound request without a session never reaches the network', asyn
   assert.equal(requests.length, 0)
 })
 
+test('cookie-changing requests from different page transports wait for the prior response headers', async () => {
+  let startLogout!: () => void
+  const started = new Promise<void>((resolve) => { startLogout = resolve })
+  let finishLogout!: (response: Response) => void
+  const response = new Promise<Response>((resolve) => { finishLogout = resolve })
+  const oldPage = fixture(() => { startLogout(); return response })
+  const loginPage = fixture()
+  oldPage.transport.bind(alice)
+  const logout = send(oldPage.transport, '/api/auth/logout', { method: 'POST' })
+  await started
+  const login = send(loginPage.transport, '/api/auth/login', { method: 'POST' })
+  const lockState = await navigator.locks.query()
+  assert.equal(lockState.held?.some((lock) => lock.name === 'harness-session-cookie'), true)
+  assert.equal(lockState.pending?.some((lock) => lock.name === 'harness-session-cookie'), true)
+  assert.equal(loginPage.requests.length, 0)
+  finishLogout(new Response(null, { status: 204 }))
+  await Promise.all([logout, login])
+  assert.equal(loginPage.requests.length, 1)
+})
+
 test('ending a session aborts its requests, and a reply that outlives it is discarded even when it succeeded', async () => {
   let deliver: (response: Response) => void = () => undefined
   const { transport, requests } = fixture(() => new Promise((resolve) => { deliver = resolve }))
@@ -77,6 +99,29 @@ test('ending a session aborts its requests, and a reply that outlives it is disc
   // An independently owned transport ignores abort and still answers: nothing downstream may see it.
   deliver(Response.json({ private: 'Alice' }))
   await assert.rejects(late, SessionEndedError)
+})
+
+test('a refusal that finishes decoding after the session changes cannot prompt or notify the new account', async () => {
+  for (const replayable of [true, false]) {
+    let startDecoding!: () => void
+    const decoding = new Promise<void>((resolve) => { startDecoding = resolve })
+    let finishDecoding!: (body: unknown) => void
+    const body = new Promise<unknown>((resolve) => { finishDecoding = resolve })
+    const response = new Response(null, { status: 403 })
+    response.clone = () => ({ json: () => { startDecoding(); return body } }) as Response
+    const { transport, refused, requests } = fixture(() => response)
+    let confirmations = 0
+    if (replayable) transport.setReauthenticator(async () => { confirmations++; return true })
+    transport.bind(alice)
+    const request = send(transport, '/api/https', { method: 'DELETE' })
+    await decoding
+    transport.bind(bob)
+    finishDecoding({ code: 'fresh_authentication_required' })
+    await assert.rejects(request, SessionEndedError)
+    assert.deepEqual(refused, [])
+    assert.equal(confirmations, 0)
+    assert.equal(requests.length, 1)
+  }
 })
 
 test('a caller signal and the session both abort a request still being read, and neither keeps a listener after it', async () => {

@@ -12,14 +12,14 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { agentId, curationRoleRequests, installAppFixture, providerId } from './feedback-app-fixture.mjs'
 import { fixtureUserId, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
-const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const { build, preview } = await import(pathToFileURL(require.resolve('vite')).href)
+const { chromium } = await import(pathToFileURL(path.join(root, 'src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')).href)
 const csp = (await fs.readFile(root + '/deploy/nginx-security-headers.conf', 'utf8')).match(/Content-Security-Policy "([^"]+)"/)[1]
 const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-feedback-'))
 const checks = [], failures = []
@@ -336,6 +336,30 @@ try {
     assert.equal(await dialog(page).locator('.feedback-screenshot-list li').count(), 1)
     await input.setInputFiles([{ name: 'chosen.png', mimeType: 'image/png', buffer: png(40, 20) }])
     await dialog(page).getByRole('img', { name: 'Screenshot 2: chosen.png' }).waitFor()
+    await page.keyboard.press('Escape')
+  })
+
+  await check('a pending screenshot read settles before the draft can be sent or discarded', async () => {
+    await headerButton(page).click()
+    await page.evaluate(() => {
+      const read = Blob.prototype.arrayBuffer
+      Blob.prototype.arrayBuffer = function () {
+        Blob.prototype.arrayBuffer = read
+        return new Promise((resolve) => { window.releaseScreenshotRead = () => resolve(read.call(this)) })
+      }
+    })
+    try {
+      await dialog(page).locator('input[type=file]').setInputFiles({ name: 'pending.png', mimeType: 'image/png', buffer: png(32, 16) })
+      await page.waitForFunction(() => window.releaseScreenshotRead)
+      assert.equal(await dialog(page).getByRole('button', { name: 'Send feedback' }).isDisabled(), true)
+      assert.equal(await dialog(page).getByRole('button', { name: 'Discard draft' }).isDisabled(), true)
+      await page.keyboard.press('Escape')
+      assert.equal(await dialog(page).isVisible(), true)
+    } finally {
+      await page.evaluate(() => { window.releaseScreenshotRead?.(); delete window.releaseScreenshotRead })
+    }
+    await dialog(page).getByRole('img', { name: 'Screenshot 3: pending.png' }).waitFor()
+    await dialog(page).getByRole('button', { name: 'Remove screenshot 3' }).click()
     await page.keyboard.press('Escape')
   })
 

@@ -75,6 +75,7 @@ internal sealed class MountManager(
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _operations = new();
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _probes = new();
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), Task> _blocked = new();
+    private readonly ConcurrentDictionary<(Guid Owner, Guid Project), Task> _forceDetaching = new();
 
     internal StorageMountList List()
     {
@@ -120,12 +121,13 @@ internal sealed class MountManager(
         var nodeAddresses = NodeAddresses();
         var storage = RemoteStorageValidation.Validate(request.Settings, request.Credential, options.DeniedNetworks, nodeAddresses);
         var source = storage.SourceFor(await ResolveServerAsync(storage, nodeAddresses, cancellationToken));
+        var target = options.Target(ownerId, projectId);
         var gate = _operations.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
+        var mountAttempted = false;
         try
         {
             RequireNotBlocked(key);
-            var target = options.Target(ownerId, projectId);
             var existing = MountTable.At(readMountTable(), target);
             if (existing.Count > 1)
                 throw new StorageOperationException(StorageHelperProtocol.MountConflict, 409,
@@ -157,6 +159,8 @@ internal sealed class MountManager(
                     arguments.AddRange([options.MountCifsExecutable, source, target, "-n", "-o",
                         $"{storage.OptionString},credentials={credentialFile}"]);
                 }
+                cancellationToken.ThrowIfCancellationRequested();
+                mountAttempted = true;
                 result = await runner.RunAsync(new(arguments, options.MountTimeout), cancellationToken);
             }
             catch (Exception failure)
@@ -174,25 +178,15 @@ internal sealed class MountManager(
             }
 
             var mounted = MountTable.At(readMountTable(), target);
+            FenceIfLingering(key, result);
             if (cleanupFailure is not null)
             {
-                // The outcome must be unambiguous: a failed request never leaves the share mounted.
-                FenceIfLingering(key, result);
                 logger.LogError(cleanupFailure, "The credential file of project {ProjectId} could not be removed after its mount attempt", projectId);
-                if (mounted.Count > 0)
-                    try { await DetachAsync(key, target, CancellationToken.None); }
-                    catch (Exception detach)
-                    {
-                        throw new AggregateException("The credential file removal and the detach of the share both failed.", cleanupFailure, detach);
-                    }
                 throw new StorageOperationException(StorageHelperProtocol.MountFailed, 500,
                     $"The SMB credential file could not be removed after the mount attempt, so the share was not kept mounted: {cleanupFailure.Message}");
             }
             if (!result.Succeeded)
             {
-                FenceIfLingering(key, result);
-                if (mounted.Count > 0)
-                    await DetachAsync(key, target, CancellationToken.None);
                 logger.LogWarning("Mount of project {ProjectId} ({Source}) failed: exit {ExitCode}, timed out {TimedOut}",
                     projectId, source, result.ExitCode, result.TimedOut);
                 throw result.TimedOut
@@ -202,14 +196,32 @@ internal sealed class MountManager(
                         $"Mounting {source} failed: {Detail(result)}");
             }
             if (mounted.Count != 1 || mounted[0].FileSystemType != storage.FileSystemType)
-            {
-                if (mounted.Count > 0) await DetachAsync(key, target, CancellationToken.None);
                 throw new StorageOperationException(StorageHelperProtocol.MountFailed, 502,
                     $"The mount helper reported success but the project directory does not hold exactly one {storage.FileSystemType} mount; it was detached.");
-            }
-            logger.LogInformation("Mounted project {ProjectId}: {FileSystemType} {Source}", projectId, storage.FileSystemType, source);
             var (responsive, milliseconds, detail) = await ProbeAsync(ownerId, projectId, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            logger.LogInformation("Mounted project {ProjectId}: {FileSystemType} {Source}", projectId, storage.FileSystemType, source);
             return new(projectId, true, mounted[0].FileSystemType, mounted[0].Source, responsive, milliseconds, detail);
+        }
+        catch (Exception failure) when (mountAttempted)
+        {
+            // The kernel may publish the mount before the child or initial probe can report
+            // success. Reconcile a failed fresh attempt before releasing this project's gate.
+            try
+            {
+                if (MountTable.At(readMountTable(), target).Count > 0)
+                {
+                    await DetachAsync(key, target, CancellationToken.None);
+                    if (MountTable.At(readMountTable(), target).Count > 0)
+                        throw new StorageOperationException(StorageHelperProtocol.UnmountFailed, 502,
+                            "The failed mount could not be rolled back.");
+                }
+            }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException("The mount attempt and its rollback both failed.", failure, cleanup);
+            }
+            throw;
         }
         finally { gate.Release(); }
     }
@@ -296,7 +308,7 @@ internal sealed class MountManager(
                 if (attempt == MaximumStackedUnmounts)
                     throw new StorageOperationException(StorageHelperProtocol.UnmountFailed, 502,
                         "The project directory is still mounted after repeated unmounts.");
-                if (!force && !forced)
+                if (!force && !forced && Blocked(key) is null)
                 {
                     var normal = await runner.RunAsync(new([options.UmountExecutable, "-i", "-c", target], options.UnmountTimeout), cancellationToken);
                     FenceIfLingering(key, normal);
@@ -400,8 +412,18 @@ internal sealed class MountManager(
     // from the mount table.
     private async Task DetachAsync((Guid Owner, Guid Project) key, string target, CancellationToken cancellationToken)
     {
+        // A force detach can release the mount or probe that was blocked first. Only one force
+        // detach can be outstanding for this project under the operations gate.
+        if (_forceDetaching.TryGetValue(key, out var pending))
+        {
+            if (!pending.IsCompleted)
+                throw new StorageOperationException(StorageHelperProtocol.OperationBlocked, 503,
+                    "A force detach of this share is still blocked in the kernel.");
+            _forceDetaching.TryRemove(KeyValuePair.Create(key, pending));
+        }
         var result = await runner.RunAsync(new([options.UmountExecutable, "-i", "-c", "-f", "-l", target], options.UnmountTimeout),
             cancellationToken);
+        if (result.Lingering is { IsCompleted: false } lingering) _forceDetaching[key] = lingering;
         FenceIfLingering(key, result);
         var remaining = MountTable.At(readMountTable(), target).Count;
         if (!result.Succeeded && remaining > 0)
@@ -427,7 +449,7 @@ internal sealed class MountManager(
 
     private void FenceIfLingering((Guid Owner, Guid Project) key, ChildProcessResult result)
     {
-        // Unmounts skip the fence, so several children can linger at once: the fence holds until all exit.
+        // A single forced detach may run beside an already blocked child. Keep the mount fenced until both exit.
         if (result.Lingering is { } lingering)
             _blocked.AddOrUpdate(key, lingering,
                 (_, previous) => previous.IsCompleted ? lingering : Task.WhenAll(previous, lingering));

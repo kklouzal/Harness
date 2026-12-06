@@ -267,6 +267,9 @@ internal static class AccountDirectory
     internal static Task<IReadOnlyList<Guid>> OwnersWithSubagentWorkAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_subagent_work() AS id ORDER BY id", cancellationToken);
 
+    internal static Task<IReadOnlyList<Guid>> OwnersWithEnabledEsphomeVoiceAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_enabled_esphome_voice() AS id ORDER BY id", cancellationToken);
+
     /// <summary>Every owner in any state, for settlement, retention and deletion maintenance only.</summary>
     internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM users ORDER BY id", cancellationToken);

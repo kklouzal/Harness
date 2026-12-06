@@ -564,6 +564,32 @@ public sealed partial class AccountSessionPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task LogoutRequiresTheSessionThatInitiatedItAfterAnAccountSwitch()
+        {
+            await using var fixture = await StartAsync();
+            var (_, first) = await fixture.AccountAsync();
+            var (secondId, second) = await fixture.AccountAsync();
+            using var browser = await fixture.LoggedInAsync(first);
+            var oldContext = browser.Context!;
+            using (var login = await browser.LoginAsync(second, Password))
+                Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            Assert.NotEqual(oldContext, browser.Context);
+
+            using (var stale = await browser.SendAsync(HttpMethod.Post, "/api/auth/logout", sendContext: false,
+                headers: [(AccountAuthentication.SessionContextHeaderName, oldContext)]))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+                Assert.Contains("session_context_mismatch", await stale.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                Assert.False(stale.Headers.Contains("Set-Cookie"));
+            }
+            using (var missing = await browser.SendAsync(HttpMethod.Post, "/api/auth/logout", sendContext: false))
+                Assert.Equal(HttpStatusCode.Conflict, missing.StatusCode);
+            using var current = await browser.SendAsync(HttpMethod.Get, "/api/me");
+            Assert.Equal(HttpStatusCode.OK, current.StatusCode);
+            Assert.Equal(secondId, (await current.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid());
+        }
+
+        [PostgreSqlFact]
         public async Task AdministrativeRoutesRefuseUsersAndARoleChangeEndsOldSessions()
         {
             await using var fixture = await StartAsync();
@@ -863,6 +889,31 @@ public sealed partial class AccountSessionPostgreSqlTests
     /// <summary>One of AccountSessionPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class AccountSessionPostgreSqlCases2
     {
+        [Fact]
+        public void AFailingRequestCancellationCallbackCannotInterruptSessionRevocation()
+        {
+            var registry = new AccountAuthorityRegistry();
+            var session = Guid.NewGuid();
+            var user = Guid.NewGuid();
+            var broken = registry.Register(session, user);
+            var healthy = registry.Register(session, user);
+            var other = registry.Register(Guid.NewGuid(), user);
+            try
+            {
+                using var callback = broken.Cancellation.Token.Register(static () => throw new InvalidOperationException());
+                registry.InvalidateSession(session);
+                Assert.True(broken.Cancellation.IsCancellationRequested);
+                Assert.True(healthy.Cancellation.IsCancellationRequested);
+                Assert.False(other.Cancellation.IsCancellationRequested);
+            }
+            finally
+            {
+                registry.Unregister(broken);
+                registry.Unregister(healthy);
+                registry.Unregister(other);
+            }
+        }
+
         // A revocation must reach a handle registered at any moment around another request of that session ending: an emptied
         // per-session set used to be able to swallow it, leaving a stream nothing would ever close.
         [Fact]

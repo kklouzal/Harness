@@ -70,6 +70,7 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
     [InlineData("/api/companionx")]
     [InlineData("/api/companion-settings")]
     [InlineData("/api/devices")]
+    [InlineData("/api/voice-device-audio/a-private-ticket")]
     [InlineData("/")]
     public void OwnerRoutesAdmitOnlyTheOwnerKey(string path)
     {
@@ -77,6 +78,35 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
         Assert.False(ApiProxyKeyGate.IsCompanionRoute(new PathString(path)));
         Assert.True(gate.Admits(Request(path, Key)));
         Assert.False(gate.Admits(CompanionRequest(path, CompanionKey)));
+    }
+
+    [Theory]
+    [InlineData("/api/voice-device-audio/secret", "/api/voice-device-audio/[redacted]")]
+    [InlineData("/API/Voice-Device-Audio/secret", "/api/voice-device-audio/[redacted]")]
+    [InlineData("/api/voice-device-audio-status", "/api/voice-device-audio-status")]
+    public void RefusalLogsHideTheWholeVoiceTicketFamily(string path, string expected) =>
+        Assert.Equal(expected, ApiProxyKeyGate.PathForLog(new PathString(path)));
+
+    [Fact]
+    public async Task TheVoiceReplyRouteStillRequiresTheProxyAndHttpsWithoutABrowserSession()
+    {
+        using var anonymous = _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<CurrentIdentity>();
+            services.AddScoped<CurrentIdentity>();
+        }));
+        using var client = anonymous.Server.CreateClient();
+        const string path = "/api/voice-device-audio/no-such-ticket";
+        using var bypass = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Forbidden, bypass.StatusCode);
+        client.DefaultRequestHeaders.Add(ApiProxyKeyGate.HeaderName, Key);
+        using var cleartext = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Forbidden, cleartext.StatusCode);
+        client.DefaultRequestHeaders.Add(OwnerOriginGate.ForwardedProtoHeader, "https");
+        using var unknown = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        Assert.True(unknown.Headers.CacheControl?.NoStore);
+        Assert.Equal("no-referrer", Assert.Single(unknown.Headers.GetValues("Referrer-Policy")));
     }
 
     [Fact]

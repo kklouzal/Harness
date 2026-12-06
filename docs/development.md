@@ -77,7 +77,7 @@ The correction is not a fabricated tool receipt or user request. The output-limi
 
 ## Verification
 
-Run from the repository root on the actual intended checkout. Install the JavaScript dependencies first (`npm ci` in `web/`, `src/Harness.CloakAdapter/` and `src/Harness.BrowserRuntime/`; CloakBridgeLifecycleTests drive the actual Cloak SDK). The gate checks those installs before it builds: when one a selected check needs is missing or older than its `package-lock.json`, it stops and names it; `--install` runs `npm ci` there first instead. Then one command runs the whole gate:
+Run from the repository root on the actual intended checkout. Install the JavaScript dependencies first (`npm ci` in `web/`, `src/Harness.CloakAdapter/` and `src/Harness.BrowserRuntime/`; CloakBridgeLifecycleTests drive the actual Cloak SDK). The gate checks those installs before it builds: when one a selected check needs is missing or older than its `package-lock.json`, it stops and names it; `--install` runs `npm ci` there first instead. For the ESPHome check, install `src/Harness.EsphomeAdapter/requirements.txt` with `python -m pip install --require-hashes -r src/Harness.EsphomeAdapter/requirements.txt` in a separate environment and select that interpreter with `HARNESS_ESPHOME_TEST_PYTHON`. The gate uses `python3` when that variable is unset. Then one command runs the whole gate:
 
 ```bash
 node scripts/gates.mjs                 # local disposable PostgreSQL
@@ -111,6 +111,7 @@ node scripts/test-companion-proxy.mjs
 node scripts/generate-companion-protocol.mjs --check
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
+python3 -m unittest discover -s src/Harness.EsphomeAdapter -v
 HARNESS_PROXY_KEY=$(openssl rand -hex 32) docker compose config --quiet
 git diff --check
 ```

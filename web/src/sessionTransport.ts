@@ -12,7 +12,6 @@ const SESSION_CONTEXT_QUERY = 'sessionContext'
 const contextFreeRoutes = new Set([
   '/api/auth/state',
   '/api/auth/login',
-  '/api/auth/logout',
   '/api/auth/activate',
   '/api/auth/activate/check',
   '/api/auth/password-reset/request',
@@ -20,6 +19,8 @@ const contextFreeRoutes = new Set([
   '/api/auth/password-reset/check',
   '/api/auth/recovery-email/verify',
 ])
+
+const sessionCookieRoutes = new Set(['/api/auth/login', '/api/auth/logout', '/api/account/password'])
 
 /** The request belongs to a session this page no longer holds. Nothing was sent, or its reply was discarded. */
 export class SessionEndedError extends Error {
@@ -167,20 +168,30 @@ export class SessionTransport {
     retried = false): Promise<T> {
     const { timeoutMilliseconds, ...init } = request
     if (!path.startsWith('/api/')) return read(await this.fetcher()(path, init))
-    const contextFree = contextFreeRoutes.has(routeOf(path))
+    const route = routeOf(path)
+    const contextFree = contextFreeRoutes.has(route)
     if (!contextFree) {
       if (!binding) throw new SessionEndedError()
       await this.whenResumed(binding)
     }
-    const headers = new Headers(init.headers)
-    if (isUnsafeMethod(init.method) && this.antiforgeryToken !== null) headers.set(ANTIFORGERY_HEADER, this.antiforgeryToken)
-    if (!contextFree) headers.set(SESSION_CONTEXT_HEADER, binding!.sessionContext)
     const owner = contextFree ? null : binding
     const deadline = timeoutMilliseconds === undefined ? null : new AbortController()
     const timer = deadline ? setTimeout(() => deadline.abort(), timeoutMilliseconds) : undefined
     const cancellation = linkSignals([owner?.signal, init.signal, deadline?.signal])
     try {
-      const response = await this.fetcher()(path, { ...init, headers, ...(cancellation.signal ? { signal: cancellation.signal } : {}) })
+      const send = () => {
+        if (owner && this.binding !== owner) throw new SessionEndedError()
+        const headers = new Headers(init.headers)
+        if (isUnsafeMethod(init.method) && this.antiforgeryToken !== null) headers.set(ANTIFORGERY_HEADER, this.antiforgeryToken)
+        if (owner) headers.set(SESSION_CONTEXT_HEADER, owner.sessionContext)
+        return this.fetcher()(path, { ...init, headers, ...(cancellation.signal ? { signal: cancellation.signal } : {}) })
+      }
+      const locks = init.method?.toUpperCase() === 'POST' && sessionCookieRoutes.has(route) ? globalThis.navigator?.locks : undefined
+      // The browser applies Set-Cookie before fetch resolves. Serialize just that exchange across tabs so a
+      // delayed cookie removal from sign-out or a password change cannot overwrite a subsequent sign-in.
+      const response = locks
+        ? await locks.request('harness-session-cookie', cancellation.signal ? { signal: cancellation.signal } : {}, send)
+        : await send()
       if (owner && this.binding !== owner) {
         void response.body?.cancel().catch(() => undefined)
         throw new SessionEndedError()
@@ -191,6 +202,7 @@ export class SessionTransport {
           // The server refuses before the action runs, so the same request is sent again once the password is confirmed.
           // Typing the password is not part of either exchange's time.
           void response.body?.cancel().catch(() => undefined)
+          if (this.binding !== owner) throw new SessionEndedError()
           clearTimeout(timer)
           if (!(await this.reauthenticator!(init.signal ?? null))) throw new ReauthenticationCancelledError()
           return await this.exchange(path, request, read, binding, true)
@@ -214,6 +226,7 @@ export class SessionTransport {
     if (!refusal) return null
     let code: unknown = null
     try { code = ((await response.clone().json()) as { code?: unknown }).code } catch { return null }
+    if (binding && this.binding !== binding) return null
     if (code !== refusal) return null
     if (refusal === 'fresh_authentication_required' && confirmInPlace && binding) return refusal
     this.listener?.(refusal, binding)

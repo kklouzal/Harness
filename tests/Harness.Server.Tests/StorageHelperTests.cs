@@ -400,6 +400,61 @@ public sealed class StorageHelperTests : IDisposable
         Assert.True((await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationRollsBackAFreshMount(bool duringProbe)
+    {
+        using var cancelled = new CancellationTokenSource();
+        ChildProcessResult Cancel()
+        {
+            cancelled.Cancel();
+            throw new OperationCanceledException(cancelled.Token);
+        }
+
+        if (duringProbe) _mounts.OnStat = Cancel;
+        else _mounts.OnNfs = call =>
+        {
+            _mounts.AddAt(call[2], "nfs4", call[1]);
+            return Cancel();
+        };
+
+        var manager = Manager();
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            manager.MountAsync(_owner, _project, NfsRequest(), cancelled.Token));
+        Assert.Empty(_mounts.Read());
+        Assert.Contains(_mounts.Calls, call => call.SequenceEqual(new[] { "/fake/umount", "-i", "-c", "-f", "-l", Target }));
+    }
+
+    [Fact]
+    public async Task ABlockedForceDetachPreventsFurtherUnmountChildren()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var manager = Manager();
+        await manager.MountAsync(_owner, _project, NfsRequest(), token);
+        var mounted = Assert.Single(_mounts.Read());
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mounts.OnUmount = () =>
+        {
+            _mounts.AddAt(Target, mounted.FileSystemType, mounted.Source);
+            return new(null, true, false, "", "", 1, pending.Task);
+        };
+
+        var failed = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.UnmountAsync(_owner, _project, force: true, removeMountPoint: false, token));
+        Assert.Equal(StorageHelperProtocol.UnmountFailed, failed.Code);
+        var calls = _mounts.Calls.Count;
+        var blocked = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.UnmountAsync(_owner, _project, force: false, removeMountPoint: false, token));
+        Assert.Equal(StorageHelperProtocol.OperationBlocked, blocked.Code);
+        Assert.Equal(calls, _mounts.Calls.Count);
+
+        pending.SetResult();
+        _mounts.OnUmount = null;
+        Assert.True((await manager.UnmountAsync(_owner, _project, force: true, removeMountPoint: false, token)).WasMounted);
+        Assert.Empty(_mounts.Read());
+    }
+
     [Fact]
     public void StartRefusesALinkedUsersDirectory()
     {

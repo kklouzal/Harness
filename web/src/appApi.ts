@@ -1,4 +1,4 @@
-import { sessionTransport, type SessionRequestInit } from './sessionTransport.ts'
+import { sessionTransport, type SessionBinding, type SessionRequestInit } from './sessionTransport.ts'
 import { sortByTimestampThenId } from './timestampOrder.ts'
 
 export class ApiError extends Error {
@@ -36,7 +36,8 @@ export class AcknowledgedResponseError extends Error {
   }
 }
 
-export async function api<T>(path: string, init?: SessionRequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
+export async function api<T>(path: string, init?: SessionRequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void,
+  binding?: SessionBinding): Promise<T> {
   return sessionTransport.exchange<T>(path, init ?? {}, async (response) => {
     if (!response.ok) {
       let detail = `${response.status} ${response.statusText}`
@@ -67,7 +68,7 @@ export async function api<T>(path: string, init?: SessionRequestInit, onAcknowle
     } catch (cause) {
       throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
     }
-  })
+  }, binding)
 }
 
 type RequestIdCrypto = { randomUUID?: () => string; getRandomValues?: (array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> }

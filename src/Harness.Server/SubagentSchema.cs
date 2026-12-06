@@ -197,6 +197,24 @@ internal static class SubagentSchema
     /// harness_activation_live follows an activation's authority up to the team's root, so a Stop of the root (or a
     /// failed or cancelled ancestor run) revokes the whole subtree. Applied after the schema-11 step.
     /// </summary>
+    // A successful parent can still authorize its children. Cancellation, a different scope
+    // epoch, or a replaced voice binding revokes all of the work below it.
+    internal static string ActivationAuthoritySql(bool voiceDevices) => $$"""
+        CREATE OR REPLACE FUNCTION harness_activation_live(p_run uuid) RETURNS boolean LANGUAGE sql STABLE AS $body$
+            WITH RECURSIVE chain(run_id, depth) AS (
+                SELECT p_run, 0
+                UNION ALL
+                SELECT task.parent_run_id, chain.depth + 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
+                WHERE chain.depth < 8)
+            SELECT NOT EXISTS (
+                SELECT 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
+                JOIN runs authority ON authority.id = task.parent_run_id
+                JOIN execution_scopes scope ON scope.id = task.parent_execution_scope_id
+                WHERE authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch
+                {{(voiceDevices ? $"OR NOT {EsphomeVoiceLineage.RunCurrentSql("authority")}" : "")}})
+        $body$;
+        """;
+
     internal static readonly string NestingSql = $$"""
         ALTER TABLE subagent_settings
             ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1
@@ -245,21 +263,7 @@ internal static class SubagentSchema
         ALTER TABLE team_waits ALTER COLUMN tool_execution_id DROP NOT NULL;
         ALTER TABLE team_waits ADD COLUMN IF NOT EXISTS on_children boolean NOT NULL DEFAULT FALSE;
 
-        -- An activation stands while every run above it does: walking up from the activation through the runs that
-        -- authorized it, none failed or was cancelled and every one's execution scope is still in its epoch (a Stop of
-        -- that scope revokes everything below it). True for a run that is not an activation.
-        CREATE OR REPLACE FUNCTION harness_activation_live(p_run uuid) RETURNS boolean LANGUAGE sql STABLE AS $body$
-            WITH RECURSIVE chain(run_id, depth) AS (
-                SELECT p_run, 0
-                UNION ALL
-                SELECT task.parent_run_id, chain.depth + 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
-                WHERE chain.depth < 8)
-            SELECT NOT EXISTS (
-                SELECT 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
-                JOIN runs authority ON authority.id = task.parent_run_id
-                JOIN execution_scopes scope ON scope.id = task.parent_execution_scope_id
-                WHERE authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch)
-        $body$;
+        {{ActivationAuthoritySql(voiceDevices: false)}}
 
         -- When the current turn of a team's root conversation began: its latest run that a wake did not start. Schema 15:
         -- newest first with a limit (the runs index walks back from the newest run and stops at the first turn) instead of

@@ -5,14 +5,14 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { preview } = await import(require.resolve('vite'))
-const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const { preview } = await import(pathToFileURL(require.resolve('vite')).href)
+const { chromium } = await import(pathToFileURL(path.join(root, 'src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')).href)
 
 const instanceId = '99999999-0000-4000-8000-000000000000'
 const stamp = '2026-11-05T12:00:00Z'
@@ -83,7 +83,7 @@ function createServer() {
   }
 }
 
-const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate', '/api/auth/activate/check',
+const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/activate', '/api/auth/activate/check',
   '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/password-reset/check', '/api/auth/recovery-email/verify'])
 const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], lastSignInAt: null, ...overrides })
 
@@ -492,7 +492,8 @@ try {
     await signInForm(first).waitFor()
     await signInForm(second).waitFor()
     const loggedOutAt = Date.now()
-    assert.ok(server.log.some((entry) => entry.pathname === '/api/auth/logout' && entry.method === 'POST' && entry.antiforgery !== null))
+    assert.ok(server.log.some((entry) => entry.pathname === '/api/auth/logout' && entry.method === 'POST'
+      && entry.antiforgery !== null && entry.context === aliceContext))
     for (const page of [first, second]) {
       await assertNoLeak(page, accounts.alice.secret, 'ALICE-SECRET-DRAFT', accounts.alice.displayName)
       assert.deepEqual((await sessionKeys(page)).filter((key) => key.startsWith('harness:')), [])

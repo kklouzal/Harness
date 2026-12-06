@@ -1620,6 +1620,27 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.False(later.Token.IsCancellationRequested);
     }
 
+    [Fact]
+    public async Task AWorkFenceSignalsEveryScopeEvenIfCancellationCallbacksThrow()
+    {
+        var fence = new OwnerWorkFence(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = "Host=unused.invalid" }).Build());
+        var owner = Guid.NewGuid();
+        using var first = fence.Enter(owner, CancellationToken.None);
+        using var second = fence.Enter(owner, CancellationToken.None);
+        using var throwingFirst = first.Token.Register(() => throw new InvalidOperationException("First callback failed."));
+        using var throwingSecond = second.Token.Register(() => throw new InvalidOperationException("Second callback failed."));
+        var idle = fence.WhenIdle(owner);
+
+        Assert.Equal(2, fence.Cancel(owner));
+        Assert.True(first.Token.IsCancellationRequested);
+        Assert.True(second.Token.IsCancellationRequested);
+        Assert.False(idle.IsCompleted);
+        first.Dispose();
+        second.Dispose();
+        await idle.WaitAsync(TimeSpan.FromSeconds(5), Token);
+    }
+
     // Background work is chosen from a read of who is active, then enters its fence. A disablement in between cancels nothing,
     // so the work rechecks the account after entering; and work already live holds settlement back until it has left.
     [PostgreSqlFact]

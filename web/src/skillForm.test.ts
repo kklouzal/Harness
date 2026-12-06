@@ -140,7 +140,7 @@ test('Edit and resend offers a sent message’s attachable skills, at most three
     note: '“Skill 2” was retired in the Skill Library, so the edited message does not carry it.' })
   assert.deepEqual(editedTurnSkills([chip(1)]), { staged: [chip(1)], note: null })
   assert.deepEqual(editedTurnSkills(undefined), { staged: [], note: null })
-  const workspace = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
+  const workspace = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   assert.match(workspace, /const offered = editedTurnSkills\(message\.skills\)\n\s*setStagedSkills\(conversationId, offered\.staged\)/)
   assert.match(readFileSync(new URL('./ChatComposer.tsx', import.meta.url), 'utf8'), /\{skillNote && <p className="attachment-notice" role="status">\{skillNote\}<\/p>\}/)
 })

@@ -7,10 +7,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
-import { clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
+import { authState, clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 import { sectionPool } from '../../scripts/smoke-pool-fixture.mjs'
 
@@ -18,8 +18,8 @@ const withContext = (path) => `${path}${path.includes('?') ? '&' : '?'}sessionCo
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { preview } = await import(require.resolve('vite'))
-const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const { preview } = await import(pathToFileURL(require.resolve('vite')).href)
+const { chromium } = await import(pathToFileURL(path.join(root, 'src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')).href)
 const shots = process.env.COMPANION_UI_SHOTS || null
 if (shots) await fs.mkdir(shots, { recursive: true })
 
@@ -33,6 +33,9 @@ const offlineId = '44444444-4444-4444-8444-444444444445'
 const pendingDeviceId = '44444444-4444-4444-8444-444444444446'
 const enrollmentId = '55555555-5555-4555-8555-555555555555'
 const bindingAccountId = '66666666-6666-4666-8666-666666666666'
+const voiceDeviceId = '66666666-6666-4666-8666-666666666667'
+const voiceRevision = '66666666-6666-4666-8666-666666666668'
+const laterVoiceRevision = '66666666-6666-4666-8666-666666666669'
 const sshKeyId = 'abababab-0000-4000-8000-000000000001'
 const sshHostId = 'cdcdcdcd-0000-4000-8000-000000000001'
 const sshHost2Id = 'cdcdcdcd-0000-4000-8000-000000000002'
@@ -87,7 +90,7 @@ function state() {
     support: { ...supportOk }, list: { devices: [devRow()], pending: [] }, https: { ...httpsBase, companion: { ...companionStatus }, trust: { ...trustStable } },
     selection: { conversationId, source: 'web', editable: true, reason: null, hidden: false, scope: 'any_device', nodeId: null, node: harnessNode, options: [harnessNode, nodeOf(deviceId, 'dev-01'), nodeOf(offlineId, 'laptop', { online: false, desktop: null })] },
     nodes: [harnessNode, nodeOf(deviceId, 'dev-01')], jobs: [cronJob()], binding: null, writes: [], selectedModel: 'small', uploadRefusal: null, uploads: 0,
-    run: 'succeeded', errors: [],
+    run: 'succeeded', errors: [], voiceDevices: [],
     ssh: { available: true, unavailableReason: null, keys: [], hosts: [] }, sshPresented: hostPrint, sshAuth: 'ok', sshTests: [],
   }
 }
@@ -117,6 +120,22 @@ async function open(browser, origin, width, height, s) {
     if (method !== 'GET' && !/\/context-estimate$/.test(pathname)) s.writes.push({ method, pathname, body: request.headers()['content-type']?.includes('json') ? request.postDataJSON() : null })
     if (pathname === '/api/devices/support') return json(s.support)
     if (pathname === '/api/devices' && method === 'GET') return json(s.list)
+    if (pathname === '/api/devices/voice' && method === 'GET') return json({ devices: s.voiceDevices })
+    if (pathname === '/api/devices/voice/tools') return json(bindingToolCatalog)
+    if (pathname === '/api/devices/voice' && method === 'POST') {
+      const { encryptionKey, ...fields } = request.postDataJSON()
+      const row = { id: voiceDeviceId, revision: voiceRevision, ...fields, hasEncryptionKey: Boolean(encryptionKey), status: 'ready', lastError: null }
+      s.voiceDevices.push(row)
+      return json(row, 201)
+    }
+    if (pathname === `/api/devices/voice/${voiceDeviceId}` && method === 'PUT') {
+      const { expectedRevision, ...fields } = request.postDataJSON()
+      const current = s.voiceDevices[0]
+      if (expectedRevision !== current.revision) return json({ error: 'The voice binding changed.' }, 409)
+      const row = { ...current, ...fields }
+      s.voiceDevices[0] = row
+      return json(row)
+    }
     if (pathname === '/api/devices/enrollments' && method === 'POST') {
       const body = request.postDataJSON()
       if (!s.support.https) return json({ error: 'Setup material contains a secret, so it is generated only over HTTPS.', code: 'https_required', httpsUrl: s.support.httpsUrl }, 403)
@@ -264,7 +283,13 @@ async function open(browser, origin, width, height, s) {
     if (pathname === '/api/projects') return json([])
     return json({ error: `No fixture for ${method} ${pathname}` }, 404)
   })
-  await installSessionRoutes(page, { bootstrap: () => clientBootstrap({ https: { hostname: s.https.hostname, httpsUrl: s.https.httpsUrl, trust: s.https.trust, roots: s.support.roots } }) })
+  await installSessionRoutes(page, {
+    auth: () => {
+      const session = authState()
+      return s.role ? { ...session, user: { ...session.user, role: s.role } } : session
+    },
+    bootstrap: () => clientBootstrap({ https: { hostname: s.https.hostname, httpsUrl: s.https.httpsUrl, trust: s.https.trust, roots: s.support.roots } }),
+  })
   return { page, context }
 }
 
@@ -1074,6 +1099,80 @@ try {
     await tools.scrollIntoViewIfNeeded()
     await shot(page, 'desktop-binding-tools')
     await context.close()
+  })
+  await check('a User adds a private voice satellite and explicitly enables a binding tool', async () => {
+    const s = state()
+    s.role = 'User'
+    const { page, context } = await open(browser, origin, 1400, 1000, s)
+    try {
+      await go(page, origin, 'devices')
+      await page.getByRole('button', { name: /Add voice satellite/ }).click()
+      const form = page.getByRole('region', { name: 'Voice binding settings' })
+      await form.getByLabel('Name', { exact: true }).fill('Kitchen Echo')
+      await form.getByLabel('IPv4 address').fill('192.168.1.50')
+      const encryptionKey = Buffer.alloc(32, 42).toString('base64')
+      await form.getByLabel('ESPHome encryption key').fill(encryptionKey)
+      await form.getByLabel('Agent', { exact: true }).selectOption(agentId)
+      await form.getByLabel('Private conversation').selectOption(conversationId)
+      const tools = form.locator('.channel-binding-tools')
+      await tools.getByText('0 of 6 tools on', { exact: true }).waitFor()
+      await tools.getByRole('checkbox', { name: /Read files/ }).check()
+      await form.getByLabel('Binding enabled').check()
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await page.getByRole('region', { name: 'Voice satellite status' }).getByText('Ready').waitFor()
+      assert.deepEqual(s.writes.find(write => write.pathname === '/api/devices/voice')?.body, {
+        name: 'Kitchen Echo', host: '192.168.1.50', port: 6053, agentId, conversationId, enabled: true,
+        disabledTools: bindingToolCatalog.tools.filter(tool => tool.name !== 'file_read').map(tool => tool.name),
+        activeMemory: false, activeMemorySummarize: 'agent', stopPhrases: ['stop'], encryptionKey,
+      })
+      assert.equal(await form.getByLabel('ESPHome encryption key').inputValue(), '')
+      s.voiceDevices[0] = { ...s.voiceDevices[0], name: 'Updated elsewhere', revision: laterVoiceRevision }
+      await form.getByLabel('Name', { exact: true }).fill('Stale edit')
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await form.getByText('The saved binding changed.', { exact: false }).waitFor()
+      assert.equal(await form.getByRole('button', { name: 'Save binding' }).isDisabled(), true)
+      assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Stale edit')
+      await form.getByRole('button', { name: 'Reload binding', exact: true }).click()
+      await form.getByRole('button', { name: 'Confirm binding reload' }).click({ delay: 550 })
+      assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Updated elsewhere')
+      await form.getByLabel('Name', { exact: true }).fill('Library Echo')
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await page.getByRole('table', { name: 'Voice satellites and their bindings' }).getByRole('button', { name: 'Library Echo' }).waitFor()
+      const update = s.writes.findLast(write => write.pathname === `/api/devices/voice/${voiceDeviceId}` && write.method === 'PUT')
+      assert.equal(update?.body.expectedRevision, laterVoiceRevision)
+      assert.equal(Object.hasOwn(update.body, 'encryptionKey'), false)
+
+      await page.getByRole('table', { name: 'Voice satellites and their bindings' }).getByRole('button', { name: 'Library Echo' }).click()
+      let releaseSave
+      const holdSave = new Promise(resolve => { releaseSave = resolve })
+      await page.route(`**/api/devices/voice/${voiceDeviceId}`, async (route) => {
+        if (route.request().method() === 'PUT') await holdSave
+        await route.fallback()
+      })
+      try {
+        await form.getByLabel('Name', { exact: true }).fill('Saved while leaving')
+        await form.getByRole('button', { name: 'Save binding' }).click()
+        await form.getByRole('button', { name: 'Saving…' }).waitFor()
+        assert.equal(await form.getByLabel('Stop word 1', { exact: true }).isDisabled(), true)
+        assert.equal(await form.getByRole('checkbox', { name: /Read files/ }).isDisabled(), true)
+        await page.getByRole('button', { name: /Add voice satellite/ }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard' }).click()
+        await form.getByRole('heading', { name: 'New private voice binding' }).waitFor()
+        await form.getByLabel('Name', { exact: true }).fill('Another satellite')
+        const response = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/devices/voice/${voiceDeviceId}`)
+        releaseSave()
+        await response
+        await form.getByRole('button', { name: 'Cancel' }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+        assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Another satellite')
+      } finally {
+        releaseSave()
+      }
+      assert.equal(await noPageOverflow(page), true)
+      assert.deepEqual(s.errors, [])
+    } finally {
+      await context.close()
+    }
   })
   await checks.settle()
 } finally {

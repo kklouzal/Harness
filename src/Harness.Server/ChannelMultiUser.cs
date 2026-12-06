@@ -312,9 +312,23 @@ internal static class VoiceChannel
     /// </summary>
     internal const string MultiUserPromptBlock = BlockOpen + "\n" + Instructions + " " + MultiUserChannel.FrameRule + "\n" + BlockClose;
 
-    /// <summary>Whether the conversation is bound to an enabled, available Cloak voice channel (the scope that offers cloak_music).</summary>
+    /// <summary>Whether this run uses spoken replies through a private voice device or Cloak voice.</summary>
     internal static async Task<bool> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
-        bool isSubagent, CancellationToken token) =>
-        !isSubagent && CloakToolService.Scope(await CloakToolService.ReadBindingsAsync(connection, transaction!, owner, conversation, token))
+        bool isSubagent, CancellationToken token, Guid? run = null)
+    {
+        if (isSubagent) return false;
+        if (run is { } id)
+        {
+            await using var query = new NpgsqlCommand("""
+                SELECT esphome_voice_device_id IS NOT NULL FROM runs
+                WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
+                """, connection, transaction);
+            query.Parameters.AddWithValue("id", id);
+            query.Parameters.AddWithValue("owner", owner);
+            query.Parameters.AddWithValue("conversation", conversation);
+            if (await query.ExecuteScalarAsync(token) is true) return true;
+        }
+        return CloakToolService.Scope(await CloakToolService.ReadBindingsAsync(connection, transaction!, owner, conversation, token))
             == CloakToolScope.Voice;
+    }
 }

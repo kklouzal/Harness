@@ -242,13 +242,13 @@ impl JobManager {
             reason: None,
             finished_at: None,
         };
-        // Without this record a crash could not find the job to end it (spec 5.3: no durable state, no effect).
+        // Without this record a restart cannot find the child. A launched child may already have acted.
         let mut spawned = spawned;
         if let Err(error) = write_record(&job_dir, &record) {
-            spawned.child.kill();
-            let _ = spawned.child.try_wait();
-            let _ = std::fs::remove_dir_all(&job_dir);
-            return Err(error);
+            if stop_failed_start(spawned.child.as_mut()) {
+                let _ = std::fs::remove_dir_all(&job_dir);
+            }
+            return Err(error.executed());
         }
         let label = executable.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let Spawned { mut child, stdout, stderr, stdin, pty: master } = spawned;
@@ -272,10 +272,10 @@ impl JobManager {
             reservation: Mutex::new(Some(reservation)),
         });
         if let Err(error) = on_spawned(&job_id) {
-            child.kill();
-            let _ = child.try_wait();
-            let _ = std::fs::remove_dir_all(&job_dir);
-            return Err(error);
+            if stop_failed_start(child.as_mut()) {
+                let _ = std::fs::remove_dir_all(&job_dir);
+            }
+            return Err(error.executed());
         }
         jobs.insert(job_id.clone(), job.clone());
         drop(jobs);
@@ -540,6 +540,18 @@ fn request_end(job: &Job, kill_at: Instant, state: JobState, reason: &str) {
     job.changed.notify_all();
 }
 
+fn stop_failed_start(child: &mut dyn OwnedChild) -> bool {
+    child.kill();
+    let deadline = Instant::now() + KILL_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            _ => return false,
+        }
+    }
+}
+
 /// No thread could be started for a job that has spawned: it would run with no limit and hold a slot
 /// for good, so it ends here. Without the child in hand its group is ended by its recorded identity.
 fn unsupervised(job: &Job, child: Option<&mut Box<dyn OwnedChild>>, error: &std::io::Error) -> CallError {
@@ -560,7 +572,7 @@ fn unsupervised(job: &Job, child: Option<&mut Box<dyn OwnedChild>>, error: &std:
     shared.record.finished_at = Some(harness_companion_trust::now_unix());
     shared.active = false;
     update_record(&job.dir, &shared.record);
-    CallError::new(codes::OVERLOAD, format!("No thread could supervise this job, so it was ended: {error}"))
+    CallError::new(codes::OVERLOAD, format!("No thread could supervise this job. The companion attempted to stop it: {error}")).executed()
 }
 
 fn supervise(job: Arc<Job>, mut child: Box<dyn OwnedChild>, runtime_deadline: Instant, events: EventSink) {
@@ -674,7 +686,7 @@ fn shell_candidates() -> &'static [(&'static str, &'static str)] {
     &[("pwsh", "pwsh.exe"), ("powershell", "powershell.exe"), ("cmd", "cmd.exe"), ("bash", "bash.exe")]
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -686,10 +698,15 @@ mod tests {
     }
 
     fn params(limit: i64) -> StartParams {
+        let (executable, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/D".into(), "/C".into(), "echo done".into()])
+        } else {
+            ("/bin/sh", vec!["-c".into(), "printf done".into()])
+        };
         StartParams {
-            executable: "/bin/sh".into(),
-            args: vec!["-c".into(), "printf done".into()],
-            cwd: Some("/".into()),
+            executable: executable.into(),
+            args,
+            cwd: None,
             env: None,
             runtime_timeout_ms: 10_000,
             output_limit_bytes: limit,
@@ -718,6 +735,7 @@ mod tests {
     }
 
     /// Stop Agent ran between a call's gate and its spawn: nothing starts, and nothing is left to end.
+    #[cfg(unix)]
     #[test]
     fn a_cancelled_call_starts_no_job() {
         let (root, artifacts) = store(1 << 30);
@@ -734,6 +752,21 @@ mod tests {
         assert!(manager.cancel_all(Instant::now(), Instant::now(), "stop").is_empty());
         std::thread::sleep(Duration::from_millis(100));
         assert!(!marker.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_job_receipt_after_spawn_reports_possible_execution() {
+        let (root, artifacts) = store(1 << 30);
+        let manager = JobManager::open(&root.join("jobs"), artifacts, Arc::new(|_| {}), 0).unwrap();
+        let mut request = params(1024);
+        request.cwd = Some(root.to_string_lossy().into_owned());
+        let error = manager.start(&request, &CancelToken::default(), |_job| {
+            Err(CallError::new(codes::STORAGE_LIMIT, "The receipt could not be written."))
+        }).unwrap_err();
+        assert_eq!(error.code, codes::STORAGE_LIMIT);
+        assert!(error.body().may_have_executed);
+        assert_eq!(manager.active_count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

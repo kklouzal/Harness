@@ -230,6 +230,21 @@ internal static class ActiveMemoryCalibrationRequestSchema
             ORDER BY account.id
             $fn$;
         """;
+
+    // Schema 53: the same owner projection includes enabled private voice bindings.
+    internal const string VoiceDevicesSql = """
+        CREATE OR REPLACE FUNCTION harness_owners_with_active_memory() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active'
+              AND (EXISTS (SELECT 1 FROM agents agent WHERE agent.owner_user_id=account.id
+                    AND (agent.active_memory OR agent.active_memory_calibration_requested_at IS NOT NULL))
+                OR EXISTS (SELECT 1 FROM channel_bindings binding WHERE binding.owner_user_id=account.id AND binding.active_memory)
+                OR EXISTS (SELECT 1 FROM esphome_voice_devices voice WHERE voice.owner_user_id=account.id AND voice.enabled AND voice.active_memory))
+            ORDER BY account.id
+            $fn$;
+        """;
 }
 
 /// <summary>What one evaluation of a user input decided (active_memory_notes.outcome).</summary>

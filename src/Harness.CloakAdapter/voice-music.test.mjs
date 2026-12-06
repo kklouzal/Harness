@@ -6,6 +6,7 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import {
   MUSIC_MAX_BYTES, MUSIC_MAX_SECONDS, MUSIC_PLAYED_KEPT, MUSIC_QUEUE_MAX, MUSIC_VOLUME_DEFAULT,
   createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createVoiceMix, createYtDlpDownloader, createYtDlpSearch, firstPlayable,
@@ -1364,7 +1365,12 @@ test('searches list YouTube videos, YouTube Music songs and playlists from their
   const reply = (lines) => createYtDlpSearch({ executable: '/opt/yt-dlp', jsRuntime: '/node', spawnChild(executable, args) {
     invocation = { executable, args }
     const child = fakeChild()
-    queueMicrotask(() => { child.stdout.write(lines.map(line => `${JSON.stringify(line)}\n`).join('')); child.finish(0) })
+    queueMicrotask(() => {
+      // Include every byte boundary within the Unicode titles.
+      for (const byte of Buffer.from(lines.map(line => `${JSON.stringify(line)}\n`).join('')))
+        child.stdout.write(Uint8Array.of(byte))
+      child.finish(0)
+    })
     return child
   } })
   const videos = reply([
@@ -1393,6 +1399,19 @@ test('searches list YouTube videos, YouTube Music songs and playlists from their
   assert.equal(firstPlayable([{ videoId: 'a', duration: null }, { videoId: 'b', duration: 36_000 }]), null)
   await assert.rejects(videos('  ', 'video'), /empty/)
   await assert.rejects(videos('x', 'channel'), /Invalid search source/)
+})
+
+test('search ignores a complete record that arrives beyond its output limit in the same chunk', async () => {
+  const search = createYtDlpSearch({ spawnChild() {
+    const child = fakeChild()
+    queueMicrotask(() => {
+      const tail = JSON.stringify({ id: 'fJ9rUzIMcZQ', title: 'Over the limit', ie_key: 'Youtube' })
+      child.stdout.write(`${' '.repeat(64 * 1024)}\n${tail}\n`)
+      child.finish(0)
+    })
+    return child
+  } })
+  assert.deepEqual(await search('a video', 'video'), [])
 })
 
 test('play now replaces the current track and play next goes ahead of the upcoming ones', async () => {
@@ -1481,23 +1500,24 @@ test('a link names the one video /play would play: its video, else its playlist 
 
 test('audio-source downloads the linked or named video with the /play downloader and reports its file', async () => {
   const downloads = []
-  const download = async videoId => { downloads.push(videoId); return { path: `/tmp/x/${videoId}.webm`, title: 'Downloaded', duration: 61 } }
+  const directory = join(tmpdir(), 'harness-audio-source')
+  const download = async videoId => { downloads.push(videoId); return { path: join(directory, `${videoId}.webm`), title: 'Downloaded', duration: 61 } }
   const listPlaylist = async () => ({ tracks: [{ videoId: 'firstsong01', title: 'Listed' }] })
-  assert.deepEqual(await fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', download, listPlaylist }),
-    { path: '/tmp/x/dQw4w9WgXcQ.webm', title: 'Downloaded', duration: 61, videoId: 'dQw4w9WgXcQ' })
-  assert.equal((await fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://www.youtube.com/playlist?list=PL1', download, listPlaylist })).videoId,
+  assert.deepEqual(await fetchAudioSource({ directory, kind: 'link', value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', download, listPlaylist }),
+    { path: join(directory, 'dQw4w9WgXcQ.webm'), title: 'Downloaded', duration: 61, videoId: 'dQw4w9WgXcQ' })
+  assert.equal((await fetchAudioSource({ directory, kind: 'link', value: 'https://www.youtube.com/playlist?list=PL1', download, listPlaylist })).videoId,
     'firstsong01')
-  assert.equal((await fetchAudioSource({ directory: '/tmp/x', kind: 'video', value: 'abcdefghijk', download, listPlaylist })).videoId, 'abcdefghijk')
+  assert.equal((await fetchAudioSource({ directory, kind: 'video', value: 'abcdefghijk', download, listPlaylist })).videoId, 'abcdefghijk')
   assert.deepEqual(downloads, ['dQw4w9WgXcQ', 'firstsong01', 'abcdefghijk'])
   await assert.rejects(fetchAudioSource({ directory: 'relative', kind: 'video', value: 'abcdefghijk', download, listPlaylist }), /absolute/)
-  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'other', value: 'abcdefghijk', download, listPlaylist }), /Unknown/)
-  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'link', value: 'https://vimeo.com/1', download, listPlaylist }), /not a YouTube/)
+  await assert.rejects(fetchAudioSource({ directory, kind: 'other', value: 'abcdefghijk', download, listPlaylist }), /Unknown/)
+  await assert.rejects(fetchAudioSource({ directory, kind: 'link', value: 'https://vimeo.com/1', download, listPlaylist }), /not a YouTube/)
   // The real downloader refuses an id that is not a video id before running anything.
-  await assert.rejects(fetchAudioSource({ directory: '/tmp/x', kind: 'video', value: '../etc', listPlaylist }), /not a YouTube video link/)
+  await assert.rejects(fetchAudioSource({ directory, kind: 'video', value: '../etc', listPlaylist }), /not a YouTube video link/)
 })
 
 test('audio-source run as a process prints one JSON line and exits 1 on failure', async () => {
-  const child = spawn(process.execPath, [new URL('./audio-source.mjs', import.meta.url).pathname, '/tmp', 'link', 'https://example.com/'],
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./audio-source.mjs', import.meta.url)), tmpdir(), 'link', 'https://example.com/'],
     { stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
   child.stdout.on('data', chunk => { output += chunk })

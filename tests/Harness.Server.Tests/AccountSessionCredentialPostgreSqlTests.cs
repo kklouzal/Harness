@@ -203,7 +203,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal([current.Context], listed);
             }
             var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
-            var capability = await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None);
+            var capability = Assert.IsType<string>(await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None));
             Assert.True(await resets.CompleteEmailChangeAsync(capability, CancellationToken.None));
             using (var still = await fenced.SendAsync(HttpMethod.Get, "/api/me"))
                 Assert.Equal(HttpStatusCode.Unauthorized, still.StatusCode);
@@ -317,7 +317,8 @@ public sealed partial class AccountSessionPostgreSqlTests
 
             var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
             await FailWhileAsync(async () =>
-                Assert.True(await resets.CompleteEmailChangeAsync(await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None), CancellationToken.None)));
+                Assert.True(await resets.CompleteEmailChangeAsync(
+                    Assert.IsType<string>(await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None)), CancellationToken.None)));
             Assert.Equal(true, await ScalarAsync(fixture.ConnectionString,
                 "SELECT recovery_email_confirmed AND recovery_email='new@example.test' FROM users WHERE id=@id", id));
 
@@ -528,6 +529,35 @@ public sealed partial class AccountSessionPostgreSqlTests
 
         // The account's own routes say what the person needs: the confirmed recovery address is the account's to read (and no
         // Administrator's), and a refused password confirmation names only the password it asked for.
+        [PostgreSqlFact]
+        public async Task RecoveryEmailChangesRetireOlderPendingLinksBeforeTheyCanBeConfirmed()
+        {
+            await using var fixture = await StartAsync();
+            var (owner, _) = await fixture.AccountAsync();
+            var token = TestContext.Current.CancellationToken;
+            var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
+
+            // Reproduce rows left by overlapping issuances on older builds.
+            var older = AccountCapability.Create();
+            var newer = AccountCapability.Create();
+            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(fixture.ConnectionString, """
+                INSERT INTO account_email_verifications (token_hash, user_id, normalized_email, expires_at) VALUES
+                    (@older, @id, 'older@example.test', clock_timestamp() + interval '20 minutes'),
+                    (@newer, @id, 'newer@example.test', clock_timestamp() + interval '25 minutes');
+                """, ("older", AccountCapability.Hash(older)), ("newer", AccountCapability.Hash(newer)), ("id", owner));
+            Assert.False(await resets.CompleteEmailChangeAsync(older, token));
+            Assert.True(await resets.CompleteEmailChangeAsync(newer, token));
+            Assert.False(await resets.CompleteEmailChangeAsync(older, token));
+            Assert.Equal("newer@example.test", await ScalarAsync(fixture.ConnectionString, "SELECT recovery_email FROM users WHERE id=@id", owner));
+
+            var issued = await Task.WhenAll(
+                resets.BeginEmailChangeAsync(owner, "next@example.test", token),
+                resets.BeginEmailChangeAsync(owner, "other@example.test", token));
+            Assert.All(issued, link => Assert.NotNull(link));
+            Assert.Equal(1L, await ScalarAsync(fixture.ConnectionString,
+                "SELECT count(*) FROM account_email_verifications WHERE user_id=@id AND consumed_at IS NULL", owner));
+        }
+
         [PostgreSqlFact]
         public async Task TheOwnProfileShowsTheConfirmedRecoveryAddressAndAdministratorsNeverSeeIt()
         {

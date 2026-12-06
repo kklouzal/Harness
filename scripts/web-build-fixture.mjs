@@ -6,7 +6,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -15,7 +15,7 @@ export const PREBUILT_VARIABLE = 'HARNESS_WEB_PREBUILT'
 
 /** Builds the app into `outDir`, which must exist and be empty. */
 export async function buildWebApp(outDir) {
-  const { build } = await import(require.resolve('vite'))
+  const { build } = await import(pathToFileURL(require.resolve('vite')).href)
   await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir, emptyOutDir: false } })
 }
 

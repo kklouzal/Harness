@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 52;
+    internal const int SchemaVersion = 53;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3931,6 +3931,11 @@ internal sealed class DatabaseInitializer(
                 + SidechatSchema.RemoveAudienceSql, connection, transaction);
             await modelCutover.ExecuteNonQueryAsync(cancellationToken);
         }
+        // Schema 53: private voice devices and deferred work bound to the authority that started it.
+        await using (var voiceDevices = new NpgsqlCommand(
+            EsphomeVoiceStore.SchemaSql + ActiveMemoryCalibrationRequestSchema.VoiceDevicesSql
+                + EsphomeVoiceLineage.SchemaSql, connection, transaction))
+            await voiceDevices.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

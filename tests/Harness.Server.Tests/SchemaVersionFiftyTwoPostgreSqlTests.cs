@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionFiftyTwoPostgreSqlTests
 {
     // Disposable fixtures only. An actual rollback needs the pre-52 backup for the removed scores and thresholds.
-    internal const string RestoreSchemaFiftyOneSql = """
+    internal const string RestoreSchemaFiftyOneSql = EsphomeVoiceSchemaRollback.RestoreSchemaFiftyTwoSql + """
         DO $restore51$ BEGIN
             IF to_regclass(format('%I.channel_chatter_history', current_schema())) IS NOT NULL THEN
                 DROP TRIGGER channel_inbound_events_retire_edited_chatter_history ON channel_inbound_events;

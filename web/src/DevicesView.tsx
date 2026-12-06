@@ -56,12 +56,14 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
+import { useVoiceDevices, VoiceDevicesContent, VoiceDevicesRail, voicePaneTitle, type VoicePane } from './VoiceDevicesView.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
-type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
+type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane | VoicePane
 
 const isSshPane = (pane: Pane): pane is SshPane => pane.kind === 'ssh-keys' || pane.kind === 'ssh-add' || pane.kind === 'ssh-host'
+const isVoicePane = (pane: Pane): pane is VoicePane => pane.kind === 'voice-list' || pane.kind === 'voice-add' || pane.kind === 'voice-device'
 
 // Status settles quickly while a setup is being downloaded and run.
 const ADD_POLL_MS = 3_000
@@ -84,15 +86,15 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   const [supportError, setSupportError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [pane, setPaneNow] = useState<Pane>({ kind: 'list' })
-  // A half-written SSH host is asked about before another pane replaces it, as Agents and Channel Bindings ask.
-  const sshDirty = useRef(false)
-  const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
+  // Ask before another pane replaces a half-written device configuration.
+  const formDirty = useRef(false)
+  const setFormDirty = useCallback((dirty: boolean) => { formDirty.current = dirty }, [])
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
   // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does, in place of one still open.
-  useLeaveGuard(() => sshDirty.current, dismissDiscard)
+  useLeaveGuard(() => formDirty.current, dismissDiscard)
   const setPane = (next: Pane) => {
-    if (sshDirty.current) keepFocusAfterDialog()
-    confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
+    if (formDirty.current) keepFocusAfterDialog()
+    confirmDiscard(formDirty.current, () => { formDirty.current = false; setPaneNow(next) })
   }
   const [removing, setRemoving] = useState<string | null>(null)
   const paneRef = useRef(pane)
@@ -100,6 +102,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   const listGeneration = useRef(0)
   const supportGeneration = useRef(0)
   const ssh = useSshInventory(request)
+  const voicePane = isVoicePane(pane) ? pane : null
+  const voice = useVoiceDevices(request, voicePane !== null)
 
   const loadList = useCallback(async (signal?: AbortSignal) => {
     const isCurrent = latestRequestGuard(listGeneration, signal)
@@ -177,21 +181,24 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         </button>)}
       </div>
       <SshRail inventory={ssh.inventory} pane={pane} select={setPane} />
+      <VoiceDevicesRail devices={voice.devices} pane={pane} select={setPane} />
     </WorkspaceRail>}
   >
     <WorkspaceContent labelledBy="devices-content-title">
       <WorkspaceHeader
-        eyebrow={sshPane ? 'SSH' : 'Devices'}
-        title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
+        eyebrow={sshPane ? 'SSH' : voicePane ? 'Voice' : 'Devices'}
+        title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : voicePane ? voicePaneTitle(voicePane, voice.devices) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
         titleId="devices-content-title"
         meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
-        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setSshDirty} state={ssh} />}
-        {/* Device read failures belong to the device panes; SshContent reports its own. */}
-        {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}
-        {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={keepFocusInSection(loadSupport)} type="button">Retry</button></div>}
-        {!sshPane && actionError && <p className="error" role="alert">{actionError}</p>}
+        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setFormDirty} state={ssh} />}
+        {voicePane && <VoiceDevicesContent openConversation={openConversation} pane={voicePane} request={request}
+          saved={(next) => setPaneNow((current) => current === voicePane ? next : current)}
+          select={setPane} setDirty={(dirty) => { if (paneRef.current === voicePane) setFormDirty(dirty) }} state={voice} />}
+        {!sshPane && !voicePane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}
+        {!sshPane && !voicePane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={keepFocusInSection(loadSupport)} type="button">Retry</button></div>}
+        {!sshPane && !voicePane && actionError && <p className="error" role="alert">{actionError}</p>}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
           {(list !== null || !listError) && <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />}

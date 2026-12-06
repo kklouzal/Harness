@@ -78,7 +78,7 @@ internal sealed class AccountLifecycle(
     /// <summary>The purge runs in the worker; a deletion is never finished inside a request.</summary>
     internal void AfterDeletionRequested(Guid accountId)
     {
-        workFence.Cancel(accountId);
+        CancelBackgroundWork(accountId);
         wake.Signal();
     }
 
@@ -88,8 +88,15 @@ internal sealed class AccountLifecycle(
 
     private void FenceNow(Guid accountId)
     {
-        workFence.Cancel(accountId);
+        CancelBackgroundWork(accountId);
         devices.AfterAccountDisabled(accountId);
+    }
+
+    private void CancelBackgroundWork(Guid owner)
+    {
+        var failedSignals = workFence.Cancel(owner);
+        if (failedSignals != 0)
+            logger.LogError("Cancelling background work for account {AccountId} raised callback errors in {Count} work scopes. Settlement still waits for the work to leave.", owner, failedSignals);
     }
 
     /// <summary>One worker pass. Returns how many accounts it visited.</summary>
@@ -236,7 +243,7 @@ internal sealed class AccountLifecycle(
         if (deleting) await devices.AfterAccountDeletingAsync(owner, cancellationToken);
         else devices.AfterAccountDisabled(owner);
         // Provider: in-flight background calls and live MCP sessions. A run's own calls ended with the run; a pending sign-in with its session (NativeLoginRegistry).
-        workFence.Cancel(owner);
+        CancelBackgroundWork(owner);
         var mcpClosed = await WithinStepAsync(mcp.CloseOwnerAsync(owner), cancellationToken);
         await CancelElicitationsAsync(owner, cancellationToken);
         // Channel.

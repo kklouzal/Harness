@@ -89,8 +89,8 @@ export type SessionControllerEnvironment = {
   transport: SessionTransport
   readState(): Promise<unknown>
   readBootstrap(): Promise<unknown>
-  /** POST /api/auth/logout. A rejection leaves the session in place; the page reports it. */
-  postLogout(): Promise<void>
+  /** POST /api/auth/logout for the session that started sign-out. */
+  postLogout(binding: SessionBinding): Promise<void>
   channel: SessionChannel
   /** Session storage, whose drafts and queues end with the session. */
   privateStorage(): EnumerableStorage
@@ -283,51 +283,55 @@ export class AccountSessionController {
   /** After a successful login response: another tab may mount the same account too. */
   async completeLogin(): Promise<void> {
     await this.revalidate()
-    this.notifyOtherTabs('started')
+    this.notifyOtherTabs('started', this.session?.sessionContext ?? null)
   }
 
   /** The server already ended this session, as a password change does. */
-  async sessionEndedByServer(notice: string): Promise<void> {
+  async sessionEndedByServer(binding: SessionBinding, notice: string): Promise<void> {
+    if (this.environment.transport.current() !== binding) return
     this.endSession()
-    this.notifyOtherTabs('ended')
+    this.notifyOtherTabs('ended', binding.sessionContext)
     await this.revalidate(notice)
   }
 
   /** Throws when the server could not be reached: the session is still alive, so the page must not claim otherwise. */
   async signOut(): Promise<void> {
     const session = this.session
-    if (!session) return
+    const { transport } = this.environment
+    const binding = transport.current()
+    if (!session || !binding) return
+    const ownsSession = () => transport.current() === binding
     await this.environment.retirePushDelivery(session.scope)
+    if (!ownsSession()) return
     await this.environment.closeNotifications()
+    if (!ownsSession()) return
     try {
-      await this.environment.postLogout()
+      await this.environment.postLogout(binding)
     } catch (failure) {
+      if (!ownsSession()) return
       // A server that already ended this session (expiry, revocation elsewhere) refuses the POST: 401, or 400 because the
       // token now belongs to no session. Neither says the session is alive, so ask who this page is for.
       if (!(failure instanceof ApiError)) throw failure
       await this.revalidate()
-      const current = this.session
-      if (current && sessionKey(current) === sessionKey(session)) throw failure
-      this.notifyOtherTabs('ended')
+      if (ownsSession()) throw failure
+      if (this.snapshot.view.phase === 'signed-out') this.notifyOtherTabs('ended', binding.sessionContext)
       return
     }
-    if (this.session === session) {
-      this.endSession()
-      this.notifyOtherTabs('ended')
-      await this.revalidate()
-    }
+    if (!ownsSession()) return
+    this.endSession()
+    this.notifyOtherTabs('ended', binding.sessionContext)
+    await this.revalidate()
   }
 
-  private notifyOtherTabs(event: SessionChange['event']): void {
-    this.environment.channel.post({
-      type: 'harness-session-change', event,
-      sessionContext: event === 'started' ? this.session?.sessionContext ?? null : null,
-    })
+  private notifyOtherTabs(event: SessionChange['event'], sessionContext: string | null): void {
+    this.environment.channel.post({ type: 'harness-session-change', event, sessionContext })
   }
 
   private onOtherTab(change: SessionChange): void {
     // Tabs of one browser share a cookie, so a login that kept this context changed nothing here.
     if (change.event === 'started' && this.session && change.sessionContext === this.session.sessionContext) return
+    const binding = this.environment.transport.current()
+    if (change.event === 'ended' && change.sessionContext && binding && change.sessionContext !== binding.sessionContext) return
     this.endSession()
     void this.revalidate()
   }
@@ -350,7 +354,7 @@ export class AccountSessionController {
       return
     }
     this.endSession()
-    this.notifyOtherTabs('ended')
+    this.notifyOtherTabs('ended', binding.sessionContext)
     void this.revalidate('Your session has ended. Sign in to continue.')
   }
 

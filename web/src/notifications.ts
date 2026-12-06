@@ -1,6 +1,7 @@
 import { isRecord } from './jsonValues.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { ScopedStorage } from './accountStorage.ts'
+import { SessionEndedError, sessionTransport, type SessionBinding } from './sessionTransport.ts'
 
 export type PendingUserQuestion = {
   conversationId: string
@@ -347,8 +348,14 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
   return bytes.length === expected.length && bytes.every((byte, index) => byte === expected[index])
 }
 
+function requirePushSession(binding = sessionTransport.current()): SessionBinding {
+  if (!binding || binding !== sessionTransport.current()) throw new SessionEndedError()
+  return binding
+}
+
 /** Unsubscribes the browser, then removes the server's association while this session can still reach it. */
-async function removeSavedSubscription(subscription: PushSubscription | null | undefined, storage: ScopedStorage): Promise<void> {
+async function removeSavedSubscription(subscription: PushSubscription | null | undefined, storage: ScopedStorage, binding: SessionBinding): Promise<void> {
+  requirePushSession(binding)
   let id: string | null = null
   try { id = storage.getItem(subscriptionIdKey) } catch { /* The cache is optional. */ }
   // Invalidate the browser endpoint first. Neither blocked storage nor a failed
@@ -359,7 +366,7 @@ async function removeSavedSubscription(subscription: PushSubscription | null | u
   if (path) {
     const deadline = new AbortController()
     const timeout = setTimeout(() => deadline.abort(), 5_000)
-    try { await api(path, { method: 'DELETE', signal: deadline.signal }) }
+    try { await api(path, { method: 'DELETE', signal: deadline.signal }, undefined, binding) }
     catch { /* The invalidated endpoint cannot deliver even if server cleanup fails. */ }
     finally { clearTimeout(timeout) }
   }
@@ -369,6 +376,7 @@ async function saveSubscription(
   subscription: PushSubscription,
   preferences: PushPreferences,
   storage: ScopedStorage,
+  binding: SessionBinding,
 ): Promise<string> {
   const serialized = subscription.toJSON()
   if (!serialized.endpoint || !serialized.keys?.p256dh || !serialized.keys.auth)
@@ -378,7 +386,8 @@ async function saveSubscription(
     p256dh: serialized.keys.p256dh,
     auth: serialized.keys.auth,
     ...preferences,
-  }))
+  }), undefined, binding)
+  requirePushSession(binding)
   if (!isId(result.id) || pushSubscriptionPath(result.id) === null)
     throw new Error('The server returned an invalid push subscription.')
   try {
@@ -399,6 +408,7 @@ async function saveSubscription(
 async function classifyPushState(
   configuration: PushConfiguration,
   storage: ScopedStorage,
+  binding: SessionBinding,
 ): Promise<{ state: PushUiState; subscription: PushSubscription | null }> {
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext ||
       !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))
@@ -406,7 +416,7 @@ async function classifyPushState(
   if (Notification.permission === 'denied') {
     const registration = await navigator.serviceWorker.getRegistration('/')
     const subscription = await registration?.pushManager.getSubscription()
-    await removeSavedSubscription(subscription, storage)
+    await removeSavedSubscription(subscription, storage, binding)
     return { state: 'denied', subscription: null }
   }
   const registration = await registerHarnessServiceWorker()
@@ -415,7 +425,7 @@ async function classifyPushState(
   let recorded: string | null = null
   try { recorded = storage.getItem(subscriptionIdKey) } catch { /* Unknowable, so not this account's. */ }
   if (recorded === null || !subscriptionUsesKey(subscription, configuration.publicKey)) {
-    await removeSavedSubscription(subscription, storage)
+    await removeSavedSubscription(subscription, storage, binding)
     return { state: 'disabled', subscription: null }
   }
   return { state: 'enabled', subscription }
@@ -423,7 +433,7 @@ async function classifyPushState(
 
 /** What the Notifications panel shows. It saves nothing: the sign-in reconciliation already did. */
 export async function inspectPushState(configuration: PushConfiguration, storage: ScopedStorage): Promise<PushUiState> {
-  return (await classifyPushState(configuration, storage)).state
+  return (await classifyPushState(configuration, storage, requirePushSession())).state
 }
 
 /**
@@ -434,9 +444,10 @@ export async function reconcilePushSubscription(
   configuration: PushConfiguration,
   preferences: PushPreferences,
   storage: ScopedStorage,
+  binding = requirePushSession(),
 ): Promise<PushUiState> {
-  const { state, subscription } = await classifyPushState(configuration, storage)
-  if (subscription) await saveSubscription(subscription, preferences, storage)
+  const { state, subscription } = await classifyPushState(configuration, storage, binding)
+  if (subscription) await saveSubscription(subscription, preferences, storage, binding)
   return state
 }
 
@@ -445,6 +456,7 @@ export async function enablePush(
   preferences: PushPreferences,
   storage: ScopedStorage,
 ): Promise<void> {
+  const binding = requirePushSession()
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext)
     throw new Error('Desktop notifications require the configured HTTPS Harness origin.')
   if (!('Notification' in window) || !('PushManager' in window) || !('serviceWorker' in navigator))
@@ -461,15 +473,16 @@ export async function enablePush(
   let existing = await pushSetupStep('Existing push subscription lookup',
     () => registration.pushManager.getSubscription())
   if (existing && !subscriptionUsesKey(existing, configuration.publicKey)) {
-    await pushSetupStep('Outdated push subscription removal', () => removeSavedSubscription(existing, storage))
+    await pushSetupStep('Outdated push subscription removal', () => removeSavedSubscription(existing, storage, binding))
     existing = null
   }
   const key = applicationServerKey(configuration.publicKey)
+  requirePushSession(binding)
   const subscription = existing ?? await pushSetupStep('Push subscription', () => registration.pushManager.subscribe({
     userVisibleOnly: true,
     applicationServerKey: key,
   }))
-  await pushSetupStep('Saving the push subscription in Harness', () => saveSubscription(subscription, preferences, storage))
+  await pushSetupStep('Saving the push subscription in Harness', () => saveSubscription(subscription, preferences, storage, binding))
 }
 
 async function pushSetupStep<T>(stage: string, operation: () => Promise<T>): Promise<T> {
@@ -486,16 +499,18 @@ async function pushSetupStep<T>(stage: string, operation: () => Promise<T>): Pro
 }
 
 export async function updatePushPreferences(preferences: PushPreferences, storage: ScopedStorage): Promise<void> {
+  const binding = requirePushSession()
   const registration = await navigator.serviceWorker.getRegistration('/')
   const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) throw new Error('Desktop notifications are not enabled in this browser.')
-  await saveSubscription(subscription, preferences, storage)
+  await saveSubscription(subscription, preferences, storage, binding)
 }
 
 export async function disablePush(storage: ScopedStorage): Promise<void> {
+  const binding = requirePushSession()
   const registration = await navigator.serviceWorker.getRegistration('/')
   const subscription = await registration?.pushManager.getSubscription()
-  await removeSavedSubscription(subscription, storage)
+  await removeSavedSubscription(subscription, storage, binding)
 }
 
 /**

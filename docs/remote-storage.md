@@ -120,6 +120,9 @@ CIFS waits are killable): mount 30 s, unmount 10 s per step, `statfs` probe 5 s,
 probe 30 s. A child that survives SIGKILL fences its project (`operation_blocked`) until it exits,
 so a stalled share cannot accumulate children. One mount, unmount or compatibility probe per project runs at a
 time, and one `statfs` probe; a probe never queues behind a mount (a second one is answered as still running).
+One force-detach attempt can run beside a blocked child to release its mount. Further attempts
+return `operation_blocked` until it exits. The helper reconciles a failed or cancelled fresh mount
+before releasing its project gate and reports any rollback failure.
 
 - **Mount**: `mount.nfs <source> <target> -n -o <options>` or `mount.cifs ... -o <options>,credentials=<file>`,
   argv only, no shell. The result must be exactly one mount of the expected type at the target,
@@ -163,7 +166,7 @@ Options (at most 16, no duplicates) and what Harness always sets:
 | Kind | Allowed (values) | Always set / defaults |
 |---|---|---|
 | NFS | `vers` (3, 4.1, 4.2), `hard`, `timeo` (10–600), `retrans` (1–10), `proto` (tcp), `nconnect` (1–16) | `vers=4.2,hard,proto=tcp,timeo=100,retrans=3,retry=0,nosuid,nodev`; NFSv3 adds `nolock` |
-| SMB | `vers` (3, 3.0, 3.02, 3.1.1, 3.11), `seal`, `mfsymlinks`, `uid`/`gid` (1654 only), `file_mode`/`dir_mode` (octal, owner rw / rwx), `cache` (strict, none, singleclient), `echo_interval` (5–120) | `vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev` |
+| SMB | `vers` (3, 3.0, 3.02, 3.1.1, 3.11), `seal`, `mfsymlinks`, `uid`/`gid` (1654 only), `file_mode`/`dir_mode` (octal, owner rw / rwx), `cache` (strict, none, singleclient), `echo_interval` (5–120) | `vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev,nodfs` |
 
 `soft` NFS mounts are refused: soft timeouts can drop writes that git believes made. NFSv3 uses
 `nolock` because the helper runs no `rpc.statd`: byte-range locks are then local to the storage node, so a
@@ -206,6 +209,12 @@ networks and the node addresses (a NAS) are allowed.
   project's storage view show that address. A share mounted by name before this rule is still
   recognised as the same mount.
 - The helper is authoritative: the server's check only gives early field errors.
+
+SMB requires the share's direct server address. The fixed `nodfs` option prevents the kernel from
+following DFS referrals to a different server. Existing SMB mounts pick up the option on remount.
+NFSv4 approvals require trusted export servers. The kernel can follow referrals after the initial
+mount address passes validation, so enforce destination restrictions for those connections on the
+host network when the export server is outside the operator's trust boundary.
 
 ## Approved roots
 

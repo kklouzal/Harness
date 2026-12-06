@@ -33,7 +33,7 @@ internal static class AccountEndpoints
     {
         app.MapGet("/api/auth/state", StateAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/login", LoginAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
-        app.MapPost("/api/auth/logout", LogoutAsync).WithMetadata(new NoSessionContextAttribute());
+        app.MapPost("/api/auth/logout", LogoutAsync);
         app.MapPost("/api/auth/activate", ActivateAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/activate/check", CheckActivationAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/auth/password-reset/request", RequestResetAsync).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
@@ -404,8 +404,10 @@ internal static class AccountEndpoints
             return Results.BadRequest(new { error = "Enter a valid email address." });
         if (!await mail.IsConfiguredAsync(cancellationToken))
             return Results.Conflict(new { error = "Email recovery is not configured on this server.", code = "email_recovery_unavailable" });
-        var capability = await resets.BeginEmailChangeAsync(identity.User.Id, request.Email.Trim(), cancellationToken);
-        mail.QueueEmailVerification(request.Email.Trim(), capability);
+        var email = request.Email.Trim();
+        if (await resets.BeginEmailChangeAsync(identity.User.Id, email, cancellationToken) is not { } capability)
+            return Results.Unauthorized();
+        mail.QueueEmailVerification(email, capability);
         return Results.Accepted();
     }
 
@@ -564,8 +566,8 @@ internal sealed class AccountLinks(IConfiguration configuration, IManagedHostnam
 {
     internal async Task<string> OriginAsync(CancellationToken cancellationToken)
     {
-        var configured = configuration[AccountAuthentication.PublicOriginSetting];
-        if (!string.IsNullOrWhiteSpace(configured)) return configured.TrimEnd('/');
+        if (OwnerOriginGate.ReadPublicOrigin(configuration) is { } configured)
+            return configured.GetLeftPart(UriPartial.Authority);
         var managed = await managedHostname.GetAsync(cancellationToken);
         return managed.Known && !string.IsNullOrEmpty(managed.Hostname)
             ? $"https://{managed.Hostname}"

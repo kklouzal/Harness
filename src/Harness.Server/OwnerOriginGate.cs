@@ -48,6 +48,7 @@ internal sealed class OwnerOriginGate
         var value = configuration[AccountAuthentication.PublicOriginSetting];
         if (string.IsNullOrWhiteSpace(value)) return null;
         if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) || origin.AbsolutePath != "/"
+            || origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0
             || (origin.Scheme != Uri.UriSchemeHttps && !(origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)))
             throw new InvalidOperationException(
                 $"Configuration '{AccountAuthentication.PublicOriginSetting}' must be an https origin, or http on a loopback address.");
@@ -155,7 +156,7 @@ internal sealed class OwnerOriginGate
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Refused {Count} owner API request(s) since the last report; latest {Code} {Method} {Path}.",
-                count, code, context.Request.Method, context.Request.Path.Value);
+                count, code, context.Request.Method, ApiProxyKeyGate.PathForLog(context.Request.Path));
     }
 }
 
