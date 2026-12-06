@@ -298,6 +298,8 @@ agent. The API setting is `sidechatEnabled`, off by default. A binding that stop
 Explicit name calls, native mentions and replies, commands, pending-question answers and voice stop phrases retain
 their existing rules.
 
+The server image disables ONNX Runtime telemetry before initialization. When launching Harness directly with local model files, set `ORT_DISABLE_TELEMETRY=1` in the process environment before `dotnet` starts.
+
 The packaged Sidechat INT8 models score inside the server process on ONNX Runtime's CPU provider. They read bounded
 same-conversation history preceding the message. Voice decisions preserve the crowd, reference and playback guards:
 a clear answer to the agent's question can pass immediately, while a continuation needs confirmed playback to the

@@ -198,6 +198,7 @@ def native_scores(predict, questions, states):
 
 
 def sidechat_model(args):
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     import onnxruntime
     from sidechat.runtime import load
     from sidechat.schema import Agent, Facts, SidechatRequest, Turn
