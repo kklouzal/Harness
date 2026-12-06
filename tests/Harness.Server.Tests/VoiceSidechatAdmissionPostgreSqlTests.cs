@@ -200,7 +200,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("admitted/model", await Status(connectionString, waiting.Id));
                 Assert.Equal(2, requests.Count);
 
-                var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
+                // Give the two prior turns distinct times so the model history follows the spoken order.
+                var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 9, false,
                     CreateReplyInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)),
                     firstContactSpeechMilliseconds);
                 Assert.Equal("ignored/none", await Status(connectionString, disabled.Id));

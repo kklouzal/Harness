@@ -414,7 +414,8 @@ public sealed class DeploymentConfigurationTests
     }
 
     // Agent commands run in owner Pods, so the server image installs only what the server process itself runs: bash for
-    // the permission initializer, ffmpeg/ffprobe for video media, git for upstream fetch and push, GSSAPI for Npgsql.
+    // the permission initializer, ffmpeg/ffprobe for video media, git for upstream fetch and push, GSSAPI for Npgsql,
+    // and Python for the bundled ESPHome voice bridge.
     [Fact]
     public void TheServerImageInstallsOnlyWhatTheServerRuns()
     {
@@ -423,7 +424,7 @@ public sealed class DeploymentConfigurationTests
         var install = Regex.Match(server, @"apt-get install -y --no-install-recommends \\(?<packages>(?:\s+[a-z0-9.+-]+ \\)+)");
         Assert.True(install.Success);
         var packages = install.Groups["packages"].Value.Split([' ', '\\', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(["bash", "ffmpeg", "git", "libgssapi-krb5-2"], packages);
+        Assert.Equal(["bash", "ffmpeg", "git", "libgssapi-krb5-2", "python3"], packages);
     }
 
     // Spec 9.2.2: every native launch is in an owner's Pod. The server image has no CLI to launch and the deployments
@@ -850,12 +851,16 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("return 404;", family[..family.IndexOf('}')], StringComparison.Ordinal);
         Assert.DoesNotContain("ssl_verify_client", config, StringComparison.Ordinal);
         Assert.DoesNotContain("ssl_client_certificate", config, StringComparison.Ordinal);
-        var api = config[config.IndexOf("location /api/ {", StringComparison.Ordinal)..];
-        api = api[..api.IndexOf('}')];
+        var inherited = config[..config.IndexOf("location = /nginx-health {", StringComparison.Ordinal)];
         foreach (var header in new[] { "X-Harness-Client-Verify", "X-Harness-Client-Cert", "X-Harness-Companion-Proxy-Key" })
-            Assert.Contains($"proxy_set_header {header} \"\";", api, StringComparison.Ordinal);
+            Assert.Contains($"proxy_set_header {header} \"\";", inherited, StringComparison.Ordinal);
         // $scheme is what the HTTPS rule reads once NGINX terminates TLS.
-        Assert.Contains("proxy_set_header X-Forwarded-Proto $scheme;", api, StringComparison.Ordinal);
+        Assert.Contains("proxy_set_header X-Forwarded-Proto $scheme;", inherited, StringComparison.Ordinal);
+        foreach (var start in new[] { "location /api/ {", "location ~* ^/api/(voice-device-audio" })
+        {
+            var location = config[config.IndexOf(start, StringComparison.Ordinal)..];
+            Assert.DoesNotContain("proxy_set_header", location[..location.IndexOf('}')], StringComparison.Ordinal);
+        }
         Assert.Contains("listen 8443 ssl;", config, StringComparison.Ordinal);
         Assert.Contains("include /run/harness-tls/tls-active.conf;", config, StringComparison.Ordinal);
 
