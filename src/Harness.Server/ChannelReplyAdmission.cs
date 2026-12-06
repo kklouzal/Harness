@@ -100,7 +100,7 @@ internal sealed class ChannelReplyAdmission(
         command.Parameters.AddWithValue("mode", receipt.ChannelMode);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var room = AudienceRoster.Room(receipt.ChannelMode, reader.GetGuid(5), reader.GetGuid(6),
+        var room = ChannelReplyRoster.Room(receipt.ChannelMode, reader.GetGuid(5), reader.GetGuid(6),
             reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetString(8));
         return new(new(receipt.ChannelMode, reader.GetString(0), conversationId, reader.IsDBNull(1) ? null : reader.GetString(1),
             room, reader.IsDBNull(2) ? null : reader.GetString(2)), reader.GetString(3), reader.GetDateTime(4));

@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelTransportPostgreSqlTests
 {
-    public sealed class VoiceSidechatAdmissionPostgreSqlTests
+    public sealed partial class VoiceSidechatAdmissionPostgreSqlTests
     {
         [PostgreSqlFact]
         public async Task SidechatReplacesTheSelectedVoiceGateAndRecordsItsOwnDecision()
@@ -91,7 +91,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 var configuration = GateConfiguration(true);
                 var disabledConfiguration = GateConfiguration(false);
-                var roster = new AudienceRoster(new FixedVoicePresence(), configuration);
+                var roster = new ChannelReplyRoster(new FixedVoicePresence(), configuration);
                 VoiceSidechatAdmission Sidechat(IConfiguration settings) => new(settings, roster, TimeProvider.System,
                     NullLogger<VoiceSidechatAdmission>.Instance, continuationModel, firstContactModel);
                 await using var sidechat = Sidechat(configuration);
@@ -150,6 +150,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     Assert.Equal(1, await command.ExecuteNonQueryAsync(token));
                 }
 
+                // The room roster includes this listener. Ingress kept their name when it declined their turn.
+                var selectedContext = new ChannelAccountContext(selectedAccount, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                await inbox.ReceiveAsync(selectedContext, Envelope("roster-name", "quiet", "Previous voice activity") with
+                {
+                    ChannelMode = "voice",
+                    NativeUserDisplayName = "Alex",
+                    OccurredAt = epoch.AddMilliseconds(4),
+                    VoiceOthersSpeaking = false
+                }, token);
+                await AssertRefusedAtIngressAsync(connectionString, selectedAccount, "message:roster-name");
+
                 var overlapped = await SayAsync(selectedAccount, "overlap", "Maybe elsewhere.", 5, true);
                 Assert.Equal("ignored/none", await Status(connectionString, overlapped.Id));
                 Assert.Equal("overlap/false/false/none", await Decision(connectionString, overlapped.Id));
@@ -167,6 +179,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.False(request.FirstContact);
                 Assert.Equal("Nova", request.Scene.Agent);
                 Assert.Equal(followup, request.Scene.Utterance);
+                Assert.Equal(["Alex"], request.Scene.OtherPeople);
                 var speaker = request.Scene.Speaker;
                 Assert.NotEqual("allowed", speaker);
                 var history = request.Scene.History;
@@ -324,7 +337,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     ["ConnectionStrings:Postgres"] = connectionString,
                     ["Channels:Sidechat:LiveTimeoutMilliseconds"] = "5000",
                 }).Build();
-                await using var sidechat = new VoiceSidechatAdmission(settings, new AudienceRoster(new FixedVoicePresence(), settings),
+                await using var sidechat = new VoiceSidechatAdmission(settings, new ChannelReplyRoster(new FixedVoicePresence(), settings),
                     TimeProvider.System, NullLogger<VoiceSidechatAdmission>.Instance,
                     new(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold, () => new FakeSidechatModel(request =>
                     {

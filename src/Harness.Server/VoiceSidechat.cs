@@ -53,7 +53,7 @@ internal static class VoiceSidechatPolicy
     internal static bool IsFirstContactCandidate(ShadowScene reference, int? speechMilliseconds)
     {
         if (speechMilliseconds is null or < MinimumFirstContactSpeechMilliseconds
-            || reference.RosterSource != AudienceRosterSource.Presence
+            || reference.RosterSource != ChannelReplyRosterSource.Presence
             || reference.CrowdOrNone.Present is null || reference.CrowdOrNone.Speakers != 0)
             return false;
 
@@ -74,4 +74,4 @@ internal sealed record VoiceSidechatLine(string Speaker, string Text, string Rol
 
 /// <summary>The pinned model sees local speaker aliases and utterances, never channel or account identifiers.</summary>
 internal sealed record VoiceSidechatRequest(string Agent, string Speaker, string Utterance,
-    IReadOnlyList<VoiceSidechatLine> History, bool? Alone);
+    IReadOnlyList<VoiceSidechatLine> History, bool? Alone, IReadOnlyList<string>? OtherPeople = null);

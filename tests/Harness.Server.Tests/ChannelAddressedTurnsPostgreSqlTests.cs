@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// "Only respond when mentioned or named" on a group text binding (docs/channels.md#only-when-addressed).
+// "Require the agent to be addressed" on a group text binding (docs/channels.md#only-when-addressed).
 public sealed partial class ChannelTransportPostgreSqlTests
 {
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>

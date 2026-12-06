@@ -59,7 +59,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         Presence = new(clock);
     }
 
-    /// <summary>The rooms' presence over time, from the rosters this store accepts (Audience's roster: ChannelAddresseeShadow).</summary>
+    /// <summary>The rooms' presence over time, from the rosters this store accepts.</summary>
     internal ChannelVoicePresenceTimeline Presence { get; }
 
     private static int Setting(IConfiguration configuration, string name, int fallback, int minimum, int maximum)

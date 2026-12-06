@@ -15,10 +15,10 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
     private readonly VoiceSidechatModelSpec _continuation;
     private readonly VoiceSidechatModelSpec? _firstContact;
     private readonly string _connectionString;
-    private readonly AudienceRoster _roster;
+    private readonly ChannelReplyRoster _roster;
     private readonly TimeProvider _clock;
 
-    public VoiceSidechatAdmission(IConfiguration configuration, AudienceRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger)
+    public VoiceSidechatAdmission(IConfiguration configuration, ChannelReplyRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger)
         : this(configuration, roster, clock, logger, new(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold,
             () => VoiceSidechatModel.Load(Path.Combine(AppContext.BaseDirectory, "SidechatModel"))),
             new(VoiceSidechatFirstContactModel.Revision, VoiceSidechatFirstContactModel.Threshold,
@@ -26,7 +26,7 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
     {
     }
 
-    internal VoiceSidechatAdmission(IConfiguration configuration, AudienceRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger,
+    internal VoiceSidechatAdmission(IConfiguration configuration, ChannelReplyRoster roster, TimeProvider clock, ILogger<VoiceSidechatAdmission> logger,
         VoiceSidechatModelSpec continuation, VoiceSidechatModelSpec? firstContact)
     {
         _connectionString = configuration.GetConnectionString("Postgres")
@@ -76,8 +76,8 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
                 }
                 else
                 {
-                    var reference = await ChannelReplySceneReader.ReadSceneAsync(ownerDb.Connection, _roster, receipt.OwnerUserId,
-                        bindingId, binding, receipt.Id, receipt.NativeUserId, content, at, bounded.Token);
+                    var reference = await ChannelReplySceneReader.ReadVoiceSceneAsync(ownerDb.Connection, _roster, bindingId,
+                        binding, receipt, content, at, bounded.Token);
                     bounded.Token.ThrowIfCancellationRequested();
                     var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
                     var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
@@ -100,6 +100,12 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
                             firstContact = true;
                         else if (!VoiceSidechatPolicy.InContinuation(reference, scene.History, scene.Playback))
                             early = new(false, "outside_continuation");
+                        else if (reference.CrowdOrNone.PresentUserIds is { Count: > 0 } members)
+                        {
+                            var names = await ChannelKnownNames.ReadOtherPeopleAsync(ownerDb.Connection, receipt, binding.BotId,
+                                members, at, bounded.Token);
+                            scene = scene with { Request = scene.Request with { OtherPeople = names } };
+                        }
                     }
                 }
             }

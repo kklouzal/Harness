@@ -1,0 +1,159 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class ChannelTransportPostgreSqlTests
+{
+    public sealed partial class VoiceSidechatAdmissionPostgreSqlTests
+    {
+        [PostgreSqlTheory]
+        [InlineData("playing", false, "same", false, "reference_guard")]
+        [InlineData("indeterminate", true, "same", false, "outside_continuation")]
+        [InlineData("played", true, "same", false, "outside_continuation")]
+        [InlineData("played", false, "same", false, "question_shortcut")]
+        [InlineData("played", false, "room", false, "outside_continuation")]
+        [InlineData("played", false, "fresh", false, "outside_continuation")]
+        [InlineData("playing", false, "fresh", false, "reference_guard")]
+        [InlineData("played", false, "fresh", true, "reference_guard")]
+        public async Task VoiceDecisionsRequirePlaybackFromTheCurrentRoomAndConversation(
+            string status, bool incomplete, string scope, bool settledAfterUtterance, string expected)
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var configuration = PostgresTestSupport.Configuration(cs, $"sidechat-playback-scope-{Guid.NewGuid():N}", "Voice playback scope");
+            var owner = await TestDatabase.InitializeAsync(configuration, token);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                var bindingId = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                await ExecuteAsync(cs, "UPDATE channel_bindings SET sidechat_enabled=true WHERE id=@id", bindingId);
+                var requests = new ConcurrentQueue<VoiceSidechatRequest>();
+                var continuation = new VoiceSidechatModelSpec(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold,
+                    () => new FakeSidechatModel(request =>
+                    {
+                        requests.Enqueue(request);
+                        return VoiceSidechatPolicy.Threshold;
+                    }));
+                await using var sidechat = new VoiceSidechatAdmission(configuration,
+                    new ChannelReplyRoster(new FixedVoicePresence(), configuration), TimeProvider.System,
+                    NullLogger<VoiceSidechatAdmission>.Instance, continuation, null);
+                await sidechat.WarmupCompletion.WaitAsync(TimeSpan.FromSeconds(5), token);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = CreateReplyInboxWorker(factory, inbox,
+                    new ChannelReplyAdmission(configuration, sidechat, NullLogger<ChannelReplyAdmission>.Instance));
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                var room = "channel";
+                var currentConversation = conversation.Id;
+                var epoch = DateTime.UtcNow.AddSeconds(30);
+
+                async Task<ChannelInboundReceipt> SayAsync(string id, string content, int milliseconds)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", content) with
+                    {
+                        Address = new("server", room, null),
+                        ChannelMode = "voice",
+                        OccurredAt = epoch.AddMilliseconds(milliseconds),
+                        VoiceOthersSpeaking = false,
+                    }, token);
+                    var receipt = Require(await inbox.ClaimAsync(token));
+                    await worker.ProcessAsync(receipt, token);
+                    return receipt;
+                }
+
+                async Task FinishAndPlayAsync(Guid eventId, string reply, int milliseconds, string playbackStatus, bool hasError,
+                    int settleAfterMilliseconds = 1)
+                {
+                    var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", eventId);
+                    await CompleteRunAsync(cs, run, owner.Id, currentConversation, reply);
+                    await using var db = new NpgsqlConnection(cs);
+                    await db.OpenAsync(token);
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                            native_scope_id, native_conversation_id, content, status, first_audio_at, completed_at, created_at, updated_at, last_error)
+                        SELECT gen_random_uuid(), owner_user_id, account_id, binding_id, id, run_id,
+                            native_scope_id, native_conversation_id, @reply, @status, @at,
+                            CASE WHEN @status IN ('played', 'indeterminate') THEN @at + @elapsed * interval '1 millisecond' END,
+                            @at - interval '1 millisecond', @at + (@elapsed + 1) * interval '1 millisecond',
+                            CASE WHEN @error THEN 'Playback was interrupted before all of this was heard.' END
+                        FROM channel_inbound_events WHERE id=@event;
+                        """, db);
+                    insert.Parameters.AddWithValue("event", eventId);
+                    insert.Parameters.AddWithValue("reply", reply);
+                    insert.Parameters.AddWithValue("status", playbackStatus);
+                    insert.Parameters.AddWithValue("at", epoch.AddMilliseconds(milliseconds));
+                    insert.Parameters.AddWithValue("error", hasError);
+                    insert.Parameters.AddWithValue("elapsed", settleAfterMilliseconds);
+                    Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
+                }
+
+                const string priorHuman = "Runner, let's plan the other meeting";
+                var opening = await SayAsync("opening", priorHuman, 0);
+                Assert.Equal("admitted/call", await Status(cs, opening.Id));
+                const string priorQuestion = "Should we start now?";
+                await FinishAndPlayAsync(opening.Id, priorQuestion, 2, status, incomplete, settledAfterUtterance ? 4 : 1);
+
+                if (scope == "room")
+                {
+                    room = "other-room";
+                    await using var ownerDb = await OwnerDb.BeginAsync(cs, owner.Id, token);
+                    await using var move = new NpgsqlCommand(
+                        "UPDATE channel_bindings SET native_conversation_id=@room WHERE id=@id", ownerDb.Connection, ownerDb.Transaction);
+                    move.Parameters.AddWithValue("id", bindingId);
+                    move.Parameters.AddWithValue("room", room);
+                    Assert.Equal(1, await move.ExecuteNonQueryAsync(token));
+                    // Management certifies the new target after looking up its native type and availability.
+                    await ChannelNativeAvailability.ResetForBindingMutationAsync(ownerDb.Connection, ownerDb.Transaction,
+                        owner.Id, bindingId, nativeTargetChanged: true, requiresFixedThreadProof: false, token);
+                    await ownerDb.Transaction.CommitAsync(token);
+                }
+                else if (scope == "fresh")
+                {
+                    var revision = await ScalarAsync<long>(cs, "SELECT revision FROM channel_bindings WHERE id=@id", bindingId);
+                    var rotation = await factory.Services.GetRequiredService<IChannelConversationControl>()
+                        .StartFreshFromManagementAsync(owner.Id, bindingId, revision, "scope-test-rotation", token);
+                    Assert.Equal(ChannelConversationRotationStatus.Started, rotation.Status);
+                    currentConversation = rotation.Rotation!.ConversationId;
+                }
+
+                var answer = await SayAsync("answer", "Yes, please.", 5);
+                if (scope == "room") Assert.NotEqual(opening.RouteGeneration, answer.RouteGeneration);
+                else Assert.Equal(opening.RouteGeneration, answer.RouteGeneration);
+                Assert.Empty(requests);
+                if (expected == "question_shortcut")
+                {
+                    Assert.Equal("admitted/model", await Status(cs, answer.Id));
+                    Assert.Equal("question_shortcut/true/true/model", await Decision(cs, answer.Id));
+                }
+                else
+                {
+                    Assert.Equal("ignored/none", await Status(cs, answer.Id));
+                    Assert.Equal(expected + "/false/false/none", await Decision(cs, answer.Id));
+                }
+
+                if (scope != "same" && expected == "outside_continuation")
+                {
+                    const string currentHuman = "Runner, explain the new plan";
+                    const string currentAnswer = "The new plan starts tomorrow.";
+                    var called = await SayAsync("current", currentHuman, 6);
+                    Assert.Equal("admitted/call", await Status(cs, called.Id));
+                    await FinishAndPlayAsync(called.Id, currentAnswer, 8, "played", false);
+                    var followup = await SayAsync("followup", "Can you expand on that?", 12);
+                    Assert.Equal("admitted/model", await Status(cs, followup.Id));
+                    Assert.Equal(["Yes, please.", currentHuman, currentAnswer], Assert.Single(requests).History.Select(line => line.Text));
+                }
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        }
+    }
+}

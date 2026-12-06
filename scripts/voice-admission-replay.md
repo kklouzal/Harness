@@ -23,6 +23,8 @@ psql -X \
 
 Keep only a successful export and record its digest and query inputs privately. It contains transcript text even though speaker identifiers are pseudonyms. The reconstruction uses the current agent name and retained event dispositions and approximates the information available before a historical decision. It excludes revised or deleted messages and withholds the words of replies without confirmed completed playback. The baseline describes what Harness did. It is independent of the intent label.
 
+The retained-scene export groups by binding. It cannot reconstruct the current live policy across route-generation or conversation changes, or recover the exact participant names and audible playback phase at an utterance. Use the recorded decision and score as historical observations. The `reference_only` sidecar preserves the earlier Audience rule's input for independent comparisons, including unconfirmed question text that the current live shortcut rejects.
+
 For a frozen training sample, pass `target_ids` as a PostgreSQL UUID array. This filters target events while retaining their prior conversation history. Verify every selected ID appears in the export. Use complete sessions to measure false wakes per room-hour.
 
 For a speaker-name experiment, add `-v include_display_names=true` and keep a separate scene file. This adds up to 40 code points of the native display name stored with each human utterance. The pseudonymous speaker and addressee identifiers still link turns, even when people have identical names or rename themselves. The export contains participant names and belongs on the private evaluation host.
@@ -66,9 +68,9 @@ python3 scripts/voice-admission-replay.py score-sidechat \
 
 Compare the number of correct unnamed wakes and false wakes per room-hour at the frozen threshold. Explicit calls bypass the candidate and are excluded from these counts. Report unknown wakes and the session-level paired intervals alongside point results. The historical target for false wakes attributable to unnamed admission was under 0.1 per hour. Consider the uncertainty of both false-wake rates and recall. A confidence interval overlapping zero for the difference leaves parity unresolved.
 
-### Compare with the current Audience rule
+### Compare with the pre-cutover Audience rule
 
-The default comparison uses the recorded admission decision. For sessions that span changes in admission policy, also evaluate a single version of the current rule at the applicable threshold. Export the reference sidecar from the same retained corpus. Keep it private and use it only with the native rule exporter. It can include reply text that had not finished playing at the time of an utterance.
+The default comparison uses the recorded admission decision. For sessions that span changes in admission policy, evaluate the pinned pre-cutover rule at the applicable threshold. Export the reference sidecar from the same retained corpus. Keep it private and use it only with the native rule exporter. It can include reply text that had not finished playing at the time of an utterance.
 
 ```sh
 psql -X \
@@ -84,7 +86,7 @@ HARNESS_VOICE_REPLAY_SCENES="$replay_dir/scenes.jsonl" \
   --filter-method 'Harness.Server.Tests.AudiencePrivateParityTests.ExportVoiceReplayBaseline'
 ```
 
-The legacy native Audience oracle and its source are in commit `9761417a`. Use a detached worktree and a securely scoped pre-migration export when reproducing historical comparisons. The current exporter reads committed decisions directly.
+The legacy native Audience oracle and its source are in commit `9761417a`. Run the test command from a detached worktree at that commit and use a securely scoped pre-migration export when reproducing historical comparisons. The current exporter reads committed decisions directly.
 
 
 To evaluate a model-only replacement, use `--policy reference` with this native baseline. It applies the existing crowd, playback, and third-person guards to the candidate and preserves the question shortcut when inference succeeds. Use `--policy reference-first` to evaluate moving that shortcut before inference, including when a continuation limit skips scoring. Use `--policy reference-gates` to measure the candidate with the same guards and without the shortcut. Keep the chosen policy fixed for the holdout.
@@ -102,7 +104,7 @@ psql -X \
   -f scripts/voice-admission-overlap.sql > "$replay_dir/speech-activity.jsonl"
 ```
 
-The flag records whether another allowed speaker was talking when the target utterance ended. Missing telemetry stays `null` and duplicate activity matches cause an export error. `--speech-overlap "$replay_dir/speech-activity.jsonl"` requires complete Boolean evidence for the selected comparison. The bridge captures the flag before transcription and the server writes its activity log after storing the inbound receipt. A live admission policy would need the capture through the ingress path, where it can be available when the decision runs.
+The flag records whether another allowed speaker was talking when the target utterance ended. Missing telemetry stays `null` and duplicate activity matches cause an export error. `--speech-overlap "$replay_dir/speech-activity.jsonl"` requires complete Boolean evidence for the selected comparison. The bridge captures the flag before transcription. Live Sidechat reads it from the inbound receipt when present, and the activity log is written separately.
 
 ## Screen new sessions for adjudication
 

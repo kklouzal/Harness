@@ -2963,9 +2963,18 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       if (receivedAt < state.startedAt) throw new Error('Cloak voice receiver clock moved backwards.')
       const turn = state.segmenter.completedTurn
       if (turn) {
-        // Whether another allowed speaker was talking as this one ended, for later analysis.
-        turn.othersSpeaking = [...segmenters.values()].some(other =>
-          other !== state && other.segmenter.turn?.speaking === true)
+        // A source can end before the next frame prunes invalidated peers.
+        turn.othersSpeaking = false
+        for (const [peerIdentity, peer] of segmenters) {
+          if (peer === state || peer.invalid || peer.segmenter.turn?.speaking !== true
+              || !speakerAllowed(peerIdentity)) continue
+          // A muted peer can retain its last VAD result or deliver buffered audio.
+          // Ignore the result only when the mute falls strictly between the last frame and this boundary.
+          const mutedAt = isSpeakerMuted(peerIdentity) ? muteObservedAt(peer.sourceId) : null
+          if (mutedAt !== null && peer.lastReceivedAt < mutedAt && mutedAt < receivedAt) continue
+          turn.othersSpeaking = true
+          break
+        }
       }
       await onUtterance(identity, pcm, {
         startedAt: new Date(state.startedAt).toISOString(),

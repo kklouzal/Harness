@@ -139,6 +139,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // Steering decides the reply author's name and stores it like admission does.
                 Assert.Equal("Allowed", await ScalarAsync<string>(cs,
                     "SELECT reply_label FROM channel_inbound_events WHERE id=@id", waiting.Id));
+                Assert.Equal("always", await ScalarAsync<string>(cs,
+                    "SELECT disposition_detail FROM channel_inbound_events WHERE id=@id", waiting.Id));
                 Assert.Equal("Refactor the parser\n\n[User steering follow-up]\n" + projected, await ScalarAsync<string>(cs,
                     "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
                 var revision = await ScalarAsync<int>(cs, "SELECT turn_revision FROM channel_inbound_events WHERE id=@id", waiting.Id);
@@ -184,6 +186,65 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     SELECT message.content FROM channel_inbound_events event
                     JOIN messages message ON message.run_id=event.run_id AND message.role='user' WHERE event.id=@id;
                     """, queued.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task EditingAnAddressedWaiterRequiresTheInboxToAddressItAgain()
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var token = TestContext.Current.CancellationToken;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-steering-edited-{Guid.NewGuid():N}", "Edited boundary waiter"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id,
+                    requireAgentName: true);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = SteeringInboxWorker(factory);
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+
+                const string origin = "Runner, start the review";
+                await inbox.ReceiveAsync(account, Envelope("first", "allowed", origin), token);
+                var first = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(first, token);
+                var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", first.Id);
+                await ExecuteAsync(cs, "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", run, owner.Id);
+                var claim = new RunWorker.RunClaim(run, owner.Id, conversation.Id, Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+                    null, "model", null, TimeSpan.FromSeconds(30));
+
+                await inbox.ReceiveAsync(account, Envelope("second", "allowed", "Runner, also check the tests"), token);
+                var waiting = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(waiting, token);
+                Assert.Equal("waiting_for_steering_boundary", await ScalarAsync<string>(cs,
+                    "SELECT disposition FROM channel_inbound_events WHERE id=@id", waiting.Id));
+
+                await mutations.ReceiveAsync(account, new("edit:second", "edit", "second", "server", "channel",
+                    "Someone already checked the tests"), token);
+
+                // The provider reaches its boundary before the inbox worker can check the edited text.
+                Assert.Null(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+                Assert.Equal(origin, await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waiting.Id, owner.Id);
+                await worker.ProcessAsync(Require(await inbox.ClaimAsync(token)), token);
+                Assert.Equal("ignored/agent_name_not_present", await ScalarAsync<string>(cs,
+                    "SELECT status || '/' || disposition FROM channel_inbound_events WHERE id=@id", waiting.Id));
+
+                const string addressed = "Runner, the tests did fail";
+                await mutations.ReceiveAsync(account, new("edit:second-again", "edit", "second", "server", "channel", addressed), token);
+                await worker.ProcessAsync(Require(await inbox.ClaimAsync(token)), token);
+                var delivered = Assert.IsType<RunSteeringStore.BoundaryDelivery>(
+                    await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+                Assert.Equal("[User steering follow-up]\n" + addressed, delivered.Content);
+                Assert.Equal("admitted/call", await ScalarAsync<string>(cs,
+                    "SELECT status || '/' || disposition_detail FROM channel_inbound_events WHERE id=@id", waiting.Id));
             }
             finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
         }

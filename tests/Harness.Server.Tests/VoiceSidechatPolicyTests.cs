@@ -102,7 +102,7 @@ public sealed class VoiceSidechatPolicyTests
     public void FirstContactWordCutoffUsesPythonWhitespace(int words, string separator, bool eligible)
     {
         var text = "\t " + string.Join(separator + separator, Enumerable.Repeat("word", words)) + " \n";
-        var scene = Reference(text) with { RosterSource = AudienceRosterSource.Presence, Crowd = new(0, 0, false) };
+        var scene = Reference(text) with { RosterSource = ChannelReplyRosterSource.Presence, Crowd = new(0, 0, false) };
 
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, 10_000));
     }
@@ -116,10 +116,29 @@ public sealed class VoiceSidechatPolicyTests
     {
         var scene = Reference(string.Join(' ', Enumerable.Repeat("word", 24))) with
         {
-            RosterSource = AudienceRosterSource.Presence,
+            RosterSource = ChannelReplyRosterSource.Presence,
             Crowd = new(0, 0, false),
         };
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, milliseconds));
+    }
+
+    [Theory]
+    [InlineData("Alex", "Can you check, Alex?", 1)]
+    [InlineData("Alex", "Can you check, alex?", 0)]
+    [InlineData("Alex", "Alexandra, can you check?", 0)]
+    [InlineData("Alex", "𐐀Alex", 0)]
+    [InlineData("A+B", "A+B, can you check?", 1)]
+    public void RoomNamesChangeOnlyThePinnedRosterFeatures(string name, string text, int mentioned)
+    {
+        var scene = new VoiceSidechatRequest("Claudia", "h1", text, [], null);
+        var original = VoiceSidechatFeatures.Numbers(scene, 0);
+        var withNames = VoiceSidechatFeatures.Numbers(scene with { OtherPeople = [name] }, 0);
+
+        Assert.Equal(0f, original[18]);
+        Assert.Equal(0f, original[28]);
+        original[18] = 1;
+        original[28] = mentioned;
+        Assert.Equal(original, withNames);
     }
 
     [Theory]
