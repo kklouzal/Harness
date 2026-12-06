@@ -86,14 +86,13 @@ internal static class ChannelReplySceneReader
             cancellationToken, voiceReceipt: receipt);
         ShadowReply? lastReply = null;
         await using (var command = new NpgsqlCommand($"""
-            WITH latest AS (
-                SELECT COALESCE(o.first_audio_at, o.completed_at) AS started_at, timing.ended_at, origin.native_user_id,
+            WITH latest AS MATERIALIZED (
+                SELECT COALESCE(o.first_audio_at, o.completed_at) AS started_at, timing.ended_at,
+                       CASE WHEN r.conversation_id=@conversation THEN COALESCE(r.channel_origin_event_id, o.source_event_id) END AS origin_id,
                        CASE WHEN r.conversation_id=@conversation AND o.status='played' AND o.last_error IS NULL
                             AND o.completed_at < @at THEN o.content END AS confirmed_text
                 FROM channel_voice_outbox o
                 JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
-                LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
-                  AND origin.owner_user_id=o.owner_user_id AND origin.binding_id=o.binding_id AND r.conversation_id=@conversation
                 CROSS JOIN LATERAL (
                     SELECT COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
                 ) timing
@@ -106,8 +105,8 @@ internal static class ChannelReplySceneReader
                   AND COALESCE(o.first_audio_at, o.completed_at) < @at
                 ORDER BY started_at DESC, o.id DESC LIMIT 1
             )
-            SELECT p.native_user_id, p.ended_at, p.confirmed_text,
-                   CASE WHEN p.confirmed_text IS NOT NULL AND p.native_user_id=@speaker THEN EXISTS (
+            SELECT origin.native_user_id, p.ended_at, p.confirmed_text,
+                   CASE WHEN p.confirmed_text IS NOT NULL AND origin.native_user_id=@speaker THEN EXISTS (
                        SELECT 1 FROM channel_inbound_events e
                        WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
                          AND e.native_user_id<>@speaker AND {VoiceHumanScopeSql}
@@ -116,7 +115,8 @@ internal static class ChannelReplySceneReader
                          AND e.created_at >= p.started_at - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
                          AND COALESCE(e.occurred_at, e.created_at) > p.started_at AND COALESCE(e.occurred_at, e.created_at) < @at
                    ) ELSE FALSE END
-            FROM latest p;
+            FROM latest p LEFT JOIN channel_inbound_events origin
+              ON origin.id=p.origin_id AND origin.owner_user_id=@owner AND origin.binding_id=@binding;
             """, connection))
         {
             command.Parameters.AddWithValue("binding", bindingId);
