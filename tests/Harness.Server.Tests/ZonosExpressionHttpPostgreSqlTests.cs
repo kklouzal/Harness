@@ -466,7 +466,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.InRange(usual, 0, 1);
                 Assert.InRange(lowered, 0, 1);
                 Assert.InRange(Math.Abs(usual + lowered - 1), 0, 0.000251);
-                if (selected == "lower" && lowered > usual && lowered >= 2 * usual) outputGain = 0.5;
+                if (selected == "lower" && lowered > usual && lowered >= 1.5 * usual) outputGain = 0.5;
             }
             var expected = new Dictionary<string, double>(StringComparer.Ordinal);
             var applied = false;

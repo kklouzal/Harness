@@ -13,6 +13,7 @@ internal sealed class VoiceExpressionSelector(
     private const double WeakSignedStrength = 0.10;
     private const string QuietAction = "quiet_action";
     private const double QuietOutputGain = 0.5;
+    private const double QuietOutputSupportRatio = 1.5;
 
     private static readonly JsonSerializerOptions RequestJson = new()
     {
@@ -150,7 +151,7 @@ internal sealed class VoiceExpressionSelector(
             || !TryGetProbability(probabilities, "default", out var usual)
             || !TryGetProbability(probabilities, "lower", out var lower)) return false;
 
-        return lower > usual && lower >= 2 * usual && Math.Abs(lower + usual - 1) <= 0.000251;
+        return lower > usual && lower >= QuietOutputSupportRatio * usual && Math.Abs(lower + usual - 1) <= 0.000251;
     }
 
     private static bool HasStringValue(JsonElement parent, string name, string expected)

@@ -120,7 +120,8 @@ public sealed class VoiceExpressionSelectorTests
 
     [Theory]
     [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.29,"lower":0.71}}""", true)]
-    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.34,"lower":0.66}}""", false)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.3463009362507047,"lower":0.6536990637492953}}""", true)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.41,"lower":0.59}}""", false)]
     [InlineData("""{"type":"choice","choice":"default","probabilities":{"default":0.3,"lower":0.7}}""", false)]
     [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0,"lower":0}}""", false)]
     [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.1,"lower":0.9,"whisper":0}}""", false)]
