@@ -55,10 +55,34 @@ the native `/v1/systemone` route serving the Jev-Style 2B-v4 checkpoint
 calibration. Harness makes one decision per spoken reply. The resulting
 continuous strengths apply to the reply's existing synthesis chunks.
 
-When all six calibrated unipolar strengths are zero and all seven signed
-strengths are within 0.10 of neutral, the Jev2 variant uses the voice profile's
-settings. Any stronger signed or positive unipolar adjustment keeps the
-calibrated expression.
+Jev2 evaluates all 13 questions. For signed controls, level 2 is neutral and
+the two levels on either side support opposing directions. For a named
+emotion, level 0 is neutral and the other four levels support applying it.
+A control qualifies when its calibrated strength has magnitude above 0.10
+and more than half of the ordinal probability mass supports its direction.
+Harness sends the strongest qualifying control at its calibrated strength.
+Directional support breaks ties, followed by the fixed order of the axes.
+When none qualifies, the provider uses its ordinary delivery. An approved
+quiet-output choice takes precedence and sends only the gain adjustment.
+
+The selector currently sends at most one named control. Before adding a
+partner, compare it with the same primary strength on the same voice, text
+and seed. In Claudia listening comparisons, adding `happy` to positive
+`arousal` made celebration sound overdone; the listener judged slower pace alone and slower
+pace plus `calm` similarly patient, but heard degraded, noisier audio with
+the extra `calm` control.
+
+For offline expression-only scoring, run the native scoring command above with the Jev2
+model ID, endpoint, and `src/Harness.Server/VoiceExpressionJev2Questions.json` manifest.
+Retain its reported manifest digest alongside the JSONL. To evaluate the sparse
+control the returned probabilities support for each synthetic development case, run
+`python scripts/zonos-expression/evaluate.py --jev2-native jev2=/tmp/jev2-expression-dev.jsonl`.
+The evaluator reads all five probabilities per control and applies the embedded
+calibration before grading. The latency report counts native requests over one second.
+Actual deliveries also depend on the application deadline and available decision slots.
+Use `--prediction` for files that already contain the final control values. In the opt-in application benchmark, synthetic trial
+records include the bounded raw decision JSON as `nativeDecisionBase64` so its
+ordinal evidence can be replayed without another model call.
 
 The evaluation launcher checks the model files and installed packages before
 starting the native BF16 CUDA server on loopback. Provision an isolated Python

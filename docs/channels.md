@@ -331,13 +331,15 @@ first speakable chunk and, when available, up to 600 characters from the admitte
 delivery. The chosen expression is reused for every synthesized chunk of the delivery alongside its existing
 `context_id`. Audio attachments and the standalone text-to-speech tool keep their original path.
 
-The decision endpoint takes `state` and named ordinal `score` questions. Each answer is decoded as a continuous
-position and translated into the Zonos expression range for that axis. Missing, busy, failed, or late decisions
+The decision endpoint takes `state` and 13 named ordinal `score` questions. With the Jev2 variant, Harness selects a
+primary adjustment using the model’s support for that direction and the calibrated strength for the control.
+For example, an urgent warning can use positive arousal on its own. Other emotions suggested by the same decision
+can affect pitch and loudness too. Harness sends at most one named control per reply. Missing, busy, failed, or late decisions
 leave the voice profile's own settings in charge. The fixed voice and text stay the same. Requests to ordinary
 OpenAI-compatible speech providers omit the Zonos extension. Requests carrying expression or output gain stay on
 the configured synthesis origin. Jev2 also supports **Zonos quiet output gain** on providers that implement
 `output_gain`. With that option enabled, the same decision can lower the reply level for an explicit request to
-speak more quietly. See [the model configuration and evaluation guide](../scripts/zonos-expression/README.md).
+speak more quietly. A selected quiet gain is applied on its own to preserve the voice’s pitch and timing. See [the model configuration and evaluation guide](../scripts/zonos-expression/README.md).
 
 The endpoint is explicitly configured by the instance operator and receives conversation text. Use a trusted
 self-hosted decision service. The client uses a direct connection and refuses redirects. Model settings and

@@ -157,7 +157,7 @@ are independent of the binding's Allowed Users and agent-name trigger options.
 | Key | Default | Accepted range | Meaning |
 | --- | --- | --- | --- |
 | `Channels:VoiceExpression:Endpoint` | unset | HTTP(S) URL | Complete URL of a self-hosted typed decision endpoint for opted-in Zonos voice replies. |
-| `Channels:VoiceExpression:Variant` | `canonical` | `canonical` or `jev2` | Use the canonical question set or the experimental Jev-Style 2B-v4 question set and its fixed calibration. |
+| `Channels:VoiceExpression:Variant` | `canonical` | `canonical` or `jev2` | Use the canonical question set or the Jev-Style 2B-v4 questions with calibrated, sparse expression selection. |
 | `Channels:VoiceExpression:Model` | unset | model identifier | Optional model requested from the decision endpoint. The Jev2 variant requests `jev-style-2b-decision-v4`. |
 | `Channels:VoiceExpression:DeadlineMilliseconds` | `1000` | `1`–`1000` | Deadline for optional context lookup and decision. |
 | `Channels:VoiceExpression:MaxConcurrentDecisions` | `1` | `1` or `2` | Maximum locally outstanding requests to the decision backend. Further replies use the voice default. Cancelling a request can leave inference running on the backend. |

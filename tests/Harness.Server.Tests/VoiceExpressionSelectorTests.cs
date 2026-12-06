@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Xunit;
 
@@ -147,22 +148,68 @@ public sealed class VoiceExpressionSelectorTests
     }
 
     [Fact]
-    public async Task Jev2GuardKeepsAStrongerSignedChangeOrAnyPositiveUnipolarChange()
+    public async Task Jev2SendsOnlyTheQualifiedPrimaryAtItsOriginalStrength()
     {
         var token = TestContext.Current.CancellationToken;
         using var boundary = new DecisionHandler(Jev2RoutineAnswer(projection: Jev2WeakProjectionBoundary), null);
         using var strong = new DecisionHandler(Jev2RoutineAnswer(projection: Math.BitDecrement(Jev2WeakProjectionBoundary)), null);
-        using var unipolar = new DecisionHandler(Jev2RoutineAnswer(calm: 0.30), null);
-
+        using var weakMood = new DecisionHandler(Jev2RoutineAnswer(calm: 0.30), null);
         Assert.Null(await CreateSelector(boundary, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
         var signed = Assert.IsType<ProviderZonosExpression>(
             (await CreateSelector(strong, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token))?.Expression);
         Assert.True(signed.Projection < -0.10);
-        Assert.NotNull(signed.Chatty);
-        var positive = Assert.IsType<ProviderZonosExpression>(
-            (await CreateSelector(unipolar, variant: "jev2", model: "jev-style-2b-decision-v4").SelectAsync(Reply(), FirstReply, token))?.Expression);
-        Assert.True(positive.Calm is > 0 and < 0.01);
-        Assert.NotNull(positive.Chatty);
+        Assert.Equal(new ProviderZonosExpression(Projection: signed.Projection), signed);
+        Assert.Null(await CreateSelector(weakMood, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
+
+        // Native mean on the operator's approved warning. Other independently plausible
+        // moods cannot hitch a ride on the arousal decision.
+        var warning = JsonNode.Parse(Jev2RoutineAnswer())!;
+        warning["answers"]!["arousal"] = JsonNode.Parse("""
+            {"type":"score","score":3.524769062040191,"probabilities":{
+             "0":0.009786054043933892,"1":0.014523551597133933,"2":0.06394475635996387,
+             "3":0.2646265542727444,"4":0.647119083726224}}
+            """);
+        warning["answers"]!["scared"] = JsonSerializer.SerializeToNode(OrdinalScore(2.4));
+        using var probe = new DecisionHandler(warning.ToJsonString(), null);
+        var chosen = Assert.IsType<ProviderZonosExpression>(
+            (await CreateSelector(probe, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token))?.Expression);
+        Assert.Equal(0.3087084545944625, chosen.Arousal!.Value, 12);
+        Assert.Equal(new ProviderZonosExpression(Arousal: chosen.Arousal), chosen);
+    }
+
+    [Fact]
+    public async Task EqualStrengthAndSupportFollowThePinnedAxisOrder()
+    {
+        var answers = JsonNode.Parse(Jev2RoutineAnswer())!["answers"]!.AsObject();
+        // Angry and happy saturate at the same calibrated limit; the endpoint's
+        // arbitrary serialization order must not determine which reaches synthesis.
+        answers["angry"] = JsonSerializer.SerializeToNode(OrdinalScore(4));
+        answers["happy"] = JsonSerializer.SerializeToNode(OrdinalScore(4));
+        var reversed = answers.Reverse().ToDictionary(pair => pair.Key, pair => pair.Value);
+        using var handler = new DecisionHandler(JsonSerializer.Serialize(new { answers = reversed }), null);
+        var result = await CreateSelector(handler, variant: "jev2", model: null)
+            .SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken);
+        Assert.Equal(new ProviderZonosExpression(Happy: 0.4), result?.Expression);
+    }
+
+    [Theory]
+    [InlineData("""{"0":0,"1":0,"2":0.5,"3":0,"4":0.5}""", false)]
+    [InlineData("""{"0":0,"1":0,"2":0.25,"3":0.5,"4":0.25}""", true)]
+    [InlineData("""{"0":0.0001,"1":0.0001,"2":0.1999,"3":0.6001,"4":0.1999}""", true)]
+    [InlineData("""{"0":0,"1":0,"2":0,"3":0.5,"4":0.5}""", false)]
+    [InlineData("""{"0":0,"1":0,"2":0,"3":0.9,"4":0}""", false)]
+    [InlineData("""{"0":0,"1":0,"2":0,"3":1,"unexpected":0}""", false)]
+    [InlineData("""null""", false)]
+    public async Task Jev2NeedsValidDirectionalMajorityBeyondTheNeutralAnchor(string distribution, bool qualifies)
+    {
+        var json = JsonNode.Parse(Jev2RoutineAnswer())!;
+        var axis = json["answers"]!["arousal"]!;
+        axis["score"] = 3;
+        axis["probabilities"] = JsonNode.Parse(distribution);
+        using var handler = new DecisionHandler(json.ToJsonString(), null);
+        var result = await CreateSelector(handler, variant: "jev2", model: null)
+            .SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken);
+        Assert.Equal(qualifies, result?.Expression?.Arousal is not null);
     }
 
     [Fact]
@@ -299,8 +346,16 @@ public sealed class VoiceExpressionSelectorTests
         JsonSerializer.Serialize(new
         {
             answers = scores.ToDictionary(pair => pair.Key,
-            pair => new { type = "score", score = pair.Value })
+            pair => OrdinalScore(pair.Value))
         });
+
+    // Synthetic probability mass on the two adjacent ordinal bins reconstructs the supplied mean.
+    internal static object OrdinalScore(double score) => new
+    {
+        type = "score",
+        score,
+        probabilities = Enumerable.Range(0, 5).ToDictionary(i => i, i => Math.Max(0, 1 - Math.Abs(score - i)))
+    };
 
     private static VoiceExpressionSelector CreateSelector(DecisionHandler handler, int? slots = null, int? deadline = null,
         string? variant = null, string? model = "test-decision-model")

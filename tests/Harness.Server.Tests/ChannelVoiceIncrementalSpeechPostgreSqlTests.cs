@@ -155,17 +155,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 axis => axis.Name,
                 axis => axis.Name == "quiet_action"
                     ? (object)new { type = "choice", choice = "lower", probabilities = new { @default = 0.2, lower = 0.8 } }
-                    : new
+                    : VoiceExpressionSelectorTests.OrdinalScore(axis.Name switch
                     {
-                        type = "score",
-                        score = axis.Name switch
-                        {
-                            "valence" => 2.5,
-                            "happy" => 1,
-                            "sad" or "calm" or "angry" or "scared" or "confused" => 0,
-                            _ => 2,
-                        }
-                    });
+                        "valence" => 2.5,
+                        "happy" => questions.TryGetProperty("quiet_action", out _) ? 2 : 1,
+                        "sad" or "calm" or "angry" or "scared" or "confused" => 0,
+                        _ => 2,
+                    }));
             var model = responseModel ?? payload.RootElement.GetProperty("model").GetString();
             return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { model, answers }) };
         }
@@ -318,7 +314,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
                 Assert.Equal(Enumerable.Repeat<string?>(item.Id.ToString("N"), 2), session.Tts.ContextIds);
                 Assert.Equal(Enumerable.Repeat(expectedGain, 2), session.Tts.OutputGains);
-                Assert.All(session.Tts.Expressions, expression => Assert.Equal(enableExpression, expression is not null));
+                Assert.All(session.Tts.Expressions, expression => Assert.Equal(enableExpression && expectedGain is null, expression is not null));
                 Assert.Single(session.Tts.Expressions.Distinct());
             }, zonosExpression: enableExpression, decisionClients: probe, zonosOutputGain: true);
         }

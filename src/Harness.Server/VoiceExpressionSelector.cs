@@ -10,7 +10,8 @@ internal sealed class VoiceExpressionSelector(
     internal const int MaximumContextCharacters = 600;
     private const int MaximumResponseBytes = 64 * 1024;
     private const int LastLevel = 4;
-    private const double WeakSignedStrength = 0.10;
+    private const double MinPrimaryStrength = 0.10;
+    private static readonly string[] OrdinalLevels = ["0", "1", "2", "3", "4"];
     private const string QuietAction = "quiet_action";
     private const double QuietOutputGain = 0.5;
     private const double QuietOutputSupportRatio = 1.5;
@@ -119,28 +120,67 @@ internal sealed class VoiceExpressionSelector(
                 || !scores.TryAdd(output.Name, value)) return null;
         }
         if (scores.Count != Axes.Length) return null;
-        if (!selectExpression) return outputGain.HasValue ? new(null, outputGain) : null;
+        // A requested lower level is the complete adjustment. Combining gain with learned
+        // projection changed both the speaker's timbre and the attenuation a second time.
+        if (outputGain.HasValue) return new(null, outputGain);
+        if (!selectExpression) return null;
 
-        var useExpression = !policy.OmitWeakExpression;
-        double? Axis(string name, bool signed = false)
+        string? primary = null;
+        double primaryMagnitude = MinPrimaryStrength;
+        double primarySupport = 0;
+        foreach (var (name, signed) in Axes)
         {
-            // The expected ordinal level is continuous. An exact baseline leaves the saved voice field alone.
-            var value = scores[name] / LastLevel;
-            var expression = policy.Calibration.Apply(name, signed ? 2 * value - 1 : value, signed);
-            if (!useExpression && Math.Abs(expression) > (signed ? WeakSignedStrength : 0))
-                useExpression = true;
-            return expression == 0 ? null : expression;
+            var score = scores[name];
+            var relative = score / LastLevel;
+            var strength = policy.Calibration.Apply(name, signed ? 2 * relative - 1 : relative, signed);
+            scores[name] = strength;
+            if (!policy.SparseExpression) continue;
+
+            var support = DirectionalSupport(answers.GetProperty(name), score, signed, strength);
+            if (support is null) return null;
+            var magnitude = Math.Abs(strength);
+            if (support > 0.5 && magnitude > MinPrimaryStrength
+                && (magnitude > primaryMagnitude || (magnitude == primaryMagnitude && support > primarySupport)))
+            {
+                primary = name;
+                primaryMagnitude = magnitude;
+                primarySupport = support.Value;
+            }
         }
+        if (policy.SparseExpression && primary is null) return null;
+
+        double? Axis(string name) =>
+            (!policy.SparseExpression || name == primary) && scores[name] != 0 ? scores[name] : null;
 
         var selectedExpression = new ProviderZonosExpression(
-            Valence: Axis("valence", true), Arousal: Axis("arousal", true),
-            Projection: Axis("projection", true), Pace: Axis("pace", true),
-            Chatty: Axis("chatty", true), Lively: Axis("lively", true), Hesitant: Axis("hesitant", true),
+            Valence: Axis("valence"), Arousal: Axis("arousal"),
+            Projection: Axis("projection"), Pace: Axis("pace"),
+            Chatty: Axis("chatty"), Lively: Axis("lively"), Hesitant: Axis("hesitant"),
             Happy: Axis("happy"), Sad: Axis("sad"), Calm: Axis("calm"),
             Angry: Axis("angry"), Scared: Axis("scared"), Confused: Axis("confused"));
-        return useExpression || outputGain.HasValue
-            ? new(useExpression ? selectedExpression : null, outputGain)
-            : null;
+        return new(selectedExpression, null);
+    }
+
+    // Jev2's five ordinal bins describe the requested delivery. A confident neutral answer
+    // must not authorize steering. Accept wire probabilities rounded to four decimal places.
+    private static double? DirectionalSupport(JsonElement answer, double score, bool signed, double strength)
+    {
+        if (!answer.TryGetProperty("probabilities", out var probabilities) ||
+            probabilities.ValueKind != JsonValueKind.Object || probabilities.EnumerateObject().Count() != OrdinalLevels.Length)
+            return null;
+        var neutral = signed ? 2 : 0;
+        double total = 0, mean = 0, support = 0;
+        for (var level = 0; level < OrdinalLevels.Length; level++)
+        {
+            if (!TryGetProbability(probabilities, OrdinalLevels[level], out var probability)) return null;
+            total += probability;
+            mean += level * probability;
+            if ((strength > 0 && level > neutral) || (strength < 0 && level < neutral)) support += probability;
+        }
+        // Five rounded masses and a separately rounded expected level give absolute
+        // error bounds 5 * .00005 and (1 + 2 + 3 + 4 + 1) * .00005 respectively.
+        if (Math.Abs(total - 1) > 0.000250000001 || Math.Abs(mean - score) > 0.000550000001) return null;
+        return support / total;
     }
 
     internal static bool SelectsQuietOutput(JsonElement answer)
@@ -170,7 +210,7 @@ internal sealed class VoiceExpressionSelector(
     }
 
     private sealed record DecisionPolicy(string? Model, JsonElement Questions, VoiceExpressionCalibration Calibration,
-        bool OmitWeakExpression = false, bool SupportsOutputGain = false);
+        bool SparseExpression = false, bool SupportsOutputGain = false);
 
     private static DecisionPolicy ReadPolicy(IConfiguration configuration)
     {
@@ -201,7 +241,7 @@ internal sealed class VoiceExpressionSelector(
             using var stream = OpenResource("VoiceExpressionJev2Calibration.json");
             settings.AddJsonStream(stream);
             return new(Model, LoadQuestions("VoiceExpressionJev2Questions.json"),
-                new(settings, Axes), OmitWeakExpression: true, SupportsOutputGain: true);
+                new(settings, Axes), SparseExpression: true, SupportsOutputGain: true);
         }
     }
 
