@@ -45,3 +45,17 @@ and tested for overlapping requests. The default stays at one for other models.
 The paired benchmark estimates first sound from the delivered PCM waveform and
 the outbox worker timing. It does not reproduce bridge transmission, audio
 device buffering, GPU tenant contention, or cold scorer startup.
+
+## Jev-Style 2B-v4 evaluation
+
+Set `Channels:VoiceExpression:Variant=jev2` and point the decision endpoint to
+the native `/v1/systemone` route serving the Jev-Style 2B-v4 checkpoint
+`c9504148dae7f7a43d67a5782f12a015a4b4022c`. The variant requests
+`jev-style-2b-decision-v4` and uses the embedded Jev2 questions and matching
+calibration. Harness makes one decision per spoken reply. The resulting
+continuous strengths apply to the reply's existing synthesis chunks.
+
+When all six calibrated unipolar strengths are zero and all seven signed
+strengths are within 0.10 of neutral, the Jev2 variant uses the voice profile's
+settings. Any stronger signed or positive unipolar adjustment keeps the
+calibrated expression.

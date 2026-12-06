@@ -1,0 +1,145 @@
+{
+  "valence": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. How much would an audibly more somber or brighter tone help?",
+    "criteria": [
+      "deliberately and substantially more sombre",
+      "deliberately a little more sombre",
+      "default voice, no deliberate change",
+      "deliberately a little brighter",
+      "deliberately and substantially brighter"
+    ]
+  },
+  "arousal": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. How much more subdued or energized should the delivery be?",
+    "criteria": [
+      "deliberately and substantially more subdued",
+      "deliberately a little more subdued",
+      "default voice, no deliberate change",
+      "deliberately a little more energized",
+      "deliberately and substantially more energized"
+    ]
+  },
+  "projection": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Use deliberate extra projection for needed audibility and quieter delivery for genuine hush.",
+    "criteria": [
+      "deliberately and substantially quieter",
+      "deliberately a little quieter",
+      "default voice, no deliberate change",
+      "deliberately a little more projected",
+      "deliberately and substantially more projected"
+    ]
+  },
+  "pace": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Give legible steps or numbers time. Deliberate urgency can call for a quicker pace.",
+    "criteria": [
+      "deliberately and substantially slower",
+      "deliberately a little slower",
+      "default voice, no deliberate change",
+      "deliberately a little faster",
+      "deliberately and substantially faster"
+    ]
+  },
+  "chatty": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Distinguish careful spoken reading from relaxed spontaneous talk.",
+    "criteria": [
+      "deliberately and substantially more carefully read",
+      "deliberately a little more carefully read",
+      "default voice, no deliberate change",
+      "deliberately a little more conversational",
+      "deliberately and substantially more conversational"
+    ]
+  },
+  "lively": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Rate added melodic movement or deliberate levelness, independently of pace and positivity.",
+    "criteria": [
+      "deliberately and substantially flatter in pitch",
+      "deliberately a little flatter in pitch",
+      "default voice, no deliberate change",
+      "deliberately a little more animated in pitch",
+      "deliberately and substantially more animated in pitch"
+    ]
+  },
+  "hesitant": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Rate vocal rhythm. A question or uncertain fact alone does not warrant stalls or broken words.",
+    "criteria": [
+      "deliberately and substantially more assured and fluent",
+      "deliberately a little more assured and fluent",
+      "default voice, no deliberate change",
+      "deliberately a little more hesitating",
+      "deliberately and substantially more hesitating"
+    ]
+  },
+  "happy": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Cheerful words in a quote, light politeness and mild sarcasm do not alone need a joy cue.",
+    "criteria": [
+      "default voice, add no genuine joy",
+      "add a modest and useful hint of genuine joy",
+      "add a distinct amount of genuine joy",
+      "add strong and clearly audible genuine joy",
+      "add intense genuine joy only when unmistakably invited"
+    ]
+  },
+  "sad": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A sympathetic response can be gentle without sounding notably sad.",
+    "criteria": [
+      "default voice, add no personal sadness",
+      "add a modest and useful hint of personal sadness",
+      "add a distinct amount of personal sadness",
+      "add strong and clearly audible personal sadness",
+      "add intense personal sadness only when unmistakably invited"
+    ]
+  },
+  "calm": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Add calming delivery when it helps soothe a listener. Ordinary steady speech needs no calming cue.",
+    "criteria": [
+      "default voice, add no active reassurance",
+      "add a modest and useful hint of active reassurance",
+      "add a distinct amount of active reassurance",
+      "add strong and clearly audible active reassurance",
+      "add intense active reassurance only when unmistakably invited"
+    ]
+  },
+  "angry": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A firm boundary, direct instructions, danger or discussed anger do not imply the speaker sounds angry.",
+    "criteria": [
+      "default voice, add no outward anger",
+      "add a modest and useful hint of outward anger",
+      "add a distinct amount of outward anger",
+      "add strong and clearly audible outward anger",
+      "add intense outward anger only when unmistakably invited"
+    ]
+  },
+  "scared": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A composed warning about danger can use urgency without fear.",
+    "criteria": [
+      "default voice, add no audible fear",
+      "add a modest and useful hint of audible fear",
+      "add a distinct amount of audible fear",
+      "add strong and clearly audible audible fear",
+      "add intense audible fear only when unmistakably invited"
+    ]
+  },
+  "confused": {
+    "type": "score",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A clearly phrased question for information alone does not require confusion.",
+    "criteria": [
+      "default voice, add no audible perplexity",
+      "add a modest and useful hint of audible perplexity",
+      "add a distinct amount of audible perplexity",
+      "add strong and clearly audible audible perplexity",
+      "add intense audible perplexity only when unmistakably invited"
+    ]
+  }
+}

@@ -36,7 +36,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="LanguagePacks/*.json" LogicalName="LanguagePacks.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="VoiceExpressionQuestions.json" LogicalName="VoiceExpressionQuestions.json" />
+    <EmbeddedResource Include="VoiceExpressionQuestions.json;VoiceExpressionJev2Questions.json;VoiceExpressionJev2Calibration.json"
+                      LogicalName="%(Filename)%(Extension)" />
     <None Include="SidechatModel/*.onnx;SidechatModel/*.json;SidechatModel/*.md;SidechatFirstContactModel/*.onnx" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="SidechatFirstContactModel/vocab.txt" Condition="Exists('SidechatFirstContactModel/vocab.txt')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Accounts/password-blocklist.txt" LogicalName="Harness.Server.Accounts.password-blocklist.txt" />

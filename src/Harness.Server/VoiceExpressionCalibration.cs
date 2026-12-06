@@ -8,7 +8,7 @@ internal sealed class VoiceExpressionCalibration
     private readonly double _deadzone;
     private readonly Dictionary<string, double> _neutral = new(StringComparer.Ordinal);
 
-    internal VoiceExpressionCalibration(IConfigurationSection settings, IEnumerable<(string Name, bool Signed)> axes)
+    internal VoiceExpressionCalibration(IConfiguration settings, IEnumerable<(string Name, bool Signed)> axes)
     {
         _gain = Read(settings, "Gain", 1, 0, 1);
         _biasMix = Read(settings, "BiasMix", 0, 0, 1);

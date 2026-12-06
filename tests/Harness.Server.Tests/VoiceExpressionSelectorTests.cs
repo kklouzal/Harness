@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
@@ -10,6 +11,7 @@ public sealed class VoiceExpressionSelectorTests
 {
     private const string FirstReply = "Let's walk through it together.";
     private const string ValidValence = "\"valence\":{\"type\":\"score\",\"score\":0.5}";
+    private const double Jev2WeakProjectionBoundary = 1.4585236582072028;
     private const string ValidAnswers = """
         {"answers":{
           "valence":{"type":"score","score":0.5},
@@ -78,6 +80,78 @@ public sealed class VoiceExpressionSelectorTests
     {
         Assert.Null(await EvaluateAsync("""{"answers":{"valence":{"type":"score","score":0.5}}}"""));
         Assert.Null(await EvaluateAsync(ValidAnswers.Replace("\"answers\":{", "\"answers\":{},\"answers\":{", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Jev2UsesThePinnedQuestionsAndOmitsAWeakRoutineDecision()
+    {
+        using var questionsStream = typeof(VoiceExpressionSelector).Assembly.GetManifestResourceStream(
+            "VoiceExpressionJev2Questions.json")!;
+        Assert.Equal("5BCCFB56E719EDB29D1AC6792959F0AD621C9D3A384937DFE05B51FE281A886C",
+            Convert.ToHexString(SHA256.HashData(questionsStream)));
+        questionsStream.Position = 0;
+        using var expectedQuestions = JsonDocument.Parse(questionsStream);
+        using var handler = new DecisionHandler(Jev2RoutineAnswer(), async (request, token) =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal("jev-style-2b-decision-v4", body.RootElement.GetProperty("model").GetString());
+            Assert.True(JsonElement.DeepEquals(expectedQuestions.RootElement, body.RootElement.GetProperty("questions")));
+        });
+
+        var selector = CreateSelector(handler, variant: "jev2", model: null);
+        Assert.Null(await selector.SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Jev2GuardKeepsAStrongerSignedChangeOrAnyPositiveUnipolarChange()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var boundary = new DecisionHandler(Jev2RoutineAnswer(projection: Jev2WeakProjectionBoundary), null);
+        using var strong = new DecisionHandler(Jev2RoutineAnswer(projection: Math.BitDecrement(Jev2WeakProjectionBoundary)), null);
+        using var unipolar = new DecisionHandler(Jev2RoutineAnswer(calm: 0.30), null);
+
+        Assert.Null(await CreateSelector(boundary, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
+        var signed = Assert.IsType<ProviderZonosExpression>(
+            await CreateSelector(strong, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
+        Assert.True(signed.Projection < -0.10);
+        Assert.NotNull(signed.Chatty);
+        var positive = Assert.IsType<ProviderZonosExpression>(
+            await CreateSelector(unipolar, variant: "jev2", model: "jev-style-2b-decision-v4").SelectAsync(Reply(), FirstReply, token));
+        Assert.True(positive.Calm is > 0 and < 0.01);
+        Assert.NotNull(positive.Chatty);
+    }
+
+    [Fact]
+    public async Task DefaultModeDoesNotOmitSmallSignedChanges()
+    {
+        var answer = ScoreAnswer(new Dictionary<string, double>
+        {
+            ["valence"] = 2.02,
+            ["arousal"] = 2,
+            ["projection"] = 2,
+            ["pace"] = 2,
+            ["chatty"] = 2,
+            ["lively"] = 2,
+            ["hesitant"] = 2,
+            ["happy"] = 0,
+            ["sad"] = 0,
+            ["calm"] = 0,
+            ["angry"] = 0,
+            ["scared"] = 0,
+            ["confused"] = 0,
+        });
+        using var handler = new DecisionHandler(answer, null);
+        var current = Assert.IsType<ProviderZonosExpression>(
+            await CreateSelector(handler).SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken));
+        Assert.Equal(0.01, current.Valence!.Value, 12);
+        Assert.Null(current.Calm);
+    }
+
+    [Fact]
+    public void Jev2CannotBeCombinedWithAnUnmatchedNativeModel()
+    {
+        using var handler = new DecisionHandler(Jev2RoutineAnswer(), null);
+        Assert.Throws<InvalidOperationException>(() => CreateSelector(handler, variant: "jev2", model: "kev-latest"));
     }
 
     [Theory]
@@ -155,13 +229,44 @@ public sealed class VoiceExpressionSelectorTests
         return await CreateSelector(handler).SelectAsync(Reply(), FirstReply, token);
     }
 
-    private static VoiceExpressionSelector CreateSelector(DecisionHandler handler, int? slots = null, int? deadline = null)
+    // Native ordinal scores from the synthetic plain-reading CH15 Jev2 receipt.
+    private static string Jev2RoutineAnswer(double projection = 1.946140452592542, double calm = 0.2770183754416107)
+    {
+        var scores = new Dictionary<string, double>
+        {
+            ["valence"] = 2.016241294327091,
+            ["arousal"] = 1.9336072831154891,
+            ["projection"] = projection,
+            ["pace"] = 1.907591952045467,
+            ["chatty"] = 1.5099451684131093,
+            ["lively"] = 1.9703901586756487,
+            ["hesitant"] = 1.8821469940250861,
+            ["happy"] = 0.14492120597091027,
+            ["sad"] = 0.032674647714638044,
+            ["calm"] = calm,
+            ["angry"] = 0.03902263502744681,
+            ["scared"] = 0.042244752116657264,
+            ["confused"] = 0.22671463884101023,
+        };
+        return ScoreAnswer(scores);
+    }
+
+    private static string ScoreAnswer(Dictionary<string, double> scores) =>
+        JsonSerializer.Serialize(new
+        {
+            answers = scores.ToDictionary(pair => pair.Key,
+            pair => new { type = "score", score = pair.Value })
+        });
+
+    private static VoiceExpressionSelector CreateSelector(DecisionHandler handler, int? slots = null, int? deadline = null,
+        string? variant = null, string? model = "test-decision-model")
     {
         IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused",
             ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
-            ["Channels:VoiceExpression:Model"] = "test-decision-model",
+            ["Channels:VoiceExpression:Variant"] = variant,
+            ["Channels:VoiceExpression:Model"] = model,
             ["Channels:VoiceExpression:MaxConcurrentDecisions"] = slots?.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["Channels:VoiceExpression:DeadlineMilliseconds"] = deadline?.ToString(System.Globalization.CultureInfo.InvariantCulture),
         }).Build();

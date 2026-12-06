@@ -146,11 +146,12 @@ are independent of the binding's Allowed Users and agent-name trigger options.
 | Key | Default | Accepted range | Meaning |
 | --- | --- | --- | --- |
 | `Channels:VoiceExpression:Endpoint` | unset | HTTP(S) URL | Complete URL of a self-hosted typed decision endpoint for opted-in Zonos voice replies. |
-| `Channels:VoiceExpression:Model` | unset | model identifier | Optional model requested from the decision endpoint. |
+| `Channels:VoiceExpression:Variant` | `canonical` | `canonical` or `jev2` | Use the canonical question set or the experimental Jev-Style 2B-v4 question set and its fixed calibration. |
+| `Channels:VoiceExpression:Model` | unset | model identifier | Optional model requested from the decision endpoint. The Jev2 variant requests `jev-style-2b-decision-v4`. |
 | `Channels:VoiceExpression:DeadlineMilliseconds` | `1000` | `1`–`1000` | Deadline for optional context lookup and decision. |
 | `Channels:VoiceExpression:MaxConcurrentDecisions` | `1` | `1` or `2` | Maximum locally outstanding requests to the decision backend. Further replies use the voice default. Cancelling a request can leave inference running on the backend. |
-| `Channels:VoiceExpression:Calibration:Gain`, `:BiasMix`, `:Deadzone` | `1`, `0`, `0` | gain and mix `0`–`1`, deadzone `[0,1)` | Continuous adjustment after mapping scores to native expression ranges. Use fitted values when enabling a model. |
-| `Channels:VoiceExpression:Calibration:Neutral:<control>` | `0` | Native range of the named control | Median output for that model and control on the neutral part of the development set. |
+| `Channels:VoiceExpression:Calibration:Gain`, `:BiasMix`, `:Deadzone` | `1`, `0`, `0` | gain and mix `0`–`1`, deadzone `[0,1)` | Continuous adjustment for the canonical variant after mapping scores to native expression ranges. |
+| `Channels:VoiceExpression:Calibration:Neutral:<control>` | `0` | Native range of the named control | Canonical-variant median output for the named control on the neutral part of the development set. |
 | `Channels:VoiceContext:TranscriptRetentionMinutes` | `30` | `1`–`1440` | Recent transcript retention window. |
 | `Channels:VoiceContext:DepartedParticipantRetentionMinutes` | `10` | `0`–`1440` | How long a departed participant remains in the live roster; zero removes it immediately. |
 | `Channels:VoiceContext:MaxTranscriptsPerChannel` | `2000` | `1`–`100000` | Maximum retained transcript entries in one channel. |
