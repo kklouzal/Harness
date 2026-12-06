@@ -82,13 +82,12 @@ public sealed class EsphomeVoiceManagementTests
             ["ConnectionStrings:Postgres"] = cs,
             ["VoiceDevices:AllowedNetworks"] = "192.168.241.201/32",
         }).Build(), key);
-        try
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            UPDATE users SET role='User' WHERE id=@owner OR id=@other
+            """, ("owner", owner.Id), ("other", other.Id));
+        await using (var ownerApp = new DatabaseApplicationFactory(cs, owner with { Role = AccountRoles.User }, configureServices: Configure))
+        await using (var otherApp = new DatabaseApplicationFactory(cs, other with { Role = AccountRoles.User }, configureServices: Configure))
         {
-            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
-                UPDATE users SET role='User' WHERE id=@owner OR id=@other
-                """, ("owner", owner.Id), ("other", other.Id));
-            await using var ownerApp = new DatabaseApplicationFactory(cs, owner with { Role = AccountRoles.User }, configureServices: Configure);
-            await using var otherApp = new DatabaseApplicationFactory(cs, other with { Role = AccountRoles.User }, configureServices: Configure);
             using var ownerClient = ownerApp.CreateClient();
             using var otherClient = otherApp.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(ownerClient);
@@ -261,12 +260,6 @@ public sealed class EsphomeVoiceManagementTests
                 response.EnsureSuccessStatusCode();
                 return (await response.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("id").GetGuid();
             }
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(cs, owner.Id, other.Id);
-            await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs,
-                "DELETE FROM channel_accounts WHERE id=@account", ("account", accountId));
         }
 
         void Configure(IServiceCollection services)
