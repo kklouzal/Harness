@@ -1,0 +1,4 @@
+# ESPHome native API, including the upstream Noise implementation and voice callbacks.
+aioesphomeapi==46.33.0
+# Reference WebRTC VAD bindings with binary wheels for deployed Linux and development Windows.
+webrtcvad-wheels==2.0.14.post1

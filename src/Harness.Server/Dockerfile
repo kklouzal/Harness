@@ -434,6 +434,18 @@ RUN cd /snapshot \
     && printf 'commit=%s\nfiles=%s\n' "$commit" "$(find . -type f | wc -l)" > .harness-source-snapshot \
     && chmod -R a=rX /snapshot
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS esphome-adapter
+COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
+COPY src/Harness.EsphomeAdapter/requirements.txt /tmp/esphome-requirements.txt
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get upgrade -y --with-new-pkgs \
+    && apt-get install -y --no-install-recommends ca-certificates python3-venv \
+    && python3 -m venv /opt/harness-esphome \
+    && /opt/harness-esphome/bin/python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/esphome-requirements.txt \
+    && harness-record-container-packages apt \
+    && rm -rf /var/lib/apt/lists/*
+COPY src/Harness.EsphomeAdapter/bridge.py /opt/harness-esphome/bridge.py
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
@@ -447,6 +459,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
         ffmpeg \
         git \
         libgssapi-krb5-2 \
+        python3 \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .
@@ -472,6 +485,8 @@ COPY --from=cloak-supervisor /usr/share/harness/package-audit /usr/share/harness
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
 COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
+COPY --from=esphome-adapter /opt/harness-esphome /opt/harness-esphome
+COPY --from=esphome-adapter /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/esphome-adapter
 COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
 COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion
 COPY --from=source-snapshot /snapshot /usr/share/harness/source

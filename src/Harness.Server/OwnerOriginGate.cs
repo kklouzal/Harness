@@ -155,7 +155,7 @@ internal sealed class OwnerOriginGate
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Refused {Count} owner API request(s) since the last report; latest {Code} {Method} {Path}.",
-                count, code, context.Request.Method, context.Request.Path.Value);
+                count, code, context.Request.Method, ApiProxyKeyGate.PathForLog(context.Request.Path));
     }
 }
 

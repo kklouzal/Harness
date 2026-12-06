@@ -20,11 +20,11 @@ const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const script = path.join(repository, 'deploy/nginx-proxy-key.sh');
 const includePath = '/run/harness-proxy-key.conf';
 const source = await readFile(path.join(repository, 'deploy/nginx.conf'), 'utf8');
-const apiLocation = source.match(/location \/api\/ \{([^}]*)\}/)?.[1];
-assert.ok(apiLocation?.includes(`include ${includePath};`), 'the /api location includes the rendered key');
-assert.equal(source.split(includePath).length, 2, 'the key is included exactly once, in the /api location');
+assert.equal(source.split(includePath).length, 2, 'the web proxy includes the rendered key exactly once');
 const nginxExecutable = process.env.HARNESS_TEST_NGINX_EXECUTABLE || 'nginx';
 const key = 'Kx9_-+/=' + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX';
+const audioTicket = 'A'.repeat(64);
+const failedAudioTicket = 'B'.repeat(64);
 const temporary = await mkdtemp(path.join(tmpdir(), 'harness-proxy-key-'));
 await chmod(temporary, 0o700);
 
@@ -50,6 +50,10 @@ const upstream = http.createServer((request, response) => {
   seen.push({ url: request.url, names, values, identity });
   request.resume();
   request.once('end', () => {
+    if (request.url.endsWith(failedAudioTicket)) {
+      response.destroy();
+      return;
+    }
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end('{}');
   });
@@ -134,12 +138,12 @@ try {
     .replace('listen 80;', `listen 127.0.0.1:${port};`)
     .replace('listen 8443 ssl;', `listen 127.0.0.1:${tlsPort} ssl;`)
     .replace('/run/harness-tls/tls-active.conf', rejectHandshake)
-    .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
+    .replaceAll('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace(includePath, include)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
     .replace('/usr/share/nginx/html', path.join(repository, 'web/public'));
   const document = include => `daemon off;\nmaster_process off;\npid ${temporary}/nginx.pid;\n` +
-    `error_log stderr;\nevents { worker_connections 32; }\nhttp { access_log off; ` +
+    `error_log stderr;\nevents { worker_connections 32; }\nhttp { access_log ${temporary}/access.log combined; ` +
     `client_body_temp_path ${temporary}/body; proxy_temp_path ${temporary}/proxy;\n${configuration(include)}\n}\n`;
 
   // Without the rendered file (a container whose entrypoint did not render it), NGINX refuses to start.
@@ -194,6 +198,18 @@ try {
   assert.equal(seen.length, beforeFamily, 'a companion route reached the server through the web proxy');
   assert.equal(await raw(port, '/api/companions', forged), 200, 'only the exact family is refused');
   assert.deepEqual(seen.at(-1).identity, [], 'identity headers must never be forwarded to owner routes');
+  for (const family of ['/api/voice-device-audio', '/API/VOICE-DEVICE-AUDIO', '/api/%76oice-device-audio']) {
+    assert.equal(await raw(port, `${family}/${audioTicket}`, [...forged, 'X-Harness-Proxy-Key: forged']), 200);
+    assert.deepEqual(seen.at(-1).values, [key], 'audio tickets still pass the owner proxy gate');
+    assert.deepEqual(seen.at(-1).identity, [], 'audio tickets cannot carry client-supplied machine identity');
+  }
+  assert.equal(await raw(port, `/api/voice-device-audio/${failedAudioTicket}`, []), 502);
+  const accessLog = await readFile(path.join(temporary, 'access.log'), 'utf8');
+  assert.match(accessLog, /\/api\/settings/, 'ordinary requests retain their access log');
+  for (const ticket of [audioTicket, failedAudioTicket]) {
+    assert.ok(!accessLog.includes(ticket), 'audio ticket leaked to the access log');
+    assert.ok(!diagnostics.includes(ticket), 'audio ticket leaked to the error log');
+  }
   await assert.rejects(new Promise((resolve, reject) => {
     const socket = tls.connect({ host: '127.0.0.1', port: tlsPort, rejectUnauthorized: false });
     socket.once('secureConnect', () => { socket.destroy(); resolve(); });

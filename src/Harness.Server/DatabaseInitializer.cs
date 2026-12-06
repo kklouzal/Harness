@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 47;
+    internal const int SchemaVersion = 48;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3918,6 +3918,10 @@ internal sealed class DatabaseInitializer(
         // Schema 47: a team wait may name the members it waits for (SubagentSchema.WaitMembersSql), after schema 46's step.
         await using (var waitMembers = new NpgsqlCommand(SubagentSchema.WaitMembersSql, connection, transaction))
             await waitMembers.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 48: private voice devices and the captured per-run origin.
+        await using (var voiceDevices = new NpgsqlCommand(
+            EsphomeVoiceStore.SchemaSql + ActiveMemoryCalibrationRequestSchema.VoiceDevicesSql, connection, transaction))
+            await voiceDevices.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

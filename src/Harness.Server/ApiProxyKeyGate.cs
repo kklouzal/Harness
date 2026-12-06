@@ -20,6 +20,7 @@ internal sealed partial class ApiProxyKeyGate
     internal const string CompanionConfigurationKey = "ApiAccess:CompanionProxyKey";
     internal const string CompanionHeaderName = "X-Harness-Companion-Proxy-Key";
     internal const string CompanionFamily = "/api/companion";
+    internal const string VoiceDeviceAudioFamily = "/api/voice-device-audio";
     internal const int MinimumLength = 32;
     internal const int MaximumLength = 512;
     private static readonly string[] ExemptPaths = ["/api/health/live", "/api/health/ready"];
@@ -87,6 +88,11 @@ internal sealed partial class ApiProxyKeyGate
         return value.Length == CompanionFamily.Length || value[CompanionFamily.Length] == '/';
     }
 
+    internal static string? PathForLog(PathString path) =>
+        path.StartsWithSegments(VoiceDeviceAudioFamily, StringComparison.OrdinalIgnoreCase)
+            ? VoiceDeviceAudioFamily + "/[redacted]"
+            : path.Value;
+
     internal bool Admits(HttpRequest request)
     {
         if (IsExempt(request.Path)) return true;
@@ -126,7 +132,7 @@ internal sealed partial class ApiProxyKeyGate
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Rejected {Count} API request(s) without a valid proxy key since the last report; latest {Method} {Path} from {RemoteAddress}.",
-                count, context.Request.Method, context.Request.Path.Value, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+                count, context.Request.Method, PathForLog(context.Request.Path), context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
     }
 
     [GeneratedRegex(@"\A[A-Za-z0-9+/=_-]{32,512}\z", RegexOptions.CultureInvariant)]

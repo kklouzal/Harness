@@ -428,8 +428,14 @@ internal sealed partial class ActiveMemoryService(
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT a.id, a.active_memory, a.active_memory_summarize, a.active_memory_past_conversations,
-                   b.id IS NOT NULL, COALESCE(b.active_memory, FALSE), b.active_memory_summarize, COALESCE(b.multi_user, FALSE),
-                   COALESCE(b.disabled_tools, '{}'), COALESCE(b.channel_mode, 'text'),
+                   b.id IS NOT NULL OR r.esphome_voice_device_id IS NOT NULL,
+                   COALESCE(r.esphome_voice_active_memory, b.active_memory, FALSE),
+                   CASE WHEN r.esphome_voice_device_id IS NOT NULL
+                        THEN r.esphome_voice_active_memory_summarize ELSE b.active_memory_summarize END,
+                   COALESCE(b.multi_user, FALSE),
+                   CASE WHEN r.esphome_voice_device_id IS NOT NULL
+                        THEN COALESCE(r.disabled_tools, '{}') ELSE COALESCE(b.disabled_tools, '{}') END,
+                   CASE WHEN r.esphome_voice_device_id IS NOT NULL THEN 'voice' ELSE COALESCE(b.channel_mode, 'text') END,
                    COALESCE(b.allow_memory_lookups, FALSE),
                    COALESCE(r.request_id LIKE 'wake:%', FALSE) OR EXISTS (SELECT 1 FROM conversation_wakes wake
                        WHERE wake.delivered_run_id = r.id AND wake.delivery_kind = 'turn'),

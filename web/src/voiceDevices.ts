@@ -1,0 +1,61 @@
+import { isRecord, isUuid } from './jsonValues.ts'
+import type { BindingSummarize } from './activeMemory.ts'
+
+export type VoiceDevice = {
+  id: string
+  revision: string
+  name: string
+  host: string
+  port: number
+  agentId: string
+  conversationId: string
+  enabled: boolean
+  disabledTools: string[]
+  activeMemory: boolean
+  activeMemorySummarize: BindingSummarize
+  stopPhrases: string[]
+  hasEncryptionKey: boolean
+  status: string
+  lastError: string | null
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
+const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText)
+
+export function decodeVoiceDevice(value: unknown): VoiceDevice {
+  if (!isRecord(value) || !isUuid(value.id) || !isUuid(value.revision) || !isText(value.name) || !isText(value.host)
+      || typeof value.port !== 'number' || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535
+      || !isUuid(value.agentId) || !isUuid(value.conversationId) || typeof value.enabled !== 'boolean'
+      || !isTextList(value.disabledTools) || typeof value.activeMemory !== 'boolean'
+      || (value.activeMemorySummarize !== 'agent' && value.activeMemorySummarize !== 'on' && value.activeMemorySummarize !== 'off')
+      || !isTextList(value.stopPhrases) || typeof value.hasEncryptionKey !== 'boolean' || !isText(value.status)
+      || (value.lastError !== null && value.lastError !== undefined && typeof value.lastError !== 'string')) {
+    throw new Error('Voice satellite data is invalid.')
+  }
+  return {
+    id: value.id, revision: value.revision, name: value.name, host: value.host, port: value.port, agentId: value.agentId,
+    conversationId: value.conversationId, enabled: value.enabled, disabledTools: value.disabledTools,
+    activeMemory: value.activeMemory, activeMemorySummarize: value.activeMemorySummarize,
+    stopPhrases: value.stopPhrases, hasEncryptionKey: value.hasEncryptionKey, status: value.status,
+    lastError: value.lastError ?? null,
+  }
+}
+
+export function decodeVoiceDevices(value: unknown): VoiceDevice[] {
+  if (!isRecord(value) || !Array.isArray(value.devices)) throw new Error('Voice satellite list is invalid.')
+  const devices = value.devices.map(decodeVoiceDevice)
+  if (new Set(devices.map(device => device.id)).size !== devices.length) throw new Error('Voice satellite list contains duplicate entries.')
+  return devices
+}
+
+export function voiceDeviceStatus(device: VoiceDevice): { label: string; tone: 'good' | 'warn' | 'muted' } {
+  if (!device.enabled) return { label: 'Disabled', tone: 'muted' }
+  switch (device.status) {
+    case 'ready': return { label: 'Ready', tone: 'good' }
+    case 'connecting': return { label: 'Connecting', tone: 'muted' }
+    case 'offline': return { label: 'Offline', tone: 'warn' }
+    case 'error': return { label: 'Error', tone: 'warn' }
+    case 'unavailable': return { label: 'Unavailable', tone: 'warn' }
+    default: return { label: 'Status unknown', tone: 'muted' }
+  }
+}

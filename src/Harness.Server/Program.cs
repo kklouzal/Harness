@@ -36,6 +36,8 @@ if (args.Length > 0 && args[0] == RootRotatorHost.InvocationArgument)
 }
 
 var builder = WebApplication.CreateBuilder(args);
+// Framework request-start/finish messages include the unredacted URL, which can carry voice-reply audio tickets.
+builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
@@ -188,6 +190,11 @@ builder.Services.AddSingleton<IProviderPlugin, StableAudioSoundEffectsProviderAd
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();
+builder.Services.AddSingleton<EsphomeVoiceStore>();
+builder.Services.AddSingleton<EsphomeVoicePresence>();
+builder.Services.AddSingleton<EsphomeVoiceTurns>();
+builder.Services.AddSingleton<EsphomeReplyAudio>();
+builder.Services.AddHostedService<EsphomeVoiceRuntime>();
 builder.Services.AddSingleton<ProviderImageGenerationService>();
 builder.Services.AddSingleton<ProviderAudioGenerationService>();
 builder.Services.AddSingleton<AudioSourceResolver>();
@@ -799,6 +806,8 @@ app.MapHttpsAutomation();
 app.MapCompanion();
 app.MapCompanionOwner();
 app.MapDeviceProtections();
+app.MapEsphomeVoiceDevices();
+EsphomeReplyAudio.MapEsphomeReplyAudio(app);
 app.MapSshEndpoints();
 app.MapFeedback();
 app.MapNodes();

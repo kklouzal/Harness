@@ -657,6 +657,7 @@ internal sealed class RunWorker(
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'running' AND r.provider_wait_since IS NOT NULL
                   AND r.provider_wait_resume_at <= clock_timestamp()
+                  AND {EsphomeVoiceTurns.OriginCurrentSql}
                 ORDER BY r.created_at, r.id
                 FOR NO KEY UPDATE OF r SKIP LOCKED
                 LIMIT 1
@@ -682,6 +683,7 @@ internal sealed class RunWorker(
                       )
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'queued' AND NOT EXISTS (SELECT 1 FROM resumed)
+                  AND {EsphomeVoiceTurns.OriginCurrentSql}
                   -- Channel-originated work starts only while the route that admitted it is live (spec 10.3).
                   AND (r.channel_origin_event_id IS NULL OR EXISTS (
                       SELECT 1 FROM channel_inbound_events origin
@@ -718,7 +720,10 @@ internal sealed class RunWorker(
                 node_scope = COALESCE(r.node_scope, (SELECT scope FROM harness_node_selection(r.owner_user_id, r.conversation_id))),
                 -- Its channel tool switches (ChannelToolSwitches) and, in a multi-user conversation, the memory retrieval
                 -- tools (MultiUserMemoryLookups), kept the same way.
-                disabled_tools = COALESCE(r.disabled_tools, harness_run_tool_exclusions(r.owner_user_id, r.conversation_id))
+                disabled_tools = COALESCE(r.disabled_tools,
+                    (SELECT voice.disabled_tools FROM esphome_voice_devices voice
+                     WHERE voice.owner_user_id=r.owner_user_id AND voice.conversation_id=r.conversation_id),
+                    harness_run_tool_exclusions(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
@@ -779,6 +784,11 @@ internal sealed class RunWorker(
     internal const string ExecutionAuthoritySql = $"""
         run.status='running'
         AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
+        AND (run.esphome_voice_device_id IS NULL OR EXISTS (
+            SELECT 1 FROM esphome_voice_devices voice
+            WHERE voice.id=run.esphome_voice_device_id AND voice.owner_user_id=run.owner_user_id
+              AND voice.revision=run.esphome_voice_revision AND voice.enabled
+              AND voice.conversation_id=run.conversation_id))
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child WHERE child.id=run.id AND
                 (NOT harness_activation_live(child.id) OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
         AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
@@ -5984,7 +5994,7 @@ internal sealed class RunWorker(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
-            claim.IsSubagent, cancellationToken);
+            claim.IsSubagent, cancellationToken, claim.Id);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);

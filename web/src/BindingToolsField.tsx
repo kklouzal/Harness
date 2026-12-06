@@ -3,7 +3,7 @@
 import { useId } from 'react'
 import { bindingDisabledTools, groupBindingTools, type BindingTool } from './channelManagement.ts'
 
-export function BindingToolsField({ tools, error, retry, disabled, onChange }: {
+export function BindingToolsField({ tools, error, retry, disabled, onChange, help }: {
   /** Null until the catalog loads, or when it could not be read (`error`). */
   tools: BindingTool[] | null
   error: string | null
@@ -11,6 +11,7 @@ export function BindingToolsField({ tools, error, retry, disabled, onChange }: {
   /** The switched-off tool names. */
   disabled: readonly string[]
   onChange: (disabled: string[]) => void
+  help?: string
 }) {
   const id = useId()
   const set = (names: readonly string[], on: boolean) => {
@@ -20,7 +21,7 @@ export function BindingToolsField({ tools, error, retry, disabled, onChange }: {
   }
   return <fieldset aria-describedby={`${id}-help`} className="channel-binding-tools">
     <legend>Tools</legend>
-    <small id={`${id}-help`}>Switch off tools this channel’s agent should not have. They are left out of its tool list and refused if it tries them anyway. MCP tools are not listed here: the conversation’s MCP selection controls them.</small>
+    <small id={`${id}-help`}>{help ?? 'Switch off tools this channel’s agent should not have. They are left out of its tool list and refused if it tries them anyway. MCP tools are not listed here: the conversation’s MCP selection controls them.'}</small>
     {error && <div className="error" role="alert"><span>The tool list could not be read: {error} Saving keeps this binding’s current tools.</span><button onClick={retry} type="button">Retry</button></div>}
     {!tools && !error && <p className="muted" role="status">Loading tools…</p>}
     {tools && <>
