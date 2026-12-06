@@ -88,12 +88,6 @@ public sealed class VoiceExpressionSelectorTests
     {
         var limit = configuredLimit ?? 1;
         var token = TestContext.Current.CancellationToken;
-        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused",
-            ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
-            ["Channels:VoiceExpression:MaxConcurrentDecisions"] = configuredLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        }).Build();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         using var handler = new DecisionHandler(ValidAnswers, async (_, ct) =>
@@ -101,13 +95,13 @@ public sealed class VoiceExpressionSelectorTests
             Interlocked.Increment(ref calls);
             await release.Task.WaitAsync(ct);
         });
-        var selector = new VoiceExpressionSelector(configuration, new DecisionClients(handler), new ChannelVoiceOutboxStore(configuration));
+        var selector = CreateSelector(handler, slots: configuredLimit);
         var active = new List<Task<ProviderZonosExpression?>>(limit);
         try
         {
             for (var index = 0; index < limit; index++)
-                active.Add(selector.SelectAsync(Item(), FirstReply, token));
-            Assert.Null(await selector.SelectAsync(Item(), FirstReply, token));
+                active.Add(selector.SelectAsync(Reply(), FirstReply, token));
+            Assert.Null(await selector.SelectAsync(Reply(), FirstReply, token));
             Assert.Equal(limit, Volatile.Read(ref calls));
         }
         finally
@@ -118,29 +112,64 @@ public sealed class VoiceExpressionSelectorTests
             Assert.All(results, result => Assert.NotNull(result));
         }
 
-        Assert.NotNull(await selector.SelectAsync(Item(), FirstReply, token));
+        Assert.NotNull(await selector.SelectAsync(Reply(), FirstReply, token));
         Assert.Equal(limit + 1, Volatile.Read(ref calls));
 
-        static ChannelVoiceOutboxItem Item() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1,
-            new("server", "room"), FirstReply, BindingActive: true);
+    }
+
+    [Fact]
+    public async Task DeadlineCancelsTheOptionalRequestAndMakesTheSlotAvailableAgain()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var calls = 0;
+        var expired = false;
+        using var handler = new DecisionHandler(ValidAnswers, async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) != 1) return;
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                expired = true;
+                throw;
+            }
+        });
+        var selector = CreateSelector(handler, deadline: 200);
+
+        Assert.Null(await selector.SelectAsync(Reply(), FirstReply, token));
+        Assert.True(expired);
+        Assert.NotNull(await selector.SelectAsync(Reply(), FirstReply, token));
+        Assert.Equal(2, Volatile.Read(ref calls));
+
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => selector.SelectAsync(Reply(), FirstReply, caller.Token));
+        Assert.Equal(2, Volatile.Read(ref calls));
     }
 
     private static async Task<ProviderZonosExpression?> EvaluateAsync(string answer,
         Func<HttpRequestMessage, CancellationToken, Task>? inspectRequest = null)
     {
         var token = TestContext.Current.CancellationToken;
+        using var handler = new DecisionHandler(answer, inspectRequest);
+        return await CreateSelector(handler).SelectAsync(Reply(), FirstReply, token);
+    }
+
+    private static VoiceExpressionSelector CreateSelector(DecisionHandler handler, int? slots = null, int? deadline = null)
+    {
         IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused",
             ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
             ["Channels:VoiceExpression:Model"] = "test-decision-model",
+            ["Channels:VoiceExpression:MaxConcurrentDecisions"] = slots?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["Channels:VoiceExpression:DeadlineMilliseconds"] = deadline?.ToString(System.Globalization.CultureInfo.InvariantCulture),
         }).Build();
-        using var handler = new DecisionHandler(answer, inspectRequest);
-        var selector = new VoiceExpressionSelector(configuration, new DecisionClients(handler), new ChannelVoiceOutboxStore(configuration));
-        var item = new ChannelVoiceOutboxItem(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1,
-            new("server", "room"), FirstReply, BindingActive: true);
-        return await selector.SelectAsync(item, FirstReply, token);
+        return new VoiceExpressionSelector(configuration, new DecisionClients(handler), new ChannelVoiceOutboxStore(configuration));
     }
+
+    private static ChannelVoiceOutboxItem Reply() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1,
+        new("server", "room"), FirstReply, BindingActive: true);
 
     private sealed class DecisionClients(HttpMessageHandler handler) : IHttpClientFactory
     {
