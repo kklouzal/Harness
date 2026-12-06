@@ -66,9 +66,9 @@ python3 scripts/voice-admission-replay.py score-sidechat \
 
 Compare the number of correct unnamed wakes and false wakes per room-hour at the frozen threshold. Explicit calls bypass the candidate and are excluded from these counts. Report unknown wakes and the session-level paired intervals alongside point results. The historical target for false wakes attributable to unnamed admission was under 0.1 per hour. Consider the uncertainty of both false-wake rates and recall. A confidence interval overlapping zero for the difference leaves parity unresolved.
 
-### Compare with the current Audience rule
+### Compare with the pre-cutover Audience rule
 
-The default comparison uses the recorded admission decision. For sessions that span changes in admission policy, also evaluate a single version of the current rule at the applicable threshold. Export the reference sidecar from the same retained corpus. Keep it private and use it only with the native rule exporter. It can include reply text that had not finished playing at the time of an utterance.
+The default comparison uses the recorded admission decision. For sessions that span changes in admission policy, evaluate the pinned pre-cutover rule at the applicable threshold. Export the reference sidecar from the same retained corpus. Keep it private and use it only with the native rule exporter. It can include reply text that had not finished playing at the time of an utterance.
 
 ```sh
 psql -X \
@@ -84,7 +84,7 @@ HARNESS_VOICE_REPLAY_SCENES="$replay_dir/scenes.jsonl" \
   --filter-method 'Harness.Server.Tests.AudiencePrivateParityTests.ExportVoiceReplayBaseline'
 ```
 
-The legacy native Audience oracle and its source are in commit `9761417a`. Use a detached worktree and a securely scoped pre-migration export when reproducing historical comparisons. The current exporter reads committed decisions directly.
+The legacy native Audience oracle and its source are in commit `9761417a`. Run the test command from a detached worktree at that commit and use a securely scoped pre-migration export when reproducing historical comparisons. The current exporter reads committed decisions directly.
 
 
 To evaluate a model-only replacement, use `--policy reference` with this native baseline. It applies the existing crowd, playback, and third-person guards to the candidate and preserves the question shortcut when inference succeeds. Use `--policy reference-first` to evaluate moving that shortcut before inference, including when a continuation limit skips scoring. Use `--policy reference-gates` to measure the candidate with the same guards and without the shortcut. Keep the chosen policy fixed for the holdout.

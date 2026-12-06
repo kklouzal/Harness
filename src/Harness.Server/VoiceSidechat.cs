@@ -53,7 +53,7 @@ internal static class VoiceSidechatPolicy
     internal static bool IsFirstContactCandidate(ShadowScene reference, int? speechMilliseconds)
     {
         if (speechMilliseconds is null or < MinimumFirstContactSpeechMilliseconds
-            || reference.RosterSource != AudienceRosterSource.Presence
+            || reference.RosterSource != ChannelReplyRosterSource.Presence
             || reference.CrowdOrNone.Present is null || reference.CrowdOrNone.Speakers != 0)
             return false;
 

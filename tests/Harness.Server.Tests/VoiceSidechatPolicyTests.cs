@@ -102,7 +102,7 @@ public sealed class VoiceSidechatPolicyTests
     public void FirstContactWordCutoffUsesPythonWhitespace(int words, string separator, bool eligible)
     {
         var text = "\t " + string.Join(separator + separator, Enumerable.Repeat("word", words)) + " \n";
-        var scene = Reference(text) with { RosterSource = AudienceRosterSource.Presence, Crowd = new(0, 0, false) };
+        var scene = Reference(text) with { RosterSource = ChannelReplyRosterSource.Presence, Crowd = new(0, 0, false) };
 
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, 10_000));
     }
@@ -116,7 +116,7 @@ public sealed class VoiceSidechatPolicyTests
     {
         var scene = Reference(string.Join(' ', Enumerable.Repeat("word", 24))) with
         {
-            RosterSource = AudienceRosterSource.Presence,
+            RosterSource = ChannelReplyRosterSource.Presence,
             Crowd = new(0, 0, false),
         };
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, milliseconds));

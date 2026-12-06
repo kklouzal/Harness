@@ -2,13 +2,13 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>The presence and recent activity limits shared by the channel reply rules.</summary>
-internal sealed class AudienceRoster
+internal sealed class ChannelReplyRoster
 {
     internal const int DefaultCrowdedPresent = 14;
     internal const int DefaultCrowdedSpeakers = 7;
     private readonly IChannelVoicePresence _presence;
 
-    public AudienceRoster(IChannelVoicePresence presence, IConfiguration configuration)
+    public ChannelReplyRoster(IChannelVoicePresence presence, IConfiguration configuration)
     {
         _presence = presence;
         CrowdedPresent = Setting(configuration, "CrowdedPresent", DefaultCrowdedPresent, 10_000);
@@ -53,12 +53,12 @@ internal sealed class AudienceRoster
         var active = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
 
         if (binding.ChannelMode != "voice")
-            return (AudienceRosterSource.Activity, new(null, active, active > CrowdedSpeakers));
+            return (ChannelReplyRosterSource.Activity, new(null, active, active > CrowdedSpeakers));
         if (binding.Room is not { } room || _presence.PresentAt(room, at) is not { } present)
-            return (AudienceRosterSource.RecentSpeakers, new(null, active, active > CrowdedSpeakers));
+            return (ChannelReplyRosterSource.RecentSpeakers, new(null, active, active > CrowdedSpeakers));
 
         var bot = binding.BotId is { } botId ? NormalizedId(botId) : null;
         var others = present.Count(id => id != speakerId && NormalizedId(id) != bot);
-        return (AudienceRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers));
+        return (ChannelReplyRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers));
     }
 }

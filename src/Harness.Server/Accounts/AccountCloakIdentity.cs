@@ -5,7 +5,7 @@ using NpgsqlTypes;
 /// <summary>
 /// An account's own Cloak user id (owner decision 2026-11-15, docs/accounts.md "Cloak user id"): the person enters it on the
 /// Account page so Harness can tell them apart from other participants of a group channel. Stored on <c>users</c> as Cloak
-/// compares ids, 32 lowercase hex digits without hyphens (<see cref="AudienceRoster.NormalizedId"/>), unique among the
+/// compares ids, 32 lowercase hex digits without hyphens (<see cref="ChannelReplyRoster.NormalizedId"/>), unique among the
 /// instance's accounts. Account data, not private content: <c>users</c> carries no row-level security.
 /// </summary>
 internal static partial class AccountCloakIdentity
@@ -35,7 +35,7 @@ internal static partial class AccountCloakIdentity
         var trimmed = value?.Trim();
         if (string.IsNullOrEmpty(trimmed)) return true;
         if (!CloakUserIdShape().IsMatch(trimmed)) return false;
-        normalized = AudienceRoster.NormalizedId(trimmed);
+        normalized = ChannelReplyRoster.NormalizedId(trimmed);
         return true;
     }
 

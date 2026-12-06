@@ -93,6 +93,7 @@ public sealed class StorageGovernancePostgreSqlTests
         var attached = Guid.NewGuid();
         var account = Guid.NewGuid();
         var inbound = Guid.NewGuid();
+        var inboundText = Guid.NewGuid();
         var oldTopology = Guid.NewGuid();
         var recentTopology = Guid.NewGuid();
         var failedTopology = Guid.NewGuid();
@@ -142,6 +143,18 @@ public sealed class StorageGovernancePostgreSqlTests
                         '[{"Kind":"user","NativeId":"mentioned-user"}]'::jsonb,
                         '[{"NativeId":"file","FileName":"private.txt","Kind":"file","MediaType":null,"ByteLength":null,"Address":{"ScopeId":null,"ConversationId":"room","ThreadId":null}}]'::jsonb,
                         'ignored', 'not_authorized', @old);
+                    INSERT INTO channel_inbound_events (
+                        id, owner_user_id, account_id, event_key, kind, conversation_kind, channel_mode,
+                        native_conversation_id, native_user_id, native_message_id,
+                        content, status, disposition, created_at)
+                    VALUES (@inbound_text, @owner, @account, 'old-text', 'message', 'group', 'text',
+                        'room', 'user', 'text-message', 'old chatter payload', 'ignored', 'agent_name_not_present', @old);
+                    INSERT INTO channel_sidechat_scores (
+                        event_id, owner_user_id, turn_revision, source_mutation_revision, model_revision, decision, admits, responded)
+                    SELECT id, owner_user_id, turn_revision, source_mutation_revision, @model, 'reference_guard', FALSE, FALSE
+                    FROM channel_inbound_events WHERE id=@inbound_text;
+                    INSERT INTO channel_chatter_history (event_id, owner_user_id, conversation_id, live_reason)
+                    VALUES (@inbound_text, @owner, @conversation, 'none');
                     INSERT INTO channel_topology_events (
                         id, account_id, event_key, kind,
                         native_scope_id, status, occurred_at, created_at, updated_at)
@@ -202,6 +215,8 @@ public sealed class StorageGovernancePostgreSqlTests
                 command.Parameters.AddWithValue("attached", attached);
                 command.Parameters.AddWithValue("account", account);
                 command.Parameters.AddWithValue("inbound", inbound);
+                command.Parameters.AddWithValue("inbound_text", inboundText);
+                command.Parameters.AddWithValue("model", VoiceSidechatPolicy.ModelRevision);
                 command.Parameters.AddWithValue("old_topology", oldTopology);
                 command.Parameters.AddWithValue("recent_topology", recentTopology);
                 command.Parameters.AddWithValue("failed_topology", failedTopology);
@@ -221,7 +236,7 @@ public sealed class StorageGovernancePostgreSqlTests
             var store = new StorageGovernanceStore(
                 connectionString, TestWorkspaces.Create(workspaceRoot).AgentRoots(), TimeProvider.System);
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
-            Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
+            Assert.Equal(2, await store.PruneDuplicateChannelPayloadsAsync());
             Assert.Equal(251, await store.RemoveAppliedChannelTopologyEventsAsync());
             Assert.Equal(1, await store.RemoveTerminalChannelMessageMutationsAsync());
 
@@ -238,6 +253,15 @@ public sealed class StorageGovernancePostgreSqlTests
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_inbound_events WHERE id=@id AND content IS NULL AND native_reply_content IS NULL AND native_reply_user_display_name IS NULL AND reply_label IS NULL AND native_mentions='[]'::jsonb AND native_attachments='[]'::jsonb AND payload_pruned_at IS NOT NULL",
                 inbound));
+            Assert.Equal(1L, await ScalarAsync(verify, """
+                SELECT count(*) FROM channel_inbound_events
+                WHERE id=@id AND channel_mode='text' AND content IS NULL AND payload_pruned_at IS NOT NULL
+                    AND voice_others_speaking IS NULL AND voice_speech_milliseconds IS NULL
+                """, inboundText));
+            Assert.Equal(0L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_sidechat_scores WHERE event_id=@id", inboundText));
+            Assert.Equal(1L, await ScalarAsync(verify,
+                "SELECT count(*) FROM channel_chatter_history WHERE event_id=@id AND NOT retired AND live_reason='none'", inboundText));
             Assert.Equal(0L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_topology_events WHERE id=@id", oldTopology));
             Assert.Equal(1L, await ScalarAsync(verify,

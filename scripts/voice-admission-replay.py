@@ -576,7 +576,7 @@ def main():
     for command in (tuning, comparison):
         command.add_argument("--predictions", type=Path, required=True)
         command.add_argument("--labels", type=Path, required=True)
-        command.add_argument("--baseline", type=Path, help="Optional current Audience rule replay for the same events")
+        command.add_argument("--baseline", type=Path, help="Optional pre-cutover Audience rule replay for the same events")
         command.add_argument("--policy", choices=("guarded", "score", "reference-gates", "reference", "reference-first"),
                              default="guarded", help="Use scene guards or preserve native guards and question handling")
         command.add_argument("--speech-overlap", type=Path,

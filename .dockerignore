@@ -23,3 +23,8 @@ review
 # Legacy model copies left by older checkouts must not enter the image.
 src/Harness.Server/AudienceModel/*.onnx
 src/Harness.Server/AudienceModel/*.json
+# Release models enter only the final server stage through checksum-pinned ADD instructions.
+src/Harness.Server/SidechatModel/*.onnx
+src/Harness.Server/SidechatModel/*.json
+src/Harness.Server/SidechatFirstContactModel/*.onnx
+src/Harness.Server/SidechatFirstContactModel/vocab.txt

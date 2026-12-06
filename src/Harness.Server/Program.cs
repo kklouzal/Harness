@@ -227,7 +227,7 @@ builder.Services.AddSingleton<ChannelVoiceLiveReplies>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<IChannelVoicePresence>(services => services.GetRequiredService<ChannelVoiceContextStore>().Presence);
-builder.Services.AddSingleton<AudienceRoster>();
+builder.Services.AddSingleton<ChannelReplyRoster>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 // One command registry for web and channels. Feature modules add commands with
 // AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.

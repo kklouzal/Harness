@@ -39,21 +39,29 @@ internal static class ChannelChatterEndpoints
                           AND settled.disposition IN ('agent_name_not_present', 'message_deleted'))))
         """;
 
+    private const string BindingMatchSql = """
+        b.id=e.binding_id AND b.owner_user_id=e.owner_user_id AND b.account_id=e.account_id
+            AND b.multi_user AND b.conversation_kind='group'
+        """;
+
+    private const string UnstampedNativeRouteMatchSql = """
+        b.native_scope_id IS NOT DISTINCT FROM e.native_scope_id AND b.native_conversation_id=e.native_conversation_id
+            AND b.channel_mode=e.channel_mode AND (e.route_generation IS NULL OR e.route_generation=b.route_generation)
+        """;
+
     // Historical rows carry the conversation selected when scored. An actual inbox stamp is stronger than a binding's
     // current destination. Fallback is for old, unstamped rows on an exact native route, never a different forum post.
-    internal const string RouteJoinsSql = """
+    internal const string RouteJoinsSql = $"""
         LEFT JOIN channel_chatter_history h ON h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired
-        LEFT JOIN channel_bindings b ON b.id=e.binding_id AND b.owner_user_id=e.owner_user_id AND b.account_id=e.account_id
-            AND b.multi_user AND b.conversation_kind='group'
+        LEFT JOIN channel_bindings b ON {BindingMatchSql}
         LEFT JOIN channel_accounts a ON a.id=b.account_id AND a.type='cloak'
         LEFT JOIN channel_binding_subconversations p ON p.binding_id=b.id AND p.owner_user_id=e.owner_user_id
             AND p.native_subconversation_id=e.native_thread_id
         """;
 
-    internal const string RoutedConversationSql = """
+    internal const string RoutedConversationSql = $"""
         COALESCE(h.conversation_id, CASE WHEN a.id IS NOT NULL THEN COALESCE(e.conversation_id, CASE
-            WHEN b.native_scope_id IS NOT DISTINCT FROM e.native_scope_id AND b.native_conversation_id=e.native_conversation_id
-                 AND b.channel_mode=e.channel_mode AND (e.route_generation IS NULL OR e.route_generation=b.route_generation)
+            WHEN {UnstampedNativeRouteMatchSql}
             THEN CASE
                 WHEN b.routing_mode='single' AND b.native_thread_id IS NOT DISTINCT FROM e.native_thread_id THEN b.conversation_id
                 WHEN b.routing_mode='subconversation' AND b.native_thread_id IS NULL THEN p.conversation_id
@@ -106,41 +114,62 @@ internal static class ChannelChatterEndpoints
             exists.Parameters.AddWithValue("owner", identity.User.Id);
             if (await exists.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("conversation");
         }
-        // Exclusive bounds; with an event id, the bound is the (time, event id) position, so equal times page exactly.
+        // The three sources are disjoint: active archive, recorded conversation and unstamped native route.
+        // Filter each source before limiting it. A row in the merged top N must be in its own source's top N.
+        // Resolve payload, scores and message ids only for that page.
         await using var command = new NpgsqlCommand($"""
-            WITH candidates AS (
-                SELECT h.event_id AS id FROM channel_chatter_history h
-                JOIN channel_inbound_events e ON e.id=h.event_id AND e.owner_user_id=h.owner_user_id
-                WHERE h.owner_user_id=@owner AND h.conversation_id=@conversation AND NOT h.retired
-                    AND e.kind='message' AND e.conversation_kind='group' AND {SettledSql} AND {BoundsSql}
-                UNION
-                SELECT e.id FROM channel_inbound_events e WHERE e.owner_user_id=@owner AND e.conversation_id=@conversation
-                    AND e.kind='message' AND e.conversation_kind='group' AND {SettledSql} AND {BoundsSql}
-                UNION
-                SELECT e.id FROM channel_inbound_events e
-                WHERE e.owner_user_id=@owner AND e.conversation_id IS NULL AND e.kind='message' AND e.conversation_kind='group'
-                    AND {SettledSql} AND {BoundsSql} AND e.binding_id IN (
-                    SELECT b.id FROM channel_bindings b
-                    WHERE b.owner_user_id=@owner AND b.multi_user AND b.conversation_kind='group'
-                      AND (b.conversation_id=@conversation OR EXISTS (
-                          SELECT 1 FROM channel_binding_subconversations p
-                          WHERE p.binding_id=b.id AND p.owner_user_id=@owner AND p.conversation_id=@conversation)))
+            WITH positions AS (
+                (
+                    SELECT e.id, {OccurredAtSql} AS occurred_at, h.live_reason
+                    FROM channel_chatter_history h
+                    JOIN channel_inbound_events e ON e.id=h.event_id AND e.owner_user_id=h.owner_user_id
+                    WHERE h.owner_user_id=@owner AND h.conversation_id=@conversation AND NOT h.retired
+                      AND e.kind='message' AND e.conversation_kind='group' AND {SettledSql} AND {BoundsSql}
+                    ORDER BY occurred_at DESC, e.id DESC
+                    LIMIT @limit
+                )
+                UNION ALL
+                (
+                    SELECT e.id, {OccurredAtSql} AS occurred_at, NULL::text AS live_reason
+                    FROM channel_inbound_events e
+                    JOIN channel_bindings b ON {BindingMatchSql}
+                    JOIN channel_accounts a ON a.id=b.account_id AND a.type='cloak'
+                    WHERE e.owner_user_id=@owner AND e.conversation_id=@conversation
+                      AND e.kind='message' AND e.conversation_kind='group' AND {SettledSql} AND {BoundsSql}
+                      AND NOT EXISTS (SELECT 1 FROM channel_chatter_history h WHERE h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired)
+                    ORDER BY occurred_at DESC, e.id DESC
+                    LIMIT @limit
+                )
+                UNION ALL
+                (
+                    SELECT e.id, {OccurredAtSql} AS occurred_at, NULL::text AS live_reason
+                    FROM channel_inbound_events e
+                    JOIN channel_bindings b ON {BindingMatchSql} AND {UnstampedNativeRouteMatchSql}
+                    JOIN channel_accounts a ON a.id=b.account_id AND a.type='cloak'
+                    LEFT JOIN channel_binding_subconversations p ON p.binding_id=b.id AND p.owner_user_id=e.owner_user_id
+                        AND p.native_subconversation_id=e.native_thread_id
+                    WHERE e.owner_user_id=@owner AND e.conversation_id IS NULL
+                      AND e.kind='message' AND e.conversation_kind='group' AND {SettledSql} AND {BoundsSql}
+                      AND ((b.routing_mode='single' AND b.native_thread_id IS NOT DISTINCT FROM e.native_thread_id AND b.conversation_id=@conversation)
+                          OR (b.routing_mode='subconversation' AND b.native_thread_id IS NULL AND p.conversation_id=@conversation))
+                      AND NOT EXISTS (SELECT 1 FROM channel_chatter_history h WHERE h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired)
+                    ORDER BY occurred_at DESC, e.id DESC
+                    LIMIT @limit
+                )
+            ), page AS (
+                SELECT id, occurred_at, live_reason FROM positions ORDER BY occurred_at DESC, id DESC LIMIT @limit
             )
-            SELECT e.id, {OccurredAtSql} AS occurred_at, e.channel_mode, e.native_user_display_name, e.native_user_name, u.display_name,
+            SELECT e.id, page.occurred_at, e.channel_mode, e.native_user_display_name, e.native_user_name, u.display_name,
                    e.content, e.status, e.context_event_id IS NOT NULL,
                    (SELECT m.id FROM messages m WHERE m.run_id=e.run_id AND m.owner_user_id=e.owner_user_id AND m.role='user'
                     ORDER BY m.created_at, m.id LIMIT 1),
-                   e.disposition_detail, h.live_reason, s.model_revision, s.decision, s.score, s.inference_ms
-            FROM candidates
-            JOIN channel_inbound_events e ON e.id=candidates.id AND e.owner_user_id=@owner
-            {RouteJoinsSql}
+                   e.disposition_detail, page.live_reason, s.model_revision, s.decision, s.score, s.inference_ms
+            FROM page
+            JOIN channel_inbound_events e ON e.id=page.id AND e.owner_user_id=@owner
             LEFT JOIN channel_allowed_users u ON u.binding_id=e.binding_id AND u.owner_user_id=e.owner_user_id AND u.native_user_id=e.native_user_id
             LEFT JOIN channel_sidechat_scores s ON s.event_id=e.id AND s.owner_user_id=e.owner_user_id
                 AND s.turn_revision=e.turn_revision AND s.source_mutation_revision=e.source_mutation_revision
-            WHERE e.kind='message' AND e.conversation_kind='group' AND {SettledSql}
-              AND {RoutedConversationSql}=@conversation AND {BoundsSql}
-            ORDER BY occurred_at DESC, e.id DESC
-            LIMIT @limit;
+            ORDER BY page.occurred_at DESC, page.id DESC;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -174,7 +203,7 @@ internal static class ChannelChatterEndpoints
         var historicReason = Text(11);
         var reason = (responded, detail) switch
         {
-            (true, "model" or "audience" or "sidechat") => "model",
+            (true, "model") => "model",
             (true, "call" or "native" or "always") => detail,
             (false, "name_mentioned") => "mention",
             (false, "none") => "none",

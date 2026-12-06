@@ -91,7 +91,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 var configuration = GateConfiguration(true);
                 var disabledConfiguration = GateConfiguration(false);
-                var roster = new AudienceRoster(new FixedVoicePresence(), configuration);
+                var roster = new ChannelReplyRoster(new FixedVoicePresence(), configuration);
                 VoiceSidechatAdmission Sidechat(IConfiguration settings) => new(settings, roster, TimeProvider.System,
                     NullLogger<VoiceSidechatAdmission>.Instance, continuationModel, firstContactModel);
                 await using var sidechat = Sidechat(configuration);
@@ -200,7 +200,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("admitted/model", await Status(connectionString, waiting.Id));
                 Assert.Equal(2, requests.Count);
 
-                var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 10, false,
+                var disabled = await SayAsync(firstContactAccount, "first-contact-disabled", cold, 9, false,
                     CreateReplyInboxWorker(factory, inbox, Admission(disabledConfiguration, sidechatWithoutFirstContact)),
                     firstContactSpeechMilliseconds);
                 Assert.Equal("ignored/none", await Status(connectionString, disabled.Id));
@@ -323,7 +323,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     ["ConnectionStrings:Postgres"] = connectionString,
                     ["Channels:Sidechat:LiveTimeoutMilliseconds"] = "5000",
                 }).Build();
-                await using var sidechat = new VoiceSidechatAdmission(settings, new AudienceRoster(new FixedVoicePresence(), settings),
+                await using var sidechat = new VoiceSidechatAdmission(settings, new ChannelReplyRoster(new FixedVoicePresence(), settings),
                     TimeProvider.System, NullLogger<VoiceSidechatAdmission>.Instance,
                     new(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold, () => new FakeSidechatModel(request =>
                     {

@@ -154,7 +154,7 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
             }
         } while (await reader.ReadAsync(cancellationToken));
 
-        bool? alone = reference.RosterSource == AudienceRosterSource.Presence && reference.CrowdOrNone.Present is { } present
+        bool? alone = reference.RosterSource == ChannelReplyRosterSource.Presence && reference.CrowdOrNone.Present is { } present
             ? present == 0 : null;
         return new(new(reference.AgentName, speaker, reference.Text, lines, alone), history, playback);
     }

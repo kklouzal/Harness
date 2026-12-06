@@ -61,38 +61,4 @@ internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvid
         }
         return (display, userName);
     }
-
-    /// <summary>
-    /// The same names for several users at once on the caller's owner-scoped connection (Audience's roster of silent voice
-    /// participants), with the binding's allowed-user label of each: one round trip, uncached.
-    /// </summary>
-    internal static async Task<Dictionary<string, (string? Display, string? UserName, string? Allowed)>> ReadManyAsync(
-        NpgsqlConnection connection, Guid ownerUserId, Guid accountId, string? scopeId, Guid bindingId, IReadOnlyCollection<string> nativeUserIds,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("""
-            SELECT ids.id, k.native_user_display_name, k.native_user_name,
-                   (SELECT u.display_name FROM channel_allowed_users u
-                    WHERE u.binding_id=@binding AND u.owner_user_id=@owner AND u.native_user_id=ids.id)
-            FROM unnest(@ids::text[]) AS ids(id)
-            LEFT JOIN LATERAL (
-                SELECT e.native_user_display_name, e.native_user_name
-                FROM channel_inbound_events e
-                WHERE e.owner_user_id=@owner AND e.account_id=@account AND e.native_user_id=ids.id
-                  AND (e.native_user_display_name IS NOT NULL OR e.native_user_name IS NOT NULL)
-                ORDER BY e.native_scope_id IS NOT DISTINCT FROM @scope DESC, e.created_at DESC
-                LIMIT 1) k ON TRUE;
-            """, connection);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("account", accountId);
-        command.Parameters.AddWithValue("binding", bindingId);
-        command.Parameters.AddWithValue("ids", nativeUserIds.ToArray());
-        command.Parameters.Add("scope", NpgsqlDbType.Text).Value = (object?)scopeId ?? DBNull.Value;
-        var names = new Dictionary<string, (string?, string?, string?)>(StringComparer.Ordinal);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            names[reader.GetString(0)] = (reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetString(3));
-        return names;
-    }
 }

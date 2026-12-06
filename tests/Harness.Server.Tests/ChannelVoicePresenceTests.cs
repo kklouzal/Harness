@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-/// <summary>The voice presence timeline Audience's roster reads (docs/channels.md "Audience roster").</summary>
+/// <summary>The voice presence timeline used by the channel reply rules.</summary>
 public sealed class ChannelVoicePresenceTests
 {
     private static readonly DateTime Epoch = new(2026, 11, 14, 12, 0, 0, DateTimeKind.Utc);

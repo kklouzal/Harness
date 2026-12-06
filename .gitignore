@@ -8,6 +8,10 @@ src/Harness.CloakAdapter/node_modules/
 src/Harness.CloakAdapter/voice-turn-models/*.onnx
 src/Harness.Server/AudienceModel/*.onnx
 src/Harness.Server/AudienceModel/*.json
+src/Harness.Server/SidechatModel/*.onnx
+src/Harness.Server/SidechatModel/*.json
+src/Harness.Server/SidechatFirstContactModel/*.onnx
+src/Harness.Server/SidechatFirstContactModel/vocab.txt
 src/Harness.BrowserRuntime/node_modules/
 .playwright-cli/
 web/dist/

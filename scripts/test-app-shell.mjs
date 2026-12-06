@@ -2837,7 +2837,7 @@ try {
       await showDirectory()
       await rail.getByRole('button', { name: /^Voice room/ }).click()
       await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
-      assert.equal(await page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true }).isChecked(), true)
+      assert.equal(await page.getByRole('checkbox', { name: 'Require the agent to be addressed', exact: true }).isChecked(), true)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
       await page.setViewportSize({ width: 1400, height: 1000 })
       const accessBounds = await page.locator('.binding-access-panel').evaluate(element => {
