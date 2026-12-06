@@ -10,11 +10,12 @@ using NpgsqlTypes;
 internal sealed record EsphomeVoiceRegistration(
     Guid Id, Guid OwnerUserId, string Name, string Host, int Port, Guid AgentId, Guid ConversationId,
     bool Enabled, string[] DisabledTools, bool ActiveMemory, string ActiveMemorySummarize,
-    string[] StopPhrases, byte[] EncryptionKey, Guid Revision);
+    string[] StopPhrases, byte[] EncryptionKey, Guid Revision, bool ContinuousListening = false, bool RequireAgentName = false);
 
 internal sealed record EsphomeVoiceInput(
     string Name, string Host, int Port, Guid AgentId, Guid ConversationId, bool Enabled,
-    string[] DisabledTools, bool ActiveMemory, string ActiveMemorySummarize, string[] StopPhrases);
+    string[] DisabledTools, bool ActiveMemory, string ActiveMemorySummarize, string[] StopPhrases,
+    bool? ContinuousListening = null, bool? RequireAgentName = null);
 
 internal sealed class EsphomeVoiceSaveException(int statusCode, string message) : Exception(message)
 {
@@ -46,14 +47,14 @@ internal sealed class EsphomeVoicePresence
     }
 }
 
-internal sealed class EsphomeVoiceStore(IConfiguration configuration, CredentialProtector credentials)
+internal sealed class EsphomeVoiceStore(IConfiguration configuration, CredentialProtector credentials, EsphomeVoiceChangeSignal? changes = null)
 {
     internal const int StandardPort = 6053;
     internal const int MaximumDevices = 8;
     private const int KeyLength = 32;
     internal const string AllowedNetworksSetting = "VoiceDevices:AllowedNetworks";
     private const string Columns =
-        "id, owner_user_id, name, host, port, agent_id, conversation_id, enabled, disabled_tools, active_memory, active_memory_summarize, stop_phrases, encryption_key, revision";
+        "id, owner_user_id, name, host, port, agent_id, conversation_id, enabled, disabled_tools, active_memory, active_memory_summarize, stop_phrases, encryption_key, revision, continuous_listening, require_agent_name";
 
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS esphome_voice_devices (
@@ -89,6 +90,19 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
         CREATE INDEX IF NOT EXISTS runs_esphome_voice_origin_idx
             ON runs (owner_user_id, esphome_voice_device_id, esphome_voice_revision)
             WHERE esphome_voice_device_id IS NOT NULL;
+        """;
+
+    internal const string ListeningModeSql = """
+        ALTER TABLE esphome_voice_devices
+            ADD COLUMN IF NOT EXISTS continuous_listening boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS require_agent_name boolean NOT NULL DEFAULT false;
+        DO $voice_listening$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='esphome_voice_devices'::regclass
+                AND conname='esphome_voice_devices_require_agent_name_check') THEN
+                ALTER TABLE esphome_voice_devices ADD CONSTRAINT esphome_voice_devices_require_agent_name_check
+                    CHECK (NOT require_agent_name OR continuous_listening);
+            END IF;
+        END $voice_listening$;
         """;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -165,6 +179,8 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
     {
         await using var scope = await OwnerDb.BeginAsync(_connectionString, owner, token);
         if (!await LockActiveOwnerAsync(scope, owner, token)) return null;
+        var continuous = input.ContinuousListening ?? false;
+        var requireName = input.RequireAgentName ?? false;
 
         // The owner row serializes the capacity check, edits and removal. A separate global unique index owns the
         // enabled endpoint across owners and reports only that the address is in use.
@@ -179,13 +195,19 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
         else
         {
             await using var existing = new NpgsqlCommand(
-                "SELECT revision FROM esphome_voice_devices WHERE id=@id AND owner_user_id=@owner", scope.Connection, scope.Transaction);
+                "SELECT revision, continuous_listening, require_agent_name FROM esphome_voice_devices WHERE id=@id AND owner_user_id=@owner",
+                scope.Connection, scope.Transaction);
             existing.Parameters.AddWithValue("id", id);
             existing.Parameters.AddWithValue("owner", owner);
-            if (await existing.ExecuteScalarAsync(token) is not Guid revision) return null;
-            if (revision != expectedRevision)
+            await using var reader = await existing.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            if (reader.GetGuid(0) != expectedRevision)
                 throw new EsphomeVoiceSaveException(409, "The voice device changed. Reload the registration before editing it.");
+            continuous = input.ContinuousListening ?? reader.GetBoolean(1);
+            requireName = input.RequireAgentName ?? (continuous && reader.GetBoolean(2));
         }
+        if (requireName && !continuous)
+            throw new EsphomeVoiceSaveException(400, "Requiring the agent's name is available only with continuous listening.");
 
         if ((create || input.Enabled) && !IsAddressAllowed(input.Host, input.Port))
             throw new EsphomeVoiceSaveException(400, "Use an IPv4 address in the operator's allowed voice device networks, on port 6053.");
@@ -213,13 +235,14 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
         await using var command = new NpgsqlCommand(create ? $"""
             INSERT INTO esphome_voice_devices
                 (id, owner_user_id, name, host, port, agent_id, conversation_id, enabled, disabled_tools,
-                 active_memory, active_memory_summarize, stop_phrases, encryption_key, revision)
-            VALUES (@id,@owner,@name,@host,@port,@agent,@conversation,@enabled,@tools,@memory,@summarize,@stop,@key,@revision)
+                 active_memory, active_memory_summarize, stop_phrases, encryption_key, revision, continuous_listening, require_agent_name)
+            VALUES (@id,@owner,@name,@host,@port,@agent,@conversation,@enabled,@tools,@memory,@summarize,@stop,@key,@revision,@continuous,@require_name)
             RETURNING {Columns}
             """ : $"""
             UPDATE esphome_voice_devices SET name=@name, host=@host, port=@port, agent_id=@agent,
                 conversation_id=@conversation, enabled=@enabled, disabled_tools=@tools, active_memory=@memory,
                 active_memory_summarize=@summarize, stop_phrases=@stop, encryption_key=COALESCE(@key,encryption_key),
+                continuous_listening=@continuous, require_agent_name=@require_name,
                 revision=@revision, updated_at=clock_timestamp()
             WHERE owner_user_id=@owner AND id=@id
             RETURNING {Columns}
@@ -238,6 +261,8 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
         command.Parameters.AddWithValue("stop", input.StopPhrases);
         command.Parameters.Add("key", NpgsqlDbType.Bytea).Value = (object?)ciphertext ?? DBNull.Value;
         command.Parameters.AddWithValue("revision", Guid.NewGuid());
+        command.Parameters.AddWithValue("continuous", continuous);
+        command.Parameters.AddWithValue("require_name", requireName);
         EsphomeVoiceRegistration? saved;
         try
         {
@@ -256,6 +281,7 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
             create ? "voice_device.create" : "voice_device.update", owner, "voice_device", "success",
             new { deviceId = id, saved.Enabled }, token);
         await scope.CommitAsync(token);
+        changes?.Signal();
         return saved;
     }
 
@@ -271,6 +297,7 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
         await AccountStore.AuditAsync(scope.Connection, scope.Transaction, owner, "voice_device.delete",
             owner, "voice_device", "success", new { deviceId = id }, token);
         await scope.CommitAsync(token);
+        changes?.Signal();
         return true;
     }
 
@@ -285,7 +312,8 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
     private static EsphomeVoiceRegistration ReadRegistration(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetGuid(5),
         reader.GetGuid(6), reader.GetBoolean(7), reader.GetFieldValue<string[]>(8), reader.GetBoolean(9),
-        reader.GetString(10), reader.GetFieldValue<string[]>(11), reader.GetFieldValue<byte[]>(12), reader.GetGuid(13));
+        reader.GetString(10), reader.GetFieldValue<string[]>(11), reader.GetFieldValue<byte[]>(12), reader.GetGuid(13),
+        reader.GetBoolean(14), reader.GetBoolean(15));
 
     internal static byte[] ParseKey(string? encoded)
     {

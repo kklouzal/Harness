@@ -1,6 +1,6 @@
 # ESPHome voice devices
 
-Devices → Voice connects an ESPHome voice satellite directly to Harness. LibreEcho on the Echo 2 is a target. The device detects its wake word locally and controls the microphone, mute, listening indicator and speaker. Harness transcribes the subsequent utterance, runs the selected agent in the selected private conversation and delivers a spoken reply. Live room context, named speakers, music controls and Cloak account settings are outside this connection.
+Devices → Voice connects an ESPHome voice satellite directly to Harness. LibreEcho on the Echo 2 is a target. With the default settings, the device detects its wake word locally. The device controls the microphone, mute, listening indicator and speaker. Harness transcribes the utterance, runs the selected agent in the selected private conversation and delivers a spoken reply. Live room context, named speakers, music controls and Cloak account settings are outside this connection.
 
 ## Deployment
 
@@ -10,7 +10,7 @@ Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web p
 
 Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
 
-Before upgrading an existing deployment to schema 49, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
+Before upgrading an existing deployment to schema 50, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
 
 The server image includes the pinned ESPHome bridge. When running the server directly in development, install the bridge's locked dependencies in a separate Python environment and set `VoiceDevices__PythonPath` and `VoiceDevices__BridgePath` to the environment's interpreter and the bridge script.
 
@@ -44,3 +44,15 @@ Keep the local override and the secret files outside version control. Run Compos
 4. Wait for the device to show Ready. Say the wake word, make a request, and check the conversation for that turn. Web Chat still answers in Web Chat. To stop playback in progress, use the device's own cancel control. A standalone configured stop phrase is consumed without beginning a run.
 
 Replies use the instance's configured speech providers. LibreEcho requires a PCM16 WAV reply with one or two channels at 8–48 kHz. It can retry briefly if the audio fetch stalls. A device disconnect or expired turn can end playback. Runtime operation keeps short turns in memory and admits their transcripts to the selected conversation. Removing or editing a device fences that connection's old turns. Restart cancels leftover device turns before new sessions start.
+
+## Continuous listening
+
+Enable **Continuous listening** on the Harness voice binding if you want speech to start a turn without a wake word. Anyone within earshot can speak to the agent with the tools allowed on that binding. You can also enable **Only respond when addressed by name** to require the selected agent's name in each spoken request. Harness checks the name after transcription, so speech can reach the configured speech-to-text provider even if the transcript is discarded.
+
+On LibreEcho 0.14.6, keep Home Assistant enabled under **Integrations** and set the top-level JSON property `"esphome_server_wake": true` in the Echo's existing `web-config.json`. The daemon's default path is `/etc/libreecho/web-config.json`. Restart the Echo to apply the change. LibreEcho provides this experimental setting through its configuration file. A separate Home Assistant server is unnecessary. [LibreEcho 0.14.6 ESPHome voice guide](https://github.com/aslater3/LibreEcho-UI/blob/1f7e60cbc3b0d15d27688895aa400ab48b37549e/docs/HOME_ASSISTANT_VOICE.md#server-side-wake-word-optional-off-by-default)
+
+Harness shows **Listening** while the satellite streams room audio over the encrypted ESPHome connection. **Ready** means the satellite is connected between streams. Harness buffers audio for one utterance at a time and keeps admitted transcripts in the selected conversation. Room audio and ignored transcripts are kept out of conversation history. Capture pauses while Harness processes a turn and plays its reply, then resumes when the device opens its next stream.
+
+Harness ignores the first second of each ambient stream to avoid reusing audio from the previous turn. It keeps about 300 milliseconds of rolling audio to preserve the start of speech and accepts up to 20 seconds per utterance. An idle stream refreshes after about 55 seconds. LibreEcho waits a second before opening the next stream while the microphone is unmuted.
+
+The Echo's listening ring pulses while it streams. Use microphone mute to pause listening, or disable **Continuous listening** in Harness to stop accepting room audio. The action button cancels the current turn and the device can then resume listening. To restore the Echo's local wake word, turn off **Continuous listening**, set `esphome_server_wake` to `false`, and restart the Echo. [LibreEcho server-side wake behavior](https://github.com/aslater3/LibreEcho-UI/pull/486)

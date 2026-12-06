@@ -7,6 +7,15 @@ namespace Harness.Server.Tests;
 // Test fixtures for restoring historical catalogs. These do not settle live voice work.
 public sealed class EsphomeVoiceSchemaRollback
 {
+    internal const string RestoreSchemaFortyNineSql = """
+        DO $restore49$ BEGIN
+            IF (SELECT version FROM harness_schema_version) <> 50 THEN RETURN; END IF;
+
+            ALTER TABLE esphome_voice_devices DROP COLUMN require_agent_name, DROP COLUMN continuous_listening;
+            UPDATE harness_schema_version SET version=49;
+        END $restore49$;
+        """;
+
     internal const string RestoreSchemaFortyEightSql = """
         DO $restore48$ DECLARE current_ddl text; restored_ddl text; BEGIN
             IF (SELECT version FROM harness_schema_version) <> 49 THEN RETURN; END IF;
@@ -61,9 +70,36 @@ public sealed class EsphomeVoiceSchemaRollback
         await upgraded.InitializeAsync();
         await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(fresh.ConnectionString, $"voice-fresh-{Guid.NewGuid():N}", "Fresh"), token);
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"voice-upgrade-{Guid.NewGuid():N}", "Upgrade");
-        await TestDatabase.InitializeAsync(configuration, token);
+        var owner = await TestDatabase.InitializeAsync(configuration, token);
         var cs = upgraded.ConnectionString;
 
+        await using var app = new DatabaseApplicationFactory(cs, owner);
+        using var client = app.CreateClient();
+        var conversation = await PostgresTestSupport.CreateConversation(client);
+        await ExecuteAsync(cs, RestoreSchemaFortyNineSql + RestoreSchemaFortyNineSql);
+        Assert.Equal(49, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+
+        var device = Guid.NewGuid();
+        var revision = Guid.NewGuid();
+        var encrypted = Enumerable.Repeat((byte)0x5A, 69).ToArray();
+        await ExecuteAsync(cs, """
+            INSERT INTO esphome_voice_devices (id, owner_user_id, name, host, port, agent_id, conversation_id, enabled,
+                disabled_tools, active_memory, active_memory_summarize, stop_phrases, encryption_key, revision)
+            VALUES (@device, @owner, 'Existing Echo', '192.168.241.201', 6053, @agent, @conversation, true,
+                ARRAY['memory_search'], false, 'agent', ARRAY['stop'], @key, @revision);
+            """, ("device", device), ("owner", owner.Id), ("agent", conversation.AgentId), ("conversation", conversation.Id),
+            ("key", encrypted), ("revision", revision));
+        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.Equal(50, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT NOT continuous_listening AND NOT require_agent_name AND encryption_key=@key AND revision=@revision
+                AND name='Existing Echo' AND enabled AND conversation_id=@conversation
+            FROM esphome_voice_devices WHERE id=@device
+            """, ("device", device), ("conversation", conversation.Id), ("key", encrypted), ("revision", revision)));
+        var invalid = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,
+            "UPDATE esphome_voice_devices SET require_agent_name=true WHERE id=@device", ("device", device)));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, invalid.SqlState);
+        await ExecuteAsync(cs, RestoreSchemaFortyNineSql + RestoreSchemaFortyNineSql);
         await ExecuteAsync(cs, RestoreSchemaFortyEightSql + RestoreSchemaFortyEightSql);
         Assert.Equal(48, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await AssertOnlyVoiceSchemaObjectsAsync(cs, expectedDeviceTable: true);

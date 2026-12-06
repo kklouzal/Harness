@@ -32,6 +32,13 @@ MAX_CHUNK_BYTES = 32_768
 TURN_TIMEOUT = 115
 CAPTURE_TIMEOUT = 65
 END_TIMEOUT = 3
+AMBIENT_IDLE_TIMEOUT = 55
+AMBIENT_SPEECH_TIMEOUT = 20
+AMBIENT_PCM_LIMIT = SAMPLE_RATE * 2 * AMBIENT_SPEECH_TIMEOUT
+AMBIENT_PREROLL_FRAMES = 15
+FIRMWARE_REPLAY_FRAMES = 50
+TRAILING_SILENCE_FRAMES = 45
+SERVER_WAKE_FLAGS = int(VoiceAssistantCommandFlag.USE_VAD | VoiceAssistantCommandFlag.USE_WAKE_WORD)
 TURN_ID_PATTERN = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
@@ -67,10 +74,11 @@ def read_command():
 
 
 def validate_configuration(command):
+    required_fields = {"type", "host", "port", "encryptionKey"}
     if (
         command is None
         or command.get("type") != "configure"
-        or set(command) != {"type", "host", "port", "encryptionKey"}
+        or not required_fields <= set(command) <= required_fields | {"continuousListening"}
     ):
         raise ProtocolError("Missing ESPHome bridge configuration.")
     host, port, key = command["host"], command["port"], command["encryptionKey"]
@@ -86,7 +94,10 @@ def validate_configuration(command):
     decoded = base64.b64decode(key, validate=True)
     if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != key:
         raise ProtocolError("Invalid ESPHome encryption key.")
-    return host, port, key
+    continuous_listening = command.get("continuousListening", False)
+    if type(continuous_listening) is not bool:
+        raise ProtocolError("Invalid ESPHome continuous listening setting.")
+    return host, port, key, continuous_listening
 
 
 def valid_audio_url(value):
@@ -120,6 +131,13 @@ def emit(message):
 
 
 @dataclass
+class AmbientCapture:
+    preroll: deque = field(default_factory=lambda: deque(maxlen=AMBIENT_PREROLL_FRAMES))
+    remainder: bytes = b""
+    replay_frames: int = FIRMWARE_REPLAY_FRAMES
+
+
+@dataclass
 class Turn:
     id: str = field(default_factory=lambda: str(uuid4()))
     phase: str = "capture"
@@ -131,6 +149,15 @@ class Turn:
     quiet_frames: int = 0
     timeout: asyncio.TimerHandle | None = None
     deadline: float = 0
+    ambient: AmbientCapture | None = None
+
+    def detect_onset(self, voiced):
+        self.onset.append(voiced)
+        self.speech = sum(self.onset) >= 3
+
+    def silence_complete(self, voiced):
+        self.quiet_frames = 0 if voiced else self.quiet_frames + 1
+        return self.quiet_frames >= TRAILING_SILENCE_FRAMES
 
     def append(self, data):
         """Return when the controller should end capture; the device then sends EOS."""
@@ -147,27 +174,53 @@ class Turn:
             if frames <= 15:
                 continue
             if not self.speech:
-                self.onset.append(voiced)
-                self.speech = sum(self.onset) >= 3
+                self.detect_onset(voiced)
             if self.speech:
-                self.quiet_frames = 0 if voiced else self.quiet_frames + 1
-                if self.quiet_frames >= 45:
+                if self.silence_complete(voiced):
                     return True
             elif frames >= 250:
                 return True
         return len(self.pcm) == MAX_PCM_BYTES
 
+    def append_ambient(self, data):
+        ambient = self.ambient
+        incoming = ambient.remainder + data
+        end = len(incoming) - len(incoming) % FRAME_BYTES
+        ambient.remainder = incoming[end:]
+        for offset in range(0, end, FRAME_BYTES):
+            if ambient.replay_frames:
+                # LibreEcho sends up to one second from its ring at each rearm.
+                ambient.replay_frames -= 1
+                continue
+            frame = incoming[offset:offset + FRAME_BYTES]
+            voiced = self.vad.is_speech(frame, SAMPLE_RATE)
+            if not self.speech:
+                ambient.preroll.append(frame)
+                self.detect_onset(voiced)
+                if self.speech:
+                    self.pcm.extend(b"".join(ambient.preroll))
+                    ambient.preroll.clear()
+            else:
+                self.pcm.extend(frame)
+                if len(self.pcm) >= AMBIENT_PCM_LIMIT or self.silence_complete(voiced):
+                    self.processed = len(self.pcm)
+                    return True
+        self.processed = len(self.pcm)
+        return False
+
 
 class VoiceSession:
     """Single event-loop owner of the voice turn and its timers."""
 
-    def __init__(self, client, output):
+    def __init__(self, client, output, continuous_listening=False):
         self.client = client
         self.output = output
         self.loop = asyncio.get_running_loop()
         self.turn = None
         self.accepting = False
         self.ready = False
+        self.continuous_listening = continuous_listening
+        self.listening = False
 
     def notify(self, kind, turn, **fields):
         self.output({"type": kind, "turnId": turn.id, **fields})
@@ -182,12 +235,18 @@ class VoiceSession:
             min(duration, max(0, turn.deadline - self.loop.time())), self.expire, turn.id
         )
 
+    def set_listening(self, active):
+        if self.ready and self.listening != active:
+            self.listening = active
+            self.output({"type": "status", "state": "listening" if active else "ready"})
+
     def retire(self):
         turn, self.turn = self.turn, None
         if turn is not None:
             if turn.timeout is not None:
                 turn.timeout.cancel()
             turn.pcm.clear()
+            self.set_listening(False)
         return turn
 
     def cancel(self, *, notify=True, signal_device=False):
@@ -204,7 +263,15 @@ class VoiceSession:
                 pass
 
     def expire(self, turn_id):
-        if self.turn is not None and self.turn.id == turn_id:
+        turn = self.turn
+        if turn is None or turn.id != turn_id:
+            return
+        if turn.ambient is not None and turn.phase == "capture" and self.loop.time() < turn.deadline:
+            if turn.speech:
+                self.end_capture(turn)
+            else:
+                self.finish_silently(turn)
+        else:
             self.cancel(signal_device=True)
 
     def publish_ready(self):
@@ -212,19 +279,28 @@ class VoiceSession:
         self.ready = True
         if self.turn is not None and self.turn.phase == "pending":
             self.publish_turn(self.turn)
+        elif self.turn is not None and self.turn.ambient is not None and self.turn.phase in {"capture", "ending"}:
+            self.set_listening(True)
 
     def publish_turn(self, turn):
         turn.phase = "reply"
         pcm = base64.b64encode(turn.pcm[:turn.processed]).decode("ascii")
         turn.pcm.clear()
-        self.notify("utterance", turn, pcm=pcm)
+        fields = {"ambient": True} if turn.ambient is not None else {}
+        self.notify("utterance", turn, pcm=pcm, **fields)
 
-    async def start(self, _conversation, flags, _audio_settings, _wake_phrase):
-        # Never authorize server-side wake: that mode streams ambient audio.
-        if not self.accepting or self.turn is not None or flags & ~int(VoiceAssistantCommandFlag.USE_VAD):
+    async def start(self, _conversation, flags, _audio_settings, wake_phrase):
+        if not self.accepting or self.turn is not None:
             return None
-        self.turn = turn = Turn(deadline=self.loop.time() + TURN_TIMEOUT)
-        self.set_timeout(turn, CAPTURE_TIMEOUT)
+        ambient = None
+        if flags & ~int(VoiceAssistantCommandFlag.USE_VAD):
+            if not self.continuous_listening or flags != SERVER_WAKE_FLAGS or wake_phrase is not None:
+                return None
+            ambient = AmbientCapture()
+        self.turn = turn = Turn(deadline=self.loop.time() + TURN_TIMEOUT, ambient=ambient)
+        self.set_timeout(turn, AMBIENT_IDLE_TIMEOUT if ambient is not None else CAPTURE_TIMEOUT)
+        if ambient is not None:
+            self.set_listening(True)
         # The pinned client sends VoiceAssistantResponse(port=0) for API audio.
         return 0
 
@@ -235,16 +311,39 @@ class VoiceSession:
         if second_channel or len(data) > MAX_CHUNK_BYTES:
             self.cancel(signal_device=True)
             return
-        if turn.append(data):
+        if turn.ambient is not None:
+            speech = turn.speech
+            if turn.append_ambient(data):
+                self.end_capture(turn)
+            elif turn.speech and not speech:
+                self.set_timeout(turn, AMBIENT_SPEECH_TIMEOUT)
+        elif turn.append(data):
             if not turn.speech:
                 self.cancel(signal_device=True)
                 return
-            turn.phase = "ending"
-            self.set_timeout(turn, END_TIMEOUT)
-            try:
-                self.event(Event.VOICE_ASSISTANT_STT_VAD_END)
-            except APIConnectionError:
-                self.cancel()
+            self.end_capture(turn)
+
+    def end_capture(self, turn):
+        turn.phase = "ending"
+        self.set_timeout(turn, END_TIMEOUT)
+        try:
+            self.event(Event.VOICE_ASSISTANT_STT_VAD_END)
+        except APIConnectionError:
+            self.cancel()
+
+    def finish_silently(self, turn):
+        # RUN_END clears the firmware run and acknowledges even without playback.
+        # Keep ownership until that acknowledgement so it cannot settle another turn.
+        turn.phase = "skipping"
+        if turn.ambient is not None:
+            turn.ambient.preroll.clear()
+            turn.ambient.remainder = b""
+        self.set_listening(False)
+        self.set_timeout(turn, END_TIMEOUT)
+        try:
+            self.event(Event.VOICE_ASSISTANT_RUN_END)
+        except APIConnectionError:
+            self.cancel()
 
     async def stop(self, abort):
         turn = self.turn
@@ -256,6 +355,9 @@ class VoiceSession:
             # LibreEcho can send an unrequested EOS when privacy/mute interrupts capture.
             self.cancel(signal_device=True)
         elif turn.phase == "ending":
+            self.set_listening(False)
+            if turn.ambient is not None:
+                turn.ambient.remainder = b""
             self.set_timeout(turn, TURN_TIMEOUT)
             if self.ready:
                 self.publish_turn(turn)
@@ -269,11 +371,13 @@ class VoiceSession:
         if turn is not None and turn.phase == "playback":
             self.retire()
             self.notify("playback", turn, state="finished" if result.success else "failed")
+        elif turn is not None and turn.phase == "skipping":
+            self.retire()
 
     def command(self, message):
         kind = message.get("type")
         fields = {"type", "turnId", "url"} if kind == "reply" else {"type", "turnId"}
-        if kind not in ("reply", "fail", "cancel") or set(message) != fields:
+        if kind not in ("reply", "fail", "cancel", "skip") or set(message) != fields:
             raise ProtocolError("Invalid ESPHome turn response.")
         turn_id = message["turnId"]
         if not isinstance(turn_id, str) or TURN_ID_PATTERN.fullmatch(turn_id) is None:
@@ -283,8 +387,10 @@ class VoiceSession:
             return
         # A failed/cancelled parent write can already have delivered a complete
         # reply frame before it reports failure. Stop any playback it started.
-        if kind == "cancel" or (kind == "fail" and turn.phase in {"reply", "playback"}):
+        if kind == "cancel" or (kind == "fail" and turn.phase in {"reply", "playback", "skipping"}):
             self.cancel(notify=False, signal_device=True)
+        elif kind == "skip" and turn.phase == "reply":
+            self.finish_silently(turn)
         elif kind == "reply" and turn.phase == "reply":
             url = message["url"]
             if not valid_audio_url(url):
@@ -339,11 +445,11 @@ async def commands(session):
         stopped.set()
 
 
-async def run(host, port, key):
+async def run(host, port, key, continuous_listening=False):
     # No time-sync privilege is needed by a voice transport.
     client = APIClient(host, port, noise_psk=key, client_info="Harness ESPHome Voice", provide_time=False)
     closed = asyncio.Event()
-    session = VoiceSession(client, emit)
+    session = VoiceSession(client, emit, continuous_listening)
 
     async def disconnected(_expected):
         session.accepting = False
@@ -393,8 +499,8 @@ def main():
     # The CLI contract never publishes library diagnostics, which could include endpoint details.
     logging.disable(logging.CRITICAL)
     try:
-        host, port, key = validate_configuration(read_command())
-        asyncio.run(run(host, port, key))
+        configuration = validate_configuration(read_command())
+        asyncio.run(run(*configuration))
     except BrokenPipeError:
         return 0
     except ProtocolError as exc:

@@ -162,6 +162,8 @@ type VoiceDraft = {
   agentId: string
   conversationId: string
   enabled: boolean
+  continuousListening: boolean
+  requireAgentName: boolean
   disabledTools: string[] | null
   activeMemory: boolean
   activeMemorySummarize: BindingSummarize
@@ -172,6 +174,7 @@ function voiceDraft(device?: VoiceDevice): VoiceDraft {
   return {
     name: device?.name ?? '', host: device?.host ?? '', encryptionKey: '', agentId: device?.agentId ?? '',
     conversationId: device?.conversationId ?? '', enabled: device?.enabled ?? false,
+    continuousListening: device?.continuousListening ?? false, requireAgentName: device?.requireAgentName ?? false,
     disabledTools: device?.disabledTools ?? null, activeMemory: device?.activeMemory ?? false,
     activeMemorySummarize: device?.activeMemorySummarize ?? 'agent',
     stopPhrases: device?.stopPhrases.length ? device.stopPhrases : [...DEFAULT_VOICE_STOP_PHRASES],
@@ -301,6 +304,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
       const path = device ? `${VOICE_DEVICES}/${encodeURIComponent(device.id)}` : VOICE_DEVICES
       const returned = decodeVoiceDevice(await request<unknown>(path, jsonRequest({
         name, host, port: 6053, agentId, conversationId: draft.conversationId, enabled: draft.enabled,
+        continuousListening: draft.continuousListening, requireAgentName: draft.requireAgentName,
         disabledTools, activeMemory: draft.activeMemory && memoryAvailable,
         activeMemorySummarize: draft.activeMemorySummarize, stopPhrases,
         ...(revision.current ? { expectedRevision: revision.current } : {}),
@@ -318,7 +322,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
   }
 
   return <section className={workspaceClasses.surface} aria-label="Voice binding settings">
-    <WorkspaceSurfaceHeader description="Use the satellite’s ESPHome voice mode and encryption key. Its wake word stays on the device." title={device ? 'Edit voice binding' : 'New private voice binding'} />
+    <WorkspaceSurfaceHeader description="Use the satellite’s ESPHome voice mode and encryption key. By default, the satellite detects its wake word locally." title={device ? 'Edit voice binding' : 'New private voice binding'} />
     <form aria-busy={busy} className={`${workspaceClasses.form} channel-binding-form`} onSubmit={(event) => void submit(event)}>
       <label><span>Name</span><input disabled={busy} maxLength={80} required value={draft.name} onChange={(event) => update({ name: event.target.value })} /></label>
       <label><span>IPv4 address</span><input aria-describedby={`${id}-host-help`} aria-label="IPv4 address" autoCapitalize="none" disabled={busy} maxLength={15} placeholder="192.168.1.50" required spellCheck={false} value={draft.host} onChange={(event) => update({ host: event.target.value })} /><small id={`${id}-host-help`}>The address must be on a private LAN approved by this Harness’s operator. ESPHome uses port 6053.</small></label>
@@ -334,8 +338,13 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
         {availableConversations?.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
       </select><small id={`${id}-conversation-help`}>The conversation sets the provider, model and thinking level. You can create a private conversation in Chat.</small></label>
       {(agentsError || conversationError) && <div className="error channel-provider-selection-error" role="alert"><span>{agentsError ?? conversationError}</span><button onClick={() => setRetry(current => current + 1)} type="button">Retry</button></div>}
-      <BindingStopWordsField agentName="" disabled={busy} help="After waking the satellite, say one of these on its own to end that request. Use the satellite’s cancel control to interrupt playback. The default phrase is “stop”." phrases={draft.stopPhrases} onChange={(stopPhrases) => update({ stopPhrases })} />
-      <BindingToolsField disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use when someone speaks to this satellite. The wake word starts listening for anyone nearby. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
+      <label className="checkbox-label"><input aria-describedby={`${id}-continuous-help`} aria-label="Continuous listening" checked={draft.continuousListening} disabled={busy} role="switch" type="checkbox" onChange={(event) => update({
+        continuousListening: event.target.checked,
+        requireAgentName: event.target.checked && draft.requireAgentName,
+      })} /><span>Continuous listening<small id={`${id}-continuous-help`}>With continuous listening on, an unmuted Echo streams room audio to Harness while this binding is enabled. Harness sends detected speech to the configured transcription provider. Enable Server-side wake in LibreEcho.</small></span></label>
+      {draft.continuousListening && <label className="checkbox-label"><input aria-describedby={`${id}-agent-name-help`} aria-label="Only respond when addressed by name" checked={draft.requireAgentName} disabled={busy} type="checkbox" onChange={(event) => update({ requireAgentName: event.target.checked })} /><span>Only respond when addressed by name<small id={`${id}-agent-name-help`}>During continuous listening, address the selected agent by name to start a turn. With this filter off, any detected speech can start a turn.</small></span></label>}
+      <BindingStopWordsField agentName="" disabled={busy} help="Say one of these on its own to stop a voice request. Use the satellite’s cancel control to interrupt playback. The default phrase is “stop”." phrases={draft.stopPhrases} onChange={(stopPhrases) => update({ stopPhrases })} />
+      <BindingToolsField disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use on this binding. Anyone within microphone range can speak to the agent. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
       <BindingActiveMemoryField activeMemory={draft.activeMemory} allowMemoryLookups={false} disabled={busy} disabledTools={disabledTools} multiUser={false} onChange={update} summarize={draft.activeMemorySummarize} />
       <label className="checkbox-label"><input checked={draft.enabled} disabled={busy} type="checkbox" onChange={(event) => update({ enabled: event.target.checked })} /><span>Binding enabled</span></label>
       {error && <p className="error" role="alert">{error}</p>}

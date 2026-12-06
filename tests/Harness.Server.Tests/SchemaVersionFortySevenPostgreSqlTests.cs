@@ -12,7 +12,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionFortySevenPostgreSqlTests
 {
-    internal const string RestoreSchemaFortySixSql = EsphomeVoiceSchemaRollback.RestoreSchemaFortyEightSql
+    internal const string RestoreSchemaFortySixSql = EsphomeVoiceSchemaRollback.RestoreSchemaFortyNineSql
+        + EsphomeVoiceSchemaRollback.RestoreSchemaFortyEightSql
         + EsphomeVoiceSchemaRollback.RestoreSchemaFortySevenSql + """
         DO $restore46$ DECLARE f record; BEGIN
             IF EXISTS (SELECT 1 FROM pg_attribute

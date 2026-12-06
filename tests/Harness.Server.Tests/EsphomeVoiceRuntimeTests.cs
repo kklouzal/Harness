@@ -1,12 +1,71 @@
 using System.Buffers.Binary;
 using System.Text;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 public sealed class EsphomeVoiceRuntimeTests
 {
+    [PostgreSqlFact]
+    public async Task ContinuousSpeechUsesCurrentOptInAndOptionalAgentNameBeforeCreatingATurn()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
+        var config = PostgresTestSupport.Configuration(cs, $"continuous-voice-{Guid.NewGuid():N}", "Voice owner");
+        config["VoiceDevices:AllowedNetworks"] = "192.168.241.201/32";
+        var owner = await TestDatabase.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        await using var app = new DatabaseApplicationFactory(cs, owner);
+        using var client = app.CreateClient();
+        var conversation = await PostgresTestSupport.CreateConversation(client);
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs,
+            "UPDATE agents SET name='Claudia' WHERE id=@agent", ("agent", conversation.AgentId));
+
+        var store = new EsphomeVoiceStore(config, new CredentialProtector(new byte[32]));
+        var deviceId = Guid.NewGuid();
+        var request = new EsphomeVoiceEndpoints.SaveEsphomeVoiceDeviceRequest(
+            "Test speaker", "192.168.241.201", 6053, conversation.AgentId, conversation.Id,
+            true, null, false, "agent", ["stop"], null);
+        var local = Assert.IsType<EsphomeVoiceRegistration>(await store.SaveAsync(owner.Id, deviceId,
+            EsphomeVoiceEndpoints.Normalize(request), new byte[32], create: true, null, token));
+        var turns = app.Services.GetRequiredService<EsphomeVoiceTurns>();
+        var admitted = new List<Guid>();
+
+        // A voice request with no wake is refused on the default profile.
+        Assert.Null(await AdmitAsync(local, "Claudia, can you hear me?", ambient: true));
+        var named = Assert.IsType<EsphomeVoiceRegistration>(await store.SaveAsync(owner.Id, deviceId,
+            EsphomeVoiceEndpoints.Normalize(request with { ContinuousListening = true, RequireAgentName = true }),
+            null, create: false, local.Revision, token));
+        Assert.Null(await AdmitAsync(local, "Claudia, are you there?", ambient: true));
+        Assert.Null(await AdmitAsync(named, "I was talking to Claudia earlier.", ambient: true));
+        Assert.Empty(admitted);
+
+        var called = Assert.IsType<Guid>(await AdmitAsync(named, "Claudia, how are you?", ambient: true));
+        await FinishAsync(called);
+        var explicitWake = Assert.IsType<Guid>(await AdmitAsync(named, "How about tomorrow?", ambient: false));
+        await FinishAsync(explicitWake);
+
+        var open = Assert.IsType<EsphomeVoiceRegistration>(await store.SaveAsync(owner.Id, deviceId,
+            EsphomeVoiceEndpoints.Normalize(request with { ContinuousListening = true, RequireAgentName = false }),
+            null, create: false, named.Revision, token));
+        var noWake = Assert.IsType<Guid>(await AdmitAsync(open, "And what's next?", ambient: true));
+        Assert.Equal(new[] { called, explicitWake, noWake }, admitted);
+        Assert.Equal(3L, await SchemaVersionFivePostgreSqlTests.ScalarAsync<long>(cs, """
+            SELECT count(*) FROM messages WHERE conversation_id=@conversation AND role='user'
+            """, ("conversation", conversation.Id)));
+
+        Task<Guid?> AdmitAsync(EsphomeVoiceRegistration registration, string transcript, bool ambient) =>
+            turns.AdmitAsync(registration, Guid.NewGuid(), transcript, ambient, admitted.Add, token);
+
+        Task FinishAsync(Guid run) => SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            UPDATE runs SET status='succeeded',started_at=clock_timestamp(),completed_at=clock_timestamp()
+            WHERE id=@run
+            """, ("run", run));
+    }
+
     [Fact]
     public void VoicePcmIsBoundedAndEncodedInLibreEchoCompatibleWave()
     {

@@ -3,12 +3,15 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+internal sealed class EsphomeVoiceChangeSignal : CoalescingWakeSignal;
+
 internal sealed class EsphomeVoiceRuntime(
     IConfiguration configuration,
     EsphomeVoiceStore devices,
     EsphomeVoicePresence presence,
     EsphomeVoiceTurns turns,
     EsphomeReplyAudio audio,
+    EsphomeVoiceChangeSignal changes,
     ILogger<EsphomeVoiceRuntime> logger) : BackgroundService
 {
     private const int MaximumSessions = 16;
@@ -29,8 +32,7 @@ internal sealed class EsphomeVoiceRuntime(
     {
         try
         {
-            using var timer = new PeriodicTimer(ReconcileInterval);
-            do
+            while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
@@ -42,7 +44,8 @@ internal sealed class EsphomeVoiceRuntime(
                     logger.LogWarning("ESPHome voice reconciliation failed ({FailureType}).", e.GetType().Name);
                     await RetireAllAsync();
                 }
-            } while (await timer.WaitForNextTickAsync(stoppingToken));
+                await changes.WaitAsync(ReconcileInterval, stoppingToken);
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally { await RetireAllAsync(); }
@@ -106,7 +109,8 @@ internal sealed class EsphomeVoiceRuntime(
                 {
                     await SendAsync(process.StandardInput, new
                     {
-                        type = "configure", host = device.Host, port = device.Port, encryptionKey = Convert.ToBase64String(key)
+                        type = "configure", host = device.Host, port = device.Port,
+                        encryptionKey = Convert.ToBase64String(key), continuousListening = device.ContinuousListening
                     }, lifetime.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
@@ -156,13 +160,18 @@ internal sealed class EsphomeVoiceRuntime(
                 {
                     case "status":
                         var state = message.GetProperty("state").GetString();
-                        if (state is not ("connecting" or "ready" or "offline")) throw new InvalidDataException();
-                        ready = state == "ready";
+                        if (state is not ("connecting" or "ready" or "listening" or "offline") ||
+                            state == "listening" && !device.ContinuousListening)
+                            throw new InvalidDataException("Unexpected ESPHome bridge status.");
+                        ready = state is "ready" or "listening";
                         if (!ready && turnLifetime is not null) await turnLifetime.CancelAsync();
                         presence.Set(device.Id, device.Revision, state, state == "offline" ? "ESPHome is disconnected." : null);
                         break;
                     case "utterance":
                         if (!ready) throw new InvalidDataException("Unexpected ESPHome turn.");
+                        var ambient = message.TryGetProperty("ambient", out var mode) && mode.GetBoolean();
+                        if (ambient && !device.ContinuousListening)
+                            throw new InvalidDataException("The voice device is not authorized for continuous capture.");
                         // The peer clears its cancelled turn before our database cleanup necessarily finishes.
                         // Settle the old turn before either task can write to the bridge's input.
                         if (turn is not null)
@@ -180,7 +189,7 @@ internal sealed class EsphomeVoiceRuntime(
                             throw new InvalidDataException("Invalid ESPHome audio.");
                         turnLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
                         turnLifetime.CancelAfter(TimeSpan.FromSeconds(105 - pcm.Length / (2 * EsphomeVoiceTurns.SampleRate)));
-                        turn = ProcessTurnAsync(device, currentTurn, pcm, process.StandardInput, turnLifetime.Token, token);
+                        turn = ProcessTurnAsync(device, currentTurn, pcm, ambient, process.StandardInput, turnLifetime.Token, token);
                         break;
                     case "cancel":
                     case "playback":
@@ -212,12 +221,18 @@ internal sealed class EsphomeVoiceRuntime(
         }
     }
 
-    private async Task ProcessTurnAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, StreamWriter input,
+    private async Task ProcessTurnAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, bool ambient, StreamWriter input,
         CancellationToken work, CancellationToken session)
     {
         try
         {
-            var reply = await turns.ReplyAsync(device, turnId, pcm, work);
+            var reply = await turns.ReplyAsync(device, turnId, pcm, ambient, work);
+            if (reply is null && ambient)
+            {
+                work.ThrowIfCancellationRequested();
+                await SendAsync(input, new { type = "skip", turnId }, work);
+                return;
+            }
             if (reply is not null && audio.Publish(device, turnId, reply.RunId, reply.Wave) is { } url)
             {
                 work.ThrowIfCancellationRequested();

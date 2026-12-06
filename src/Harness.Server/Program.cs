@@ -192,6 +192,7 @@ builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();
 builder.Services.AddSingleton<EsphomeVoiceStore>();
 builder.Services.AddSingleton<EsphomeVoicePresence>();
+builder.Services.AddSingleton<EsphomeVoiceChangeSignal>();
 builder.Services.AddSingleton<EsphomeVoiceTurns>();
 builder.Services.AddSingleton<EsphomeReplyAudio>();
 builder.Services.AddHostedService<EsphomeVoiceRuntime>();

@@ -19,8 +19,10 @@ internal sealed class EsphomeVoiceTurns(
     internal const int MaximumPcmBytes = SampleRate * 2 * 60;
     internal const int MaximumReplyCharacters = 1_200;
     internal const int MaximumReplyBytes = 8 * 1024 * 1024;
-    internal async Task<Reply?> ReplyAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, CancellationToken token)
+    internal async Task<Reply?> ReplyAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm,
+        bool ambient, CancellationToken token)
     {
+        if (ambient && !device.ContinuousListening) return null;
         using var scope = await fence.EnterActiveAsync(device.OwnerUserId, token);
         token = scope.Token;
         if (!await CurrentAsync(device.OwnerUserId, device.Id, device.Revision, token)) return null;
@@ -38,7 +40,7 @@ internal sealed class EsphomeVoiceTurns(
         Guid? runId = null;
         try
         {
-            var admitted = await AdmitAsync(device, turnId, transcript, run => runId = run, token);
+            var admitted = await AdmitAsync(device, turnId, transcript, ambient, run => runId = run, token);
             if (admitted is not { } run) return null;
             var reply = await WaitForReplyAsync(device, run, token);
             if (string.IsNullOrWhiteSpace(reply)) return null;
@@ -67,7 +69,7 @@ internal sealed class EsphomeVoiceTurns(
         }
     }
 
-    private async Task<Guid?> AdmitAsync(EsphomeVoiceRegistration device, Guid turnId, string transcript,
+    internal async Task<Guid?> AdmitAsync(EsphomeVoiceRegistration device, Guid turnId, string transcript, bool ambient,
         Action<Guid> recordBeforeCommit, CancellationToken token)
     {
         await using var db = await OwnerDb.BeginAsync(_connectionString, device.OwnerUserId, token);
@@ -80,14 +82,22 @@ internal sealed class EsphomeVoiceTurns(
             if (await owner.ExecuteScalarAsync(token) is null) return null;
         }
         await using (var proof = new NpgsqlCommand("""
-            SELECT 1 FROM esphome_voice_devices
-            WHERE id=@id AND owner_user_id=@owner AND revision=@revision AND enabled
+            SELECT agent.name, voice.require_agent_name
+            FROM esphome_voice_devices voice
+            JOIN agents agent ON agent.id=voice.agent_id AND agent.owner_user_id=voice.owner_user_id
+            WHERE voice.id=@id AND voice.owner_user_id=@owner AND voice.revision=@revision AND voice.enabled
+              AND (NOT @ambient OR voice.continuous_listening)
             """, db.Connection, db.Transaction))
         {
             proof.Parameters.AddWithValue("id", device.Id);
             proof.Parameters.AddWithValue("owner", device.OwnerUserId);
             proof.Parameters.AddWithValue("revision", device.Revision);
-            if (await proof.ExecuteScalarAsync(token) is null) return null;
+            proof.Parameters.AddWithValue("ambient", ambient);
+            await using var reader = await proof.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            if (ambient && reader.GetBoolean(1) &&
+                ChannelAgentNameMatcher.Classify(transcript, reader.GetString(0), speech: true) != ChannelNameUse.Called)
+                return null;
         }
         var outcome = await admission.AdmitInTransactionAsync(db.Connection, db.Transaction, device.OwnerUserId,
             device.ConversationId, transcript, $"esphome:{device.Id:D}:{turnId:D}", null, token);

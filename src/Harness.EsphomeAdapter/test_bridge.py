@@ -51,6 +51,12 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.session.turn.vad = FixtureVad()
         return self.session.turn.id
 
+    async def start_ambient(self):
+        self.session.continuous_listening = True
+        self.assertEqual(await self.session.start("", 3, None, None), 0)
+        self.session.turn.vad = FixtureVad()
+        return self.session.turn.id
+
     async def test_waits_for_end_marker_and_device_playback_completion(self):
         turn_id = await self.start()
         await self.feed_utterance()
@@ -86,10 +92,84 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output[1]["turnId"], turn_id)
 
     async def test_never_admits_ambient_audio(self):
-        self.assertIsNone(await self.session.start("", VoiceAssistantCommandFlag.USE_WAKE_WORD, None, None))
+        self.assertIsNone(await self.session.start("", 3, None, None))
         await self.session.audio(b"\1" + bytes(FRAME_BYTES - 1), None)
         self.assertFalse(self.output)
         self.assertIsNone(self.session.turn)
+
+    async def test_continuous_opt_in_accepts_only_the_known_ambient_request(self):
+        self.session.continuous_listening = True
+        for flags, phrase in [(VoiceAssistantCommandFlag.USE_WAKE_WORD, None), (7, None), (3, "Claudia")]:
+            self.assertIsNone(await self.session.start("", flags, None, phrase))
+        self.assertFalse(self.output)
+        await self.start()
+        self.assertIsNone(self.session.turn.ambient)
+        self.assertFalse(self.output)
+
+    async def test_ambient_replay_and_idle_audio_stay_out_of_bounded_utterance(self):
+        turn_id = await self.start_ambient()
+        replay = bytes([1, 9]) * (FRAME_BYTES // 2)
+        quiet = bytes([2]) * FRAME_BYTES
+        speech = bytes([1]) + bytes(FRAME_BYTES - 1)
+        for frame in [replay] * 50 + [quiet] * 100:
+            await self.session.audio(frame[:71], None)
+            await self.session.audio(frame[71:], None)
+        self.assertEqual(self.output, [{"type": "status", "state": "listening"}])
+        self.assertFalse(self.session.turn.pcm)
+        self.assertEqual(len(self.session.turn.ambient.preroll), 15)
+        for frame in [speech] * 12 + [quiet] * 45:
+            await self.session.audio(frame, None)
+        self.assertEqual(self.client.events, [(Event.VOICE_ASSISTANT_STT_VAD_END, None)])
+        self.assertEqual(len(self.output), 1)
+        await self.session.stop(False)
+        self.assertEqual(self.output[1], {"type": "status", "state": "ready"})
+        turn = self.output[2]
+        self.assertEqual((turn["type"], turn["turnId"], turn["ambient"]), ("utterance", turn_id, True))
+        self.assertEqual(base64.b64decode(turn["pcm"]), quiet * 12 + speech * 12 + quiet * 45)
+
+    async def test_ambient_privacy_abort_clears_partial_speech_and_allows_fresh_capture(self):
+        turn_id = await self.start_ambient()
+        speech = bytes([1]) * FRAME_BYTES
+        for _ in range(60):
+            await self.session.audio(speech, None)
+        self.assertTrue(self.session.turn.pcm)
+        await self.session.stop(True)
+        self.assertEqual(self.output, [{"type": "status", "state": state} for state in ("listening", "ready")])
+        self.assertIsNone(self.session.turn)
+        self.assertFalse(self.client.events)
+        self.assertNotEqual(await self.start_ambient(), turn_id)
+        await self.session.stop(False)
+        self.assertEqual([message["type"] for message in self.output], ["status"] * 4)
+
+    async def test_ambient_idle_rearm_waits_for_its_private_acknowledgement(self):
+        turn_id = await self.start_ambient()
+        self.session.expire(turn_id)
+        await self.session.stop(False)  # RUN_END can emit EOS before its completion acknowledgement.
+        self.assertIsNone(await self.session.start("", 3, None, None))
+        self.assertEqual(self.client.events, [(Event.VOICE_ASSISTANT_RUN_END, None)])
+        await self.session.announcement_finished(SimpleNamespace(success=True))
+        self.assertEqual(self.output, [{"type": "status", "state": state} for state in ("listening", "ready")])
+        self.assertNotEqual(await self.start_ambient(), turn_id)
+
+    async def test_ambient_sample_and_wall_limits_request_end_without_sending_partial_pcm(self):
+        for end_by_size in (False, True):
+            with self.subTest(end_by_size=end_by_size):
+                turn_id = await self.start_ambient()
+                speech = bytes([1]) * FRAME_BYTES
+                await self.session.audio(speech * 50, None)
+                self.assertFalse(self.session.turn.speech)
+                await self.session.audio(speech * 3, None)
+                self.assertTrue(self.session.turn.speech)
+                if end_by_size:
+                    for _ in range(20):
+                        await self.session.audio(speech * 50, None)
+                else:
+                    self.session.expire(turn_id)
+                self.assertEqual(self.client.events[-1][0], Event.VOICE_ASSISTANT_STT_VAD_END)
+                self.assertEqual(self.session.turn.phase, "ending")
+                self.assertLessEqual(len(self.session.turn.pcm), 640_000)
+                self.assertEqual(self.output[-1]["type"], "status")
+                await self.session.stop(True)  # A privacy stop racing end still cancels.
 
     async def test_privacy_end_marker_discards_partial_audio(self):
         await self.start()
@@ -145,9 +225,13 @@ class ConfigurationTests(unittest.TestCase):
             "port": 6053,
             "encryptionKey": base64.b64encode(bytes(range(32))).decode(),
         }
-        self.assertEqual(validate_configuration(options), ("192.168.251.183", 6053, options["encryptionKey"]))
+        self.assertEqual(validate_configuration(options), ("192.168.251.183", 6053, options["encryptionKey"], False))
+        self.assertTrue(validate_configuration({**options, "continuousListening": True})[-1])
         with self.assertRaises(ProtocolError):
             validate_configuration({**options, "encryptionKey": ""})
+        for value in (0, 1, None, "true"):
+            with self.subTest(value=value), self.assertRaises(ProtocolError):
+                validate_configuration({**options, "continuousListening": value})
 
     def test_playback_url_requires_https_and_ipv4_compatible_authority(self):
         self.assertTrue(valid_audio_url("https://192.168.251.183:8443/audio/token"))
@@ -180,6 +264,12 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the pinned client against the relevant messages of a simulated Echo."""
 
     async def test_sdk_negotiates_encrypted_voice_and_plays_a_complete_turn(self):
+        await self.encrypted_voice_turn(ambient=False)
+
+    async def test_sdk_rearms_after_quiet_ambient_turn_then_plays_the_next_turn(self):
+        await self.encrypted_voice_turn(ambient=True)
+
+    async def encrypted_voice_turn(self, *, ambient):
         key = bytes(range(32))
         peer_finished = asyncio.get_running_loop().create_future()
         message_ids = {message_type: number for number, message_type in MESSAGE_TYPE_TO_PROTO.items()}
@@ -238,16 +328,22 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(subscription.subscribe)
                 self.assertEqual(subscription.flags, VoiceAssistantSubscriptionFlag.API_AUDIO)
                 await receive(api_pb2.DeviceInfoRequest)
-                writer.write(encode(info) + encode(api_pb2.VoiceAssistantRequest(start=True, flags=1)))
-                self.assertEqual(await receive(api_pb2.VoiceAssistantResponse), api_pb2.VoiceAssistantResponse(port=0))
+                start = api_pb2.VoiceAssistantRequest(start=True, flags=3 if ambient else 1)
+                writer.write(encode(info) + encode(start))
 
                 silence = bytes(FRAME_BYTES)
                 speech = b"\1" + bytes(FRAME_BYTES - 1)
-                for frame in [silence] * 15 + [speech] * 12 + [silence] * 45:
-                    send(api_pb2.VoiceAssistantAudio(data=frame))
-                end = await receive(api_pb2.VoiceAssistantEventResponse)
-                self.assertEqual(end.event_type, Event.VOICE_ASSISTANT_STT_VAD_END)
-                send(api_pb2.VoiceAssistantAudio(end=True))
+                for turn_number in range(2 if ambient else 1):
+                    self.assertEqual(await receive(api_pb2.VoiceAssistantResponse), api_pb2.VoiceAssistantResponse(port=0))
+                    for frame in [silence] * (65 if ambient else 15) + [speech] * 12 + [silence] * 45:
+                        send(api_pb2.VoiceAssistantAudio(data=frame))
+                    end = await receive(api_pb2.VoiceAssistantEventResponse)
+                    self.assertEqual(end.event_type, Event.VOICE_ASSISTANT_STT_VAD_END)
+                    send(api_pb2.VoiceAssistantAudio(end=True))
+                    if ambient and turn_number == 0:
+                        skipped = await receive(api_pb2.VoiceAssistantEventResponse)
+                        self.assertEqual(skipped.event_type, Event.VOICE_ASSISTANT_RUN_END)
+                        writer.write(encode(api_pb2.VoiceAssistantAnnounceFinished(success=True)) + encode(start))
                 tts_start = await receive(api_pb2.VoiceAssistantEventResponse)
                 self.assertEqual(tts_start.event_type, Event.VOICE_ASSISTANT_TTS_START)
                 tts_end = await receive(api_pb2.VoiceAssistantEventResponse)
@@ -265,9 +361,13 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
 
         async def respond(session):
+            skipped = None
             for _ in range(200):
-                utterance = next((item for item in events if item["type"] == "utterance"), None)
-                if utterance is not None:
+                utterance = next((item for item in events if item["type"] == "utterance" and item["turnId"] != skipped), None)
+                if utterance is not None and ambient and skipped is None:
+                    skipped = utterance["turnId"]
+                    session.command({"type": "skip", "turnId": skipped})
+                elif utterance is not None:
                     session.command({"type": "reply", "turnId": utterance["turnId"], "url": audio_url})
                     return await asyncio.Future()
                 await asyncio.sleep(.01)
@@ -277,7 +377,7 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
             server = await asyncio.start_server(peer, "127.0.0.1", 0)
             async with server:
                 port = server.sockets[0].getsockname()[1]
-                await bridge.run("127.0.0.1", port, base64.b64encode(key).decode())
+                await bridge.run("127.0.0.1", port, base64.b64encode(key).decode(), ambient)
 
         # Replace only the VAD decision, not the adopted SDK, its Noise,
         # callback types, framing or device-facing state machine.
@@ -292,10 +392,16 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
                 if peer_finished.done():
                     peer_finished.result()
         await asyncio.wait_for(peer_finished, 1)
-        utterance = next(item for item in events if item["type"] == "utterance")
-        self.assertLess(events.index({"type": "status", "state": "ready"}), events.index(utterance))
-        self.assertEqual(len(base64.b64decode(utterance["pcm"])), 72 * FRAME_BYTES)
-        self.assertIn({"type": "playback", "turnId": utterance["turnId"], "state": "finished"}, events)
+        utterances = [item for item in events if item["type"] == "utterance"]
+        self.assertEqual(len(utterances), 2 if ambient else 1)
+        self.assertLess(events.index({"type": "status", "state": "ready"}), events.index(utterances[0]))
+        for utterance in utterances:
+            self.assertEqual(utterance.get("ambient", False), ambient)
+            self.assertEqual(len(base64.b64decode(utterance["pcm"])), (69 if ambient else 72) * FRAME_BYTES)
+        self.assertEqual(
+            [item for item in events if item["type"] == "playback"],
+            [{"type": "playback", "turnId": utterances[-1]["turnId"], "state": "finished"}],
+        )
 
 
 if __name__ == "__main__":

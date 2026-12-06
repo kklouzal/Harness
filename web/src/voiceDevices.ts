@@ -10,6 +10,8 @@ export type VoiceDevice = {
   agentId: string
   conversationId: string
   enabled: boolean
+  continuousListening: boolean
+  requireAgentName: boolean
   disabledTools: string[]
   activeMemory: boolean
   activeMemorySummarize: BindingSummarize
@@ -26,6 +28,9 @@ export function decodeVoiceDevice(value: unknown): VoiceDevice {
   if (!isRecord(value) || !isUuid(value.id) || !isUuid(value.revision) || !isText(value.name) || !isText(value.host)
       || typeof value.port !== 'number' || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535
       || !isUuid(value.agentId) || !isUuid(value.conversationId) || typeof value.enabled !== 'boolean'
+      || (value.continuousListening !== undefined && typeof value.continuousListening !== 'boolean')
+      || (value.requireAgentName !== undefined && typeof value.requireAgentName !== 'boolean')
+      || (value.requireAgentName === true && value.continuousListening !== true)
       || !isTextList(value.disabledTools) || typeof value.activeMemory !== 'boolean'
       || (value.activeMemorySummarize !== 'agent' && value.activeMemorySummarize !== 'on' && value.activeMemorySummarize !== 'off')
       || !isTextList(value.stopPhrases) || typeof value.hasEncryptionKey !== 'boolean' || !isText(value.status)
@@ -34,7 +39,8 @@ export function decodeVoiceDevice(value: unknown): VoiceDevice {
   }
   return {
     id: value.id, revision: value.revision, name: value.name, host: value.host, port: value.port, agentId: value.agentId,
-    conversationId: value.conversationId, enabled: value.enabled, disabledTools: value.disabledTools,
+    conversationId: value.conversationId, enabled: value.enabled,
+    continuousListening: value.continuousListening ?? false, requireAgentName: value.requireAgentName ?? false, disabledTools: value.disabledTools,
     activeMemory: value.activeMemory, activeMemorySummarize: value.activeMemorySummarize,
     stopPhrases: value.stopPhrases, hasEncryptionKey: value.hasEncryptionKey, status: value.status,
     lastError: value.lastError ?? null,
@@ -51,6 +57,7 @@ export function decodeVoiceDevices(value: unknown): VoiceDevice[] {
 export function voiceDeviceStatus(device: VoiceDevice): { label: string; tone: 'reachable' | 'checking' | 'unavailable' | 'neutral' } {
   if (!device.enabled) return { label: 'Disabled', tone: 'neutral' }
   switch (device.status) {
+    case 'listening': return { label: 'Listening', tone: 'reachable' }
     case 'ready': return { label: 'Ready', tone: 'reachable' }
     case 'connecting': return { label: 'Connecting', tone: 'checking' }
     case 'offline': return { label: 'Offline', tone: 'unavailable' }
