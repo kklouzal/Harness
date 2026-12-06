@@ -77,7 +77,8 @@ python -I scripts/zonos-expression/serve_jev2.py \
 ```
 
 Both FLA 0.6.0 packages can be present in this environment to use the tested
-fused Gated DeltaNet path. Keep the Triton cache across restarts. Warm the
-decision endpoint with a synthetic request using the embedded Jev2 questions
-before routing voice replies to it. Cold kernel compilation can exceed the
-voice decision deadline, which leaves the reply on its voice profile.
+fused Gated DeltaNet path. Keep the Triton cache across restarts. The launcher
+loads the model and makes one synthetic decision on its native worker using
+the embedded Harness questions before opening the loopback listener. Startup
+includes this warmup. A later request shape can still require kernel
+compilation. Harness uses the voice profile when a decision misses its deadline.
