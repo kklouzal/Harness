@@ -200,6 +200,10 @@ node -e '
 }' | kubectl apply -f -
 ```
 
+## Private voice satellite
+
+The site server manifest allows the reserved Echo2 address `192.168.251.183/32` on TCP 6053. Echo2 fetches playback audio from `https://harness.ad.kklouzal.com/` on TCP 443. Preserve these server settings when updating this installation. For another site, set its own approved device networks and reachable HTTPS origin. See [Voice devices](../../docs/voice-devices.md) for pairing and playback checks.
+
 ## HTTPS and browser notifications
 
 Web Push, service workers, and persistent browser notifications require a
@@ -440,6 +444,10 @@ Back the key up with the database: replacing it ends every session and makes sav
 ## Language-pack tools volume
 
 The `harness-tools-wk-01` PV/PVC in `worker-storage.yaml` uses `/srv/harness/tools` on `k8s-wk-01`. The permission initializer makes it `1654:1654` mode `0755`. The server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`). Each owner Pod mounts it **read-only** at `/opt/harness-tools` in the execution container, where the command sandbox grants read and execute for the language servers, formatters and toolchains. Install packs from **Settings → Language packs**. The server verifies each artifact's size and SHA-256, extracts it into `.staging/` on the same volume and publishes it by rename. The volume holds only verified upstream release files. Apply the server and exec images built from the same commit because the execution runtime's language endpoints and the server's language tools ship together. [Language packs](../../docs/language-packs.md)
+
+## Voice milestone upgrade (schema 54)
+
+Quiesce the existing server and verify a restorable database backup before applying the matching migration, server and web release. The migration records optional evidence from Cloak when a voice turn finishes before a particular queued reply starts. Historical events retain their original decisions. Older ESPHome registrations on ineligible conversations must be retargeted before reactivation. Verify that existing eligible devices reconnect and keep their credentials and private conversations. See [Voice devices](../../docs/voice-devices.md).
 
 ## Sidechat cutover (schema 52)
 

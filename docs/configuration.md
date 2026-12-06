@@ -136,6 +136,17 @@ Native CLIs run only in each owner's native worker, at fixed image paths with ve
 
 `HARNESS_PORT` controls the external web port and `HARNESS_BIND_ADDRESS` (default `127.0.0.1`) the host address it is published on; neither is a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
+## Private ESPHome voice devices
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `VoiceDevices:AllowedNetworks` | Empty | Private IPv4 CIDRs approved for connections on TCP 6053. Use a reserved device address with a `/32` prefix for a single satellite. |
+| `VoiceDevices:PlaybackBaseUrl` | Unset | LAN HTTPS origin the device uses to fetch reply audio. |
+| `VoiceDevices:PythonPath` | `/opt/harness-esphome/bin/python` | Interpreter for the pinned ESPHome bridge environment. |
+| `VoiceDevices:BridgePath` | `/opt/harness-esphome/bridge.py` | ESPHome bridge entry point. |
+
+See [Voice devices](voice-devices.md) for Kubernetes and Compose settings, certificate trust, pairing and playback checks.
+
 ## Live voice context
 
 Cloak voice context uses the following server deployment keys. Environment
