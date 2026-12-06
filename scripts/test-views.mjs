@@ -2251,6 +2251,11 @@ try {
       await page.getByRole('article', { name: 'Context summarization failed' }).getByRole('alert').waitFor()
     })
     await check('overflowing tool output is a named keyboard stop; short output is not', async () => {
+      const group = page.locator('.tool-group > details')
+      await group.locator(':scope > summary').press('Enter')
+      const call = group.locator('.tool-bubble > details')
+      if (!await call.evaluate((element) => element.open))
+        await call.locator(':scope > summary').press('Enter')
       const output = page.getByRole('region', { name: 'stdout', exact: true })
       assert.equal(await output.getAttribute('tabindex'), '0')
       assert.ok(await output.evaluate((element) => element.scrollHeight > element.clientHeight))
@@ -2276,7 +2281,7 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Assistant question')
     })
     await check('byte-measured usage names the transcript limit; token usage keeps the window form', async () => {
-      assert.equal(await page.getByRole('article', { name: 'Context summarization completed' }).locator('.message-header span').textContent(),
+      assert.equal(await page.getByRole('article', { name: 'Conversation context boundary' }).locator('summary span').textContent(),
         '720 KiB of the 1.0 MiB transcript limit (70.3%) \u2192 120 KiB of the 1.0 MiB transcript limit (11.7%) \u00b7 0 ms')
       assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).locator('.message-header span').textContent(),
         '900 tokens / 1K tokens (90.0%)')

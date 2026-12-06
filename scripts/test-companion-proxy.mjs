@@ -391,7 +391,7 @@ try {
   await writeFile(path.join(temporary, 'nginx-web.conf'), webMain);
   await chmod(path.join(temporary, 'nginx-web.conf'), 0o644);
   await writeFile(path.join(temporary, 'default.conf'), (await readFile(path.join(repository, 'deploy/nginx.conf'), 'utf8'))
-    .replace('http://server:8080', `http://host.docker.internal:${upstreamPort}`));
+    .replaceAll('http://server:8080', `http://host.docker.internal:${upstreamPort}`));
   const web = docker('run', '-d', '--name', container, '--read-only', '--user', '101:101', '--add-host', 'host.docker.internal:host-gateway',
     '--tmpfs', '/run:rw,uid=101,gid=101,mode=0770', '--tmpfs', '/var/cache/nginx:rw,uid=101,gid=101,mode=0770',
     '-e', `HARNESS_PROXY_KEY=${'o'.repeat(40)}`, '-e', 'HARNESS_TLS_WATCH_SECONDS=1',
