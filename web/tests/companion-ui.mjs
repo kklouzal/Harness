@@ -1110,8 +1110,11 @@ try {
       const form = page.getByRole('region', { name: 'Voice binding settings' })
       const continuous = form.getByRole('switch', { name: 'Continuous listening' })
       const agentName = form.getByRole('checkbox', { name: 'Only respond when addressed by name' })
+      const endSilence = form.getByRole('spinbutton', { name: 'End-of-speech silence (seconds)' })
+      const voiceWrites = () => s.writes.filter(write => write.pathname.startsWith('/api/devices/voice')).length
       assert.equal(await continuous.isChecked(), false)
       assert.equal(await agentName.count(), 0)
+      assert.equal(await endSilence.inputValue(), '2.0')
       await form.getByText(/streams room audio to Harness.*transcription provider.*Server-side wake/).waitFor()
       await form.getByLabel('Name', { exact: true }).fill('Kitchen Echo')
       await form.getByLabel('IPv4 address').fill('192.168.1.50')
@@ -1123,16 +1126,21 @@ try {
       await tools.getByText('0 of 6 tools on', { exact: true }).waitFor()
       await tools.getByRole('checkbox', { name: /Read files/ }).check()
       await form.getByLabel('Binding enabled').check()
+      await endSilence.fill('2.05')
+      assert.equal(await endSilence.evaluate((input) => input.validity.stepMismatch), true)
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      assert.equal(voiceWrites(), 0)
+      await endSilence.fill('2.0')
       await form.getByRole('button', { name: 'Save binding' }).click()
       await page.getByRole('region', { name: 'Voice satellite status' }).getByText('Ready').waitFor()
       assert.deepEqual(s.writes.find(write => write.pathname === '/api/devices/voice')?.body, {
         name: 'Kitchen Echo', host: '192.168.1.50', port: 6053, agentId, conversationId, enabled: true,
-        continuousListening: false, requireAgentName: false,
+        continuousListening: false, requireAgentName: false, endSilenceMs: 2000,
         disabledTools: bindingToolCatalog.tools.filter(tool => tool.name !== 'file_read').map(tool => tool.name),
         activeMemory: false, activeMemorySummarize: 'agent', stopPhrases: ['stop'], encryptionKey,
       })
       assert.equal(await form.getByLabel('ESPHome encryption key').inputValue(), '')
-      s.voiceDevices[0] = { ...s.voiceDevices[0], name: 'Updated elsewhere', revision: laterVoiceRevision }
+      s.voiceDevices[0] = { ...s.voiceDevices[0], name: 'Updated elsewhere', revision: laterVoiceRevision, endSilenceMs: 1800 }
       await form.getByLabel('Name', { exact: true }).fill('Stale edit')
       await form.getByRole('button', { name: 'Save binding' }).click()
       await form.getByText('The saved binding changed.', { exact: false }).waitFor()
@@ -1141,12 +1149,13 @@ try {
       await form.getByRole('button', { name: 'Reload binding', exact: true }).click()
       await form.getByRole('button', { name: 'Confirm binding reload' }).click({ delay: 550 })
       assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Updated elsewhere')
+      assert.equal(await endSilence.inputValue(), '1.8')
       await form.getByLabel('Name', { exact: true }).fill('Library Echo')
-      const voiceWrites = () => s.writes.filter(write => write.pathname.startsWith('/api/devices/voice')).length
       const writesBeforeOptIn = voiceWrites()
       await continuous.check()
       assert.equal(await agentName.isChecked(), false)
       await agentName.check()
+      await endSilence.fill('2.3')
       assert.equal(voiceWrites(), writesBeforeOptIn)
       assert.equal(s.voiceDevices[0].continuousListening, false)
       await form.getByRole('button', { name: 'Save binding' }).click()
@@ -1157,13 +1166,16 @@ try {
       assert.equal(update?.body.expectedRevision, laterVoiceRevision)
       assert.equal(update.body.continuousListening, true)
       assert.equal(update.body.requireAgentName, true)
+      assert.equal(update.body.endSilenceMs, 2300)
       assert.equal(Object.hasOwn(update.body, 'encryptionKey'), false)
 
       await libraryEcho.getByRole('button', { name: 'Library Echo' }).click()
       assert.equal(await continuous.isChecked(), true)
       assert.equal(await agentName.isChecked(), true)
+      assert.equal(await endSilence.inputValue(), '2.3')
       await continuous.uncheck()
       assert.equal(await agentName.count(), 0)
+      assert.equal(await endSilence.inputValue(), '2.3')
       let releaseSave
       const holdSave = new Promise(resolve => { releaseSave = resolve })
       await page.route(`**/api/devices/voice/${voiceDeviceId}`, async (route) => {
@@ -1175,6 +1187,7 @@ try {
         await form.getByRole('button', { name: 'Save binding' }).click()
         await form.getByRole('button', { name: 'Saving…' }).waitFor()
         assert.equal(await continuous.isDisabled(), true)
+        assert.equal(await endSilence.isDisabled(), true)
         assert.equal(await form.getByLabel('Stop word 1', { exact: true }).isDisabled(), true)
         assert.equal(await form.getByRole('checkbox', { name: /Read files/ }).isDisabled(), true)
         await page.getByRole('button', { name: /Add voice satellite/ }).click()
@@ -1187,6 +1200,7 @@ try {
         const disabled = s.writes.findLast(write => write.pathname === `/api/devices/voice/${voiceDeviceId}` && write.method === 'PUT')
         assert.equal(disabled?.body.continuousListening, false)
         assert.equal(disabled?.body.requireAgentName, false)
+        assert.equal(disabled?.body.endSilenceMs, 2300)
         await form.getByRole('button', { name: 'Cancel' }).click()
         await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
         assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Another satellite')

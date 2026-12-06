@@ -13,8 +13,10 @@ python -I -u bridge.py
 The protocol is UTF-8 JSON Lines over redirected standard input and output.
 The first input is `{"type":"configure","host":"192.168.251.183","port":6053,"encryptionKey":"…"}`.
 `encryptionKey` is a canonical base64-encoded 32-byte Noise key and is never included
-in output. The parent authorizes the endpoint before launching the adapter and
-can set the optional `continuousListening` boolean. It defaults to `false`.
+in output. The parent authorizes the endpoint before launching the adapter.
+`continuousListening` is an optional boolean and defaults to `false`.
+`endSilenceMs` is an optional integer from 500 to 5000 in steps of 100 and
+defaults to 2000. It sets the trailing silence after speech for both modes.
 
 | Output type | Fields |
 |---|---|
@@ -55,9 +57,9 @@ audio and reports `listening` on the first valid chunk with samples. It discards
 the first second of samples to exclude the device's replay from its microphone
 ring buffer. Before speech onset, the bridge keeps up to 300 ms of rolling
 pre-roll plus an incomplete 20 ms frame.
-The bridge requests EOS after two seconds of trailing silence or at the 20-second
-utterance limit. The bridge sends an utterance only after the end marker for its
-request. A native stop or a spontaneous end marker discards the capture.
+The bridge requests EOS after the configured trailing silence or at the
+20-second utterance limit. It sends an utterance only after the end marker for
+its request. A native stop or a spontaneous end marker discards the capture.
 
 At the end of capture the bridge reports `ready`. LibreEcho reopens the ambient
 stream one second after the preceding run clears, provided the microphone is

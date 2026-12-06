@@ -95,6 +95,11 @@ public sealed class EsphomeVoiceManagementTests
 
             using var invalid = await ownerClient.PostAsJsonAsync("/api/devices/voice", create with { RequireAgentName = true }, token);
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            foreach (var invalidSilence in new[] { 400, 550, 5100 })
+            {
+                using var rejected = await ownerClient.PostAsJsonAsync("/api/devices/voice", create with { EndSilenceMs = invalidSilence }, token);
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            }
             Assert.False(await changes.WaitAsync(TimeSpan.Zero, token));
             using var created = await ownerClient.PostAsJsonAsync("/api/devices/voice", create, token);
             Assert.Equal(HttpStatusCode.Created, created.StatusCode);
@@ -104,6 +109,7 @@ public sealed class EsphomeVoiceManagementTests
             Assert.False(device.TryGetProperty("encryptionKey", out _));
             Assert.False(device.GetProperty("continuousListening").GetBoolean());
             Assert.False(device.GetProperty("requireAgentName").GetBoolean());
+            Assert.Equal(2000, device.GetProperty("endSilenceMs").GetInt32());
             var id = device.GetProperty("id").GetGuid();
             var revision = device.GetProperty("revision").GetGuid();
             Assert.NotEmpty(device.GetProperty("disabledTools").EnumerateArray());
@@ -163,16 +169,19 @@ public sealed class EsphomeVoiceManagementTests
                 ExpectedRevision = editedRevision,
                 ContinuousListening = true,
                 RequireAgentName = true,
+                EndSilenceMs = 500,
             }, token);
             Assert.Equal(HttpStatusCode.OK, optedIn.StatusCode);
             Assert.True(await changes.WaitAsync(TimeSpan.Zero, token));
             var optedInRow = await optedIn.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(500, optedInRow.GetProperty("endSilenceMs").GetInt32());
             var listeningRevision = optedInRow.GetProperty("revision").GetGuid();
             Assert.NotEqual(editedRevision, listeningRevision);
             using var staleMode = await ownerClient.PutAsJsonAsync($"/api/devices/voice/{id}", edit with
             {
                 ExpectedRevision = editedRevision,
                 ContinuousListening = false,
+                EndSilenceMs = 5000,
             }, token);
             Assert.Equal(HttpStatusCode.Conflict, staleMode.StatusCode);
             Assert.False(await changes.WaitAsync(TimeSpan.Zero, token));
@@ -185,19 +194,23 @@ public sealed class EsphomeVoiceManagementTests
             var legacyRow = await legacyEdit.Content.ReadFromJsonAsync<JsonElement>(token);
             Assert.True(legacyRow.GetProperty("continuousListening").GetBoolean());
             Assert.True(legacyRow.GetProperty("requireAgentName").GetBoolean());
+            Assert.Equal(500, legacyRow.GetProperty("endSilenceMs").GetInt32());
             var enabledRegistration = Assert.Single(await store.ReadEnabledAsync(owner.Id, token));
             Assert.True(enabledRegistration.ContinuousListening);
             Assert.True(enabledRegistration.RequireAgentName);
+            Assert.Equal(500, enabledRegistration.EndSilenceMs);
 
             using var optedOut = await ownerClient.PutAsJsonAsync($"/api/devices/voice/{id}", edit with
             {
                 ExpectedRevision = legacyRow.GetProperty("revision").GetGuid(),
                 ContinuousListening = false,
+                EndSilenceMs = 5000,
             }, token);
             Assert.Equal(HttpStatusCode.OK, optedOut.StatusCode);
             var optedOutRow = await optedOut.Content.ReadFromJsonAsync<JsonElement>(token);
             Assert.False(optedOutRow.GetProperty("continuousListening").GetBoolean());
             Assert.False(optedOutRow.GetProperty("requireAgentName").GetBoolean());
+            Assert.Equal(5000, optedOutRow.GetProperty("endSilenceMs").GetInt32());
 
             using var deleted = await ownerClient.DeleteAsync($"/api/conversations/{conversation.Id}", token);
             Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);

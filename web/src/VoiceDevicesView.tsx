@@ -12,7 +12,10 @@ import { keepFocusInSection } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { decodeVoiceDevice, decodeVoiceDevices, voiceDeviceStatus, type VoiceDevice } from './voiceDevices.ts'
+import {
+  decodeVoiceDevice, decodeVoiceDevices, isVoiceEndSilenceMs, voiceDeviceStatus, type VoiceDevice,
+  VOICE_END_SILENCE_DEFAULT_MS, VOICE_END_SILENCE_MAX_MS, VOICE_END_SILENCE_MIN_MS, VOICE_END_SILENCE_STEP_MS,
+} from './voiceDevices.ts'
 import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
 
 const VOICE_DEVICES = '/api/devices/voice'
@@ -164,6 +167,7 @@ type VoiceDraft = {
   enabled: boolean
   continuousListening: boolean
   requireAgentName: boolean
+  endSilenceSeconds: string
   disabledTools: string[] | null
   activeMemory: boolean
   activeMemorySummarize: BindingSummarize
@@ -175,6 +179,7 @@ function voiceDraft(device?: VoiceDevice): VoiceDraft {
     name: device?.name ?? '', host: device?.host ?? '', encryptionKey: '', agentId: device?.agentId ?? '',
     conversationId: device?.conversationId ?? '', enabled: device?.enabled ?? false,
     continuousListening: device?.continuousListening ?? false, requireAgentName: device?.requireAgentName ?? false,
+    endSilenceSeconds: ((device?.endSilenceMs ?? VOICE_END_SILENCE_DEFAULT_MS) / 1000).toFixed(1),
     disabledTools: device?.disabledTools ?? null, activeMemory: device?.activeMemory ?? false,
     activeMemorySummarize: device?.activeMemorySummarize ?? 'agent',
     stopPhrases: device?.stopPhrases.length ? device.stopPhrases : [...DEFAULT_VOICE_STOP_PHRASES],
@@ -289,8 +294,10 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
     const name = draft.name.trim()
     const host = draft.host.trim()
     const encryptionKey = draft.encryptionKey.trim()
+    const endSilenceMs = Number(draft.endSilenceSeconds) * 1000
     if (!name || !ipv4Address(host)) { setError('Enter a name and a valid IPv4 address.'); return }
     if (!agentExists || !conversationExists) { setError('Choose an agent and a private conversation.'); return }
+    if (!isVoiceEndSilenceMs(endSilenceMs)) { setError('Enter 0.5 to 5.0 seconds of silence in increments of 0.1 seconds.'); return }
     if ((!device?.hasEncryptionKey || encryptionKey) && !/^[A-Za-z0-9+/]{43}=$/u.test(encryptionKey)) {
       setError('Enter the 32-byte ESPHome encryption key shown on the satellite.'); return
     }
@@ -304,7 +311,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
       const path = device ? `${VOICE_DEVICES}/${encodeURIComponent(device.id)}` : VOICE_DEVICES
       const returned = decodeVoiceDevice(await request<unknown>(path, jsonRequest({
         name, host, port: 6053, agentId, conversationId: draft.conversationId, enabled: draft.enabled,
-        continuousListening: draft.continuousListening, requireAgentName: draft.requireAgentName,
+        continuousListening: draft.continuousListening, requireAgentName: draft.requireAgentName, endSilenceMs,
         disabledTools, activeMemory: draft.activeMemory && memoryAvailable,
         activeMemorySummarize: draft.activeMemorySummarize, stopPhrases,
         ...(revision.current ? { expectedRevision: revision.current } : {}),
@@ -343,6 +350,12 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
         requireAgentName: event.target.checked && draft.requireAgentName,
       })} /><span>Continuous listening<small id={`${id}-continuous-help`}>With continuous listening on, an unmuted Echo streams room audio to Harness while this binding is enabled. Harness sends detected speech to the configured transcription provider. On LibreEcho 0.14.6, enable Server-side wake by setting <code>esphome_server_wake</code> to <code>true</code> in the Echo’s <code>web-config.json</code>.</small></span></label>
       {draft.continuousListening && <label className="checkbox-label"><input aria-describedby={`${id}-agent-name-help`} aria-label="Only respond when addressed by name" checked={draft.requireAgentName} disabled={busy} type="checkbox" onChange={(event) => update({ requireAgentName: event.target.checked })} /><span>Only respond when addressed by name<small id={`${id}-agent-name-help`}>During continuous listening, address the selected agent by name to start a turn. With this filter off, any detected speech can start a turn.</small></span></label>}
+      <label><span>End-of-speech silence (seconds)</span>
+        <input aria-describedby={`${id}-end-silence-help`} aria-label="End-of-speech silence (seconds)" disabled={busy} inputMode="decimal"
+          max={VOICE_END_SILENCE_MAX_MS / 1000} min={VOICE_END_SILENCE_MIN_MS / 1000} required step={VOICE_END_SILENCE_STEP_MS / 1000}
+          type="number" value={draft.endSilenceSeconds} onChange={(event) => update({ endSilenceSeconds: event.target.value })} />
+        <small id={`${id}-end-silence-help`}>Wait this long after speech stops before submitting it. Applies after the wake word and during continuous listening.</small>
+      </label>
       <BindingStopWordsField agentName="" disabled={busy} help="Say one of these on its own to stop a voice request. Use the satellite’s cancel control to interrupt playback. The default phrase is “stop”." phrases={draft.stopPhrases} onChange={(stopPhrases) => update({ stopPhrases })} />
       <BindingToolsField disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use on this binding. Anyone within microphone range can speak to the agent. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
       <BindingActiveMemoryField activeMemory={draft.activeMemory} allowMemoryLookups={false} disabled={busy} disabledTools={disabledTools} multiUser={false} onChange={update} summarize={draft.activeMemorySummarize} />

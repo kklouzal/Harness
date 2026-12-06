@@ -111,7 +111,8 @@ internal sealed class EsphomeVoiceRuntime(
                         host = device.Host,
                         port = device.Port,
                         encryptionKey = Convert.ToBase64String(key),
-                        continuousListening = device.ContinuousListening
+                        continuousListening = device.ContinuousListening,
+                        endSilenceMs = device.EndSilenceMs
                     }, lifetime.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }

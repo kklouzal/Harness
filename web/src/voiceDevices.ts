@@ -1,6 +1,11 @@
 import { isRecord, isUuid } from './jsonValues.ts'
 import type { BindingSummarize } from './activeMemory.ts'
 
+export const VOICE_END_SILENCE_MIN_MS = 500
+export const VOICE_END_SILENCE_MAX_MS = 5000
+export const VOICE_END_SILENCE_STEP_MS = 100
+export const VOICE_END_SILENCE_DEFAULT_MS = 2000
+
 export type VoiceDevice = {
   id: string
   revision: string
@@ -12,6 +17,7 @@ export type VoiceDevice = {
   enabled: boolean
   continuousListening: boolean
   requireAgentName: boolean
+  endSilenceMs: number
   disabledTools: string[]
   activeMemory: boolean
   activeMemorySummarize: BindingSummarize
@@ -24,6 +30,11 @@ export type VoiceDevice = {
 const isText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
 const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText)
 
+export function isVoiceEndSilenceMs(value: unknown): value is number {
+  return typeof value === 'number' && value >= VOICE_END_SILENCE_MIN_MS && value <= VOICE_END_SILENCE_MAX_MS
+    && value % VOICE_END_SILENCE_STEP_MS === 0
+}
+
 export function decodeVoiceDevice(value: unknown): VoiceDevice {
   if (!isRecord(value) || !isUuid(value.id) || !isUuid(value.revision) || !isText(value.name) || !isText(value.host)
       || typeof value.port !== 'number' || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535
@@ -31,6 +42,7 @@ export function decodeVoiceDevice(value: unknown): VoiceDevice {
       || (value.continuousListening !== undefined && typeof value.continuousListening !== 'boolean')
       || (value.requireAgentName !== undefined && typeof value.requireAgentName !== 'boolean')
       || (value.requireAgentName === true && value.continuousListening !== true)
+      || (value.endSilenceMs !== undefined && !isVoiceEndSilenceMs(value.endSilenceMs))
       || !isTextList(value.disabledTools) || typeof value.activeMemory !== 'boolean'
       || (value.activeMemorySummarize !== 'agent' && value.activeMemorySummarize !== 'on' && value.activeMemorySummarize !== 'off')
       || !isTextList(value.stopPhrases) || typeof value.hasEncryptionKey !== 'boolean' || !isText(value.status)
@@ -40,7 +52,8 @@ export function decodeVoiceDevice(value: unknown): VoiceDevice {
   return {
     id: value.id, revision: value.revision, name: value.name, host: value.host, port: value.port, agentId: value.agentId,
     conversationId: value.conversationId, enabled: value.enabled,
-    continuousListening: value.continuousListening ?? false, requireAgentName: value.requireAgentName ?? false, disabledTools: value.disabledTools,
+    continuousListening: value.continuousListening ?? false, requireAgentName: value.requireAgentName ?? false,
+    endSilenceMs: value.endSilenceMs ?? VOICE_END_SILENCE_DEFAULT_MS, disabledTools: value.disabledTools,
     activeMemory: value.activeMemory, activeMemorySummarize: value.activeMemorySummarize,
     stopPhrases: value.stopPhrases, hasEncryptionKey: value.hasEncryptionKey, status: value.status,
     lastError: value.lastError ?? null,

@@ -10,7 +10,7 @@ Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web p
 
 Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
 
-Before upgrading an existing deployment to schema 54, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
+Before upgrading an existing deployment to schema 55, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
 
 The server image includes the pinned ESPHome bridge. When running the server directly in development, install the bridge's locked dependencies in a separate Python environment and set `VoiceDevices__PythonPath` and `VoiceDevices__BridgePath` to the environment's interpreter and the bridge script.
 
@@ -44,6 +44,10 @@ Keep the local override and the secret files outside version control. Run Compos
 4. Wait for the device to show Ready. Say the wake word, make a request, and check the conversation for that turn. Web Chat still answers in Web Chat. To stop playback in progress, use the device's own cancel control. A standalone configured stop phrase is consumed without beginning a run.
 
 Replies use the instance's configured speech providers. LibreEcho requires a PCM16 WAV reply with one or two channels at 8–48 kHz. It can retry briefly if the audio fetch stalls. A device disconnect or expired turn can end playback. Runtime operation keeps short turns in memory and admits their transcripts to the selected conversation. Removing or editing a device fences that connection's old turns. Restart cancels leftover device turns before new sessions start.
+
+### End-of-speech timing
+
+In **Devices → Voice**, edit the satellite's **End-of-speech silence** to set how long Harness waits for more speech before ending capture. The default is 2.0 seconds, with choices from 0.5 to 5.0 seconds in 0.1-second steps. The setting applies after wake-word activation and during continuous listening. A longer wait keeps more pauses within one request and makes the reply start later.
 
 ## Continuous listening
 

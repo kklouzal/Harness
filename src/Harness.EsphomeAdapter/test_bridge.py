@@ -15,7 +15,10 @@ from aioesphomeapi.model import VoiceAssistantCommandFlag, VoiceAssistantSubscri
 from noise.connection import NoiseConnection
 
 import bridge
-from bridge import Event, FRAME_BYTES, TRAILING_SILENCE_FRAMES, ProtocolError, VoiceSession, valid_audio_url, validate_configuration
+from bridge import Event, FRAME_BYTES, ProtocolError, VoiceSession, valid_audio_url, validate_configuration
+
+
+DEFAULT_QUIET_FRAMES = 100  # Two seconds of 20 ms test frames.
 
 
 class FakeClient:
@@ -43,7 +46,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
     async def feed_utterance(self):
         silence = bytes(FRAME_BYTES)
         speech = b"\1" + bytes(FRAME_BYTES - 1)
-        for frame in [silence] * 15 + [speech] * 12 + [silence] * TRAILING_SILENCE_FRAMES:
+        for frame in [silence] * 15 + [speech] * 12 + [silence] * DEFAULT_QUIET_FRAMES:
             await self.session.audio(frame, None)
 
     async def start(self):
@@ -65,7 +68,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.session.stop(False)
         self.assertEqual(self.output[0]["type"], "utterance")
         self.assertEqual(self.output[0]["turnId"], turn_id)
-        self.assertEqual(len(base64.b64decode(self.output[0]["pcm"])), (27 + TRAILING_SILENCE_FRAMES) * FRAME_BYTES)
+        self.assertEqual(len(base64.b64decode(self.output[0]["pcm"])), (27 + DEFAULT_QUIET_FRAMES) * FRAME_BYTES)
         self.session.command({"type": "reply", "turnId": turn_id, "url": "https://harness.local/audio/token"})
         self.assertEqual(
             self.client.events[-3:],
@@ -128,7 +131,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output, [{"type": "status", "state": "listening"}])
         self.assertFalse(self.session.turn.pcm)
         self.assertEqual(len(self.session.turn.ambient.preroll), 15)
-        for frame in [speech] * 12 + [quiet] * TRAILING_SILENCE_FRAMES:
+        for frame in [speech] * 12 + [quiet] * DEFAULT_QUIET_FRAMES:
             await self.session.audio(frame, None)
         self.assertEqual(self.client.events, [(Event.VOICE_ASSISTANT_STT_VAD_END, None)])
         self.assertEqual(len(self.output), 1)
@@ -136,7 +139,7 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output[1], {"type": "status", "state": "ready"})
         turn = self.output[2]
         self.assertEqual((turn["type"], turn["turnId"], turn["ambient"]), ("utterance", turn_id, True))
-        self.assertEqual(base64.b64decode(turn["pcm"]), quiet * 12 + speech * 12 + quiet * TRAILING_SILENCE_FRAMES)
+        self.assertEqual(base64.b64decode(turn["pcm"]), quiet * 12 + speech * 12 + quiet * DEFAULT_QUIET_FRAMES)
 
     async def test_ambient_privacy_abort_clears_partial_speech_and_allows_fresh_capture(self):
         turn_id = await self.start_ambient()
@@ -231,20 +234,34 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_requires_noise_key(self):
-        options = {
+    def setUp(self):
+        self.options = {
             "type": "configure",
             "host": "192.168.251.183",
             "port": 6053,
             "encryptionKey": base64.b64encode(bytes(range(32))).decode(),
         }
-        self.assertEqual(validate_configuration(options), ("192.168.251.183", 6053, options["encryptionKey"], False))
-        self.assertTrue(validate_configuration({**options, "continuousListening": True})[-1])
+
+    def test_requires_noise_key(self):
+        self.assertEqual(
+            validate_configuration(self.options), ("192.168.251.183", 6053, self.options["encryptionKey"], False, 2000)
+        )
         with self.assertRaises(ProtocolError):
-            validate_configuration({**options, "encryptionKey": ""})
+            validate_configuration({**self.options, "encryptionKey": ""})
+
+    def test_continuous_mode_requires_a_boolean(self):
+        self.assertTrue(validate_configuration({**self.options, "continuousListening": True})[-2])
         for value in (0, 1, None, "true"):
             with self.subTest(value=value), self.assertRaises(ProtocolError):
-                validate_configuration({**options, "continuousListening": value})
+                validate_configuration({**self.options, "continuousListening": value})
+
+    def test_end_silence_accepts_only_in_range_hundred_millisecond_steps(self):
+        for value in (500, 2300, 5000):
+            with self.subTest(value=value):
+                self.assertEqual(validate_configuration({**self.options, "endSilenceMs": value})[-1], value)
+        for value in (499, 400, 501, 5050, 5100, True, None, "2000", 2000.0):
+            with self.subTest(value=value), self.assertRaises(ProtocolError):
+                validate_configuration({**self.options, "endSilenceMs": value})
 
     def test_playback_url_requires_https_and_ipv4_compatible_authority(self):
         self.assertTrue(valid_audio_url("https://192.168.251.183:8443/audio/token"))
@@ -282,13 +299,20 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_sdk_rearms_after_quiet_ambient_turn_then_plays_the_next_turn(self):
         await self.encrypted_voice_turn(ambient=True)
 
-    async def encrypted_voice_turn(self, *, ambient):
+    async def test_sdk_custom_pause_applies_to_wake_and_ambient_turns(self):
+        for ambient, end_silence_ms in ((False, 500), (True, 5000)):
+            with self.subTest(ambient=ambient, end_silence_ms=end_silence_ms):
+                await self.encrypted_voice_turn(ambient=ambient, end_silence_ms=end_silence_ms)
+
+    async def encrypted_voice_turn(self, *, ambient, end_silence_ms=None):
         key = bytes(range(32))
         peer_finished = asyncio.get_running_loop().create_future()
         message_ids = {message_type: number for number, message_type in MESSAGE_TYPE_TO_PROTO.items()}
         voice_flags = 61  # The pinned LibreEcho DeviceInfoResponse.
         audio_url = "https://harness.example.test/voice/reply"
         events = []
+        quiet_frames = DEFAULT_QUIET_FRAMES if end_silence_ms is None else end_silence_ms // 20
+        mid_speech_pause = min(75, quiet_frames - 1)
 
         async def peer(reader, writer):
             def frame_bytes(payload):
@@ -348,9 +372,8 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
                 speech = b"\1" + bytes(FRAME_BYTES - 1)
                 for turn_number in range(2 if ambient else 1):
                     self.assertEqual(await receive(api_pb2.VoiceAssistantResponse), api_pb2.VoiceAssistantResponse(port=0))
-                    # A pause of 1.5 seconds belongs to the same utterance.
-                    frames = [silence] * (65 if ambient else 15) + [speech] * 12 + [silence] * 75
-                    frames += [speech] * 12 + [silence] * TRAILING_SILENCE_FRAMES
+                    frames = [silence] * (65 if ambient else 15) + [speech] * 12 + [silence] * mid_speech_pause
+                    frames += [speech] * 12 + [silence] * quiet_frames
                     for frame in frames:
                         send(api_pb2.VoiceAssistantAudio(data=frame))
                     end = await receive(api_pb2.VoiceAssistantEventResponse)
@@ -393,7 +416,13 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
             server = await asyncio.start_server(peer, "127.0.0.1", 0)
             async with server:
                 port = server.sockets[0].getsockname()[1]
-                await bridge.run("127.0.0.1", port, base64.b64encode(key).decode(), ambient)
+                options = {
+                    "type": "configure", "host": "127.0.0.1", "port": port,
+                    "encryptionKey": base64.b64encode(key).decode(), "continuousListening": ambient,
+                }
+                if end_silence_ms is not None:
+                    options["endSilenceMs"] = end_silence_ms
+                await bridge.run(*validate_configuration(options))
 
         # Replace only the VAD decision, not the adopted SDK, its Noise,
         # callback types, framing or device-facing state machine.
@@ -413,7 +442,8 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(events.index({"type": "status", "state": "ready"}), events.index(utterances[0]))
         for utterance in utterances:
             self.assertEqual(utterance.get("ambient", False), ambient)
-            self.assertEqual(len(base64.b64decode(utterance["pcm"])), ((24 if ambient else 27) + 75 + 12 + TRAILING_SILENCE_FRAMES) * FRAME_BYTES)
+            expected_frames = (24 if ambient else 27) + mid_speech_pause + 12 + quiet_frames
+            self.assertEqual(len(base64.b64decode(utterance["pcm"])), expected_frames * FRAME_BYTES)
         if ambient:
             self.assertEqual(
                 [item["state"] for item in events if item["type"] == "status"],

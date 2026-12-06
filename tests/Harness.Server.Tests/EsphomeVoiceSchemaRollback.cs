@@ -7,7 +7,16 @@ namespace Harness.Server.Tests;
 // Test fixtures for restoring historical catalogs. These do not settle live voice work.
 public sealed class EsphomeVoiceSchemaRollback
 {
-    internal const string RestoreSchemaFiftyThreeSql = """
+    internal const string RestoreSchemaFiftyFourSql = """
+        DO $restore54$ BEGIN
+            IF (SELECT version FROM harness_schema_version) <> 55 THEN RETURN; END IF;
+
+            ALTER TABLE esphome_voice_devices DROP COLUMN end_silence_ms;
+            UPDATE harness_schema_version SET version=54;
+        END $restore54$;
+        """;
+
+    internal const string RestoreSchemaFiftyThreeSql = RestoreSchemaFiftyFourSql + """
         DO $restore53$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 54 THEN RETURN; END IF;
 
@@ -84,13 +93,28 @@ public sealed class EsphomeVoiceSchemaRollback
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.True(await ScalarAsync<bool>(cs, """
-            SELECT NOT continuous_listening AND NOT require_agent_name AND encryption_key=@key AND revision=@revision
+            SELECT NOT continuous_listening AND NOT require_agent_name AND end_silence_ms=2000 AND encryption_key=@key AND revision=@revision
                 AND name='Existing Echo' AND enabled AND conversation_id=@conversation
             FROM esphome_voice_devices WHERE id=@device
             """, ("device", device), ("conversation", conversation.Id), ("key", encrypted), ("revision", revision)));
         var invalid = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,
             "UPDATE esphome_voice_devices SET require_agent_name=true WHERE id=@device", ("device", device)));
         Assert.Equal(PostgresErrorCodes.CheckViolation, invalid.SqlState);
+        var invalidSilence = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,
+            "UPDATE esphome_voice_devices SET end_silence_ms=550 WHERE id=@device", ("device", device)));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, invalidSilence.SqlState);
+
+        await ExecuteAsync(cs, """
+            UPDATE esphome_voice_devices SET continuous_listening=true, require_agent_name=true, end_silence_ms=3300 WHERE id=@device
+            """, ("device", device));
+        await ExecuteAsync(cs, RestoreSchemaFiftyFourSql + RestoreSchemaFiftyFourSql);
+        Assert.Equal(54, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT continuous_listening AND require_agent_name AND revision=@revision AND end_silence_ms=2000
+            FROM esphome_voice_devices WHERE id=@device
+            """, ("device", device), ("revision", revision)));
+
         await ExecuteAsync(cs, RestoreSchemaFiftyTwoSql + RestoreSchemaFiftyTwoSql);
         Assert.Equal(52, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await AssertNoVoiceDeviceSchemaObjectsAsync(cs);

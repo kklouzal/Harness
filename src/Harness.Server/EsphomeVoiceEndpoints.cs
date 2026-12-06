@@ -7,7 +7,7 @@ internal static class EsphomeVoiceEndpoints
         string? Name, string? Host, int? Port, Guid AgentId, Guid ConversationId, bool? Enabled,
         string[]? DisabledTools, bool? ActiveMemory, string? ActiveMemorySummarize,
         string[]? StopPhrases, string? EncryptionKey, Guid? ExpectedRevision = null,
-        bool? ContinuousListening = null, bool? RequireAgentName = null);
+        bool? ContinuousListening = null, bool? RequireAgentName = null, int? EndSilenceMs = null);
 
     private static readonly (string Name, string Group, string Label)[] VoiceTools =
         ChannelToolSwitches.Catalog.Where(tool => tool.Group != "Cloak").ToArray();
@@ -44,6 +44,7 @@ internal static class EsphomeVoiceEndpoints
             item.Revision,
             item.ContinuousListening,
             item.RequireAgentName,
+            item.EndSilenceMs,
             hasEncryptionKey = true,
             status = state.Item1,
             lastError = state.Item2
@@ -126,7 +127,7 @@ internal static class EsphomeVoiceEndpoints
             : ChannelVoiceStopWord.NormalizePhrases(request.StopPhrases) ?? ChannelVoiceStopWord.DefaultPhrases;
         return new(name, host, EsphomeVoiceStore.StandardPort, request.AgentId, request.ConversationId,
             request.Enabled ?? true, disabled, memory, ActiveMemorySettings.ApiSummarize(summarize), stop,
-            request.ContinuousListening, request.RequireAgentName);
+            request.ContinuousListening, request.RequireAgentName, request.EndSilenceMs);
     }
 
     private static async Task<IResult> DeleteAsync(Guid id, CurrentIdentity identity, EsphomeVoiceStore store,

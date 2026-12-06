@@ -25,7 +25,8 @@ import webrtcvad
 
 
 SAMPLE_RATE = 16_000
-FRAME_BYTES = SAMPLE_RATE * 2 // 50
+FRAME_MS = 20
+FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000
 MAX_PCM_BYTES = SAMPLE_RATE * 2 * 60
 MAX_COMMAND_BYTES = 4096
 MAX_CHUNK_BYTES = 32_768
@@ -37,7 +38,7 @@ AMBIENT_SPEECH_TIMEOUT = 20
 AMBIENT_PCM_LIMIT = SAMPLE_RATE * 2 * AMBIENT_SPEECH_TIMEOUT
 AMBIENT_PREROLL_FRAMES = 15
 FIRMWARE_REPLAY_FRAMES = 50
-TRAILING_SILENCE_FRAMES = 100  # 2 seconds at 20 ms per frame.
+DEFAULT_END_SILENCE_MS = 2000
 SERVER_WAKE_FLAGS = int(VoiceAssistantCommandFlag.USE_VAD | VoiceAssistantCommandFlag.USE_WAKE_WORD)
 TURN_ID_PATTERN = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -78,7 +79,7 @@ def validate_configuration(command):
     if (
         command is None
         or command.get("type") != "configure"
-        or not required_fields <= set(command) <= required_fields | {"continuousListening"}
+        or not required_fields <= set(command) <= required_fields | {"continuousListening", "endSilenceMs"}
     ):
         raise ProtocolError("Missing ESPHome bridge configuration.")
     host, port, key = command["host"], command["port"], command["encryptionKey"]
@@ -97,7 +98,10 @@ def validate_configuration(command):
     continuous_listening = command.get("continuousListening", False)
     if type(continuous_listening) is not bool:
         raise ProtocolError("Invalid ESPHome continuous listening setting.")
-    return host, port, key, continuous_listening
+    end_silence_ms = command.get("endSilenceMs", DEFAULT_END_SILENCE_MS)
+    if type(end_silence_ms) is not int or not 500 <= end_silence_ms <= 5000 or end_silence_ms % 100:
+        raise ProtocolError("Invalid ESPHome end-of-speech pause.")
+    return host, port, key, continuous_listening, end_silence_ms
 
 
 def valid_audio_url(value):
@@ -140,6 +144,7 @@ class AmbientCapture:
 
 @dataclass
 class Turn:
+    trailing_silence_frames: int
     id: str = field(default_factory=lambda: str(uuid4()))
     phase: str = "capture"
     pcm: bytearray = field(default_factory=bytearray)
@@ -158,7 +163,7 @@ class Turn:
 
     def silence_complete(self, voiced):
         self.quiet_frames = 0 if voiced else self.quiet_frames + 1
-        return self.quiet_frames >= TRAILING_SILENCE_FRAMES
+        return self.quiet_frames >= self.trailing_silence_frames
 
     def append(self, data):
         """Return when the controller should end capture; the device then sends EOS."""
@@ -213,7 +218,7 @@ class Turn:
 class VoiceSession:
     """Single event-loop owner of the voice turn and its timers."""
 
-    def __init__(self, client, output, continuous_listening=False):
+    def __init__(self, client, output, continuous_listening=False, end_silence_ms=DEFAULT_END_SILENCE_MS):
         self.client = client
         self.output = output
         self.loop = asyncio.get_running_loop()
@@ -222,6 +227,7 @@ class VoiceSession:
         self.ready = False
         self.continuous_listening = continuous_listening
         self.listening = False
+        self.trailing_silence_frames = end_silence_ms // FRAME_MS
 
     def notify(self, kind, turn, **fields):
         self.output({"type": kind, "turnId": turn.id, **fields})
@@ -301,7 +307,9 @@ class VoiceSession:
             if not self.continuous_listening or flags != SERVER_WAKE_FLAGS or wake_phrase is not None:
                 return None
             ambient = AmbientCapture()
-        self.turn = turn = Turn(deadline=self.loop.time() + TURN_TIMEOUT, ambient=ambient)
+        self.turn = turn = Turn(
+            trailing_silence_frames=self.trailing_silence_frames, deadline=self.loop.time() + TURN_TIMEOUT, ambient=ambient
+        )
         self.set_timeout(turn, AMBIENT_IDLE_TIMEOUT if ambient is not None else CAPTURE_TIMEOUT)
         # The pinned client sends VoiceAssistantResponse(port=0) for API audio.
         return 0
@@ -452,11 +460,11 @@ async def commands(session):
         stopped.set()
 
 
-async def run(host, port, key, continuous_listening=False):
+async def run(host, port, key, continuous_listening=False, end_silence_ms=DEFAULT_END_SILENCE_MS):
     # No time-sync privilege is needed by a voice transport.
     client = APIClient(host, port, noise_psk=key, client_info="Harness ESPHome Voice", provide_time=False)
     closed = asyncio.Event()
-    session = VoiceSession(client, emit, continuous_listening)
+    session = VoiceSession(client, emit, continuous_listening, end_silence_ms)
 
     async def disconnected(_expected):
         session.accepting = False
