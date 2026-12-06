@@ -118,6 +118,21 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.session.announcement_finished(SimpleNamespace(success=True))
         self.assertEqual([event["type"] for event in self.output], ["utterance"])
 
+    async def test_playback_deadline_reports_missing_ack_and_retires_only_that_turn(self):
+        turn_id = await self.start()
+        await self.feed_utterance()
+        await self.session.stop(False)
+        self.session.command({"type": "reply", "turnId": turn_id, "url": "https://harness.local/audio/token"})
+        self.session.expire(turn_id)
+        self.assertEqual(self.output[-1], {"type": "playback", "turnId": turn_id, "state": "unconfirmed"})
+        self.assertEqual(self.client.events[-1][0], Event.VOICE_ASSISTANT_ERROR)
+        count = len(self.output)
+        new_turn = await self.start()
+        self.session.expire(turn_id)
+        await self.session.announcement_finished(SimpleNamespace(success=True))
+        self.assertEqual(self.session.turn.id, new_turn)
+        self.assertEqual(len(self.output), count)
+
     async def test_rejects_oversized_and_secondary_audio(self):
         await self.start()
         await self.session.audio(bytes(32_769), None)

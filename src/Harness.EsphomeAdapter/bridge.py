@@ -204,8 +204,11 @@ class VoiceSession:
                 pass
 
     def expire(self, turn_id):
-        if self.turn is not None and self.turn.id == turn_id:
-            self.cancel(signal_device=True)
+        turn = self.turn
+        if turn is not None and turn.id == turn_id:
+            self.cancel(notify=turn.phase != "playback", signal_device=True)
+            if turn.phase == "playback":
+                self.notify("playback", turn, state="unconfirmed")
 
     def publish_ready(self):
         self.output({"type": "status", "state": "ready"})

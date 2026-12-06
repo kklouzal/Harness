@@ -38,6 +38,13 @@ public sealed class ConversationWakePostgreSqlTests
             """, ("device", device), ("owner", owner.Id), ("agent", agent), ("conversation", conversation),
             ("revision", revision), ("run", run), ("tool", tool));
 
+        // Run sequence is authoritative even if the clock moves backward across assistant messages.
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
+            VALUES (gen_random_uuid(),@owner,@conversation,@run,2,'assistant','Working on it.',now()),
+                   (gen_random_uuid(),@owner,@conversation,@run,3,'assistant','Final reply.',now() - interval '1 second');
+            """, ("owner", owner.Id), ("conversation", conversation), ("run", run));
+        Assert.Equal(("succeeded", "Final reply."), await voice.ReadRunAsync(owner.Id, run, token));
         Assert.True(await voice.CurrentReplyAsync(owner.Id, device, revision, run, token));
         var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
         Assert.Equal(run, due.VoiceOriginRunId);

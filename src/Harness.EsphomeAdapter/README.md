@@ -20,7 +20,7 @@ in output. The parent authorizes the endpoint before launching the adapter.
 | `status` | `state` (`connecting`, `ready`, or `offline`), optional sanitized `error` |
 | `utterance` | `turnId` (UUID) and `pcm` (base64, at most 1,920,000 bytes decoded) |
 | `cancel` | `turnId` whose admitted work must be fenced |
-| `playback` | `turnId` and `state` (`finished` or `failed`) from the device's playback acknowledgement |
+| `playback` | `turnId` and `state` (`finished` or `failed` on device acknowledgement, `unconfirmed` if the playback acknowledgement times out) |
 
 For an utterance, the parent sends `{"type":"reply","turnId":"…","url":"…"}`
 or `{"type":"fail","turnId":"…"}`. The HTTPS URL names a temporary WAV the device
@@ -32,7 +32,7 @@ The parent can also send `{"type":"cancel","turnId":"…"}` to stop an in-flight
 turn. A failure for the current reply also clears playback if the reply was
 already delivered before the parent reported a failed write. Responses with
 stale turn IDs are ignored. A device disconnect retires its turn and exits the
-adapter. The parent owns retry and backoff.
+adapter. The parent retries on its next three-second reconciliation.
 
 The bridge implements the native API audio path used by LibreEcho 0.14.6.
 Each admitted turn starts from the Echo's wake request, without requesting

@@ -99,6 +99,7 @@ internal sealed class EsphomeVoiceRuntime(
         {
             using var process = Process.Start(processInfo) ?? throw new IOException("ESPHome bridge did not start.");
             var stderr = DrainAsync(process.StandardError, lifetime.Token);
+            string disconnectReason;
             try
             {
                 var key = devices.DecryptKey(device);
@@ -113,7 +114,7 @@ internal sealed class EsphomeVoiceRuntime(
                     }, lifetime.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
-                await ReceiveAsync(device, process, lifetime.Token);
+                disconnectReason = await ReceiveAsync(device, process, lifetime.Token);
             }
             finally
             {
@@ -124,7 +125,7 @@ internal sealed class EsphomeVoiceRuntime(
                 try { await stderr; } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             }
             if (!token.IsCancellationRequested)
-                presence.Set(device.Id, device.Revision, "offline", "The voice transport disconnected.");
+                presence.Set(device.Id, device.Revision, "offline", disconnectReason);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e)
@@ -135,7 +136,7 @@ internal sealed class EsphomeVoiceRuntime(
         finally { audio.Revoke(device.Id, device.Revision); }
     }
 
-    private async Task ReceiveAsync(EsphomeVoiceRegistration device, Process process, CancellationToken token)
+    private async Task<string> ReceiveAsync(EsphomeVoiceRegistration device, Process process, CancellationToken token)
     {
         var lines = new BridgeLines(process.StandardOutput);
         var ready = false;
@@ -155,14 +156,16 @@ internal sealed class EsphomeVoiceRuntime(
                 }
                 using var json = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 5 });
                 var message = json.RootElement;
-                switch (message.GetProperty("type").GetString())
+                var kind = message.GetProperty("type").GetString();
+                switch (kind)
                 {
                     case "status":
                         var state = message.GetProperty("state").GetString();
                         if (state is not ("connecting" or "ready" or "offline")) throw new InvalidDataException();
+                        if (state == "offline") return DisconnectReason(message);
                         ready = state == "ready";
                         if (!ready && turnLifetime is not null) await turnLifetime.CancelAsync();
-                        presence.Set(device.Id, device.Revision, state, state == "offline" ? "ESPHome is disconnected." : null);
+                        presence.Set(device.Id, device.Revision, state);
                         break;
                     case "utterance":
                         if (!ready) throw new InvalidDataException("Unexpected ESPHome turn.");
@@ -191,18 +194,23 @@ internal sealed class EsphomeVoiceRuntime(
                         {
                             if (turnLifetime is not null) await turnLifetime.CancelAsync();
                             audio.Revoke(device.Id, device.Revision, currentTurn);
-                            if (message.TryGetProperty("state", out var playback))
+                            if (kind == "playback")
                             {
-                                var result = playback.GetString();
-                                if (result is not ("finished" or "failed")) throw new InvalidDataException("Unknown ESPHome playback outcome.");
-                                presence.Set(device.Id, device.Revision, "ready",
-                                    result == "failed" ? "The voice device could not play the last reply." : null);
+                                var error = message.GetProperty("state").GetString() switch
+                                {
+                                    "finished" => null,
+                                    "failed" => "The voice device could not play the last reply.",
+                                    "unconfirmed" => "The voice device did not confirm playback before the turn expired.",
+                                    _ => throw new InvalidDataException("Unknown ESPHome playback outcome.")
+                                };
+                                presence.Set(device.Id, device.Revision, "ready", error);
                             }
                         }
                         break;
                     default: throw new InvalidDataException("Unknown ESPHome bridge event.");
                 }
             }
+            return "The voice transport disconnected.";
         }
         finally
         {
@@ -213,6 +221,20 @@ internal sealed class EsphomeVoiceRuntime(
                 finally { turnLifetime.Dispose(); }
             }
         }
+    }
+
+    internal static string DisconnectReason(JsonElement message)
+    {
+        // Only expose recognized adapter diagnostics. A peer or a replacement process can control stderr and JSON.
+        if (!message.TryGetProperty("error", out var error) || error.ValueKind != JsonValueKind.String)
+            return "The voice transport disconnected.";
+        return error.GetString() switch
+        {
+            "ESPHome authentication or connection failed." => "Check the device address, ESPHome encryption key and network connection.",
+            "The device does not advertise ESPHome voice audio and playback." => "The device does not support ESPHome voice capture and playback.",
+            "The ESPHome device closed the voice subscription." => "The voice subscription closed. Check whether another controller owns it.",
+            _ => "The voice transport disconnected."
+        };
     }
 
     private async Task ProcessTurnAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm, StreamWriter input,
@@ -323,12 +345,21 @@ internal sealed class EsphomeReplyAudio(IConfiguration configuration)
 
     internal bool Configured => _baseUri is not null;
 
-    internal static Uri? ReadBaseUri(string? value) =>
-        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
-        uri.HostNameType is UriHostNameType.Dns or UriHostNameType.IPv4 &&
-        uri.AbsolutePath == "/" && string.IsNullOrEmpty(uri.UserInfo) &&
-        string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment) && uri.AbsoluteUri.Length <= 800
-            ? uri : null;
+    internal static Uri? ReadBaseUri(string? value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps
+            || uri.Port <= 0 || uri.AbsolutePath != "/" || uri.UserInfo.Length != 0
+            || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsoluteUri.Length > 800)
+            return null;
+        if (uri.HostNameType == UriHostNameType.IPv4) return uri;
+        if (uri.HostNameType != UriHostNameType.Dns) return null;
+        try
+        {
+            // The firmware takes an ASCII DNS name for both resolution and TLS verification.
+            return new UriBuilder(uri) { Host = KubernetesHttpsAutomation.NormalizeHostname(uri.Host) }.Uri;
+        }
+        catch (ArgumentException) { return null; }
+    }
 
     internal string? Publish(EsphomeVoiceRegistration device, Guid turn, Guid run, byte[] bytes)
     {
