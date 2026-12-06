@@ -2,7 +2,7 @@
 
 The tested checkpoint is [Kev 0.8B](https://huggingface.co/jaredpalmer/kev-0.8b/tree/9a45d25eb2ab761841196625383fa1dff0e56c1e) on the pinned [Qwen3.5-0.8B base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68). Use the [native Kev source revision](https://github.com/jaredpalmer/kev/tree/0588f85f17efe63b02b759afce26e2a40e5fad52). The launcher verifies the checkpoint hashes, scoped source checkout and tested package versions. It starts the upstream server on loopback over HTTP and leaves the native `/v1/systemone` request and response unchanged.
 
-The recorded run used x86-64 Linux, Python 3.12.13 and CUDA 12.8 wheels. Provision the packages checked in `serve_kev.py` in an isolated environment with the upstream serving dependencies. Fetch the base into a Hugging Face cache and download the adapter to its own directory. The launcher stays offline at runtime. The model retains its published calibration, with fused kernels enabled, CUDA graphs disabled and prefix caching disabled.
+The recorded run used x86-64 Linux, Python 3.12.13 and CUDA 12.8 wheels. Provision the packages checked in `serve_kev.py` in an isolated environment with the upstream serving dependencies. Fetch the base into a Hugging Face cache and download the adapter to its own directory. The launcher stays offline at runtime. The launcher uses the published calibration, enables fused kernels, and disables CUDA graphs and prefix caching. It preserves a configured `KEV_API_KEY` and sets the model options independently of inherited `KEV_*` settings.
 
 ```bash
 git clone https://github.com/jaredpalmer/kev.git "$KEV_CHECKOUT"

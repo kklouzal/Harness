@@ -75,6 +75,17 @@ public sealed class VoiceExpressionSelectorTests
         Assert.Null(result);
     }
 
+    [Theory]
+    [InlineData("true", false)]
+    [InlineData("null", false)]
+    [InlineData("\"false\"", false)]
+    [InlineData("false", true)]
+    public async Task ExplicitStateTruncationKeepsTheVoiceBaseline(string truncated, bool applies)
+    {
+        var answer = ValidAnswers.Insert(1, $"\"truncated\":{truncated},");
+        Assert.Equal(applies, await EvaluateAsync(answer) is not null);
+    }
+
     [Fact]
     public async Task MissingAxesOrDuplicateAnswerMapsKeepTheBaseline()
     {

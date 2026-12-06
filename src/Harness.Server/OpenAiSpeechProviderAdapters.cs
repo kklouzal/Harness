@@ -140,7 +140,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
             provider, "v1/audio/speech", requestBytes);
-        if (outputGain.HasValue) request.Options.Set(ProviderHttp.SameOriginOnlyOption, true);
+        if (expression is not null || outputGain.HasValue) request.Options.Set(ProviderHttp.SameOriginOnlyOption, true);
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

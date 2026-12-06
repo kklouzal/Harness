@@ -97,6 +97,7 @@ internal sealed class VoiceExpressionSelector(
     private static VoiceSynthesisDecision? Parse(JsonElement response, DecisionPolicy policy, bool selectExpression, bool selectGain)
     {
         if (response.ValueKind != JsonValueKind.Object
+            || (response.TryGetProperty("truncated", out var truncated) && truncated.ValueKind != JsonValueKind.False)
             || !response.TryGetProperty("answers", out var answers)
             || answers.ValueKind != JsonValueKind.Object) return null;
 

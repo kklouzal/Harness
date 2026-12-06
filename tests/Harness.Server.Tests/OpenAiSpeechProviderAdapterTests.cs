@@ -214,6 +214,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
         {
             using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
             Assert.Equal(sent, payload.RootElement.TryGetProperty("expression", out var controls));
+            Assert.Equal(sent, request.Options.TryGetValue(ProviderHttp.SameOriginOnlyOption, out var sameOrigin) && sameOrigin);
             if (sent)
             {
                 var axis = Assert.Single(controls.EnumerateObject());

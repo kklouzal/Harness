@@ -320,7 +320,7 @@ addressing rules in charge. An unchanged turn already waiting to be answered pre
 ### Spoken reply expression
 
 A Zonos provider can opt into continuous expression controls. In its text-to-speech provider settings, enable
-**Zonos expression controls** and configure the local decision endpoint for the Harness server. A decision sees the
+**Zonos speech expression** and configure the local decision endpoint for the Harness server. A decision sees the
 first speakable chunk and, when available, up to 600 characters from the admitted utterance for that exact
 delivery. The chosen expression is reused for every synthesized chunk of the delivery alongside its existing
 `context_id`. Audio attachments and the standalone text-to-speech tool keep their original path.
@@ -328,7 +328,10 @@ delivery. The chosen expression is reused for every synthesized chunk of the del
 The decision endpoint takes `state` and named ordinal `score` questions. Each answer is decoded as a continuous
 position and translated into the Zonos expression range for that axis. Missing, busy, failed, or late decisions
 leave the voice profile's own settings in charge. The fixed voice and text stay the same. Requests to ordinary
-OpenAI-compatible speech providers omit the Zonos extension.
+OpenAI-compatible speech providers omit the Zonos extension. Requests carrying expression or output gain stay on
+the configured synthesis origin. Jev2 also supports **Zonos quiet output gain** on providers that implement
+`output_gain`. With that option enabled, the same decision can lower the reply level for an explicit request to
+speak more quietly. See [the model configuration and evaluation guide](../scripts/zonos-expression/README.md).
 
 The endpoint is explicitly configured by the instance operator and receives conversation text. Use a trusted
 self-hosted decision service. The client uses a direct connection and refuses redirects. Model settings and
