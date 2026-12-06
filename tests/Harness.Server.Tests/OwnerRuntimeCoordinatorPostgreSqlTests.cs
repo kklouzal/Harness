@@ -274,7 +274,8 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         }
     }
 
-    private async Task<Fixture> StartAsync(int maximumActivePods = 2, IOwnerRuntimeRecovery? recovery = null)
+    private async Task<Fixture> StartAsync(int maximumActivePods = 2, IOwnerRuntimeRecovery? recovery = null,
+        RunExecutionSettlement? settlement = null)
     {
         var cs = ConnectionString;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -306,7 +307,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var connector = new FakeConnector();
         var time = new Clock();
         var coordinator = new OwnerRuntimeCoordinator(settings, store, new OwnerRuntimeFiles(settings), pods, connector, recovery is null ? [] : [recovery], configuration, time,
-            NullLogger<OwnerRuntimeCoordinator>.Instance);
+            NullLogger<OwnerRuntimeCoordinator>.Instance, settlement: settlement);
         await coordinator.StartAsync(CancellationToken.None);
         await coordinator.StartupReconciled.WaitAsync(TimeSpan.FromSeconds(30));
         return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings, ConnectionString = cs };
@@ -380,6 +381,78 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var never = await fixture.OwnerAsync();
         Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(never, Token)).State);
         Assert.Equal(creates, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundQuarantineAutomaticallyDrainsOnlyTheAffectedGenerationDespiteActiveWork(bool lostStopReply)
+    {
+        var settlement = new RunExecutionSettlement();
+        var recovery = new RecordingRecovery();
+        await using var fixture = await StartAsync(recovery: recovery, settlement: settlement);
+        var owner = await fixture.OwnerAsync();
+        var other = await fixture.OwnerAsync();
+        await using var affected = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token);
+        await using var unaffected = await fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, Token);
+        fixture.Connector.Runtime.Work = new(1, 1, 1);
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        var otherRow = (await fixture.Store.GetAsync(other, Token))!;
+        await using (var connection = new NpgsqlConnection(ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Fixture','');
+                INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order)
+                VALUES(@provider,NULL,@provider_name,'llama.cpp','http://provider.invalid/','test-model',30,true,1);
+                INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
+                VALUES(@conversation,@owner,@agent,'Fixture',@provider,'test-model');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(gen_random_uuid(),@owner,@conversation,'queued');
+                """, connection);
+            command.Parameters.AddWithValue("agent", Guid.NewGuid());
+            command.Parameters.AddWithValue("provider", Guid.NewGuid());
+            command.Parameters.AddWithValue("provider_name", $"Recovery fixture {Guid.NewGuid():N}");
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("conversation", Guid.NewGuid());
+            await command.ExecuteNonQueryAsync(Token);
+        }
+        using var execution = Assert.IsType<RunExecutionSettlement.Execution>(
+            await settlement.ClaimAsync(ConnectionString, () => { }, Token));
+        execution.BeginCleanup();
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        Assert.Empty(fixture.Pods.Deletes);
+
+        execution.RetainAfterCleanupFailure();
+        settlement.QuarantineUntilGenerationEnds(execution, owner, affected.Generation);
+        execution.Dispose();
+        fixture.Pods.FailDeletes = 1;
+        fixture.Connector.ComponentsGone = false;
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        Assert.Equal("foreground_cleanup", (await fixture.Store.GetAsync(owner, Token))!.ReasonCode);
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        Assert.Equal([row.PodName!], fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+        Assert.NotNull(fixture.Coordinator.TryRunning(other));
+        Assert.NotNull(await fixture.Pods.GetPodAsync(otherRow.PodName!, Token));
+        Assert.DoesNotContain(("stopped", owner, affected.Generation), recovery.Calls);
+        Assert.True(settlement.HoldsConversation(execution.Claim.ConversationId));
+
+        fixture.Connector.ComponentsGone = true;
+        if (lostStopReply)
+            Assert.True(await fixture.Store.MarkStoppedAsync(owner, affected.Generation, Token));
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        if (lostStopReply)
+        {
+            Assert.DoesNotContain(("stopped", owner, affected.Generation), recovery.Calls);
+            Assert.False(settlement.IsGenerationQuarantined(owner, execution.Claim.ConversationId, execution.Claim.Id));
+        }
+        else
+        {
+            Assert.Contains(("stopped", owner, affected.Generation), recovery.Calls);
+            Assert.Equal(1, await settlement.ReleaseAfterGenerationEndedAsync(owner, affected.Generation));
+        }
+        Assert.False(settlement.HoldsConversation(execution.Claim.ConversationId));
     }
 
     [PostgreSqlFact]
@@ -835,6 +908,43 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(frozen, CancellationToken.None))!.State);
         await proved.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(restarted.WaitStartupRecoveredAsync(frozen, CancellationToken.None).IsCompletedSuccessfully);
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(OwnerRuntimeStates.Draining, "foreground_cleanup")]
+    [InlineData(OwnerRuntimeStates.Unavailable, "component_failed")]
+    [InlineData(OwnerRuntimeStates.Quarantined, "termination_overdue")]
+    public async Task APreviouslyRetiringGenerationStillHoldsStartupWorkUntilProvedStopped(string state, string reason)
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var unrelated = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        await fixture.Coordinator.StopAsync(Token);
+        var old = (await fixture.Store.GetAsync(owner, Token))!;
+        var generation = old.Generation!.Value;
+        DateTimeOffset? deadline = state == OwnerRuntimeStates.Draining
+            ? fixture.Time.GetUtcNow() + fixture.Settings.TerminationGrace : null;
+        Assert.True(await fixture.Store.TransitionAsync(owner, generation, OwnerRuntimeStates.Ready, state,
+            null, reason, deadline, Token));
+        fixture.Connector.ComponentsGone = false;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
+        using var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings),
+            fixture.Pods, fixture.Connector, [], configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        await restarted.ReconcileAtStartupAsync(Token);
+        Assert.Null(await fixture.Pods.GetPodAsync(old.PodName!, Token));
+        Assert.Equal(generation, (await fixture.Store.GetAsync(owner, Token))!.Generation);
+        var waiting = restarted.WaitStartupRecoveredAsync(owner, Token);
+        Assert.False(waiting.IsCompleted);
+        Assert.True(restarted.WaitStartupRecoveredAsync(unrelated, Token).IsCompletedSuccessfully);
+
+        fixture.Connector.ComponentsGone = true;
+        await restarted.ReconcileOnceAsync(Token);
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5), Token);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, Token))!.State);
+        Assert.True(restarted.WaitStartupRecoveredAsync(owner, Token).IsCompletedSuccessfully);
     }
 
     // A held generation whose stop was recorded without SettleStoppedAsync observing its own write (the update committed, then

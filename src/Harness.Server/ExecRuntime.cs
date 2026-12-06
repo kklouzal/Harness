@@ -28,6 +28,9 @@ internal interface IExecRuntime
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
+    Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<ExecutionPressure?>(null);
+
     /// <summary>What pins the Pod: tracked executions (compressions among them), terminals and browsers still alive.</summary>
     Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
         Task.FromResult(new ExecLiveWork(0, 0, 0));
@@ -333,6 +336,17 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
                 ?? throw new InvalidOperationException($"The execution runtime returned no {what}.");
         }, MetadataResponseTimeout, cancellationToken);
 
+    public async Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/execution-pressure", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(MaximumMetadataResponseBytes, cancellationToken);
+        var pressure = await response.Content.ReadFromJsonAsync<ExecutionPressure>(RuntimeJson, cancellationToken);
+        return pressure is { IsValid: true } ? pressure : throw new JsonException("Execution pressure receipt is invalid.");
+    }
+
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
     {
         // No readiness polling: this optional snapshot has its own short caller deadline.
@@ -399,7 +413,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             var result = await PostWithinDeadlineAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
                 root, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
                 executionId, null, null, fence, runId),
-                TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken);
+                TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken,
+                foregroundCommand: true);
             if (result.Fence != fence || result.ExecutionId != executionId
                 || !result.ProcessSettlementConfirmed
                 || result.Status is not ("succeeded" or "failed" or "cancelled" or "timed_out" or "execution_failed")
@@ -657,8 +672,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     private Task<T> PostWithinDeadlineAsync<T>(string path, object request, TimeSpan budget,
-        CancellationToken caller, Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null)
-        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, availabilityFailure, validateResponse), budget, caller);
+        CancellationToken caller, Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null,
+        bool foregroundCommand = false)
+        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, availabilityFailure, validateResponse, foregroundCommand), budget, caller);
 
     private async Task<T> WithinDeadlineAsync<T>(Func<CancellationToken, Task<T>> operation, TimeSpan budget,
         CancellationToken caller)
@@ -683,11 +699,23 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         object request,
         CancellationToken cancellationToken,
         Func<string, Exception>? availabilityFailure = null,
-        Action<JsonElement>? validateResponse = null)
+        Action<JsonElement>? validateResponse = null,
+        bool foregroundCommand = false)
     {
-        await EnsureTokenAsync(cancellationToken);
+        try { await EnsureTokenAsync(cancellationToken); }
+        catch (ObjectDisposedException exception) when (foregroundCommand)
+        {
+            throw new ForegroundSettlementException("The execution environment ended before this command could be sent.", exception);
+        }
         using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
-        using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        Task<HttpResponseMessage> pending;
+        try { pending = _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken); }
+        catch (ObjectDisposedException exception) when (foregroundCommand)
+        {
+            // HttpClient checks disposal synchronously, before the HTTP pipeline.
+            throw new ForegroundSettlementException("The execution environment ended before this command could be sent.", exception);
+        }
+        using var response = await pending;
         // Enforce the private wire bound even with an injected HttpClient. More
         // importantly, duplicate case aliases cannot turn conflicting cleanup
         // metadata into last-property-wins proof of physical settlement.
@@ -697,6 +725,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         if (!response.IsSuccessStatusCode)
         {
             var detail = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (foregroundCommand && response.StatusCode == System.Net.HttpStatusCode.Conflict
+                && IsClosedForegroundScope(detail))
+                throw new ForegroundDispatchRejectedException(ForegroundExecutionScope.ClosedCommandError);
             if (detail.Length > ExecTool.MaxErrorLength) detail = detail[..ExecTool.MaxErrorLength];
             var failure = $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}";
             throw availabilityFailure?.Invoke(failure) ?? new InvalidOperationException(failure);
@@ -709,6 +740,21 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return document.RootElement.Deserialize<T>(RuntimeJson)
                ?? throw (availabilityFailure is null ? (Exception)new InvalidOperationException("Execution runtime returned an empty response.")
                    : new JsonException("Execution runtime returned an empty cleanup proof."));
+    }
+
+    private static bool IsClosedForegroundScope(string detail)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(detail);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+            var properties = document.RootElement.EnumerateObject();
+            return properties.MoveNext() && properties.Current.NameEquals("error")
+                && properties.Current.Value.ValueKind == JsonValueKind.String
+                && properties.Current.Value.GetString() == ForegroundExecutionScope.ClosedCommandError
+                && !properties.MoveNext();
+        }
+        catch (JsonException) { return false; }
     }
 
     private async Task EnsureTokenAsync(CancellationToken cancellationToken)
@@ -772,6 +818,9 @@ internal static class ExecRuntimeHost
             options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
+        var pressureSampler = ExecutionPressureSampler.ForContainer();
+        builder.Services.AddSingleton(pressureSampler);
+        builder.Services.AddHostedService<ExecutionPressureSampler>(services => services.GetRequiredService<ExecutionPressureSampler>());
         var app = builder.Build();
         if (Environment.ProcessId != 1)
             throw new InvalidOperationException("The isolated execution runtime must own PID 1 of its container lifetime.");
@@ -816,6 +865,7 @@ internal static class ExecRuntimeHost
         TcpRelay.Map(app);
         app.MapGet("/v1/live-work", () => Results.Ok(new ExecLiveWork(
             fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount)));
+        app.MapGet("/v1/execution-pressure", () => Results.Ok(pressureSampler.Read()));
         app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));
         app.MapGet("/v1/lifecycle", () => Results.Ok(lifecycle.Read()));
         app.MapPost("/v1/lifecycle/ack", (RuntimeLifecycleAcknowledgement acknowledgement) =>
@@ -1240,6 +1290,8 @@ internal sealed record ExecRuntimeRequest(
     string? StderrRelativePath,
     ExecFileFence? FileFence = null,
     Guid? RunId = null);
+
+internal sealed class ForegroundDispatchRejectedException(string message) : Exception(message);
 
 internal sealed class ForegroundSettlementException(string message, Exception? inner = null)
     : Exception(message, inner);

@@ -7,7 +7,7 @@ internal interface ICodexAuthenticationScopeStore
 {
     Task<long> ReadGenerationAsync(CancellationToken cancellationToken = default);
     Task<CodexAuthenticationAttempt> BeginLoginAsync(CancellationToken cancellationToken = default);
-    Task CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome);
+    Task<long> CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome);
     Task<CodexAuthenticationUseLease> AcquireUseAsync(CancellationToken cancellationToken = default);
     Task<CodexAuthenticationInspectionLease> AcquireInspectionAsync(CancellationToken cancellationToken = default);
     Task<CodexAuthenticationInspectionLease> AcquireDiagnosticInspectionAsync(CancellationToken cancellationToken = default);
@@ -132,7 +132,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         finally { _gate.Release(); }
     }
 
-    public async Task CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome)
+    public async Task<long> CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome)
     {
         await _gate.WaitAsync();
         try
@@ -149,6 +149,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
             };
             if (outcome != CodexAuthenticationOutcome.Unresolved) await PublishAsync(next);
             _activeAttempt = null;
+            return next.Generation;
         }
         finally { _gate.Release(); }
     }

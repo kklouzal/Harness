@@ -130,7 +130,8 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
         Task.FromResult(_rows.TryGetValue((owner, kind), out var row) ? row : null);
     public Task SaveAccountAsync(Guid owner, string kind, NativeAuthStatusReply status, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
-        _rows.AddOrUpdate((owner, kind), _ => Apply(Empty), (_, row) => Apply(row));
+        _rows.AddOrUpdate((owner, kind), _ => Apply(Empty),
+            (_, row) => IsCurrentObservation(row, status.AuthGeneration, verifiedAt) ? Apply(row) : row);
         return Task.CompletedTask;
         NativeAccountMetadata Apply(NativeAccountMetadata row) => row with
         {
@@ -141,25 +142,52 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
             AuthGeneration = status.AuthGeneration,
             Unresolved = status.Unresolved,
             AccountVerifiedAt = verifiedAt,
-            RefreshFailed = false
+            RefreshFailed = false,
+            CatalogAuthGeneration = status.Authenticated && !status.Unresolved
+                && row.AuthGeneration == status.AuthGeneration && row.AccountType == status.AccountType
+                && row.DisplayIdentifier == status.DisplayIdentifier && row.PlanType == status.PlanType
+                ? row.CatalogAuthGeneration : null
         };
     }
-    public Task SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long? authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
+    public Task<bool> SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
-        _rows.AddOrUpdate((owner, kind), _ => Apply(Empty), (_, row) => Apply(row));
-        return Task.CompletedTask;
-        NativeAccountMetadata Apply(NativeAccountMetadata row) => row with { Models = models, CatalogAuthGeneration = authGeneration, CatalogImage = image, CatalogVerifiedAt = verifiedAt };
+        var key = (owner, kind);
+        while (_rows.TryGetValue(key, out var row) && row.Authenticated == true && !row.Unresolved
+            && row.AuthGeneration == authGeneration && row.AccountVerifiedAt <= verifiedAt
+            && (row.CatalogAuthGeneration != authGeneration || row.CatalogVerifiedAt is null || row.CatalogVerifiedAt <= verifiedAt))
+        {
+            var updated = row with
+            {
+                Models = models,
+                CatalogAuthGeneration = authGeneration,
+                CatalogImage = image,
+                CatalogVerifiedAt = verifiedAt,
+                RefreshFailed = false
+            };
+            if (_rows.TryUpdate(key, updated, row))
+                return Task.FromResult(true);
+        }
+        return Task.FromResult(false);
     }
-    public Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken)
+    public Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken,
+        DateTimeOffset? notNewerThan = null, long? generation = null)
     {
-        _rows.AddOrUpdate((owner, kind), _ => Empty with { RefreshFailed = true }, (_, row) => row with { RefreshFailed = true });
+        _rows.AddOrUpdate((owner, kind), _ => Empty with { RefreshFailed = true },
+            (_, row) => row.AccountVerifiedAt > notNewerThan || generation is not null && row.AuthGeneration != generation
+                ? row : row with { RefreshFailed = true });
         return Task.CompletedTask;
     }
     public Task SaveErasedAsync(Guid owner, string kind, long? authGeneration, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
-        _rows[(owner, kind)] = Empty with { Authenticated = false, AuthGeneration = authGeneration, AccountVerifiedAt = verifiedAt };
+        var erased = Empty with { Authenticated = false, AuthGeneration = authGeneration, AccountVerifiedAt = verifiedAt };
+        _rows.AddOrUpdate((owner, kind), erased,
+            (_, row) => IsCurrentObservation(row, authGeneration, verifiedAt) ? erased : row);
         return Task.CompletedTask;
     }
+
+    private static bool IsCurrentObservation(NativeAccountMetadata row, long? generation, DateTimeOffset at) =>
+        row.AuthGeneration is { } current && generation is { } incoming && current != incoming
+            ? current < incoming : row.AccountVerifiedAt is null || row.AccountVerifiedAt <= at;
 }
 
 /// <summary>A real production worker on a real socket, with fake CLIs. In the Pod each is PID 1 of its container; here all share one process.</summary>
@@ -371,7 +399,11 @@ for line in sys.stdin:
         (home/'cancel-login').write_text('');reply(i,{'status':'canceled'})
     elif m=='config/read': reply(i,{'config':{'model_reasoning_effort':'high'}})
     elif m=='thread/start': reply(i,{'thread':{'id':'fixture-thread'},'model':'fixture-model','cwd':x['params']['cwd']})
-    elif m=='thread/resume': reply(i,{'thread':{'id':x['params']['threadId']},'model':'fixture-model','cwd':x['params']['cwd']})
+    elif m=='thread/resume':
+        thread=x['params']['threadId']
+        if thread=='019b0000-0000-7000-8000-000000000000':
+            send({'id':i,'error':{'code':-32600,'message':f'no rollout found for thread id {thread}'}})
+        else: reply(i,{'thread':{'id':thread},'model':'fixture-model','cwd':x['params']['cwd']})
     elif m=='thread/inject_items': reply(i,{})
     elif m=='turn/start':
         reply(i,{'turn':{'id':'fixture-turn','status':'inProgress','items':[]}})

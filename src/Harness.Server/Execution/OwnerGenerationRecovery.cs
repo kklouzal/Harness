@@ -154,9 +154,22 @@ internal sealed class OwnerGenerationRecovery(ExecJobRecovery jobs, RunExecution
 
     public async Task OnGenerationStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
     {
-        var cutoff = await jobs.ReadDatabaseClockAsync(cancellationToken);
-        await jobs.SettleOwnerAsync(owner, new ExecJobSelection.InGeneration(generation), cutoff, ExecJobRecovery.GenerationEndedError, cancellationToken);
-        await jobs.RemoveTerminalsAsync(owner, cutoff, cancellationToken);
+        try
+        {
+            var cutoff = await jobs.ReadDatabaseClockAsync(cancellationToken);
+            await jobs.SettleOwnerAsync(owner, new ExecJobSelection.InGeneration(generation), cutoff, ExecJobRecovery.GenerationEndedError, cancellationToken);
+            await jobs.RemoveTerminalsAsync(owner, cutoff, cancellationToken);
+        }
+        catch (Exception jobFailure) when (runs is not null)
+        {
+            // A bookkeeping failure cannot invalidate the proof that this generation's processes ended.
+            try { await runs.ReleaseAfterGenerationEndedAsync(owner, generation); }
+            catch (Exception releaseFailure)
+            {
+                throw new AggregateException("Background job recovery and foreground release both failed.", jobFailure, releaseFailure);
+            }
+            throw;
+        }
         if (runs is not null) await runs.ReleaseAfterGenerationEndedAsync(owner, generation);
     }
 }

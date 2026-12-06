@@ -143,7 +143,7 @@ public sealed class CodexProviderReconciliationTests
 
             var unavailable = AuthenticatedAccount([]);
             await AssertDiscoveryFailureCreatesNothingAsync(
-                connectionString, unavailableOwner, unavailable);
+                connectionString, unavailableOwner, unavailable, refreshFailed: false);
 
             var malformed = AuthenticatedAccount([
                 Model("duplicate", false), Model("duplicate", true)
@@ -161,7 +161,8 @@ public sealed class CodexProviderReconciliationTests
     private static async Task AssertDiscoveryFailureCreatesNothingAsync(
         string connectionString,
         CurrentUser owner,
-        ICodexAccountService accountService)
+        ICodexAccountService accountService,
+        bool refreshFailed = true)
     {
         await using var factory = Factory(connectionString, owner, accountService);
         using var client = factory.CreateClient();
@@ -170,7 +171,7 @@ public sealed class CodexProviderReconciliationTests
         // A failed check is the panel's to show: the last good state stays, marked as possibly out of date.
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         using (var view = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
-            Assert.True(view.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == ProviderTypes.Codex)
+            Assert.Equal(refreshFailed, view.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == ProviderTypes.Codex)
                 .GetProperty("status").GetProperty("refreshFailed").GetBoolean());
         Assert.DoesNotContain(
             (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,

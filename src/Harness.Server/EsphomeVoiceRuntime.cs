@@ -66,13 +66,11 @@ internal sealed class EsphomeVoiceRuntime(
                     presence.Set(device.Id, device.Revision, "offline", "The voice device is outside the allowed network or capacity.");
             }
         }
-        foreach (var session in _sessions.Values.ToArray())
-        {
-            if (desired.TryGetValue(session.Device.Id, out var device) && device.Revision == session.Device.Revision
-                && !session.Task.IsCompleted) continue;
-            await RetireAsync(session);
-            _sessions.Remove(session.Device.Id);
-        }
+        // Revoke every obsolete stream before waiting for any one turn to settle.
+        var retired = _sessions.Values.Where(session => session.Task.IsCompleted ||
+            !desired.TryGetValue(session.Device.Id, out var device) || device.Revision != session.Device.Revision).ToArray();
+        foreach (var session in retired) _sessions.Remove(session.Device.Id);
+        await Task.WhenAll(retired.Select(RetireAsync));
         foreach (var device in desired.Values.Where(device => !_sessions.ContainsKey(device.Id)))
         {
             var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -109,8 +107,11 @@ internal sealed class EsphomeVoiceRuntime(
                 {
                     await SendAsync(process.StandardInput, new
                     {
-                        type = "configure", host = device.Host, port = device.Port,
-                        encryptionKey = Convert.ToBase64String(key), continuousListening = device.ContinuousListening
+                        type = "configure",
+                        host = device.Host,
+                        port = device.Port,
+                        encryptionKey = Convert.ToBase64String(key),
+                        continuousListening = device.ContinuousListening
                     }, lifetime.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
@@ -185,8 +186,12 @@ internal sealed class EsphomeVoiceRuntime(
                         audio.Revoke(device.Id, device.Revision, currentTurn);
                         currentTurn = message.GetProperty("turnId").GetGuid();
                         var pcm = message.GetProperty("pcm").GetBytesFromBase64();
-                        if (currentTurn == Guid.Empty || pcm.Length is 0 or > EsphomeVoiceTurns.MaximumPcmBytes || (pcm.Length & 1) != 0)
+                        var maximumBytes = ambient ? EsphomeVoiceTurns.MaximumAmbientPcmBytes : EsphomeVoiceTurns.MaximumPcmBytes;
+                        if (currentTurn == Guid.Empty || pcm.Length == 0 || pcm.Length > maximumBytes || (pcm.Length & 1) != 0)
+                        {
+                            CryptographicOperations.ZeroMemory(pcm);
                             throw new InvalidDataException("Invalid ESPHome audio.");
+                        }
                         turnLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
                         turnLifetime.CancelAfter(TimeSpan.FromSeconds(105 - pcm.Length / (2 * EsphomeVoiceTurns.SampleRate)));
                         turn = ProcessTurnAsync(device, currentTurn, pcm, ambient, process.StandardInput, turnLifetime.Token, token);
@@ -271,11 +276,7 @@ internal sealed class EsphomeVoiceRuntime(
 
     private static async Task RetireAsync(Session session)
     {
-        try
-        {
-            await session.Lifetime.CancelAsync();
-            await session.Task;
-        }
+        try { await OwnedTaskSettlement.CancelAndJoinAsync(session.Lifetime, [session.Task]); }
         finally { session.Lifetime.Dispose(); }
     }
 

@@ -167,11 +167,8 @@ export type ChannelBinding = NodeAssignment & {
   activeMemorySummarize: BindingSummarize
   /** A multi-user binding whose agent may look up its memory (memory_search, memory_get, memory_list); off by default. */
   allowMemoryLookups: boolean
-  /**
-   * A multi-user binding's Audience threshold (0 < value <= 1): a message that does not otherwise address the agent is
-   * answered when the Audience model's top pick is the agent at or above it. Null is off; it acts only with requireAgentName.
-   */
-  audienceThreshold: number | null
+  /** Sidechat may admit messages that do not directly address the agent when the group binding requires its name. */
+  sidechatEnabled: boolean
 }
 
 /**
@@ -473,7 +470,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))
         || typeof item.activeMemory !== 'boolean' || !isOneOf(BINDING_SUMMARIZE_VALUES, item.activeMemorySummarize)
         || typeof item.allowMemoryLookups !== 'boolean' || item.allowMemoryLookups && !item.multiUser
-        || !validAudienceThreshold(item.audienceThreshold) || item.audienceThreshold !== null && !item.multiUser
+        || typeof item.sidechatEnabled !== 'boolean' || item.sidechatEnabled && !item.multiUser
         || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, allowMemoryLookups: item.allowMemoryLookups,
           disabledTools: item.disabledTools as string[] }).available) {
       throw new Error('Channel bindings response is invalid.')
@@ -542,34 +539,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       activeMemory: item.activeMemory,
       activeMemorySummarize: item.activeMemorySummarize,
       allowMemoryLookups: item.allowMemoryLookups,
-      audienceThreshold: item.audienceThreshold as number | null,
+      sidechatEnabled: item.sidechatEnabled,
     }
   })
-}
-
-/** The percentage a new Audience threshold starts at: the high-precision setting the evaluation measured. */
-export const DEFAULT_AUDIENCE_THRESHOLD_PERCENT = '98'
-
-/**
- * The typed percentage as the fraction the API takes, or the reason it cannot be saved: a number from 0.1 to 100
- * (at most one decimal place is meaningful; more is kept as typed).
- */
-export function audienceThresholdFromPercent(text: string): { value: number; error: null } | { value: null; error: string } {
-  const trimmed = text.trim()
-  const percent = /^\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN
-  if (!Number.isFinite(percent) || percent < 0.1 || percent > 100)
-    return { value: null, error: 'The Audience threshold must be a percentage from 0.1 to 100.' }
-  return { value: Math.round(percent * 1_000) / 100_000, error: null }
-}
-
-/** A stored threshold as the percentage the form shows (98, 92.5). */
-export function audienceThresholdPercent(value: number): string {
-  return String(Math.round(value * 100_000) / 1_000)
-}
-
-/** An Audience threshold as the API carries it: null (off) or a finite fraction in (0, 1]. */
-export function validAudienceThreshold(value: unknown): value is number | null {
-  return value === null || typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
 }
 
 /** A built-in tool an Administrator can switch off for a binding (GET /api/channel-bindings/tools). */

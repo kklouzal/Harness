@@ -1458,6 +1458,9 @@ try {
       await page.locator('.mcp-elicitation-card').first().waitFor({ state: 'detached' })
     })
     await check('tool progress shows on the running call (bar with a total, count without) and drops when it finishes or reconnects', async () => {
+      await page.getByRole('button', { name: 'Conversation display options' }).click()
+      await page.getByRole('checkbox', { name: 'Expand Tools' }).check()
+      await page.keyboard.press('Escape')
       const bubble = page.locator('.tool-bubble').filter({ has: page.locator('.tool-progress') })
       const base = { conversationId: chat, runId: runBusy, toolExecutionId: toolRunning }
       await emit('tool-progress', { ...base, sequence: 1, progress: 3, total: 10, message: 'Indexing files' })
@@ -1748,8 +1751,11 @@ try {
         await page.evaluate(([match, value]) => window.__emit(match, 'conversation-state', value), [`/conversations/${chat}/events`, data])
         await page.evaluate(([match, value]) => window.__emit(match, 'tool-progress', value), [`/conversations/${chat}/events`,
           { conversationId: chat, runId: runBusy, sequence: 1, toolExecutionId: toolRunning, progress: 4, total: 9, message: 'Copying a long list of files'.repeat(4) }])
-        await page.locator('.tool-progress progress').waitFor()
         await page.locator('.mcp-elicitation-card').nth(1).waitFor()
+        const group = page.locator('.tool-group > details')
+        assert.equal(await group.evaluate(element => element.open), false, 'elicitation cards stay visible while the tool group starts collapsed')
+        await group.locator(':scope > summary').click()
+        await page.locator('.tool-progress progress').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await shot(`phone-${width}-chat-elicitations`)
         await page.locator('.mcp-elicitation-card').first().getByRole('button', { name: 'Review answer' }).scrollIntoViewIfNeeded()

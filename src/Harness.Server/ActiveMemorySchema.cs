@@ -231,7 +231,7 @@ internal static class ActiveMemoryCalibrationRequestSchema
             $fn$;
         """;
 
-    // Schema 48: the same owner projection includes enabled private voice bindings.
+    // Schema 53: the same owner projection includes enabled private voice bindings.
     internal const string VoiceDevicesSql = """
         CREATE OR REPLACE FUNCTION harness_owners_with_active_memory() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS

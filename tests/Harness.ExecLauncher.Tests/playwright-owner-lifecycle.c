@@ -1,13 +1,29 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <sched.h>
 static int fixture_execv(const char *path, char *const arguments[]);
+static DIR *fixture_opendir(const char *path);
 #define execv fixture_execv
+#define opendir fixture_opendir
 #define main launcher_main
 #include "../../src/Harness.ExecLauncher/launcher.c"
 #undef main
+#undef opendir
 #undef execv
+
+static int fail_first_process_scan;
+
+static DIR *fixture_opendir(const char *path)
+{
+    if (fail_first_process_scan && strcmp(path, "/proc") == 0) {
+        fail_first_process_scan = 0;
+        errno = EIO;
+        return NULL;
+    }
+    return opendir(path);
+}
 
 static int fixture_execv(const char *path, char *const arguments[])
 {
@@ -109,7 +125,11 @@ static int check_owner(const char *directory, const char *workspace)
         proof_fd = proof;
         proof_owner = getpid();
         if (chdir(workspace) != 0) _exit(90);
-        _exit(run_playwright_owner(workspace, "-s=fixture", 0));
+        // A transient error must leave the supervisor in charge until it can
+        // positively reap both the detached daemon and its nested child.
+        fail_first_process_scan = 1;
+        int result = run_playwright_owner(workspace, "-s=fixture", 0);
+        _exit(fail_first_process_scan ? 91 : result);
     }
     close(input[0]); close(output[1]);
     int failed = 0;

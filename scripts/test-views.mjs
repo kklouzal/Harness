@@ -277,7 +277,7 @@ try {
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
     nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: ['stop'], nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, audienceThreshold: null }
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, sidechatEnabled: false }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
@@ -643,52 +643,45 @@ try {
       await save()
       assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).allowMemoryLookups], [true, false])
     })
-    await check('the Audience threshold shows only with multi-user and the name requirement, saves a fraction, and clears with multi-user', async () => {
-      const audience = page.getByRole('checkbox', { name: 'Respond when Audience predicts the agent', exact: true })
+    await check('Sidechat saves an explicit boolean, is inactive without named replies, and clears with multi-user', async () => {
+      const sidechat = page.getByRole('checkbox', { name: 'Sidechat reply decisions', exact: true })
       const named = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
-      const threshold = page.getByLabel('Audience threshold (%)', { exact: true })
-      const detail = page.locator('div:has(> dt:text-is("Audience threshold")) > dd').first()
+      const detail = page.locator('div:has(> dt:text-is("Sidechat reply decisions")) > dd').first()
       assert.equal(await detail.textContent(), 'off')
       await edit()
       assert.equal(await named.isChecked(), false)
-      assert.equal(await audience.count(), 0)
+      assert.equal(await sidechat.count(), 0)
       await named.check()
-      assert.equal(await audience.isChecked(), false)
-      assert.match(await page.locator('#channel-binding-audience-help').textContent(), /by name, mentions and replies always still work/)
-      assert.match(await page.locator('#channel-binding-audience-help').textContent(), /about 98%.*about 65%.*about 85% and 75%/)
-      assert.equal(await threshold.count(), 0)
-      await audience.check()
-      assert.equal(await threshold.inputValue(), '98')
+      assert.equal(await sidechat.isChecked(), false)
+      await sidechat.check()
       await save()
-      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).audienceThreshold], [true, 0.98])
-      await page.getByText('respond at ≥ 98% · name calls still work', { exact: true }).waitFor()
+      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).sidechatEnabled], [true, true])
+      assert.equal(await detail.textContent(), 'on')
       await edit()
-      assert.equal(await audience.isChecked(), true)
-      await threshold.fill('0')
-      await page.getByRole('alert').filter({ hasText: 'The Audience threshold must be a percentage from 0.1 to 100.' }).first().waitFor()
-      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
-      assert.equal(await page.locator('#channel-binding-panel').isVisible(), true)
-      await threshold.fill('92.5')
+      assert.equal(await sidechat.isChecked(), true)
+      await sidechat.uncheck()
       await save()
-      assert.equal(multiUserSaves.at(-1).audienceThreshold, 0.925)
-      // Without the name requirement the field is hidden and the value kept, with no effect.
+      assert.equal(multiUserSaves.at(-1).sidechatEnabled, false)
       await edit()
+      assert.equal(await sidechat.isChecked(), false)
+      await sidechat.check()
       await named.uncheck()
-      assert.equal(await audience.count(), 0)
+      assert.equal(await sidechat.count(), 0)
       await save()
-      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).audienceThreshold], [false, 0.925])
-      await page.getByText('respond at ≥ 92.5% · name calls still work · has no effect while Only respond when named is off', { exact: true }).waitFor()
+      assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).sidechatEnabled], [false, true])
+      assert.match(await detail.textContent(), /inactive/)
       await edit()
+      await named.check()
+      assert.equal(await sidechat.isChecked(), true)
       await option.uncheck()
       await save()
-      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).audienceThreshold], [false, null])
+      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).sidechatEnabled], [false, false])
       await edit()
       await option.check()
-      await named.check()
-      assert.equal(await audience.isChecked(), false)
+      assert.equal(await sidechat.isChecked(), false)
       await named.uncheck()
       await save()
-      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).audienceThreshold], [true, null])
+      assert.deepEqual([multiUserSaves.at(-1).multiUser, multiUserSaves.at(-1).sidechatEnabled], [true, false])
     })
     await check('a binding stays restricted until unticked, warns for every device even on Harness, and keeps the choice', async () => {
       const restrict = page.getByRole('checkbox', { name: 'Restrict to this node only', exact: true })
@@ -2258,6 +2251,11 @@ try {
       await page.getByRole('article', { name: 'Context summarization failed' }).getByRole('alert').waitFor()
     })
     await check('overflowing tool output is a named keyboard stop; short output is not', async () => {
+      const group = page.locator('.tool-group > details')
+      await group.locator(':scope > summary').press('Enter')
+      const call = group.locator('.tool-bubble > details')
+      if (!await call.evaluate((element) => element.open))
+        await call.locator(':scope > summary').press('Enter')
       const output = page.getByRole('region', { name: 'stdout', exact: true })
       assert.equal(await output.getAttribute('tabindex'), '0')
       assert.ok(await output.evaluate((element) => element.scrollHeight > element.clientHeight))
@@ -2283,7 +2281,7 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Assistant question')
     })
     await check('byte-measured usage names the transcript limit; token usage keeps the window form', async () => {
-      assert.equal(await page.getByRole('article', { name: 'Context summarization completed' }).locator('.message-header span').textContent(),
+      assert.equal(await page.getByRole('article', { name: 'Conversation context boundary' }).locator('summary span').textContent(),
         '720 KiB of the 1.0 MiB transcript limit (70.3%) \u2192 120 KiB of the 1.0 MiB transcript limit (11.7%) \u00b7 0 ms')
       assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).locator('.message-header span').textContent(),
         '900 tokens / 1K tokens (90.0%)')

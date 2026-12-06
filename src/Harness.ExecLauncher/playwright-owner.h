@@ -200,6 +200,23 @@ static pid_t hpo_start(const char *workspace, char **arguments, int signals, int
     return child;
 }
 
+static int hpo_settle_children(void)
+{
+    const struct timespec delay = { .tv_sec = 0, .tv_nsec = SESSION_SHUTDOWN_DELAY_NANOSECONDS };
+    pid_t owner = getpid();
+    for (int attempt = 0; attempt < 2 * SESSION_SHUTDOWN_ATTEMPTS; attempt++) {
+        if (reap_owned_children_now() > 0) return 1;
+        // As direct children exit, the subreaper adopts their remaining
+        // descendants. Each pass signals only current children using pinned
+        // process identities. A failed scan cannot supply proof or end the
+        // retry while this supervisor still owns the tree.
+        int signal_number = attempt < SESSION_SHUTDOWN_ATTEMPTS ? SIGTERM : SIGKILL;
+        (void)signal_children(owner, signal_number);
+        nanosleep(&delay, NULL);
+    }
+    return reap_owned_children();
+}
+
 static int run_playwright_owner(const char *workspace, const char *session_argument, int maintenance)
 {
     protect_supervisor();
@@ -296,8 +313,7 @@ static int run_playwright_owner(const char *workspace, const char *session_argum
     }
     // Only this owner can acknowledge its complete tree, including detached
     // daemons/Chromium and children adopted after an earlier CLI process exited.
-    terminate_session(child);
-    int settled = reap_owned_children();
+    int settled = hpo_settle_children();
     if (!settled) fprintf(stderr, "Browser owner could not confirm that every adopted child was reaped.\n");
     write_process_proof(settled);
     if (output_fd >= 0) close(output_fd);

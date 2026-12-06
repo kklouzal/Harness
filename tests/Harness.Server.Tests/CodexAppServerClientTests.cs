@@ -2295,11 +2295,40 @@ public sealed partial class CodexAppServerClientTests
         Assert.True(factory.Process!.Disposed);
     }
 
-    [Fact]
-    public async Task RuntimeStartsThreadAndCompletesOneTurnWithExactMethods()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(8)]
+    public async Task RuntimeStartsThreadAndCompletesOneTurnWithExactMethods(int historyToolPairs)
     {
         var reasoningObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var contentObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<JsonElement> history =
+        [
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "message",
+                role = "user",
+                content = new[] { new { type = "input_text", text = "old question" } }
+            })
+        ];
+        for (var i = 0; i < historyToolPairs; i++)
+        {
+            var id = $"old-tool-{i}";
+            history.Add(JsonSerializer.SerializeToElement(new
+            {
+                type = "function_call",
+                call_id = id,
+                name = "fixture",
+                arguments = "{}"
+            }));
+            // A normal text history can grow well past 1 MiB only when escaped for JSON.
+            history.Add(JsonSerializer.SerializeToElement(new
+            {
+                type = "function_call_output",
+                call_id = id,
+                output = new string('<', 32_000)
+            }));
+        }
         var factory = RuntimeFactory(async process =>
         {
             using var threadStart = await process.ReadClientMessageAsync();
@@ -2316,10 +2345,12 @@ public sealed partial class CodexAppServerClientTests
             Assert.Equal("thread/inject_items", inject.RootElement.GetProperty("method").GetString());
             var injectParams = inject.RootElement.GetProperty("params");
             Assert.Equal("thread-1", injectParams.GetProperty("threadId").GetString());
-            var injected = Assert.Single(injectParams.GetProperty("items").EnumerateArray());
-            Assert.Equal("message", injected.GetProperty("type").GetString());
-            Assert.Equal("user", injected.GetProperty("role").GetString());
-            Assert.Equal("old question", injected.GetProperty("content")[0].GetProperty("text").GetString());
+            var injected = injectParams.GetProperty("items");
+            Assert.Equal(history.Count, injected.GetArrayLength());
+            for (var i = 0; i < history.Count; i++)
+                Assert.True(JsonElement.DeepEquals(history[i], injected[i]), $"History changed at item {i}.");
+            var injectedWireBytes = System.Text.Encoding.UTF8.GetByteCount(inject.RootElement.GetRawText());
+            Assert.Equal(historyToolPairs > 0, injectedWireBytes > CodexAppServerClient.MaxMessageBytes);
             await ReplyAsync(process, inject, new { });
 
             using var turnStart = await process.ReadClientMessageAsync();
@@ -2343,19 +2374,13 @@ public sealed partial class CodexAppServerClientTests
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
-        var historyItem = JsonSerializer.SerializeToElement(new
-        {
-            type = "message",
-            role = "user",
-            content = new[] { new { type = "input_text", text = "old question" } }
-        });
         var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution(
                 "hello",
                 Cwd: "/work",
                 ReasoningEffort: "high",
                 DeveloperInstructions: "follow policy",
-                HistoryItems: [historyItem]), timeout: TimeSpan.FromSeconds(5),
+                HistoryItems: history), timeout: TimeSpan.FromSeconds(5),
             onContentDelta: delta => { contentDeltas.Add(delta); contentObserved.SetResult(); return ValueTask.CompletedTask; },
             onReasoningDelta: delta => { reasoningDeltas.Add(delta); reasoningObserved.SetResult(); return ValueTask.CompletedTask; });
 
@@ -2371,6 +2396,37 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task OversizedRequestsKeepControlAndConversationFrameLimitsSeparate()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var next = await process.ReadClientMessageAsync();
+            Assert.Equal("after-limits", next.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, next, new { value = "connection still usable" });
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+
+        var largeText = new string('x', CodexAppServerClient.MaxMessageBytes);
+        var ordinaryFailure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<ValueResult>("ordinary", new { text = largeText }));
+        Assert.Contains("'ordinary'", ordinaryFailure.Message);
+        Assert.Contains($"{CodexAppServerClient.MaxMessageBytes}-byte limit", ordinaryFailure.Message);
+
+        var item = JsonSerializer.SerializeToElement(new { type = "function_call_output", call_id = "a", output = largeText });
+        var history = Enumerable.Repeat(item,
+            CodexAppServerClient.MaxConversationMessageBytes / CodexAppServerClient.MaxMessageBytes).ToArray();
+        var historyFailure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<CodexAppServerProtocol.ThreadInjectItemsResponse>(
+                CodexAppServerProtocol.ThreadInjectItemsMethod,
+                new CodexAppServerProtocol.ThreadInjectItemsParams("thread", history)));
+        Assert.Contains("'thread/inject_items'", historyFailure.Message);
+        Assert.Contains($"{CodexAppServerClient.MaxConversationMessageBytes}-byte limit", historyFailure.Message);
+        Assert.Equal("connection still usable", (await connection.RequestAsync<ValueResult>("after-limits")).Value);
+    }
+
+    [Fact]
     public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal()
     {
         var factory = RuntimeFactory(async process =>
@@ -2379,6 +2435,7 @@ public sealed partial class CodexAppServerClientTests
             Assert.Equal("thread/resume", resume.RootElement.GetProperty("method").GetString());
             var resumeParams = resume.RootElement.GetProperty("params");
             Assert.Equal("thread-existing", resumeParams.GetProperty("threadId").GetString());
+            Assert.True(resumeParams.GetProperty("excludeTurns").GetBoolean());
             AssertIsolatedThreadConfig(resumeParams);
             await ReplyAsync(process, resume, new { thread = new { id = "thread-existing" } });
             using var turnStart = await process.ReadClientMessageAsync();
@@ -3576,6 +3633,76 @@ public sealed partial class CodexAppServerClientTests
 
         Assert.Equal(RunWorker.MaxAssistantContentBytes, System.Text.Encoding.UTF8.GetByteCount(result.AssistantText));
         Assert.Equal(RunWorker.MaxReasoningContentBytes, System.Text.Encoding.UTF8.GetByteCount(result.ReasoningText));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("text", "decoded text limit")]
+    [InlineData("metadata", "metadata exceeded")]
+    [InlineData("other-kind", "non-image message")]
+    public async Task LargeAssistantCompletionUsesItsDecodedTextLimit(string? invalid, string? expectedError)
+    {
+        var contentLength = invalid switch
+        {
+            "text" => HarnessProviderLimits.MaxAssistantContentBytes + 1,
+            "metadata" => HarnessProviderLimits.MaxAssistantContentBytes / 2,
+            _ => HarnessProviderLimits.MaxAssistantContentBytes
+        };
+        var content = new string('\u0001', contentLength);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-content-frame" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-content-frame", status = "inProgress" } });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-content-frame",
+                    turnId = "turn-content-frame",
+                    item = new
+                    {
+                        id = "assistant",
+                        type = invalid == "other-kind" ? "other" : "agentMessage",
+                        text = content,
+                        phase = invalid == "metadata" ? new string('x', CodexAppServerClient.MaxMessageBytes) : "final_answer"
+                    }
+                }
+            });
+            if (invalid is null)
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "turn/completed",
+                    @params = new
+                    {
+                        threadId = "thread-content-frame",
+                        turn = new
+                        {
+                            id = "turn-content-frame",
+                            status = "completed",
+                            itemsView = "summary",
+                            items = new[] { new { id = "assistant", type = "agentMessage", text = content } }
+                        }
+                    }
+                });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var execution = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(10));
+        if (expectedError is null)
+        {
+            var result = await execution;
+            Assert.Equal(content, result.AssistantText);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => execution);
+            Assert.Contains(expectedError, failure.Message);
+        }
     }
 
     [Theory]

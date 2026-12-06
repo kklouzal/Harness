@@ -21,17 +21,9 @@ internal static class EsphomeVoiceLineage
 
         CREATE OR REPLACE FUNCTION harness_esphome_run_origin(p_run uuid, p_owner uuid)
             RETURNS uuid LANGUAGE sql STABLE STRICT AS $fn$
-            WITH RECURSIVE chain(run_id, depth) AS (
-                SELECT p_run, 0
-                WHERE EXISTS (SELECT 1 FROM runs origin
-                    WHERE origin.owner_user_id=p_owner AND origin.esphome_voice_device_id IS NOT NULL)
-                UNION ALL
-                SELECT task.parent_run_id, chain.depth+1 FROM chain
-                JOIN subagent_tasks task ON task.id=chain.run_id AND task.owner_user_id=p_owner
-                WHERE chain.depth < 8)
-            SELECT origin.id FROM chain JOIN runs origin ON origin.id=chain.run_id
-            WHERE origin.owner_user_id=p_owner AND origin.esphome_voice_device_id IS NOT NULL
-            ORDER BY chain.depth LIMIT 1
+            SELECT origin.id FROM runs origin
+            WHERE origin.id=p_run AND origin.owner_user_id=p_owner
+              AND origin.esphome_voice_device_id IS NOT NULL
         $fn$;
 
         CREATE OR REPLACE FUNCTION harness_esphome_wake_origin(p_kind text, p_source uuid, p_owner uuid)

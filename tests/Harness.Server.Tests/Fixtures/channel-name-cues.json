@@ -1,0 +1,342 @@
+[
+  {
+    "name": "Nova",
+    "text": "Nova, what time is it?",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Hey Nova what time is it",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "what time is it, Nova?",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "what time is it Nova",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "tell Nova I said hi",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova's turn",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova’s idea",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "talking to Nova",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova did it",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "nova.",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Hi, Sam, Nova, a word",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Good morning Nova",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Excuse me Nova, quick one",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Like um Nova, can you",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Hi, Sam Nova, play something",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "the Nova, please",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "ask the Nova",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova Nova",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "novas are bright",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "supernova",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "Nova-7",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "NOVA! stop",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "so Nova, well",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "and Nova",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "with Nova",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "I was with nova, yes",
+    "use": "mention"
+  },
+  {
+    "name": "Nova",
+    "text": "Oh Nova.",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "please nova play",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova\nnext line",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "xéNova",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "é Nova, hi",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "_Nova",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "Nova_",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "Nová hi",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Nova²",
+    "use": null
+  },
+  {
+    "name": "Nova",
+    "text": "Okay. Nova is here",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Right; Nova: listen",
+    "use": "call"
+  },
+  {
+    "name": "Nova",
+    "text": "Sir Nova, sir",
+    "use": "call"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "Dr Ada, what time is it?",
+    "use": "call"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "dr. ada help",
+    "use": "call"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "ask Dr.Ada now",
+    "use": "mention"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "Dr., Ada?",
+    "use": "call"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "hey dr ada stop it",
+    "use": "call"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "Dr Ada's notes",
+    "use": "mention"
+  },
+  {
+    "name": "Dr. Ada",
+    "text": "the doctor said Dr Ada",
+    "use": "mention"
+  },
+  {
+    "name": "Nova-7",
+    "text": "nova 7, status",
+    "use": "call"
+  },
+  {
+    "name": "Nova-7",
+    "text": "nova7",
+    "use": null
+  },
+  {
+    "name": "Nova-7",
+    "text": "Nova-7 come in",
+    "use": "call"
+  },
+  {
+    "name": "Nova-7",
+    "text": "is Nova 7 there",
+    "use": "mention"
+  },
+  {
+    "name": "the Oracle",
+    "text": "Oracle, tell me",
+    "use": "call"
+  },
+  {
+    "name": "the Oracle",
+    "text": "the oracle, tell me",
+    "use": "call"
+  },
+  {
+    "name": "the Oracle",
+    "text": "ask the oracle",
+    "use": "mention"
+  },
+  {
+    "name": "the Oracle",
+    "text": "Hey oracle",
+    "use": "call"
+  },
+  {
+    "name": "O'Neil",
+    "text": "O'Neil, hi",
+    "use": "call"
+  },
+  {
+    "name": "O'Neil",
+    "text": "oneil hi",
+    "use": null
+  },
+  {
+    "name": "O'Neil",
+    "text": "hey o'neil",
+    "use": "call"
+  },
+  {
+    "name": "O'Neil",
+    "text": "O'Neil's car",
+    "use": "mention"
+  },
+  {
+    "name": "Élise",
+    "text": "Élise, hi",
+    "use": null
+  },
+  {
+    "name": "Élise",
+    "text": "Elise, hi",
+    "use": null
+  },
+  {
+    "name": "Élise",
+    "text": "hey élise",
+    "use": null
+  },
+  {
+    "name": "Élise",
+    "text": "lise, hi",
+    "use": "call"
+  },
+  {
+    "name": "Kelvin",
+    "text": "Kelvin, hi",
+    "use": "call"
+  },
+  {
+    "name": "Kelvin",
+    "text": "kelvin, hi",
+    "use": "call"
+  },
+  {
+    "name": "...",
+    "text": "hello ...",
+    "use": null
+  },
+  {
+    "name": "Ann",
+    "text": "Ann_2",
+    "use": null
+  },
+  {
+    "name": "Ann",
+    "text": "2Ann, hi",
+    "use": null
+  },
+  {
+    "name": "Ann",
+    "text": "AnnⅣ hi",
+    "use": null
+  }
+]

@@ -163,7 +163,7 @@ public sealed class ManagedAttachmentRetirementGenerationPostgreSqlTests
                 await fixture.ExecuteAsync("""
                     CREATE TABLE message_attachments(id uuid PRIMARY KEY);
                     CREATE TABLE channel_inbound_events(id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,
-                        account_id uuid NOT NULL,status text NOT NULL,attempt_count integer NOT NULL,
+                        account_id uuid NOT NULL,conversation_id uuid,status text NOT NULL,attempt_count integer NOT NULL,
                         turn_revision integer NOT NULL,source_mutation_revision bigint NOT NULL,disposition text,disposition_detail text,
                         error text,available_at timestamptz NOT NULL DEFAULT clock_timestamp(),lease_until timestamptz,
                         updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),conversation_kind text NOT NULL DEFAULT 'group',

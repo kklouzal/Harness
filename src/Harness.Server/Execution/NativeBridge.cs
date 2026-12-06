@@ -256,6 +256,7 @@ internal sealed record NativeFailure(string Kind, string Message, HarnessPartial
     internal const string Timeout = "timeout";
     internal const string Unavailable = "unavailable";
     internal const string AuthRequired = "auth_required";
+    internal const string ContinuationMissing = "continuation_missing";
     internal const string Unsupported = "unsupported";
     internal const string Protocol = "protocol";
     internal const string InvalidArgument = "invalid_argument";
@@ -273,6 +274,7 @@ internal sealed record NativeFailure(string Kind, string Message, HarnessPartial
             OperationCanceledException => new(Cancelled, "The native provider operation was cancelled.", partial),
             TimeoutException => new(Timeout, "The native provider did not make progress in time.", partial),
             CodexAuthenticationRequiredException => new(AuthRequired, message, partial),
+            CodexContinuationMissingException => new(ContinuationMissing, message),
             UnsupportedProviderCapabilityException unsupported => new(Unsupported, message, partial, unsupported.Capability),
             ProviderUnavailableException => new(Unavailable, message, partial),
             ProviderProtocolException => new(Protocol, message, partial),
@@ -306,6 +308,10 @@ internal sealed record NativeFailure(string Kind, string Message, HarnessPartial
                 return partial is null ? new ProviderUnavailableException(Message) : new ClaudeCodeStreamException(Message, partial);
             case AuthRequired:
                 return new ProviderUnavailableException(Message);
+            case ContinuationMissing:
+                return providerType == ProviderTypes.Codex && partial is null && Capability is null && callbackFailure is null
+                    ? new CodexContinuationMissingException()
+                    : new ProviderProtocolException("The native worker returned an inconsistent continuation recovery receipt.");
             case Unsupported:
                 return new UnsupportedProviderCapabilityException(providerType, Capability ?? "Native provider capability");
             case Protocol:

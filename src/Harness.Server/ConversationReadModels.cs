@@ -90,7 +90,7 @@ internal sealed record RunResponse(
             'partialReasoning', runs.provider_wait_state #>> '{partial,reasoning}')::text END
         """;
 
-    internal static RunResponse Read(DbDataReader reader, int offset = 0) => new(
+    internal static RunResponse Read(DbDataReader reader, int offset = 0, RunExecutionSettlement? settlement = null) => new(
         reader.GetGuid(offset),
         reader.GetGuid(offset + 1),
         reader.GetGuid(offset + 2),
@@ -98,7 +98,8 @@ internal sealed record RunResponse(
         reader.GetDateTime(offset + 4),
         reader.IsDBNull(offset + 5) ? null : reader.GetDateTime(offset + 5),
         reader.IsDBNull(offset + 6) ? null : reader.GetDateTime(offset + 6),
-        reader.IsDBNull(offset + 7) ? null : reader.GetString(offset + 7),
+        reader.IsDBNull(offset + 7) ? null : ReadExecutionError(reader.GetString(offset + 7), settlement,
+            reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset)),
         reader.IsDBNull(offset + 8) ? null : reader.GetInt64(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetInt64(offset + 9),
         reader.IsDBNull(offset + 10) ? null : reader.GetInt64(offset + 10),
@@ -113,11 +114,39 @@ internal sealed record RunResponse(
         reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19),
         reader.GetBoolean(offset + 20),
         reader.FieldCount > offset + 21 && !reader.IsDBNull(offset + 21)
-            ? JsonSerializer.Deserialize<RunProviderWait>(reader.GetString(offset + 21), RunProviderWait.Json) : null);
+            ? ReadProviderWait(reader.GetString(offset + 21), settlement,
+                reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset)) : null);
+
+    private static RunProviderWait? ReadProviderWait(string json, RunExecutionSettlement? settlement,
+        Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        var wait = JsonSerializer.Deserialize<RunProviderWait>(json, RunProviderWait.Json);
+        if (wait is null || settlement is null) return wait;
+        if (settlement.IsGenerationQuarantined(ownerUserId, conversationId, runId))
+            return wait with { ExecutionCleanup = RunProviderWaitExecutionCleanup.Blocked };
+        if (settlement.IsCleanupPending(ownerUserId, conversationId, runId))
+            return wait with { ExecutionCleanup = RunProviderWaitExecutionCleanup.Pending };
+        return wait;
+    }
+
+    internal static string ReadExecutionError(string error, RunExecutionSettlement? settlement,
+        Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        // Old rows persisted the live warning. Render it as history once the exact run no longer owns a quarantine.
+        var suffix = EndsWithDiagnostic(error, RunWorker.ForegroundCleanupHistory) ? RunWorker.ForegroundCleanupHistory
+            : EndsWithDiagnostic(error, RunWorker.ForegroundCleanupWaiting) ? RunWorker.ForegroundCleanupWaiting : null;
+        if (suffix is null) return error;
+        var diagnostic = settlement?.IsGenerationQuarantined(ownerUserId, conversationId, runId) == true
+            ? RunWorker.ForegroundCleanupWaiting : RunWorker.ForegroundCleanupHistory;
+        return suffix == diagnostic ? error : string.Concat(error.AsSpan(0, error.Length - suffix.Length), diagnostic);
+    }
+
+    private static bool EndsWithDiagnostic(string error, string diagnostic) =>
+        error.EndsWith(diagnostic, StringComparison.Ordinal)
+        && (error.Length == diagnostic.Length || error[error.Length - diagnostic.Length - 1] == '\n');
 }
 
-// What the web shows for a paused run: the provider's outage (start, next attempt, failure; absent once it recovered and
-// the run waits for a worker: resuming) and the interrupted reply kept for the resumed call. Never model context.
+// Provider recovery and prior-attempt cleanup are independent. The interrupted reply is kept for the resumed call.
 internal sealed record RunProviderWait(
     [property: JsonPropertyName("since")] DateTimeOffset Since,
     [property: JsonPropertyName("resuming")] bool Resuming,
@@ -125,9 +154,18 @@ internal sealed record RunProviderWait(
     [property: JsonPropertyName("nextAttemptAt")] DateTimeOffset? NextAttemptAt,
     [property: JsonPropertyName("failure")] string? Failure,
     [property: JsonPropertyName("partialContent")] string? PartialContent,
-    [property: JsonPropertyName("partialReasoning")] string? PartialReasoning)
+    [property: JsonPropertyName("partialReasoning")] string? PartialReasoning,
+    [property: JsonPropertyName("executionCleanup"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    RunProviderWaitExecutionCleanup? ExecutionCleanup = null)
 {
     internal static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<RunProviderWaitExecutionCleanup>))]
+internal enum RunProviderWaitExecutionCleanup
+{
+    [JsonStringEnumMemberName("pending")] Pending,
+    [JsonStringEnumMemberName("blocked")] Blocked
 }
 
 // A row carries either its output (stdout, stderr) or, when a reader omits it

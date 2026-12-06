@@ -2,21 +2,17 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, LIVE_REASON_TEXT, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
-  formatProbability, mergeChatter, placeChatter, readShowChatter, rosterText, transcriptRowTime, writeShowChatter,
+  formatProbability, mergeChatter, placeChatter, readShowChatter, transcriptRowTime, writeShowChatter,
   type ChannelChatterItem, type ChannelChatterPage, type ChatterQuery, type ChatterState,
 } from './channelChatter.ts'
 
 const at = (second: number) => new Date(Date.UTC(2026, 10, 14, 12, 0, second)).toISOString()
 const score = (overrides: Record<string, unknown> = {}) => ({
-  release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.97, unclear: 0.02, toGroup: 0.01,
-  top: { label: 'Claudia', isAgent: true, probability: 0.97 },
-  people: [{ label: 'Claudia', isAgent: true, probability: 0.97 }, { label: 'Bob', isAgent: false, probability: 0.03 }],
-  decisions: { live: 'respond', liveReason: 'call' },
-  roster: { source: 'presence', present: 3, speakers: 1, crowded: false }, ...overrides,
+  modelRevision: 'model-revision', outcome: 'scored', probability: 0.97, inferenceMs: 12.3, ...overrides,
 })
 const wire = (n: number, overrides: Record<string, unknown> = {}) => ({
   eventId: `e${String(n).padStart(4, '0')}`, occurredAt: at(n), channelMode: 'voice', speaker: 'Bob', text: `line ${n}`,
-  state: 'dormant', messageId: null, score: score(), ...overrides,
+  state: 'dormant', messageId: null, decision: { live: 'ignore', reason: 'none' }, score: score(), ...overrides,
 })
 const item = (n: number, overrides: Record<string, unknown> = {}) => decodeChannelChatterPage({ items: [wire(n, overrides)], hasMoreBefore: false }).items[0]!
 
@@ -26,18 +22,14 @@ test('a page decodes its items in time order', () => {
   assert.equal(page.hasMoreBefore, true)
   assert.equal(page.items[1]!.messageId, 'm2')
   assert.equal(page.items[1]!.score, null)
-  assert.equal(page.items[0]!.score!.top!.label, 'Claudia')
-  // Pruned text, and a failed score without the model's values.
-  const failed = decodeChannelChatterPage({ items: [wire(4, { text: null, score: score({ error: 'model failed to load', latencyMs: null,
-    agentProbability: null, unclear: null, toGroup: null, top: null, people: [],
-    decisions: { live: 'ignore', liveReason: 'none' } }) })], hasMoreBefore: false }).items[0]!
-  assert.equal(failed.text, null)
-  assert.equal(failed.score!.error, 'model failed to load')
-  assert.deepEqual(failed.score!.decisions, { live: 'ignore', liveReason: 'none' })
-  // Pruned: the text and the people's names are gone, the numbers and decisions stay (the server's shape).
-  const pruned = decodeChannelChatterPage({ items: [wire(5, { text: null, score: score({ top: null, people: [] }) })], hasMoreBefore: false }).items[0]!
-  assert.equal(pruned.score!.top, null)
-  assert.equal(pruned.score!.agentProbability, 0.97)
+  assert.deepEqual(page.items[0]!.score, score())
+  const failed = item(4, { score: score({ outcome: 'timeout', probability: null, inferenceMs: null }) })
+  assert.deepEqual(failed.decision, { live: 'ignore', reason: 'none' })
+  assert.deepEqual(failed.score, score({ outcome: 'timeout', probability: null, inferenceMs: null }))
+  const pruned = item(5, { text: null, score: null })
+  assert.equal(pruned.text, null)
+  assert.equal(pruned.score, null)
+  assert.deepEqual(pruned.decision, { live: 'ignore', reason: 'none' })
 })
 
 test('a malformed page is a read failure, never an empty or partial list', () => {
@@ -50,23 +42,19 @@ test('a malformed page is a read failure, never an empty or partial list', () =>
     { items: [{ ...wire(1), messageId: 'm1' }], hasMoreBefore: false },
     { items: [{ ...wire(1), speaker: null }], hasMoreBefore: false },
     { items: [{ ...wire(1), text: 3 }], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ agentProbability: 1.2 }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ agentProbability: null }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ top: null }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ people: [] }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ latencyMs: -1 }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ release: '' }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ people: Array.from({ length: 9 }, () => ({ label: 'x', isAgent: false, probability: 0.1 })) }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ people: [{ label: 'x', isAgent: 'no', probability: 0.1 }] }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'maybe', liveReason: 'call' } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'respond' } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ decisions: { live: 'respond', liveReason: 'guess' } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: undefined }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: { source: 'guess', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: { source: 'presence', present: null, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: { source: 'recent_speakers', present: 2, speakers: 1, crowded: false } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: { source: 'activity', present: null, speakers: -1, crowded: false } }) })], hasMoreBefore: false },
-    { items: [wire(1, { score: score({ roster: { source: 'activity', present: null, speakers: 1, crowded: 'yes' } }) })], hasMoreBefore: false },
+    { items: [wire(1, { decision: undefined, score: null })], hasMoreBefore: false },
+    { items: [wire(1, { decision: { live: 'maybe', reason: 'call' } })], hasMoreBefore: false },
+    { items: [wire(1, { decision: { live: 'respond' } })], hasMoreBefore: false },
+    { items: [wire(1, { decision: { live: 'respond', reason: 'guess' } })], hasMoreBefore: false },
+    { items: [wire(1, { score: undefined })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ probability: 1.2 }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ probability: Number.NaN }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ probability: undefined }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ inferenceMs: -1 }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ inferenceMs: Number.POSITIVE_INFINITY }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ inferenceMs: undefined }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ modelRevision: '' }) })], hasMoreBefore: false },
+    { items: [wire(1, { score: score({ outcome: '' }) })], hasMoreBefore: false },
   ]
   for (const value of malformed) assert.throws(() => decodeChannelChatterPage(value), /invalid response/, JSON.stringify(value))
 })
@@ -212,11 +200,11 @@ test('live changes during a read become one refresh from just before the newest 
   assert.deepEqual(view.ids(), ['e0001', 'e0002', 'e0003', 'e0004', 'e0005'])
   const first = view.runner.current.items[0]
   // A held item scored later is read again from just before it; the others keep their identity.
-  all[1] = item(2, { score: score({ agentProbability: 0.5 }) })
+  all[1] = item(2, { score: score({ probability: 0.5 }) })
   view.runner.changed('e0002')
   await settle()
   assert.deepEqual(server.reads.at(-1), { after: new Date(Date.parse(at(2)) - 1).toISOString(), before: null })
-  assert.equal(view.runner.current.items[1]!.score!.agentProbability, 0.5)
+  assert.equal(view.runner.current.items[1]!.score!.probability, 0.5)
   assert.equal(view.runner.current.items[0], first)
   // An unchanged refresh publishes nothing.
   const count = view.published.length
@@ -231,11 +219,11 @@ test('after missed changes (a reconnect) a refresh rereads every held item, so a
   const view = runner(server, null)
   await settle()
   // The oldest held item was carried or scored while the stream was down: its change event was never seen.
-  all[0] = item(1, { score: score({ agentProbability: 0.25 }) })
+  all[0] = item(1, { score: score({ probability: 0.25 }) })
   view.runner.changed(null)
   await settle()
   assert.deepEqual(server.reads.at(-1), { after: new Date(Date.parse(at(1)) - 1).toISOString(), before: null })
-  assert.equal(view.runner.current.items[0]!.score!.agentProbability, 0.25)
+  assert.equal(view.runner.current.items[0]!.score!.probability, 0.25)
 })
 
 test('a reconnect with more held items than the bounded pages read keeps the older ones and refreshes the newer', async () => {
@@ -246,14 +234,14 @@ test('a reconnect with more held items than the bounded pages read keeps the old
   while (!view.runner.current.complete) { view.runner.loadEarlier(); await settle() }
   assert.equal(view.ids().length, all.length)
   const newestHeld = all.length - 1
-  all[newestHeld] = item(newestHeld, { score: score({ agentProbability: 0.25 }) })
+  all[newestHeld] = item(newestHeld, { score: score({ probability: 0.25 }) })
   all.push(item(all.length))
   view.runner.changed(null)
   await settle()
   assert.equal(view.ids().length, all.length, 'nothing held is let go: the pages reached the newest held item')
   assert.equal(view.ids()[0], 'e0000')
   assert.equal(view.runner.current.complete, true)
-  assert.equal(view.runner.current.items.at(-2)!.score!.agentProbability, 0.25)
+  assert.equal(view.runner.current.items.at(-2)!.score!.probability, 0.25)
 })
 
 test('a live gap the bounded pages do not close starts over from the newest items', async () => {
@@ -341,19 +329,14 @@ test('a disposed runner publishes nothing more', async () => {
   assert.equal(view.published.filter((state) => state.items.length > 0).length, 0)
 })
 
-test('a message the Audience threshold admitted decodes with its live reason and label', () => {
-  const admitted = item(6, { state: 'admitted', messageId: 'm6', score: score({
-    decisions: { live: 'respond', liveReason: 'audience' } }) })
-  assert.equal(admitted.score!.decisions.liveReason, 'audience')
-  assert.equal(LIVE_REASON_TEXT.audience, 'Audience at or above threshold')
-})
+test('historical and current model decisions both decode independently of the Sidechat score', () => {
+  const admission = { state: 'admitted', messageId: 'm6', decision: { live: 'respond', reason: 'model' } }
+  const historical = item(6, { ...admission, score: null })
+  assert.deepEqual(historical.decision, admission.decision)
+  assert.equal(historical.score, null)
+  assert.equal(LIVE_REASON_TEXT[historical.decision.reason], 'model decision')
 
-test('a score carries where its people came from and whether the room was crowded', () => {
-  assert.deepEqual(item(7).score!.roster, { source: 'presence', present: 3, speakers: 1, crowded: false })
-  assert.equal(rosterText(item(7).score!.roster!), 'live, 3 present, 1 speaking')
-  const crowded = item(8, { score: score({ roster: { source: 'recent_speakers', present: null, speakers: 9, crowded: true } }) }).score!.roster!
-  assert.equal(rosterText(crowded), 'recent speakers, 9 speaking, crowded')
-  assert.equal(rosterText({ source: 'activity', present: null, speakers: 0, crowded: false }), "week's writers, 0 speaking")
-  // Scored before the roster was kept.
-  assert.equal(item(9, { score: score({ roster: null }) }).score!.roster, null)
+  const current = item(7, { ...admission, score: score({ probability: 1, inferenceMs: 0 }) })
+  assert.deepEqual(current.decision, admission.decision)
+  assert.deepEqual(current.score, score({ probability: 1, inferenceMs: 0 }))
 })

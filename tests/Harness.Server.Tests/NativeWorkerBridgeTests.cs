@@ -153,6 +153,20 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task APreturnMissingCodexContinuationKeepsItsRecoveryCategoryAcrossTheWorker()
+    {
+        var worker = await WorkerAsync();
+        worker.SetCodexSignedIn();
+        var provider = Provider(ProviderTypes.Codex, worker.Owner, "fixture-model");
+        var request = new HarnessTurnRequest([HarnessMessage.User("Continue")], provider.Model,
+            ContinuationId: "019b0000-0000-7000-8000-000000000000");
+        await Assert.ThrowsAsync<CodexContinuationMissingException>(() =>
+            worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token));
+        Assert.Contains(worker.CodexRequests(), frame => frame.GetProperty("method").GetString() == "thread/resume");
+        Assert.DoesNotContain(worker.CodexRequests(), frame => frame.GetProperty("method").GetString() == "turn/start");
+    }
+
+    [Fact]
     public async Task SteeringCrossesTheBridgeAndItsOutcomeComesBack()
     {
         var worker = await WorkerAsync();
@@ -932,8 +946,9 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal("probe-model", Assert.Single(await adapter.ListModelsAsync(preset, Token)).Id);
         var snapshot = NativeProviderSnapshot.From(preset);
         var scopeBefore = await worker.Client.ReadAuthScopeAsync(new(preset.Type), Token);
-        await metadata.SaveCatalogAsync(worker.Owner, preset.Type, [new ProviderModel("older-account-model")], scopeBefore.Generation - 1, "native:test", DateTimeOffset.UtcNow, Token);
-        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ListModelsAsync(preset, Token));
+        Assert.False(await metadata.SaveCatalogAsync(worker.Owner, preset.Type, [new ProviderModel("older-account-model")],
+            scopeBefore.Generation!.Value - 1, "native:test", DateTimeOffset.UtcNow, Token));
+        Assert.Equal("probe-model", Assert.Single(await adapter.ListModelsAsync(preset, Token)).Id);
         var after = await adapter.RefreshAsync(preset, Token);
         Assert.Equal("probe-model", Assert.Single(after.Models!).Id);
         Assert.Equal("probe-model", Assert.Single(await adapter.ListModelsAsync(preset, Token)).Id);
@@ -1171,7 +1186,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
                 (await adapter.SubmitAuthenticationCodeAsync(actor, challenge.LoginId, "late-code", Token)).State);
             Assert.True((await adapter.RefreshAuthenticationStatusAsync(actor, Token)).Authenticated);
-            Assert.NotEmpty(await adapter.ReadVerifiedModelsAsync(worker.Owner, Token));
+            Assert.NotEmpty((await adapter.ReadLastKnownAsync(worker.Owner, Token)).Models!);
         }
         Assert.Equal(1, runtimes.Acquisitions);
         Assert.Equal(calls, counting.Calls);

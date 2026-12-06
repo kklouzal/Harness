@@ -130,7 +130,8 @@ internal sealed class OwnerRuntimeCoordinator(
     IConfiguration configuration,
     TimeProvider timeProvider,
     ILogger<OwnerRuntimeCoordinator> logger,
-    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
+    DatabaseInitializationReadiness? readiness = null,
+    RunExecutionSettlement? settlement = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
@@ -185,8 +186,8 @@ internal sealed class OwnerRuntimeCoordinator(
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Generations an earlier server left admitting work (ready or starting) that the startup pass could not reconnect and recover,
     // by owner, until each is proved stopped (SettleStoppedAsync, or no live row names it any more: ReconcileOnceAsync). These are where the runs a restart interrupted were working: a
-    // run's work goes to its owner's row generation, while a draining, unavailable or quarantined one was already refusing new work
-    // in the earlier server (and unclaimed Pods name no row's generation). Written only by the startup pass, before _reconciled completes.
+    // run's work goes to its owner's row generation. Draining and failed generations reject new work but can still hold
+    // work admitted earlier, including a paused attempt. Written only by the startup pass, before _reconciled completes.
     private readonly ConcurrentDictionary<Guid, StartupHeld> _startupHeld = new();
     private sealed record StartupHeld(Guid Generation, TaskCompletionSource Settled);
 
@@ -868,6 +869,12 @@ internal sealed class OwnerRuntimeCoordinator(
                 await store.TransitionAsync(row.OwnerUserId, starting, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "server_restarted", null, cancellationToken);
                 HoldUntilStopped(row.OwnerUserId, starting);
             }
+            else if (row is
+            {
+                State: OwnerRuntimeStates.Draining or OwnerRuntimeStates.Unavailable or OwnerRuntimeStates.Quarantined,
+                Generation: { } retiring
+            })
+                HoldUntilStopped(row.OwnerUserId, retiring);
         }
         await ReconcileOnceAsync(cancellationToken);
         _reconciled.TrySetResult();
@@ -909,6 +916,8 @@ internal sealed class OwnerRuntimeCoordinator(
 
     internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
     {
+        // Capture holds before the database read so its absence proof cannot be applied to a newer hold.
+        var foregroundHolds = settlement?.GenerationsAwaitingTermination() ?? [];
         var rows = await store.ListLiveAsync(cancellationToken);
         // A held generation no live row names any more was proved stopped (only MarkStoppedAsync clears a generation, and a
         // new one starts only from stopped), also when SettleStoppedAsync did not observe its own write (committed, then
@@ -917,6 +926,19 @@ internal sealed class OwnerRuntimeCoordinator(
         foreach (var (owner, held) in _startupHeld)
             if (!rows.Any(row => row.OwnerUserId == owner && row.Generation == held.Generation))
                 ReleaseStartupHold(owner, held.Generation);
+        if (settlement is not null)
+        {
+            foreach (var (owner, generation) in foregroundHolds)
+            {
+                if (rows.Any(row => row.OwnerUserId == owner && row.Generation == generation)) continue;
+                try { await settlement.ReleaseAfterGenerationEndedAsync(owner, generation); }
+                catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Settling foreground holds of proved-stopped generation {Generation} failed.", generation);
+                }
+            }
+        }
         foreach (var row in rows)
         {
             if (row.Generation is not { } generation || row.PodName is null) continue;
@@ -997,6 +1019,20 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task ReviewReadyAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
     {
         var entry = EntryFor(row.OwnerUserId);
+        // A failed foreground close already fences the conversation. Ordinary pending cleanup keeps
+        // observing its live owner and never enters this branch. With no in-generation proof left,
+        // gracefully retire exactly this generation, even if its other leases would pin idle stop.
+        if (settlement?.HasGenerationQuarantine(row.OwnerUserId, generation) == true)
+        {
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+            try
+            {
+                if (settlement.HasGenerationQuarantine(row.OwnerUserId, generation))
+                    await BeginReadyDrainAsync(row, generation, entry, "foreground_cleanup", cancellationToken);
+            }
+            finally { entry.Gate.Release(); }
+            return;
+        }
         var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
         if (pod is null || pod.Uid != row.PodUid || !pod.AllRunning)
         {
@@ -1018,12 +1054,21 @@ internal sealed class OwnerRuntimeCoordinator(
             if (!await IsSettledForDrainAsync(entry.Connection!, cancellationToken)) return;
             // Idle native hosts close before the Pod is deleted, so their processes settle under the grace period rather than be killed by it.
             if (!(await entry.Connection!.Native.RetireIdleHostsAsync(cancellationToken)).SettlementConfirmed) return;
-            var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
-            if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, null, drainDeadline, cancellationToken)) return;
-            await DropConnectionAsync(entry, generation);
-            await pods.DeletePodAsync(row.PodName!, row.PodUid!, cancellationToken);
+            await BeginReadyDrainAsync(row, generation, entry, null, cancellationToken);
         }
         finally { entry.Gate.Release(); }
+    }
+
+    // Called under the owner's admission gate. The conditional transition fences a stale review
+    // before any connection is dropped or UID-bound Kubernetes delete is sent.
+    private async Task BeginReadyDrainAsync(OwnerRuntimeRow row, Guid generation, Entry entry, string? reason,
+        CancellationToken cancellationToken)
+    {
+        var deadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
+        if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining,
+                null, reason, deadline, cancellationToken)) return;
+        await DropConnectionAsync(entry, generation);
+        await pods.DeletePodAsync(row.PodName!, row.PodUid!, cancellationToken);
     }
 
     // A background service, terminal or browser is live work even with no output. Native settlement is checked the same way.
@@ -1056,7 +1101,7 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task TrySettleAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
     {
         var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
-        if (pod is not null)
+        if (pod is not null && (row.PodUid is null || pod.Uid == row.PodUid))
         {
             // Graceful and exact, so safe to repeat; a quarantined Pod is otherwise stuck if its one delete never took.
             await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);

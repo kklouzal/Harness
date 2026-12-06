@@ -17,7 +17,15 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
     // A frame carries one tool response, never the conversation transcript.
     internal const int MaxImageMessageBytes =
         HarnessProviderLimits.MaxProviderRequestBytes + HarnessProviderLimits.MaxMediaInputBytes;
+    // The app-server's stdio is newline framed. A new conversation's transcript
+    // or tool definitions need the serialized conversation budget, separate
+    // from the 1 MiB limit on ordinary requests and incoming messages.
+    internal const int MaxConversationMessageBytes = HarnessProviderLimits.MaxConversationRequestBytes;
     internal const int MaxMessageBytes = 1_048_576;
+    // A completed assistant item repeats its full text. JSON can expand each
+    // ASCII control character to six bytes while retaining the decoded text.
+    internal const int MaxAssistantCompletionMessageBytes =
+        6 * HarnessProviderLimits.MaxAssistantContentBytes + MaxMessageBytes;
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;
 
@@ -355,7 +363,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
         try
         {
-            await WriteMessageAsync(new { id, method, @params = parameters }, linked.Token);
+            await WriteMessageAsync(new ClientRequest(id, method, parameters), linked.Token);
             JsonElement result;
             try
             {
@@ -524,10 +532,18 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             { Result: CodexAppServerProtocol.DynamicToolCallResponse response }
                 && response.ContentItems.Any(item => item.Type == "inputImage");
             var payload = JsonSerializer.SerializeToUtf8Bytes(message, imageResponse ? ImageJsonOptions : JsonOptions);
-            var maximum = imageResponse ? CodexAppServerClient.MaxImageMessageBytes : CodexAppServerClient.MaxMessageBytes;
+            var maximum = message switch
+            {
+                ClientRequest { Method: CodexAppServerProtocol.ThreadStartMethod, Params: CodexAppServerProtocol.ThreadStartParams }
+                    or ClientRequest { Method: CodexAppServerProtocol.ThreadInjectItemsMethod, Params: CodexAppServerProtocol.ThreadInjectItemsParams }
+                    or ClientRequest { Method: CodexAppServerProtocol.TurnStartMethod, Params: CodexAppServerProtocol.TurnStartParams }
+                    => CodexAppServerClient.MaxConversationMessageBytes,
+                _ => imageResponse ? CodexAppServerClient.MaxImageMessageBytes : CodexAppServerClient.MaxMessageBytes
+            };
             if (payload.Length > maximum)
-                throw new CodexAppServerProtocolException(
-                    $"Codex app-server request exceeded the {maximum}-byte limit.");
+                throw new CodexAppServerProtocolException(message is ClientRequest request
+                    ? $"Codex app-server request '{Bound(request.Method)}' needs {payload.Length} serialized bytes and exceeds its {maximum}-byte limit."
+                    : $"Codex app-server message exceeded its {maximum}-byte limit.");
             frame = new byte[payload.Length + 1];
             payload.CopyTo(frame, 0);
             frame[^1] = (byte)'\n';
@@ -674,22 +690,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private void Dispatch(byte[] line)
     {
-        line = BoundImageEcho(line);
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(line, new JsonDocumentOptions
-            {
-                AllowTrailingCommas = false,
-                AllowDuplicateProperties = false,
-                CommentHandling = JsonCommentHandling.Disallow,
-                MaxDepth = 64
-            });
-        }
-        catch (JsonException exception)
-        {
-            throw new CodexAppServerProtocolException("Codex app-server returned malformed JSON.", exception);
-        }
+        var (document, oversizedAssistantBytes) = ReadInboundDocument(line);
 
         using (document)
         {
@@ -769,12 +770,15 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                     CodexAppServerNotificationCollector[] collectors;
                     lock (_stateLock) collectors = _notificationCollectors
                         .Where(collector => collector.AcceptsNotification(parameters)).ToArray();
-                    if (collectors.Any(collector => !collector.TryWrite(sequenced)))
+                    if (collectors.Any(collector => !collector.TryWrite(sequenced, oversizedAssistantBytes)))
                     {
                         FailConnection(ConnectionFailure(
-                            $"Codex app-server protocol-notification queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
+                            "Codex app-server protocol-notification queue exceeded its message or assistant completion byte capacity."));
                         return;
                     }
+                    // Large, thread-scoped assistant text only has a turn
+                    // consumer. Keep it out of the account-observer queue.
+                    if (oversizedAssistantBytes != 0) return;
                     inbound = new NotificationMessage(notification);
                 }
                 if (!_observerQueue.Writer.TryWrite(inbound))
@@ -803,6 +807,99 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 throw new CodexAppServerProtocolException("Codex app-server response omitted result and error.");
             completion.TrySetResult(result.Clone());
         }
+    }
+
+    private static (JsonDocument Document, int OversizedAssistantBytes) ReadInboundDocument(byte[] line)
+    {
+        if (line.Length <= CodexAppServerClient.MaxMessageBytes) return (ParseInboundDocument(line), 0);
+        if (line.Length <= CodexAppServerClient.MaxAssistantCompletionMessageBytes)
+        {
+            var document = ParseInboundDocument(line);
+            var transferDocument = false;
+            try
+            {
+                if (IsOversizedAssistantCompletion(document.RootElement, line.Length))
+                {
+                    transferDocument = true;
+                    return (document, line.Length);
+                }
+                if (BoundTurnCompletionEcho(line, document.RootElement) is { } terminal)
+                    return (ParseInboundDocument(terminal), 0);
+            }
+            finally
+            {
+                if (!transferDocument) document.Dispose();
+            }
+        }
+        return (ParseInboundDocument(BoundImageEcho(line)), 0);
+    }
+
+    private static JsonDocument ParseInboundDocument(byte[] line)
+    {
+        try
+        {
+            return JsonDocument.Parse(line, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = false,
+                AllowDuplicateProperties = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = 64
+            });
+        }
+        catch (JsonException exception)
+        {
+            throw new CodexAppServerProtocolException("Codex app-server returned malformed JSON.", exception);
+        }
+    }
+
+    private static bool IsOversizedAssistantCompletion(JsonElement root, int wireLength)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("id", out _)
+            || !root.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String
+            || !method.ValueEquals(CodexAppServerProtocol.ItemCompletedMethod)
+            || !root.TryGetProperty("params", out var parameters) || parameters.ValueKind != JsonValueKind.Object
+            || !parameters.TryGetProperty("item", out var item) || !IsAssistantMessage(item))
+            return false;
+        ValidateOversizedAssistantText(item, wireLength);
+        return true;
+    }
+
+    private static byte[]? BoundTurnCompletionEcho(byte[] line, JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("id", out _)
+            || !root.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String
+            || !method.ValueEquals(CodexAppServerProtocol.TurnCompletedMethod)
+            || !root.TryGetProperty("params", out var parameters) || parameters.ValueKind != JsonValueKind.Object
+            || !parameters.TryGetProperty("turn", out var turn) || turn.ValueKind != JsonValueKind.Object
+            || !turn.TryGetProperty("itemsView", out var view) || view.ValueKind != JsonValueKind.String
+            || !view.ValueEquals("summary")
+            || !turn.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array
+            || items.GetArrayLength() != 1 || !IsAssistantMessage(items[0]))
+            return null;
+        ValidateOversizedAssistantText(items[0], line.Length);
+
+        // Codex v0.164.0 repeats its last assistant item in the terminal
+        // summary. Harness takes output from the scoped item stream.
+        var projected = System.Text.Json.Nodes.JsonNode.Parse(line)!.AsObject();
+        projected["params"]!["turn"]!.AsObject().Remove("items");
+        var bounded = JsonSerializer.SerializeToUtf8Bytes(projected);
+        if (bounded.Length > CodexAppServerClient.MaxMessageBytes)
+            throw new CodexAppServerProtocolException("Codex app-server turn completion metadata exceeded its frame limit.");
+        return bounded;
+    }
+
+    private static bool IsAssistantMessage(JsonElement item) => item.ValueKind == JsonValueKind.Object
+        && item.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.ValueEquals("agentMessage");
+
+    private static void ValidateOversizedAssistantText(JsonElement item, int wireLength)
+    {
+        if (!item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String
+            || text.GetString() is not { } content || !TextBounds.IsPersistable(content)
+            || Encoding.UTF8.GetByteCount(content) > HarnessProviderLimits.MaxAssistantContentBytes)
+            throw new CodexAppServerProtocolException(
+                "Codex app-server assistant completion exceeded its decoded text limit or contained invalid text.");
+        if (wireLength - Encoding.UTF8.GetByteCount(text.GetRawText()) > CodexAppServerClient.MaxMessageBytes)
+            throw new CodexAppServerProtocolException("Codex app-server assistant completion metadata exceeded its frame limit.");
     }
 
     private async Task DispatchObserversAsync()
@@ -1171,6 +1268,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private abstract record InboundMessage;
     private sealed record NotificationMessage(CodexAppServerNotification Value) : InboundMessage;
+    private sealed record ClientRequest(long Id, string Method, object? Params);
     private sealed record ServerResultResponse(JsonElement Id, object? Result);
     private sealed record ServerError(long Code, string Message, object? Data);
     private sealed record ServerErrorResponse(JsonElement Id, ServerError Error);
@@ -1276,8 +1374,9 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
                 FullMode = BoundedChannelFullMode.Wait,
                 AllowSynchronousContinuations = false
             });
-    private readonly ConcurrentQueue<long> _unprocessedNotificationSequences = new();
+    private readonly ConcurrentQueue<(long Sequence, int OversizedAssistantBytes)> _unprocessedNotificationSequences = new();
     private readonly ConcurrentQueue<long> _unprocessedRequestSequences = new();
+    private int _unprocessedOversizedAssistantBytes;
     private int _disposed;
     private long _lastSequence;
 
@@ -1339,21 +1438,30 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
 
     internal bool HasUnprocessedNotificationBefore(long sequence) =>
         _unprocessedNotificationSequences.TryPeek(out var pending)
-        && pending < sequence;
+        && pending.Sequence < sequence;
 
     internal void AcknowledgeNotification(long sequence)
     {
         if (!_unprocessedNotificationSequences.TryDequeue(out var pending)
-            || pending != sequence)
+            || pending.Sequence != sequence)
             throw new InvalidOperationException(
                 $"Codex app-server notification sequence accounting became inconsistent " +
-                $"(expected {sequence}, observed {pending}).");
+                $"(expected {sequence}, observed {pending.Sequence}).");
+        if (pending.OversizedAssistantBytes != 0)
+            Interlocked.Add(ref _unprocessedOversizedAssistantBytes, -pending.OversizedAssistantBytes);
     }
 
-    internal bool TryWrite(SequencedNotification notification)
+    internal bool TryWrite(SequencedNotification notification, int oversizedAssistantBytes = 0)
     {
+        if (oversizedAssistantBytes != 0
+            && Interlocked.Add(ref _unprocessedOversizedAssistantBytes, oversizedAssistantBytes)
+                > CodexAppServerClient.MaxAssistantCompletionMessageBytes)
+        {
+            Interlocked.Add(ref _unprocessedOversizedAssistantBytes, -oversizedAssistantBytes);
+            return false;
+        }
         Volatile.Write(ref _lastSequence, notification.Sequence);
-        _unprocessedNotificationSequences.Enqueue(notification.Sequence);
+        _unprocessedNotificationSequences.Enqueue((notification.Sequence, oversizedAssistantBytes));
         if (_notifications.Writer.TryWrite(notification)) return true;
         return false;
     }
@@ -1397,9 +1505,11 @@ internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolExce
         : base(BoundMessage(code, message))
     {
         Code = code;
+        ExactMessage = message.Length <= CodexAppServerClient.MaxErrorLength ? message : null;
     }
 
     internal long Code { get; }
+    internal string? ExactMessage { get; }
 
     private static string BoundMessage(long code, string message)
     {

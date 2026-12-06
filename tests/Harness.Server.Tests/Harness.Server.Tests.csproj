@@ -20,6 +20,7 @@
   <ItemGroup>
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/goal-function-qwen.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/channel-name-cues.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/video-view.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/gemma4-google-4d7ae498.jinja" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/gemma4-harness-20261119.jinja" CopyToOutputDirectory="PreserveNewest" />

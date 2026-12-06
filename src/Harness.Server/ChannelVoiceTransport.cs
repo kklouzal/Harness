@@ -19,12 +19,29 @@ internal sealed record CloakVoiceUtterance(
     string? NativeUserName = null,
     JsonElement? Turn = null)
 {
-    // What the voice models saw, kept only for the activity log's analysis. Diagnostics must never
-    // fail an utterance, so anything malformed or oversized is left out.
+    // What the voice models saw. Diagnostics must never fail an utterance, so malformed or oversized
+    // data is left out. Admission takes only the bounded overlap and detected speech measurements.
     private const int MaximumTurnCharacters = 2_048;
     private static JsonElement? ReadTurn(JsonElement value) =>
         value.TryGetProperty("turn", out var turn) && turn.ValueKind == JsonValueKind.Object
             && turn.GetRawText().Length <= MaximumTurnCharacters ? turn.Clone() : null;
+
+    internal bool? OthersSpeaking => Turn is { ValueKind: JsonValueKind.Object } turn
+        && turn.TryGetProperty("othersSpeaking", out var overlap)
+            ? overlap.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null,
+            }
+            : null;
+
+    // speechMs counts the samples that the segmenter classified as speech. Receiver timing spans
+    // the complete utterance and therefore includes pauses and silence.
+    internal int? SpeechMilliseconds => Turn is { ValueKind: JsonValueKind.Object } turn
+        && turn.TryGetProperty("speechMs", out var speech)
+        && speech.ValueKind == JsonValueKind.Number && speech.TryGetInt32(out var milliseconds)
+        && milliseconds is >= 0 and <= ChannelInboundContract.MaximumVoiceSpeechMilliseconds ? milliseconds : null;
 
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
@@ -434,7 +451,9 @@ internal sealed class ChannelVoiceIngressWorker(
                         new(utterance.ScopeId, utterance.ConversationId, null),
                         utterance.NativeUserId, utterance.NativeUserDisplayName,
                         utterance.NativeMessageId, null, transcription.Text,
-                        utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName), requestToken);
+                        utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName,
+                        VoiceOthersSpeaking: utterance.OthersSpeaking,
+                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);
@@ -480,6 +499,29 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
 
     // How long a claimed delivery holds its row before recovery may settle it; each generated clip renews it.
     internal const string LeaseInterval = "30 minutes";
+
+    // Give the opt-in decision endpoint only the triggering utterance of the claimed voice delivery.
+    internal async Task<(bool Current, string? Text)> ReadExpressionContextAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT LEFT(e.content, @limit)
+            FROM channel_voice_outbox o
+            LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+            LEFT JOIN channel_inbound_events e ON e.id=r.channel_origin_event_id AND e.owner_user_id=o.owner_user_id
+                AND e.account_id=o.account_id AND e.binding_id=o.binding_id
+                AND e.kind='message' AND e.channel_mode='voice' AND e.status='admitted'
+            WHERE o.id=@id AND o.owner_user_id=@owner AND o.status='playing' AND o.attempt_count=@attempt
+              AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        command.Parameters.AddWithValue("limit", VoiceExpressionSelector.MaximumContextCharacters);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return (false, null);
+        return (true, reader.IsDBNull(0) ? null : reader.GetString(0));
+    }
 
     /// <summary>What a failed run says in voice.</summary>
     internal const string FailureNotice = "Harness could not complete that request.";
@@ -926,7 +968,8 @@ internal sealed class ChannelVoiceOutboxWorker(
     ChannelVoiceActivityLog? activity = null,
     ChannelVoicePlaybackStops? stops = null,
     ChannelVoiceLiveReplies? liveReplies = null,
-    ProviderPluginDescriptorCatalog? providerPlugins = null) : BackgroundService
+    ProviderPluginDescriptorCatalog? providerPlugins = null,
+    VoiceExpressionSelector? expressions = null) : BackgroundService
 {
     internal const int MaxSpokenResponseCharacters = 4_000;
     internal const string TruncationNotice =
@@ -1068,6 +1111,10 @@ internal sealed class ChannelVoiceOutboxWorker(
         internal int ClipsPlayed;
         internal int Characters;
         internal long SynthesisMs;
+        internal bool ExpressionDecided;
+        internal long? ExpressionMs;
+        internal VoiceSynthesisDecision? VoiceDecision;
+        internal int UnacknowledgedGainChunks;
         // Silence between consecutive speech segments, as the bridge timed their playback.
         internal long PauseMaxMs;
         internal long PauseTotalMs;
@@ -1109,6 +1156,8 @@ internal sealed class ChannelVoiceOutboxWorker(
                         clipsPlayed = reply.ClipsPlayed,
                         characters = reply.Characters,
                         synthesisMs = reply.SynthesisMs,
+                        expressionMs = reply.ExpressionMs,
+                        unacknowledgedGainChunks = reply.UnacknowledgedGainChunks,
                         deadAirWaitMs = reply.First?.WaitedMs,
                         deadAirOutcome = reply.First?.WaitOutcome,
                         attempt = item.AttemptNumber,
@@ -1596,14 +1645,33 @@ internal sealed class ChannelVoiceOutboxWorker(
                     var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     try
                     {
+                        async Task<VoiceSynthesisDecision?> SelectVoiceAsync(VoiceSynthesisControls controls, CancellationToken token)
+                        {
+                            if (!reply.ExpressionDecided)
+                            {
+                                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                                reply.VoiceDecision = await expressions!.SelectAsync(item, chunk, token, controls);
+                                reply.ExpressionMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                                reply.ExpressionDecided = true;
+                            }
+                            return reply.VoiceDecision;
+                        }
+
+                        var previousExpressionMs = reply.ExpressionMs ?? 0;
                         await WriteOwnedAudioAsync(spool, async (destination, token) =>
-                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk, ContextId: item.Id.ToString("N")), destination, token), preparation.Token);
+                        {
+                            var audio = await speech.SynthesizeAsync(item.OwnerUserId, new(chunk, ContextId: item.Id.ToString("N")),
+                                destination, token, expressions?.Enabled == true ? SelectVoiceAsync : null);
+                            if (audio.OutputGainAcknowledged is false) reply.UnacknowledgedGainChunks++;
+                        }, preparation.Token);
+                        // The once-per-reply decision must not distort the later chunk-size predictor.
+                        synthesisMs -= (reply.ExpressionMs ?? 0) - previousExpressionMs;
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException && !preparation.IsCancellationRequested)
                     {
                         return new(PreparedKind.SynthesisFailed, Error: exception.Message);
                     }
-                    synthesisMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
+                    synthesisMs += (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
                     reply.SynthesisMs += synthesisMs;
                 }
                 else

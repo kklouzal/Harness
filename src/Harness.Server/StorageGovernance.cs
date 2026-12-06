@@ -478,6 +478,7 @@ internal sealed class StorageGovernanceStore
                 native_reply_occurred_at=NULL, native_reply_content=NULL,
                 native_reply_user_display_name=NULL, native_reply_user_name=NULL, reply_label=NULL,
                 native_mentions='[]'::jsonb, native_attachments='[]'::jsonb,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                 payload_pruned_at=clock_timestamp(), updated_at=clock_timestamp()
             FROM candidates
             WHERE event.id=candidates.id

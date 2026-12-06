@@ -332,6 +332,45 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         Assert.Equal(8, body.RootElement.GetProperty("fileFence").GetProperty("generation").GetInt64());
     }
 
+    [Fact]
+    public async Task ExplicitClosedScopeRejectionConfirmsNoCommandWasDispatched()
+    {
+        using var fixture = new RuntimeFixture(request => request.Path switch
+        {
+            "/v1/file-executions/state" => JsonResponse(State()),
+            "/v1/file-executions/reset" => JsonResponse(Proof(Fence with { Generation = 8 })),
+            "/health/live" => JsonResponse("{}"),
+            "/v1/execute" => new(HttpStatusCode.Conflict)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { error = ForegroundExecutionScope.ClosedCommandError }))
+            },
+            _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route")
+        });
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        var failure = await Assert.ThrowsAsync<ForegroundDispatchRejectedException>(() => fixture.Client.ExecuteAsync(
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Guid.NewGuid(), "true", TimeSpan.FromSeconds(1), Execution, default));
+        Assert.Equal(ForegroundExecutionScope.ClosedCommandError, failure.Message);
+        Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/execute");
+    }
+
+    [Fact]
+    public async Task DisposedRuntimeFailsBeforeSendingTheCommand()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        fixture.Client.Dispose();
+        var failure = await Assert.ThrowsAsync<ForegroundSettlementException>(() => fixture.Client.ExecuteAsync(
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Guid.NewGuid(), "true", TimeSpan.FromSeconds(1), Execution, default));
+        Assert.Contains("before this command could be sent", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(fixture.Handler.Requests, request => request.Path == "/v1/execute");
+    }
+
     [Theory]
     [InlineData("unconfirmed")]
     [InlineData("missing_confirmation")]

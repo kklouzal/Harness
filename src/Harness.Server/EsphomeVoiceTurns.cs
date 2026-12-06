@@ -17,6 +17,7 @@ internal sealed class EsphomeVoiceTurns(
 
     internal const int SampleRate = 16_000;
     internal const int MaximumPcmBytes = SampleRate * 2 * 60;
+    internal const int MaximumAmbientPcmBytes = SampleRate * 2 * 20;
     internal const int MaximumReplyCharacters = 1_200;
     internal const int MaximumReplyBytes = 8 * 1024 * 1024;
     internal async Task<Reply?> ReplyAsync(EsphomeVoiceRegistration device, Guid turnId, byte[] pcm,

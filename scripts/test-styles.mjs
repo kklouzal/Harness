@@ -178,8 +178,8 @@ try {
     need(getComputedStyle(document.querySelector('input'), '::placeholder').color, token('color-inset'), 4.5, 'placeholder on field')
     for (const fill of ['color-accent', 'color-accent-hover']) need(token('color-on-accent'), token(fill), 4.5, `on-accent on ${fill}`)
     for (const text of ['color-danger-zone-title', 'color-danger-zone-text']) need(token(text), token('color-error-surface'), 4.5, `${text} on color-error-surface`)
-    // Channel chatter bubbles: their own text, the header and score line text, a failed score.
-    for (const text of ['color-chatter-text', 'color-text-soft', 'color-muted', 'color-muted-strong', 'color-error-text'])
+    // Channel chatter bubbles: their own text, the header, reply decision, and model details.
+    for (const text of ['color-chatter-text', 'color-text-soft', 'color-muted', 'color-muted-strong'])
       need(token(text), token('color-chatter-bubble'), 4.5, `${text} on color-chatter-bubble`)
     // Accent text (links, eyebrows, role labels) on every surface; status text on its own background; the focus ring.
     for (const text of ['color-accent', 'color-accent-soft', 'color-role-label'])

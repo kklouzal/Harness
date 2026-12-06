@@ -92,7 +92,7 @@ try {
     .replace('listen 80;', '')
     .replace('listen 8443 ssl;', `listen 127.0.0.1:${port} ssl;`)
     .replace('/run/harness-tls/tls-active.conf', activeTls)
-    .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
+    .replaceAll('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace('/run/harness-proxy-key.conf', proxyKeyConfiguration)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
     .replace('/usr/share/nginx/html', html);

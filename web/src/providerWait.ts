@@ -16,12 +16,20 @@ export function formatWaitDuration(milliseconds: number): string {
 }
 
 export type ProviderWaitNoticeText = {
-  /** The announced state: the provider is not responding, or it answered. */
+  /** The announced provider state and any execution cleanup hold. */
   headline: string
   /** How long the provider has been down (or, once resuming, how long the run waited). */
   elapsed: string
-  /** The next attempt, or that the reply is resuming. */
+  /** The next probe, the resume status, or the recovery action. */
   next: string
+}
+
+/** Provider wait headings are shared by the conversation row and the child transcript banner. */
+export function providerWaitHeadline(wait: RunProviderWait, providerName: string): string {
+  if (!wait.resuming) return `${providerName} is not responding`
+  if (wait.executionCleanup === 'blocked') return `${providerName} answered. Execution cleanup is blocked.`
+  if (wait.executionCleanup === 'pending') return `${providerName} answered. Execution cleanup is in progress.`
+  return `${providerName} answered`
 }
 
 /** The status row's text at `now` (milliseconds). The outage's start is preferred over the run's own pause, since a
@@ -29,14 +37,17 @@ export type ProviderWaitNoticeText = {
 export function providerWaitNoticeText(wait: RunProviderWait, providerName: string, now: number): ProviderWaitNoticeText {
   const start = Date.parse(wait.outageSince ?? wait.since)
   const elapsed = formatWaitDuration(Number.isFinite(start) ? now - start : 0)
+  const headline = providerWaitHeadline(wait, providerName)
   if (wait.resuming) return {
-    headline: `${providerName} answered`,
+    headline,
     elapsed: `paused ${elapsed}`,
-    next: 'resuming the reply…',
+    next: wait.executionCleanup === 'blocked' ? 'Harness is recovering the execution environment. Work running there may be interrupted.'
+      : wait.executionCleanup === 'pending' ? 'The reply will resume when cleanup finishes.'
+      : 'resuming the reply…',
   }
   const nextAttempt = wait.nextAttemptAt === null ? Number.NaN : Date.parse(wait.nextAttemptAt)
   return {
-    headline: `${providerName} is not responding${wait.failure ? ` (${wait.failure})` : ''}`,
+    headline: wait.failure ? `${headline} (${wait.failure})` : headline,
     elapsed: `down ${elapsed}`,
     next: Number.isFinite(nextAttempt) && nextAttempt - now >= 1000
       ? `next attempt in ${formatWaitDuration(nextAttempt - now)}`

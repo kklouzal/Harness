@@ -111,6 +111,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
             Assert.Equal("wav", payload.RootElement.GetProperty("response_format").GetString());
             // A standalone request sends no context_id at all.
             Assert.False(payload.RootElement.TryGetProperty("context_id", out _));
+            Assert.False(payload.RootElement.TryGetProperty("expression", out _));
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent(expected)
@@ -151,6 +152,178 @@ public sealed class OpenAiSpeechProviderAdapterTests
 
         Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(
             new ProviderTextToSpeechRequest("Speak.", ContextId: new string('x', ProviderSpeechContract.MaxContextIdLength + 1))));
+    }
+
+    [Fact]
+    public async Task OptedInProviderReceivesAllThirteenNativeStrengthsThroughTheSpeechService()
+    {
+        const string text = "Keep *the exact words* and their punctuation.";
+        var audio = WaveAudioValidationTests.Wave();
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "default-voice", zonosExpression: true);
+        var owner = Guid.NewGuid();
+        var expression = new ProviderZonosExpression(Valence: -1, Arousal: 1, Projection: -0.2, Pace: 0,
+            Chatty: 0.3, Lively: -0.4, Hesitant: -0.5, Happy: 0, Sad: 0.2, Calm: 1, Angry: 0.6, Scared: 0.4, Confused: 0.9);
+        var expected = new Dictionary<string, double>
+        {
+            ["valence"] = -1,
+            ["arousal"] = 1,
+            ["projection"] = -0.2,
+            ["pace"] = 0,
+            ["chatty"] = 0.3,
+            ["lively"] = -0.4,
+            ["hesitant"] = -0.5,
+            ["happy"] = 0,
+            ["sad"] = 0.2,
+            ["calm"] = 1,
+            ["angry"] = 0.6,
+            ["scared"] = 0.4,
+            ["confused"] = 0.9,
+        };
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal(text, payload.RootElement.GetProperty("input").GetString());
+            Assert.Equal("chosen-voice", payload.RootElement.GetProperty("voice").GetString());
+            Assert.Equal("reply-1", payload.RootElement.GetProperty("context_id").GetString());
+            Assert.Equal("wav", payload.RootElement.GetProperty("response_format").GetString());
+            var controls = payload.RootElement.GetProperty("expression");
+            Assert.Equal(expected.Count, controls.EnumerateObject().Count());
+            foreach (var (key, value) in expected)
+                Assert.Equal(value, controls.GetProperty(key).GetDouble());
+            return Audio(audio, "audio/wav");
+        }));
+        var service = new ProviderSpeechService(new StaticSpeechRegistry(owner, provider, provider), new ProviderAdapterCatalog([adapter]));
+        await using var output = new MemoryStream();
+
+        var result = await service.SynthesizeAsync(owner,
+            new(text, Voice: "chosen-voice", ContextId: "reply-1", Expression: expression), output, CancellationToken.None);
+
+        Assert.Equal("audio/wav", result.MediaType);
+        Assert.Equal(audio, output.ToArray());
+    }
+
+    [Theory]
+    [InlineData(null, true, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, null, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    public async Task ExpressionRequiresOptInAndAtLeastOneSuppliedAxis(bool? enabled, bool? hasPace, bool sent)
+    {
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal(sent, payload.RootElement.TryGetProperty("expression", out var controls));
+            if (sent)
+            {
+                var axis = Assert.Single(controls.EnumerateObject());
+                Assert.Equal("pace", axis.Name);
+                Assert.Equal(0.0, axis.Value.GetDouble());
+            }
+            return Audio(WaveAudioValidationTests.Wave(), "audio/wav");
+        }));
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", zonosExpression: enabled);
+        var expression = hasPace is null ? null : new ProviderZonosExpression(Pace: hasPace.Value ? 0 : null);
+        await using var output = new MemoryStream();
+        await adapter.SynthesizeAsync(provider, new("Speak clearly.", Expression: expression), output, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(false, null, null)]
+    [InlineData(true, "0.5", true)]
+    [InlineData(true, null, false)]
+    [InlineData(true, "0.7", false)]
+    [InlineData(true, "0.5, 0.5", false)]
+    public async Task GainRequiresOptInAndAcknowledgesOneResponseWithoutResynthesis(
+        bool enabled, string? acknowledgement, bool? expected)
+    {
+        var audio = WaveAudioValidationTests.Wave();
+        var calls = 0;
+        var selections = 0;
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            calls++;
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal("same-reply", payload.RootElement.GetProperty("context_id").GetString());
+            Assert.Equal(enabled, payload.RootElement.TryGetProperty("output_gain", out var gain));
+            Assert.False(payload.RootElement.TryGetProperty("expression", out _));
+            Assert.Equal(enabled,
+                request.Options.TryGetValue(ProviderHttp.SameOriginOnlyOption, out var sameOrigin) && sameOrigin);
+            if (enabled) Assert.Equal(0.5, gain.GetDouble());
+            var response = Audio(audio, "audio/wav");
+            if (acknowledgement is not null) response.Headers.TryAddWithoutValidation("X-Output-Gain", acknowledgement);
+            return response;
+        }));
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", zonosOutputGain: enabled);
+        var owner = Guid.NewGuid();
+        var service = new ProviderSpeechService(new StaticSpeechRegistry(owner, provider, provider), new ProviderAdapterCatalog([adapter]));
+        await using var output = new MemoryStream();
+
+        var result = await service.SynthesizeAsync(owner, new("Speak softly.", ContextId: "same-reply"), output,
+            CancellationToken.None, (controls, _) =>
+            {
+                selections++;
+                Assert.Equal(VoiceSynthesisControls.OutputGain, controls);
+                return Task.FromResult<VoiceSynthesisDecision?>(new(new(Pace: 0.4), 0.5));
+            });
+
+        Assert.Equal(1, calls);
+        Assert.Equal(enabled ? 1 : 0, selections);
+        Assert.Equal(expected, result.OutputGainAcknowledged);
+        Assert.Equal(audio, output.ToArray());
+    }
+
+    [Fact]
+    public async Task InvalidExpressionStrengthsFailBeforeProviderHttp()
+    {
+        var adapter = TextToSpeech(new StubHandler(_ => throw new InvalidOperationException("No provider call is expected.")));
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", zonosExpression: true);
+        var invalid = new ProviderZonosExpression[]
+        {
+            new(Valence: double.NaN), new(Arousal: double.PositiveInfinity), new(Pace: double.NegativeInfinity),
+            new(Projection: -1.01), new(Chatty: 1.01), new(Lively: double.MaxValue), new(Hesitant: -double.MaxValue),
+            new(Happy: -0.01), new(Sad: 1.01), new(Calm: -0.01), new(Angry: 1.01), new(Scared: -0.01), new(Confused: 1.01),
+        };
+        await using var output = new MemoryStream();
+        foreach (var expression in invalid)
+            await Assert.ThrowsAsync<ArgumentException>(() => adapter.SynthesizeAsync(provider,
+                new("Speak clearly.", Expression: expression), output, CancellationToken.None));
+        Assert.Empty(output.ToArray());
+    }
+
+    [Fact]
+    public async Task RejectedExpressionDoesNotRetryWithoutSteering()
+    {
+        var calls = 0;
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            calls++;
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal(0.4, payload.RootElement.GetProperty("expression").GetProperty("valence").GetDouble());
+            return Json(HttpStatusCode.UnprocessableEntity, "{}");
+        }));
+        await using var output = new MemoryStream();
+        var failure = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice", zonosExpression: true),
+            new("Speak clearly.", Expression: new(Valence: 0.4)), output, CancellationToken.None));
+        Assert.Contains("HTTP 422", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(1, calls);
+        Assert.Empty(output.ToArray());
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", true)]
+    [InlineData("null", true)]
+    [InlineData("\"true\"", false)]
+    [InlineData("1", false)]
+    public void ZonosExpressionUsesTheExistingStrictBooleanConfigurationBoundary(string value, bool accepted)
+    {
+        using var input = JsonDocument.Parse("{\"baseUrl\":\"https://speech.invalid/\",\"defaultVoice\":\"claudia\",\"zonosExpression\":" + value + "}");
+        Assert.Equal(accepted, ProviderConfiguration.TryNormalize(OpenAiTextToSpeechProviderAdapter.PluginDescriptor,
+            input.RootElement, out _, out _));
+        Assert.DoesNotContain(OpenAiSpeechToTextProviderAdapter.PluginDescriptor.ConfigurationFields,
+            field => field.Key == OpenAiSpeechProviderConfiguration.ZonosExpressionKey);
     }
 
     [Theory]
@@ -668,11 +841,14 @@ public sealed class OpenAiSpeechProviderAdapterTests
         return new(new(factory));
     }
 
-    private static ProviderConfig SpeechProvider(string type, string? defaultVoice = null, bool? removeAsterisks = null)
+    private static ProviderConfig SpeechProvider(string type, string? defaultVoice = null, bool? removeAsterisks = null,
+        bool? zonosExpression = null, bool? zonosOutputGain = null)
     {
         var fields = new Dictionary<string, object?> { ["baseUrl"] = "https://speech.invalid/root/" };
         if (defaultVoice is not null) fields["defaultVoice"] = defaultVoice;
         if (removeAsterisks.HasValue) fields["removeAsterisks"] = removeAsterisks.Value;
+        if (zonosExpression.HasValue) fields[OpenAiSpeechProviderConfiguration.ZonosExpressionKey] = zonosExpression.Value;
+        if (zonosOutputGain.HasValue) fields[OpenAiSpeechProviderConfiguration.ZonosOutputGainKey] = zonosOutputGain.Value;
         var configuration = JsonSerializer.Serialize(fields);
         return new(
             Guid.NewGuid(), Guid.NewGuid(), "Speech", type,

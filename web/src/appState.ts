@@ -364,6 +364,7 @@ type ValidConversationState = {
   goalLedger: SnapshotConversationGoalLedger | null
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
+  targetedHistoryInvalidation?: true
   /** Absent when no steering waits on the active run (and from a server that does not list it). */
   pendingSteering?: import('./appTypes.ts').PendingSteering
   /** Absent when no message waits in the conversation's queue. */
@@ -608,6 +609,7 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
 /** A paused run's `providerWait` (RunProviderWait on the server); the server omits it when the run is not paused. */
 const isRunProviderWait = (value: unknown): value is RunProviderWait => isRecord(value) &&
   isTimestamp(value.since) && typeof value.resuming === 'boolean' &&
+  (value.executionCleanup === undefined || value.executionCleanup === 'pending' || value.executionCleanup === 'blocked') &&
   isNullableTimestamp(value.outageSince) && isNullableTimestamp(value.nextAttemptAt) &&
   isNullableString(value.failure) && isNullableString(value.partialContent) && isNullableString(value.partialReasoning)
 
@@ -811,6 +813,7 @@ export function isConversationState(
       !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
+      ('targetedHistoryInvalidation' in value && (value.targetedHistoryInvalidation !== true || !('coverage' in value))) ||
       ('coding' in value && !isCodingSnapshot(value.coding)) ||
       ('subagents' in value && !isSubagentList(value.subagents, conversationId)) ||
       ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations)) ||

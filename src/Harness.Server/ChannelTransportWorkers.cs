@@ -39,7 +39,11 @@ internal sealed record ChannelInboundReceipt(
     long? RouteGeneration = null,
     long? ConnectionGeneration = null,
     bool LineageCurrent = false,
-    bool AudienceThreshold = false);
+    bool SidechatEnabled = false,
+    bool? VoiceOthersSpeaking = null,
+    int? VoiceSpeechMilliseconds = null,
+    bool RecordedModelWake = false,
+    Guid? RecordedConversationId = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -76,6 +80,16 @@ internal sealed class ChannelInboxStore(
     ChannelInboxWakeSignal wakeSignal,
     ChannelTransportWakeSignal outboxWakeSignal)
 {
+    internal const string VoiceOverlapSchemaSql = """
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_others_speaking boolean;
+        """;
+
+    internal const string VoiceSpeechSchemaSql = """
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_speech_milliseconds integer
+            CONSTRAINT channel_inbound_events_voice_speech_milliseconds_check
+            CHECK (voice_speech_milliseconds IS NULL OR (channel_mode='voice' AND voice_speech_milliseconds BETWEEN 0 AND 60000));
+        """;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -96,7 +110,8 @@ internal sealed class ChannelInboxStore(
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name, native_user_name,
-                native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition)
+                native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition,
+                voice_others_speaking, voice_speech_milliseconds)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
@@ -104,7 +119,8 @@ internal sealed class ChannelInboxStore(
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
                 @question_id, @command_name, @user_name, @reply_user_name,
-                @binding_id, @route_generation, @connection_generation, @status, @disposition);
+                @binding_id, @route_generation, @connection_generation, @status, @disposition,
+                @voice_others_speaking, @voice_speech_milliseconds);
             """;
         var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
             new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
@@ -113,7 +129,16 @@ internal sealed class ChannelInboxStore(
             {
                 // Refused now, so it never waits to be re-evaluated: only who spoke here stays, which names a voice
                 // speaker later (ChannelKnownNames). Nothing the speaker sent is kept for the route's owner.
-                var kept = authorized ? input : input with { Content = null, RepliedTo = null, Mentions = [], Attachments = [], QuestionId = null };
+                var kept = authorized ? input : input with
+                {
+                    Content = null,
+                    RepliedTo = null,
+                    Mentions = [],
+                    Attachments = [],
+                    QuestionId = null,
+                    VoiceOthersSpeaking = null,
+                    VoiceSpeechMilliseconds = null,
+                };
                 await using var command = new NpgsqlCommand(sql, connection, transaction);
                 command.Parameters.AddWithValue("status", authorized ? "received" : "ignored");
                 AddNullableText(command, "disposition", authorized ? null : "not_authorized");
@@ -140,6 +165,10 @@ internal sealed class ChannelInboxStore(
                 command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
                     (object?)kept.OccurredAt ?? DBNull.Value;
                 command.Parameters.AddWithValue("channel_mode", kept.ChannelMode);
+                command.Parameters.Add("voice_others_speaking", NpgsqlDbType.Boolean).Value =
+                    (object?)kept.VoiceOthersSpeaking ?? DBNull.Value;
+                command.Parameters.Add("voice_speech_milliseconds", NpgsqlDbType.Integer).Value =
+                    (object?)kept.VoiceSpeechMilliseconds ?? DBNull.Value;
                 AddNullableText(command, "reply_message_id", kept.RepliedTo?.NativeMessageId);
                 AddNullableText(command, "reply_user_id", kept.RepliedTo?.NativeUserId);
                 command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
@@ -175,7 +204,7 @@ internal sealed class ChannelInboxStore(
 
     // An answer to an MCP request for input presented at the address is taken out of
     // that order (ChannelMcpElicitations.AnswerBypassesQueueSql).
-    private const string ClaimedColumnsSql = """
+    private const string ClaimedColumnsSql = $"""
             e.id, e.owner_user_id, e.account_id, e.event_key, e.kind,
             e.conversation_kind, e.native_scope_id,
             e.native_conversation_id, e.native_thread_id,
@@ -189,7 +218,8 @@ internal sealed class ChannelInboxStore(
             e.command_name, e.native_reply_user_display_name, e.native_user_name,
             e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
             harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation),
-            EXISTS (SELECT 1 FROM channel_bindings ab WHERE ab.id=e.binding_id AND ab.audience_threshold IS NOT NULL)
+            EXISTS (SELECT 1 FROM channel_bindings b WHERE b.id=e.binding_id AND b.sidechat_enabled AND b.multi_user AND b.require_agent_name),
+            e.voice_others_speaking, e.voice_speech_milliseconds, {ChannelReplyAdmission.WaitingForModelSql}, e.conversation_id
             """;
 
     private const string ClaimSql = $"""
@@ -286,7 +316,8 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(31) ? null : reader.GetGuid(31),
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
             reader.IsDBNull(33) ? null : reader.GetInt64(33),
-            reader.GetBoolean(34), reader.GetBoolean(35));
+            reader.GetBoolean(34), reader.GetBoolean(35), reader.IsDBNull(36) ? null : reader.GetBoolean(36),
+            reader.IsDBNull(37) ? null : reader.GetInt32(37), reader.GetBoolean(38), reader.IsDBNull(39) ? null : reader.GetGuid(39));
     }
 
     internal async Task<bool> FinishAsync(
@@ -411,25 +442,29 @@ internal sealed class ChannelInboxStore(
 
     // steering: the active run that may take this waiting message at a tool-group
     // boundary (RunSteeringStore); recomputed, or cleared, at every attempt. dispositionDetail: why a message
-    // that waits to be answered (busy, compaction or wake) addresses the agent (ChannelAudienceAdmission.LiveReason),
-    // kept by a steering delivery; also recomputed at every attempt.
+    // that waits to be answered addresses the agent. An accepted model wake survives unrelated retries.
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
         string disposition,
         CancellationToken cancellationToken,
         ChannelSteeringTarget? steering = null,
-        string? dispositionDetail = null)
+        string? dispositionDetail = null,
+        Guid? dispositionConversation = null)
     {
         const string sql = """
             UPDATE channel_inbound_events
             SET status = 'received',
                 disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
-                    WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition ELSE 'source_changed' END,
+                    WHEN turn_revision=@revision AND source_mutation_revision=@source_revision
+                    THEN CASE WHEN @keep_model_wake THEN disposition ELSE @disposition END ELSE 'source_changed' END,
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
                 steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
                 steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,
-                disposition_detail = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @detail END,
+                disposition_detail = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision
+                    THEN CASE WHEN @keep_model_wake THEN disposition_detail ELSE @detail END END,
+                conversation_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision
+                    AND @detail='model' AND @conversation IS NOT NULL THEN @conversation ELSE conversation_id END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
@@ -444,6 +479,8 @@ internal sealed class ChannelInboxStore(
             command.Parameters.Add("steering_run", NpgsqlDbType.Uuid).Value = (object?)steering?.RunId ?? DBNull.Value;
             command.Parameters.Add("steering_binding", NpgsqlDbType.Uuid).Value = (object?)steering?.BindingId ?? DBNull.Value;
             command.Parameters.Add("detail", NpgsqlDbType.Text).Value = (object?)dispositionDetail ?? DBNull.Value;
+            command.Parameters.Add("conversation", NpgsqlDbType.Uuid).Value = (object?)dispositionConversation ?? DBNull.Value;
+            command.Parameters.AddWithValue("keep_model_wake", receipt.RecordedModelWake && dispositionDetail is null);
             changed = await command.ExecuteNonQueryAsync(cancellationToken);
         }
         if (changed == 1) wakeSignal.Signal();
@@ -535,8 +572,8 @@ internal sealed class ChannelInboxWorker(
     ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null,
     ChannelVoiceActivityLog? voiceActivity = null,
     DeviceConfirmationService? deviceConfirmations = null,
-    ChannelAddresseeShadowWorker? addresseeShadow = null,
-    ChannelAudienceAdmission? audienceAdmission = null) : BackgroundService
+    ChannelChatterNotifier? chatter = null,
+    ChannelReplyAdmission? replyAdmission = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -575,7 +612,7 @@ internal sealed class ChannelInboxWorker(
                         var claimed = receipt;
                         Track(Task.Run(async () =>
                         {
-                            try { await ProcessClaimedAsync(claimed, stoppingToken); }
+                            try { await ProcessCurrentAsync(claimed, stoppingToken); }
                             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                             {
                                 if (logger.IsEnabled(LogLevel.Error))
@@ -589,7 +626,7 @@ internal sealed class ChannelInboxWorker(
                     else await RequeueClaimedAsync(receipt, "waiting_for_command_capacity", stoppingToken);
                     continue;
                 }
-                await ProcessClaimedAsync(receipt, stoppingToken);
+                await ProcessCurrentAsync(receipt, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -627,17 +664,6 @@ internal sealed class ChannelInboxWorker(
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception,
                     "Channel inbound event {EventId} could not be requeued; its lease will recover it", receipt.Id);
-        }
-    }
-
-    private async Task ProcessClaimedAsync(ChannelInboundReceipt receipt, CancellationToken stoppingToken)
-    {
-        try { await ProcessCurrentAsync(receipt, stoppingToken); }
-        finally
-        {
-            // A message of a multi-user Cloak binding is scored in the background once decided (ChannelAddresseeShadowWorker,
-            // which ignores other bindings); a coalesced voice turn decides the waiting messages it joined or ignored too.
-            if (receipt.Kind == "message" && receipt.BindingId is { } bindingId) addresseeShadow?.Notify(receipt.OwnerUserId, bindingId);
         }
     }
 
@@ -792,20 +818,21 @@ internal sealed class ChannelInboxWorker(
             }
         }
 
-        // A binding's Audience threshold scores a message that does not otherwise address the agent before anything is
-        // decided (ChannelAudienceAdmission), outside every lock; its row records the decision taken below.
-        using var audience = audienceAdmission is null ? null
-            : await audienceAdmission.ScoreAsync(receipt, prepared.ConversationId!.Value, cancellationToken);
+        // Model inference runs outside the admission locks. The locked event still owns the final decision.
+        var modelVerdict = replyAdmission is null ? null
+            : await replyAdmission.ScoreAsync(receipt, prepared.ConversationId!.Value, cancellationToken);
         // A message nobody addressed to the agent is recorded without fetching its files (ChannelAddressedTurns).
-        if (receipt.Attachments.Count > 0 && audience is not { Admits: true }
-            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken)
+        if (receipt.Attachments.Count > 0 && modelVerdict is not { Admits: true }
+            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken, modelVerdict)
                 is { Skip: true } skip)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            // Recorded only when the event is ignored as read: an edit since then returns it to the inbox with new text,
-            // which is scored again (ChannelAddresseeScores.RetireSql retires the score of an edited message).
-            if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail) && audience is not null)
-                await audience.RecordAsync(false, skip.Detail, cancellationToken);
+            if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, skip.Detail))
+            {
+                if (modelVerdict is not null) await replyAdmission!.RecordAsync(receipt, modelVerdict, false, skip.Detail, cancellationToken);
+                if (chatter is not null && receipt.ConversationKind == "group")
+                    await chatter.AnnounceAsync(receipt.OwnerUserId, receipt.Id, cancellationToken);
+            }
             return;
         }
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
@@ -844,13 +871,13 @@ internal sealed class ChannelInboxWorker(
         // A command turn is never delivered as steering: it is its own turn.
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
-            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, audience is { Admits: true }, cancellationToken);
+            : await AdmitTurnAsync(receipt, prepared.ConversationId!.Value, attachmentIds, messageCommand?.Turn, staged.Note, modelVerdict, cancellationToken);
         // The score row records the addressing decision: answered (admitted, or waiting to be; by the threshold alone when
         // the admission's detail says so) or, once the event is ignored as read (below), left unaddressed.
-        if (audience is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
+        if (modelVerdict is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
                 or ConversationTurnAdmissionStatus.Busy or ConversationTurnAdmissionStatus.CompactionPending
                 or ConversationTurnAdmissionStatus.WakePending)
-            await audience.RecordAsync(true, admission.DispositionDetail, cancellationToken);
+            await replyAdmission!.RecordAsync(receipt, modelVerdict, true, admission.DispositionDetail, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -861,18 +888,20 @@ internal sealed class ChannelInboxWorker(
                 if (receipt.ChannelMode == "voice") voiceActivityWakeSignal?.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
-                if (audience is not null) await audience.AnnounceCarriedAsync(cancellationToken);
+                if (chatter is not null && receipt.ConversationKind == "group")
+                    await chatter.AnnounceAsync(receipt.OwnerUserId, receipt.Id, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
                 // A steerable message stays first in its inbox: the active run takes it
                 // at its next tool-group boundary, or it becomes the next turn as before.
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     steeringTarget is null ? "waiting_for_active_run" : "waiting_for_steering_boundary",
-                    cancellationToken, steeringTarget, admission.DispositionDetail);
+                    cancellationToken, steeringTarget, admission.DispositionDetail, admission.ConversationId);
                 break;
             case ConversationTurnAdmissionStatus.CompactionPending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
-                    "waiting_for_conversation_compaction", cancellationToken, dispositionDetail: admission.DispositionDetail);
+                    "waiting_for_conversation_compaction", cancellationToken, dispositionDetail: admission.DispositionDetail,
+                    dispositionConversation: admission.ConversationId);
                 break;
             case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
                 await FailWithResponseAsync(receipt, "scope_selection_required",
@@ -886,7 +915,8 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.WakePending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
-                    "waiting_for_conversation_wake", cancellationToken, dispositionDetail: admission.DispositionDetail);
+                    "waiting_for_conversation_wake", cancellationToken, dispositionDetail: admission.DispositionDetail,
+                    dispositionConversation: admission.ConversationId);
                 break;
             case ConversationTurnAdmissionStatus.SubagentReadOnly:
                 await FailWithResponseAsync(receipt, "subagent_read_only",
@@ -898,9 +928,13 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.AgentNameNotPresent:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, admission.DispositionDetail)
-                    && audience is not null)
-                    await audience.RecordAsync(false, admission.DispositionDetail, cancellationToken);
+                if (await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken, admission.DispositionDetail))
+                {
+                    if (modelVerdict is not null)
+                        await replyAdmission!.RecordAsync(receipt, modelVerdict, false, admission.DispositionDetail, cancellationToken);
+                    if (chatter is not null && receipt.ConversationKind == "group")
+                        await chatter.AnnounceAsync(receipt.OwnerUserId, receipt.Id, cancellationToken);
+                }
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
@@ -934,31 +968,33 @@ internal sealed class ChannelInboxWorker(
 
     private async Task<(ConversationTurnAdmissionOutcome Outcome, ChannelSteeringTarget? Steering)> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
+        Guid preparedConversationId,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
         string? attachmentNote,
-        bool audienceAdmits,
+        ChannelReplyAdmission.Verdict? modelVerdict,
         CancellationToken cancellationToken)
     {
         var steering = (ChannelSteeringTarget?)null;
-        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn, attachmentNote, audienceAdmits,
+        var outcome = await AdmitTurnAsync(receipt, preparedConversationId, attachmentIds, commandTurn, attachmentNote, modelVerdict,
             target => steering = target, cancellationToken);
         return (outcome, steering);
     }
 
     private async Task<ConversationTurnAdmissionOutcome> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
+        Guid preparedConversationId,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
         string? attachmentNote,
-        bool audienceAdmits,
+        ChannelReplyAdmission.Verdict? modelVerdict,
         Action<ChannelSteeringTarget> steerable,
         CancellationToken cancellationToken)
     {
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
                    b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name,
-                   b.voice_coalescing, rt.bot_id, b.audience_threshold IS NOT NULL
+                   b.voice_coalescing, rt.bot_id, b.sidechat_enabled
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id
@@ -1003,7 +1039,7 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label, created_at
+                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds, conversation_id
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -1011,6 +1047,8 @@ internal sealed class ChannelInboxWorker(
         var turnRevision = 0;
         string? senderLabel;
         string? replyLabel;
+        bool recordedModelWake;
+        Guid? recordedConversationId;
         DateTime createdAt;
         await using (var source = new NpgsqlCommand(sourceSql, connection, transaction))
         {
@@ -1024,25 +1062,21 @@ internal sealed class ChannelInboxWorker(
             turnRevision = reader.GetInt32(2);
             if (reader.GetInt32(4) != receipt.AttemptCount)
                 return new(ConversationTurnAdmissionStatus.SourceChanged);
-            if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision)
+            var overlap = reader.IsDBNull(10) ? (bool?)null : reader.GetBoolean(10);
+            var speechMilliseconds = reader.IsDBNull(11) ? (int?)null : reader.GetInt32(11);
+            if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision
+                || overlap != receipt.VoiceOthersSpeaking || speechMilliseconds != receipt.VoiceSpeechMilliseconds)
             {
                 await reader.DisposeAsync();
-                await using var requeue = new NpgsqlCommand("""
-                    UPDATE channel_inbound_events
-                    SET status='received', available_at=clock_timestamp(),
-                        lease_until=NULL, updated_at=clock_timestamp()
-                    WHERE id=@id AND status='processing';
-                    """, connection, transaction);
-                requeue.Parameters.AddWithValue("id", receipt.Id);
-                if (await requeue.ExecuteNonQueryAsync(cancellationToken) != 1)
-                    return new(ConversationTurnAdmissionStatus.SourceRemoved);
-                await transaction.CommitAsync(cancellationToken);
-                return new(ConversationTurnAdmissionStatus.SourceChanged);
+                return await RequeueChangedSourceAsync();
             }
             receipt = receipt with { Content = reader.GetString(1) };
             senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
             replyLabel = reader.IsDBNull(6) ? null : reader.GetString(6);
             createdAt = reader.GetDateTime(7);
+            recordedModelWake = ChannelReplyAdmission.RecordedModelWake(
+                reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9));
+            recordedConversationId = reader.IsDBNull(12) ? null : reader.GetGuid(12);
         }
         Guid bindingId;
         Guid conversationId;
@@ -1051,7 +1085,7 @@ internal sealed class ChannelInboxWorker(
         bool multiUser;
         bool voiceCoalescing;
         string? botId;
-        bool audienceThreshold;
+        bool sidechatEnabled;
         await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -1076,7 +1110,7 @@ internal sealed class ChannelInboxWorker(
             multiUser = reader.GetBoolean(4);
             voiceCoalescing = reader.GetBoolean(7);
             botId = reader.IsDBNull(8) ? null : reader.GetString(8);
-            audienceThreshold = reader.GetBoolean(9);
+            sidechatEnabled = reader.GetBoolean(9) && multiUser;
             // Decided on first projection and stored with the admitted turn below, so a
             // replay, a later steering or edit, and a binding toggle all keep these labels.
             senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName, receipt.NativeUserName,
@@ -1085,8 +1119,11 @@ internal sealed class ChannelInboxWorker(
                 replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName, reply.NativeUserName,
                     reader.IsDBNull(6) ? null : reader.GetString(6));
         }
+        if (preparedConversationId != conversationId || modelVerdict is not null && modelVerdict.ConversationId != conversationId)
+            return await RequeueChangedSourceAsync();
+        recordedModelWake &= recordedConversationId is null || recordedConversationId == conversationId;
         string? agentName = null;
-        string? admittedDetail = null;
+        var admittedDetail = recordedModelWake ? ChannelReplyAdmission.ModelReason : "always";
         // A group text binding with the requirement answers only what addresses the agent (ChannelAddressedTurns).
         var addressedOnly = requireAgentName && receipt.ChannelMode == "text" && receipt.ConversationKind == "group";
         if (requireAgentName && (receipt.ChannelMode == "voice" || addressedOnly))
@@ -1095,36 +1132,49 @@ internal sealed class ChannelInboxWorker(
             // A rename does not acquire the owner lock, so retain its row through
             // this admission decision. Match the locked source, never projected reply text.
             await using var agent = new NpgsqlCommand("""
-                SELECT name FROM agents
+                SELECT name, gender FROM agents
                 WHERE id=@agent AND owner_user_id=@owner
                 FOR SHARE;
                 """, connection, transaction);
             agent.Parameters.AddWithValue("agent", agentId);
             agent.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-            agentName = (string?)await agent.ExecuteScalarAsync(cancellationToken);
-            if (agentName is null)
-                return new(ConversationTurnAdmissionStatus.NotFound);
-            // A turn command and an answer (a question's control, or any message while a question is pending in the
-            // conversation, which admission takes as its answer) always pass. So does a message the binding's Audience
-            // threshold addresses to the agent (scored before this transaction, ChannelAudienceAdmission) while the locked
-            // binding still has a threshold; it is admitted by the threshold (detail "audience", which its event and score
-            // keep) only when nothing else addresses it, so legacy and shadow see the other reason.
-            var addressed = addressedOnly
-                ? commandTurn is not null || receipt.QuestionId is not null
-                    || ChannelAddressedTurns.Addresses(receipt, agentName, botId)
-                    || await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
-                : ChannelAgentNameMatcher.Classify(receipt.Content!, agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called;
-            if (!addressed && audienceAdmits && audienceThreshold) admittedDetail = ChannelAudienceAdmission.LiveReason;
-            else if (!addressed)
+            string? agentGender;
+            await using (var reader = await agent.ExecuteReaderAsync(cancellationToken))
             {
-                // The skipped text message belongs to this conversation only (ChannelAddressedTurns.StampAsync).
-                if (addressedOnly)
+                if (!await reader.ReadAsync(cancellationToken))
+                    return new(ConversationTurnAdmissionStatus.NotFound);
+                agentName = reader.GetString(0);
+                agentGender = reader.IsDBNull(1) ? null : reader.GetString(1);
+            }
+            if (!recordedModelWake)
+            {
+                var reason = ChannelAddressedTurns.AddressReason(receipt, agentName, addressedOnly ? botId : null);
+                if (reason is null && addressedOnly)
                 {
-                    await ChannelAddressedTurns.StampAsync(connection, transaction, receipt.Id, conversationId, cancellationToken);
-                    await transaction.CommitAsync(cancellationToken);
+                    if (receipt.QuestionId is not null) reason = "native";
+                    else if (commandTurn is not null
+                        || await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken))
+                        reason = "always";
                 }
-                return new(ConversationTurnAdmissionStatus.AgentNameNotPresent,
-                    DispositionDetail: ChannelAddressedTurns.UnaddressedDetail(receipt.Content, agentName));
+                if (reason is null && ChannelReplyAdmission.CanScore(receipt, sidechatEnabled))
+                {
+                    if (!receipt.SidechatEnabled || modelVerdict is not null
+                        && (modelVerdict.AgentName != agentName || modelVerdict.AgentGender != agentGender))
+                        return await RequeueChangedSourceAsync();
+                    if (modelVerdict is { Admits: true }) reason = ChannelReplyAdmission.ModelReason;
+                }
+                if (reason is null)
+                {
+                    // An unaddressed group receipt still belongs to the resolved conversation.
+                    if (addressedOnly || multiUser)
+                    {
+                        await ChannelAddressedTurns.StampAsync(connection, transaction, receipt.Id, conversationId, cancellationToken);
+                        await transaction.CommitAsync(cancellationToken);
+                    }
+                    return new(ConversationTurnAdmissionStatus.AgentNameNotPresent,
+                        DispositionDetail: ChannelAddressedTurns.UnaddressedDetail(receipt.Content, agentName) ?? "none");
+                }
+                admittedDetail = reason;
             }
         }
         // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
@@ -1133,7 +1183,7 @@ internal sealed class ChannelInboxWorker(
             && receipt.Attachments.Count == 0 && receipt.QuestionId is null && receipt.RepliedTo is null)
             return Decided(await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
                 new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName,
-                    AudienceScored: agentName is not null && audienceThreshold),
+                    ModelScored: agentName is not null && sidechatEnabled),
                 senderLabel, admittedDetail, cancellationToken));
         var projected = ProjectContent(receipt with
         {
@@ -1167,9 +1217,23 @@ internal sealed class ChannelInboxWorker(
         await transaction.CommitAsync(cancellationToken);
         return Decided(outcome);
 
-        // Admitted (or waiting to be) by the threshold alone: the caller's score row and requeue say so.
+        // The caller's score row and any requeue retain the locked admission reason.
         ConversationTurnAdmissionOutcome Decided(ConversationTurnAdmissionOutcome decided) =>
-            admittedDetail is null ? decided : decided with { DispositionDetail = admittedDetail };
+            decided with { DispositionDetail = admittedDetail, ConversationId = decided.ConversationId ?? conversationId };
+
+        async Task<ConversationTurnAdmissionOutcome> RequeueChangedSourceAsync()
+        {
+            await using var requeue = new NpgsqlCommand("""
+                UPDATE channel_inbound_events
+                SET status='received', available_at=clock_timestamp(), lease_until=NULL, updated_at=clock_timestamp()
+                WHERE id=@id AND status='processing';
+                """, connection, transaction);
+            requeue.Parameters.AddWithValue("id", receipt.Id);
+            if (await requeue.ExecuteNonQueryAsync(cancellationToken) != 1)
+                return new(ConversationTurnAdmissionStatus.SourceRemoved);
+            await transaction.CommitAsync(cancellationToken);
+            return new(ConversationTurnAdmissionStatus.SourceChanged);
+        }
     }
 
     private static async Task<bool> HasPendingQuestionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -1183,8 +1247,7 @@ internal sealed class ChannelInboxWorker(
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    // Marks the claimed event admitted to its run, which it becomes the channel origin of. detail: why it addresses the
-    // agent when the binding's Audience threshold alone did (ChannelAudienceAdmission.LiveReason), else null.
+    // Marks the claimed event admitted to its run and retains the authority that made it eligible to respond.
     private static async Task AdmitEventAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid eventId, Guid bindingId, Guid conversationId, Guid runId, string senderLabel, string? replyLabel,
         string? detail, CancellationToken cancellationToken)
@@ -1289,6 +1352,9 @@ internal sealed class ChannelInboxWorker(
         await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
             supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (chatter is not null && receipt.ConversationKind == "group" && (waiting.Joined.Count > 0 || waiting.Ignored.Count > 0))
+            await chatter.AnnounceAsync(receipt.OwnerUserId,
+                [.. waiting.Joined.Select(item => item.EventId), .. waiting.Ignored.Select(item => item.EventId)], cancellationToken);
         if (candidate is not null && voiceActivity is not null)
             await voiceActivity.RecordAsync(new(receipt.OwnerUserId, receipt.AccountId, "supersede", DateTime.UtcNow,
                 receipt.Address.ScopeId, receipt.Address.ConversationId, receipt.NativeUserId,

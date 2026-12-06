@@ -89,7 +89,7 @@ internal static class AccountProviderEndpoints
             var state = NativeAccountMetadata.StatusOf(known);
             kinds.Add(new(kind, plugins.TryGet(kind, out var descriptor) ? descriptor.DisplayName : kind,
                 new(state, known?.AccountType, known?.DisplayIdentifier, known?.PlanType, known?.RefreshFailed == true, known?.AccountVerifiedAt),
-                models,
+                models ?? [],
                 rows.Where(row => row.Type == kind).Select(row => row.View with { IsPersonalDefaultChat = row.View.Id == personal }).ToArray()));
         }
         return new
@@ -114,18 +114,17 @@ internal static class AccountProviderEndpoints
     {
         if (natives.FirstOrDefault(native => native.ProviderType == kind) is not { } adapter) return UnknownKind();
         var owner = identity.User.Id;
+        ProviderLiveRefresh? live = null;
         try
         {
-            var live = await adapter.RefreshOwnerAsync(owner, cancellationToken);
-            if (live.Authentication.Authenticated)
-            {
-                if (live.Models is null) await adapter.MarkRefreshFailedAsync(owner, cancellationToken);
-                else await reconcilers.ReconcileAsync(kind, owner, cancellationToken);
-            }
+            live = await adapter.RefreshOwnerAsync(owner, cancellationToken);
+            if (live is { Authentication: { Authenticated: true, Unresolved: false }, Models: not null })
+                await reconcilers.ReconcileAsync(kind, owner, cancellationToken);
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
-            await adapter.MarkRefreshFailedAsync(owner, cancellationToken);
+            if (live?.Authentication.VerifiedAt is { } verifiedAt)
+                await adapter.MarkRefreshFailedAsync(owner, cancellationToken, verifiedAt);
         }
         return Results.Ok(await ReadAsync(configuration, owner, natives, plugins, cancellationToken));
     }

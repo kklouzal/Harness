@@ -135,11 +135,11 @@ internal static class ChannelVoiceCoalescing
     internal static int ContentBytes(Utterance utterance) => Encoding.UTF8.GetByteCount(utterance.Content);
 
     /// <summary>
-    /// The waiting address the head event was claimed from. <see cref="AudienceScored"/>: the binding has an Audience
-    /// threshold, so an utterance that does not call the agent is decided only after its own score (ChannelAudienceAdmission).
+    /// The waiting address the head event was claimed from. <see cref="ModelScored"/> means that unnamed
+    /// utterances need their own admission claim.
     /// </summary>
     internal sealed record Route(Guid OwnerUserId, Guid AccountId, Guid BindingId, Guid ConversationId,
-        ChannelNativeAddress Address, bool MultiUser, string? RequiredAgentName, bool AudienceScored = false);
+        ChannelNativeAddress Address, bool MultiUser, string? RequiredAgentName, bool ModelScored = false);
 
     internal sealed record Waiting(IReadOnlyList<Utterance> Joined, IReadOnlyList<(Guid EventId, string Disposition, string? Detail)> Ignored);
 
@@ -148,7 +148,7 @@ internal static class ChannelVoiceCoalescing
     /// utterance of an enabled allowed speaker joins (within the remaining count and byte budget), and
     /// each one the head's admission would have ignored on its own (unknown speaker, agent name not
     /// spoken) is ignored with the same disposition. The scan stops at the first message that cannot be
-    /// taken now (another mode, a claimed or annotated message, an utterance a binding's Audience threshold has yet to
+    /// taken now (another mode, a claimed or annotated message, an utterance the model has yet to
     /// score, or the budget), so the inbox's message order stays strictly FIFO (commands are outside that order, as in
     /// the inbox claim).
     /// </summary>
@@ -159,12 +159,12 @@ internal static class ChannelVoiceCoalescing
         var joined = new List<Utterance>();
         var ignored = new List<(Guid, string, string?)>();
         if (remainingUtterances <= 0) return new(joined, ignored);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT e.id, e.turn_revision, e.native_user_id, e.native_user_display_name, e.content, e.sender_label,
                    e.status='received' AND e.channel_mode='voice' AND e.content IS NOT NULL AND e.question_id IS NULL
                        AND e.native_reply_message_id IS NULL AND e.native_attachments='[]'::jsonb
                        AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending',
-                   u.id IS NOT NULL, u.display_name, e.native_user_name
+                   u.id IS NOT NULL, u.display_name, e.native_user_name, {ChannelReplyAdmission.WaitingForModelSql}
             FROM channel_inbound_events e
             LEFT JOIN channel_allowed_users u
               ON u.binding_id=@binding AND u.owner_user_id=e.owner_user_id
@@ -192,6 +192,9 @@ internal static class ChannelVoiceCoalescing
         while (await reader.ReadAsync(cancellationToken))
         {
             if (!reader.GetBoolean(6)) break;
+            // A prior locked model decision must survive later changes to the binding, including disabled scoring.
+            // Let its own claim check the original lineage and retain its existing admission reason.
+            if (reader.GetBoolean(10)) break;
             var id = reader.GetGuid(0);
             var content = reader.GetString(4);
             if (!reader.GetBoolean(7))
@@ -203,8 +206,8 @@ internal static class ChannelVoiceCoalescing
             {
                 // Scored outside this transaction when it is claimed itself: the scan stops here, as at any message
                 // that cannot be taken now, and the turn carries what came before it.
-                if (route.AudienceScored) break;
-                ignored.Add((id, "agent_name_not_present", ChannelAddressedTurns.UnaddressedDetail(content, name)));
+                if (route.ModelScored) break;
+                ignored.Add((id, "agent_name_not_present", ChannelAddressedTurns.UnaddressedDetail(content, name) ?? "none"));
                 continue;
             }
             var label = reader.IsDBNull(5)
@@ -418,7 +421,7 @@ internal static class ChannelVoiceCoalescing
         {
             await using var command = new NpgsqlCommand("""
                 UPDATE channel_inbound_events e
-                SET status='admitted', disposition='turn_admitted', disposition_detail=NULL, binding_id=@binding,
+                SET status='admitted', disposition='turn_admitted', disposition_detail=@detail, binding_id=@binding,
                     conversation_id=@conversation, run_id=@run, sender_label=member.label,
                     lease_until=NULL, error=NULL, updated_at=clock_timestamp()
                 FROM unnest(@ids::uuid[], @labels::text[]) member(id, label)
@@ -428,6 +431,7 @@ internal static class ChannelVoiceCoalescing
             command.Parameters.AddWithValue("conversation", route.ConversationId);
             command.Parameters.AddWithValue("run", combinedRunId);
             command.Parameters.AddWithValue("owner", route.OwnerUserId);
+            command.Parameters.AddWithValue("detail", route.RequiredAgentName is null ? "always" : "call");
             command.Parameters.AddWithValue("ids", joined.Select(item => item.EventId).ToArray());
             command.Parameters.AddWithValue("labels", joined.Select(item => item.Label).ToArray());
             if (await command.ExecuteNonQueryAsync(cancellationToken) != joined.Count)
@@ -437,12 +441,15 @@ internal static class ChannelVoiceCoalescing
         {
             await using var command = new NpgsqlCommand("""
                 UPDATE channel_inbound_events e
-                SET status='ignored', disposition=member.disposition, disposition_detail=member.detail, lease_until=NULL, error=NULL,
+                SET status='ignored', disposition=member.disposition, disposition_detail=member.detail,
+                    conversation_id=CASE WHEN member.disposition='agent_name_not_present' THEN @conversation ELSE e.conversation_id END,
+                    lease_until=NULL, error=NULL,
                     updated_at=clock_timestamp()
                 FROM unnest(@ids::uuid[], @dispositions::text[], @details::text[]) member(id, disposition, detail)
                 WHERE e.id=member.id AND e.owner_user_id=@owner AND e.status='received';
                 """, connection, transaction);
             command.Parameters.AddWithValue("owner", route.OwnerUserId);
+            command.Parameters.AddWithValue("conversation", route.ConversationId);
             command.Parameters.AddWithValue("ids", ignored.Select(item => item.EventId).ToArray());
             command.Parameters.AddWithValue("dispositions", ignored.Select(item => item.Disposition).ToArray());
             command.Parameters.AddWithValue("details", NpgsqlDbType.Array | NpgsqlDbType.Text, ignored.Select(item => (object?)item.Detail ?? DBNull.Value).ToArray());

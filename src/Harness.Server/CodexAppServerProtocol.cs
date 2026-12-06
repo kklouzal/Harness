@@ -165,7 +165,8 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
         [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
         [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,
-        [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null);
+        [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null,
+        [property: JsonPropertyName("excludeTurns"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ExcludeTurns = false);
 
     internal sealed record ThreadStartResponse(
         [property: JsonPropertyName("thread")] Thread Thread,

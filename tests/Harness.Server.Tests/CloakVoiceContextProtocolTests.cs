@@ -48,6 +48,40 @@ public sealed class CloakVoiceContextProtocolTests
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData("false", null)]
+    [InlineData(null, null)]
+    public void VoiceOverlapDistinguishesObservedQuietFromMissingEvidence(object? value, bool? expected)
+    {
+        var input = Envelope();
+        if (value is not null) input["turn"] = new { othersSpeaking = value };
+        Assert.Equal(expected, CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).OthersSpeaking);
+    }
+
+    [Theory]
+    [InlineData("0", 0)]
+    [InlineData("10000", 10_000)]
+    [InlineData("60000", 60_000)]
+    [InlineData("60001", null)]
+    [InlineData("-1", null)]
+    [InlineData("\"10000\"", null)]
+    [InlineData("10.5", null)]
+    [InlineData(null, null)]
+    public void DetectedSpeechLengthReadsOnlyBoundedIntegralSpeechMs(string? value, int? expected)
+    {
+        var input = Envelope();
+        var turn = new Dictionary<string, object?> { ["vadSpeechMs"] = 456, ["silenceMs"] = 789 };
+        if (value is not null)
+        {
+            using var duration = JsonDocument.Parse(value);
+            turn["speechMs"] = duration.RootElement.Clone();
+        }
+        input["turn"] = turn;
+        Assert.Equal(expected, CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).SpeechMilliseconds);
+    }
+
+    [Theory]
     [InlineData("live")]
     [InlineData("shadow")]
     [InlineData("off")]

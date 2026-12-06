@@ -254,6 +254,11 @@ internal sealed class CommandInterpolationRunner(
                     result = await runtime.ExecuteAsync(root.Root.Descriptor, scope, script, timeout,
                         Guid.NewGuid(), cancellationToken);
                 }
+                catch (ForegroundDispatchRejectedException exception)
+                {
+                    failure = $"`{command}` was rejected before dispatch ({TextBounds.BoundDiagnostic(exception.Message, 300)}).";
+                    break;
+                }
                 catch (ForegroundSettlementException exception)
                 {
                     failure = $"`{command}` could not be confirmed as settled ({TextBounds.BoundDiagnostic(exception.Message, 300)}).";

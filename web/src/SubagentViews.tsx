@@ -15,7 +15,7 @@ import {
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
-import { liveOrKeptPartial } from './providerWait.ts'
+import { liveOrKeptPartial, providerWaitHeadline } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import {
@@ -216,7 +216,7 @@ function SubagentBanner({ subject, title, status, waiting, pausedFor, error, cod
       <div className="subagent-banner-copy">
         <p><span>{subject.viewing}</span> <strong>{title}</strong>
           {pausedFor !== null
-            ? <span className="subagent-status waiting" title="It resumes by itself when its provider answers again.">Paused · {pausedFor}</span>
+            ? <span className="subagent-status waiting">Paused · {pausedFor}</span>
             : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, waiting)}>{subagentStatusLabel(status)}</span>}</p>
         {coding && (branch
           ? <small>It works in its own worktree on <code>{branch}</code>, which the main conversation merges; the coding bar and inspector
@@ -259,7 +259,7 @@ const historyProblem = (noun: string) => `The ${noun}’s full history could not
  * window comes from the child's conversation stream; its history (a window of it, older windows on scrolling up,
  * historyWindow.ts) is read only when that live window is partial, after a reconnect, or when the server invalidates it.
  */
-export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active,
+export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, expandTools, active,
   subject = SUBAGENT_SUBJECT, summary = null }: {
   /** Whose transcript this is, for its texts; a subagent's when omitted. */
   subject?: TranscriptSubject
@@ -273,6 +273,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   back: () => void
   assistantName: string | null
   expandReasoningBlocks: boolean
+  expandTools: boolean
   showInjections: boolean
   active: boolean
 }) {
@@ -434,7 +435,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       try { return JSON.parse((event as MessageEvent).data) } catch { return null }
     }
     const stopEvents = openReconnectingEventSource(
-      sessionEventSource(`${path}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`${path}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', (event) => {
           const parsed = parse(event)
@@ -629,7 +630,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
 
   return <>
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
-      ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
+      ? providerWaitHeadline(pausedRun.providerWait, pausedRun.providerName) : null} status={status}
       title={details.title} />
     {summary}
     {(question.problem ?? question.readProblem) && <div className="subagent-view-problem" role="alert"><p>{question.problem ?? question.readProblem}</p></div>}
@@ -661,6 +662,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           dismissQuestion={answers ? dismissQuestion : ignore}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
+          expandTools={expandTools}
           injections={showInjections ? injections : null}
           mcpResourceLinks={null}
           presentedQuestionIds={presentedQuestionIds}
@@ -676,6 +678,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         <ChatLiveTail
           assistantName={assistantName}
           expandReasoningBlocks={expandReasoningBlocks}
+          expandTools={expandTools}
           latestFailedCompaction={latestFailedCompaction}
           maintenanceFailures={maintenanceFailures}
           conversationId={conversationId}

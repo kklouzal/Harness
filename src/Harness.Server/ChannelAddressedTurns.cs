@@ -45,15 +45,19 @@ internal static class ChannelAddressedTurns
     /// calls the agent by name (the voice rule, <see cref="ChannelAgentNameMatcher.Classify"/>). Native IDs compare as Cloak writes them in
     /// either form (case and hyphens ignored).
     /// </summary>
-    internal static bool Addresses(ChannelInboundReceipt receipt, string agentName, string? botId)
+    internal static bool Addresses(ChannelInboundReceipt receipt, string agentName, string? botId) =>
+        AddressReason(receipt, agentName, botId) is not null;
+
+    internal static string? AddressReason(ChannelInboundReceipt receipt, string agentName, string? botId)
     {
         if (botId is not null)
         {
-            if (receipt.RepliedTo is { NativeUserId: { } author } && SameNativeId(author, botId)) return true;
+            if (receipt.RepliedTo is { NativeUserId: { } author } && SameNativeId(author, botId)) return "native";
             foreach (var mention in receipt.Mentions)
-                if (mention.Kind == "user" && mention.NativeId is { } id && SameNativeId(id, botId)) return true;
+                if (mention.Kind == "user" && mention.NativeId is { } id && SameNativeId(id, botId)) return "native";
         }
-        return ChannelAgentNameMatcher.Classify(receipt.Content ?? "", agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called;
+        return ChannelAgentNameMatcher.Classify(receipt.Content ?? "", agentName, speech: receipt.ChannelMode == "voice") == ChannelNameUse.Called
+            ? "call" : null;
     }
 
     /// <summary>
@@ -69,30 +73,41 @@ internal static class ChannelAddressedTurns
     /// of what admission decides under its locks; text that may name a command is left to admission.
     /// </summary>
     internal static async Task<(bool Skip, string? Detail)> WouldSkipAsync(string connectionString, ChannelInboundReceipt receipt,
-        Guid conversationId, CancellationToken cancellationToken)
+        Guid conversationId, CancellationToken cancellationToken, ChannelReplyAdmission.Verdict? modelVerdict = null)
     {
         if (receipt.ChannelMode != "text" || receipt.ConversationKind != "group" || receipt.QuestionId is not null
+            || ChannelReplyAdmission.HasRecordedModelWake(receipt, conversationId)
             || receipt.BindingId is not { } bindingId || CommandNames.TryParseInvocation(receipt.Content, out _, out _))
             return (false, null);
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id,
-                   EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.owner_user_id=b.owner_user_id AND q.conversation_id=@conversation)
+                   EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.owner_user_id=b.owner_user_id AND q.conversation_id=@conversation),
+                   b.sidechat_enabled AND b.multi_user, agent.gender
             FROM channel_bindings b
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
             LEFT JOIN channel_account_runtime rt ON rt.account_id=b.account_id
-            WHERE b.id=@binding AND b.owner_user_id=@owner AND b.require_agent_name;
+            LEFT JOIN channel_binding_subconversations sc ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
+                AND b.routing_mode='subconversation' AND sc.native_subconversation_id=@thread AND sc.native_available
+            WHERE b.id=@binding AND b.owner_user_id=@owner AND b.require_agent_name
+              AND (b.routing_mode='single' OR sc.id IS NOT NULL) AND COALESCE(sc.conversation_id,b.conversation_id)=@conversation;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
+        ChannelInboxStore.AddNullableText(command, "thread", receipt.Address.ThreadId);
         bool skip;
         string? detail = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            skip = await reader.ReadAsync(cancellationToken) && !reader.GetBoolean(2)
-                && !Addresses(receipt, reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
-            if (skip) detail = UnaddressedDetail(receipt.Content, reader.GetString(0));
+            if (!await reader.ReadAsync(cancellationToken)) return (false, null);
+            var agentName = reader.GetString(0);
+            var agentGender = reader.IsDBNull(4) ? null : reader.GetString(4);
+            var modelStillApplies = ChannelReplyAdmission.CanScore(receipt, reader.GetBoolean(3));
+            skip = !reader.GetBoolean(2) && !Addresses(receipt, agentName, reader.IsDBNull(1) ? null : reader.GetString(1))
+                && (!modelStillApplies || modelVerdict is { Admits: false } && modelVerdict.ConversationId == conversationId
+                    && modelVerdict.AgentName == agentName && modelVerdict.AgentGender == agentGender);
+            if (skip) detail = UnaddressedDetail(receipt.Content, agentName) ?? "none";
         }
         if (skip) await StampAsync(ownerDb.Connection, null, receipt.Id, conversationId, cancellationToken);
         return (skip, detail);
@@ -125,13 +140,16 @@ internal static class ChannelAddressedTurns
     /// <summary>
     /// A deleted event's turn never ran to its end: the context it had been given is carried by the next addressed turn.
     /// </summary>
-    internal static async Task ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid eventId,
+    internal static async Task<Guid[]> ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid eventId,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(
-            "UPDATE channel_inbound_events SET context_event_id=NULL WHERE context_event_id=@id", connection, transaction);
+            "UPDATE channel_inbound_events SET context_event_id=NULL WHERE context_event_id=@id RETURNING id", connection, transaction);
         command.Parameters.AddWithValue("id", eventId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var released = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) released.Add(reader.GetGuid(0));
+        return [.. released];
     }
 
     /// <summary>
@@ -147,13 +165,15 @@ internal static class ChannelAddressedTurns
         await using var command = new NpgsqlCommand(editedContent is null
             ? """
               UPDATE channel_inbound_events
-              SET content=NULL, native_attachments='[]'::jsonb, disposition='message_deleted', updated_at=clock_timestamp()
+              SET content=NULL, native_attachments='[]'::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
+                  disposition='message_deleted', updated_at=clock_timestamp()
               WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND source_mutation_revision=@revision
               RETURNING source_mutation_revision;
               """
             : """
               UPDATE channel_inbound_events
-              SET content=@content, native_attachments=@attachments::jsonb, turn_revision=turn_revision + 1,
+              SET content=@content, native_attachments=@attachments::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
+                  turn_revision=turn_revision + 1,
                   status='received', disposition='message_edited', available_at=clock_timestamp(), lease_until=NULL,
                   updated_at=clock_timestamp()
               WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND context_event_id IS NULL

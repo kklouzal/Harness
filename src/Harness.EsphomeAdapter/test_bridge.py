@@ -106,8 +106,19 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.session.turn.ambient)
         self.assertFalse(self.output)
 
+    async def test_ambient_audio_during_probe_reports_ready_before_listening(self):
+        self.session.ready = False
+        await self.start_ambient()
+        await self.session.audio(bytes(FRAME_BYTES), None)
+        self.assertFalse(self.output)
+        self.session.publish_ready()
+        await self.session.audio(bytes(FRAME_BYTES), None)
+        self.assertEqual(self.output, [{"type": "status", "state": state} for state in ("ready", "listening")])
+
     async def test_ambient_replay_and_idle_audio_stay_out_of_bounded_utterance(self):
         turn_id = await self.start_ambient()
+        await self.session.audio(b"", None)
+        self.assertFalse(self.output)
         replay = bytes([1, 9]) * (FRAME_BYTES // 2)
         quiet = bytes([2]) * FRAME_BYTES
         speech = bytes([1]) + bytes(FRAME_BYTES - 1)
@@ -138,11 +149,13 @@ class VoiceSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.session.turn)
         self.assertFalse(self.client.events)
         self.assertNotEqual(await self.start_ambient(), turn_id)
+        await self.session.audio(bytes(FRAME_BYTES), None)
         await self.session.stop(False)
         self.assertEqual([message["type"] for message in self.output], ["status"] * 4)
 
     async def test_ambient_idle_rearm_waits_for_its_private_acknowledgement(self):
         turn_id = await self.start_ambient()
+        await self.session.audio(bytes(FRAME_BYTES), None)
         self.session.expire(turn_id)
         await self.session.stop(False)  # RUN_END can emit EOS before its completion acknowledgement.
         self.assertIsNone(await self.session.start("", 3, None, None))
@@ -398,6 +411,11 @@ class EncryptedVoiceProtocolTests(unittest.IsolatedAsyncioTestCase):
         for utterance in utterances:
             self.assertEqual(utterance.get("ambient", False), ambient)
             self.assertEqual(len(base64.b64decode(utterance["pcm"])), (69 if ambient else 72) * FRAME_BYTES)
+        if ambient:
+            self.assertEqual(
+                [item["state"] for item in events if item["type"] == "status"],
+                ["connecting", "ready", "listening", "ready", "listening", "ready", "offline"],
+            )
         self.assertEqual(
             [item for item in events if item["type"] == "playback"],
             [{"type": "playback", "turnId": utterances[-1]["turnId"], "state": "finished"}],

@@ -10,7 +10,7 @@ Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web p
 
 Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
 
-Before upgrading an existing deployment to schema 50, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
+Before upgrading an existing deployment to schema 54, stop application writes and take a consistent PostgreSQL backup. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
 
 The server image includes the pinned ESPHome bridge. When running the server directly in development, install the bridge's locked dependencies in a separate Python environment and set `VoiceDevices__PythonPath` and `VoiceDevices__BridgePath` to the environment's interpreter and the bridge script.
 

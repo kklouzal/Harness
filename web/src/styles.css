@@ -1800,7 +1800,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .messages article[data-role="user"] .plain-message-body { color: var(--color-text); }
 
 /* Channel chatter (ChannelChatter.tsx): other people's channel messages at their time, gray and on the left while they
-   did not reach the model, each with Audience's score line; an admitted message's score line sits under its own bubble. */
+   did not reach the model, each with its live decision; an admitted message's decision sits below its bubble. */
 .messages article.chatter-bubble { width: fit-content; min-width: min(14rem, 100%); max-width: min(42rem, 88%); margin: var(--space-2) 0 var(--space-4); padding: 0.5rem var(--space-3) 0.625rem; border: 1px dashed var(--color-chatter-border); border-radius: 1.125rem 1.125rem 1.125rem 0.375rem; background: var(--color-chatter-bubble); color: var(--color-chatter-text); font-size: var(--text-sm); }
 .messages article.chatter-bubble[data-state="carried"], .messages article.chatter-bubble[data-state="admitted"] { border-style: solid; }
 .messages article.chatter-bubble .message-header { margin-bottom: 0.25rem; }
@@ -1812,18 +1812,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .chatter-score > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.125rem 0.5rem; cursor: pointer; }
 .chatter-score > summary::before { content: "▸"; }
 .chatter-score[open] > summary::before { content: "▾"; }
-.chatter-score-top { color: var(--color-text-soft); font-weight: 600; }
-.chatter-score-error { color: var(--color-error-text); font-weight: 600; }
-.chatter-score-crowded { color: var(--color-warning); font-weight: 600; }
 .chatter-decision { padding: 0 0.375rem; border: 1px solid var(--color-border-strong); border-radius: 999px; color: var(--color-text-soft); }
 .chatter-decision[data-decision="respond"] { font-weight: 600; }
-.chatter-score-details { display: grid; gap: 0.375rem; margin-top: 0.375rem; color: var(--color-text-soft); }
-.chatter-score-details table { justify-self: start; border-collapse: collapse; }
-.chatter-score-details th, .chatter-score-details td { padding: 0.0625rem 0.75rem 0.0625rem 0; font-weight: 450; text-align: left; overflow-wrap: anywhere; }
-.chatter-score-details thead th { color: var(--color-muted); }
-.chatter-agent-tag { color: var(--color-muted); }
-.chatter-score-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.0625rem 0.75rem; margin: 0; }
-.chatter-score-details dl > div { display: contents; }
+.chatter-score-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.0625rem 0.75rem; margin: 0.375rem 0 0; color: var(--color-text-soft); }
+.chatter-score-details > div { display: contents; }
 .chatter-score-details dt { color: var(--color-muted); }
 .chatter-score-details dd { margin: 0; overflow-wrap: anywhere; }
 .chatter-attached { width: fit-content; max-width: min(42rem, 88%); margin: calc(-1 * var(--space-4)) 0 var(--space-5) auto; padding-inline: var(--space-2); font-size: var(--text-2xs); }
@@ -1905,11 +1897,13 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-skills li { padding: 0.125rem var(--space-2); border: 1px solid var(--color-positive-border); border-radius: var(--radius-pill); color: var(--color-text-soft); font-size: var(--text-2xs); overflow-wrap: anywhere; }
 .message-skills li.message-skill-retired { border-style: dashed; border-color: var(--color-border-strong); color: var(--color-muted); }
 .message-form > .queue-status { position: relative; }
-.message-form > .composer-skill-attach { order: 1; grid-column: -2 / -1; justify-self: end; position: relative; margin: var(--space-2) var(--space-4) 0; }
+.message-form > .composer-skill-attach { order: 1; grid-column: -2 / -1; justify-self: end; position: relative; display: inline-flex; gap: var(--space-1); margin: var(--space-2) var(--space-4) 0; }
 .composer-skill-button { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
 .composer-skill-button[aria-expanded="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }
 .skill-picker { position: absolute; right: var(--space-2); bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: flex; flex-direction: column; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
+.skill-picker.composer-display-options { right: 0; width: max-content; }
+.composer-display-options > .composer-view-toggles { display: grid; gap: var(--space-2); padding: var(--space-1) var(--space-2); }
 .skill-picker-head { display: grid; gap: var(--space-2); }
 .skill-picker-head input { width: 100%; margin: 0; }
 .skill-picker-origins { display: inline-flex; gap: 0; justify-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); overflow: hidden; }
@@ -1930,6 +1924,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .skill-picker-note { margin: var(--space-2) 0 0; color: var(--color-muted); }
 /* A phone: a sheet along the bottom of the screen. */
 @media (max-width: 720px) {
+  .skill-picker.composer-display-options { right: 0; width: auto; }
   .skill-picker { position: fixed; left: 0; right: 0; bottom: 0; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
 }
 .staged-attachments li, .message-attachments li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); font-size: var(--text-xs); }
@@ -1976,7 +1971,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
   @container (max-width: 690px) {
     .message-form > .composer-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 18rem; }
     /* Scoped to the composer: a subagent transcript's footer is a column, where this basis would be a height. */
-    .message-form .composer-view-toggles { display: flex; flex: 1 0 100%; justify-content: flex-end; }
+    .message-form > .composer-actions > .composer-view-toggles { display: flex; flex: 1 0 100%; justify-content: flex-end; }
   }
 }
 .context-injection { margin: var(--space-2) 0; border: 1px dashed var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-surface); font-size: var(--text-xs); }
@@ -3222,4 +3217,18 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) textarea { margin-top: var(--space-1); }
   :root[data-viewport-short] .message-form:focus-within .composer-actions > :is(.manual-compaction, .message-submit, .composer-more), :root[data-viewport-short] .message-form:focus-within .composer-actions > .confirm-action > button, :root[data-viewport-short] .message-form:focus-within > .attachment-controls :is(button, label) { min-height: 2.25rem; }
   :root[data-viewport-short] .message-form:focus-within .composer-actions > :is(.manual-compaction, .message-submit, .composer-more), :root[data-viewport-short] .message-form:focus-within .composer-actions > .confirm-action > button, :root[data-viewport-short] .message-form:focus-within > .attachment-controls { margin-block: 0.125rem; }
+}
+
+@media (max-width: 720px) and (pointer: coarse) {
+  /* Give the keyboard-constrained transcript its composer label row back.
+     More reveals the top controls while keeping the draft focused. */
+  :root[data-viewport-short] .message-form:has(> textarea:focus):not([data-composer-more]) > .composer-skill-attach {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }

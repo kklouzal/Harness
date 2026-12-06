@@ -58,7 +58,7 @@ the share at the project path:
 
 | Component | Where | Role |
 |---|---|---|
-| Storage-mount helper (`src/Harness.StorageHelper`) | DaemonSet `harness-storage/harness-storage-helper` on `k8s-cp-03` | The only privileged component. Validates requests, runs `mount.nfs`/`mount.cifs`/`umount`/`statfs` probes in bounded child processes. |
+| Storage-mount helper (`src/Harness.StorageHelper`) | DaemonSet `harness-storage/harness-storage-helper` on `k8s-wk-01` | The only privileged component. Validates requests, runs `mount.nfs`/`mount.cifs`/`umount`/`statfs` probes in bounded child processes. |
 | Validation contract (`src/Harness.StorageContracts`) | server and helper | One grammar and wire contract, enforced in both. |
 | `ProjectStorage` (`src/Harness.Server/ProjectStorage.cs`) | server | Cached per-project availability, mount/unmount, compatibility, the stall watchdog (`ProjectStorageMonitor`). |
 | `StorageHelperClient` | server | Typed client for the helper's Unix-socket protocol. |
@@ -169,7 +169,7 @@ Options (at most 16, no duplicates) and what Harness always sets:
 | SMB | `vers` (3, 3.0, 3.02, 3.1.1, 3.11), `seal`, `mfsymlinks`, `uid`/`gid` (1654 only), `file_mode`/`dir_mode` (octal, owner rw / rwx), `cache` (strict, none, singleclient), `echo_interval` (5–120) | `vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev,nodfs` |
 
 `soft` NFS mounts are refused: soft timeouts can drop writes that git believes made. NFSv3 uses
-`nolock` because the helper runs no `rpc.statd`: byte-range locks are then local to `k8s-cp-03`, so a
+`nolock` because the helper runs no `rpc.statd`: byte-range locks are then local to the storage node, so a
 v3 export must not be shared with other writers. `echo_interval` is an addition to the report's SMB
 list, because it is what bounds an in-flight SMB operation on a silent server (below). Kerberos
 (`sec=krb5`), SMB guest access and SMB over IPv6 literals are not supported.

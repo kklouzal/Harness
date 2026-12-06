@@ -9,7 +9,6 @@ internal interface INativeAccountOperations
     Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(string loginId, CancellationToken cancellationToken);
     Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(string loginId, string authorizationCode, CancellationToken cancellationToken) =>
         throw new UnsupportedProviderCapabilityException("authentication", "Browser authorization code submission");
-    Task EraseAccountAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -88,6 +87,18 @@ internal sealed class NativeWorkerOperations(
 
     internal async Task<NativeAuthStatusReply> ReadAuthenticationAsync(string kind, CancellationToken cancellationToken)
     {
+        if (kind == ProviderTypes.Codex)
+        {
+            // An unresolved journal still permits account inspection. A resolved
+            // generation must remain owned through the observation it identifies.
+            CodexAuthenticationUseLease? use = null;
+            try { use = await codexScope.AcquireUseAsync(cancellationToken); }
+            catch (CodexAppServerProtocolException) { }
+            await using var lease = use;
+            var account = await codex.GetAuthenticationStatusAsync(cancellationToken);
+            return new(account.Authenticated, account.AccountType, account.DisplayIdentifier, account.PlanType,
+                lease?.Generation, lease is null);
+        }
         var status = await For(kind).Account.GetAuthenticationStatusAsync(cancellationToken);
         var scope = await ReadAuthScopeAsync(kind, cancellationToken);
         return new(status.Authenticated, status.AccountType, status.DisplayIdentifier, status.PlanType, scope.Generation, scope.Unresolved);
@@ -163,7 +174,10 @@ internal sealed class NativeWorkerOperations(
 
     internal async Task<NativeAuthScope> EraseAccountAsync(string kind, CancellationToken cancellationToken)
     {
-        await For(kind).Account.EraseAccountAsync(cancellationToken);
+        if (kind == ProviderTypes.Codex)
+            return new(await codex.EraseAccountAsync(cancellationToken), false);
+        For(kind);
+        await claude.EraseAccountAsync(cancellationToken);
         return await ReadAuthScopeAsync(kind, cancellationToken);
     }
 
@@ -180,6 +194,14 @@ internal sealed class NativeWorkerOperations(
     internal async Task<NativeCatalogReply> ListModelsAsync(string kind, NativeProviderSnapshot snapshot, string? revision, CancellationToken cancellationToken)
     {
         RequireSnapshot(kind, snapshot, revision);
+        if (kind == ProviderTypes.Codex)
+        {
+            // One credential use covers every page, including the generation in
+            // the result. Individual app-server calls have their own host leases.
+            await using var use = await codexScope.AcquireUseAsync(cancellationToken);
+            var catalog = await codex.ListModelsAsync(snapshot.ToProvider(Owner), cancellationToken);
+            return new(catalog, use.Generation);
+        }
         var models = await For(kind).Catalog.ListModelsAsync(snapshot.ToProvider(Owner), cancellationToken);
         var scope = await ReadAuthScopeAsync(kind, cancellationToken);
         return new(models, scope.Generation);
@@ -188,6 +210,11 @@ internal sealed class NativeWorkerOperations(
     internal async Task<HarnessProviderModelSupport> ReadModelSupportAsync(string kind, NativeProviderSnapshot snapshot, string? revision, CancellationToken cancellationToken)
     {
         RequireSnapshot(kind, snapshot, revision);
+        if (kind == ProviderTypes.Codex)
+        {
+            await using var use = await codexScope.AcquireUseAsync(cancellationToken);
+            return await codex.GetModelSupportAsync(snapshot.ToProvider(Owner), cancellationToken);
+        }
         return await For(kind).Executor.GetModelSupportAsync(snapshot.ToProvider(Owner), cancellationToken);
     }
 

@@ -191,6 +191,32 @@ public sealed class CodexAuthEndpointTests
         Assert.DoesNotContain("protocol", text, StringComparison.OrdinalIgnoreCase);
     });
 
+    [PostgreSqlFact]
+    public Task Account_BusyWorkerKeepsTheLastVerifiedAccount() => WithOwnerAsync(async (owner, connectionString) =>
+    {
+        var busy = false;
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => busy
+                ? throw new ProviderAuthenticationCapacityException(new InvalidOperationException("private diagnostic detail"))
+                : Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false))
+        };
+        await using var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString);
+        using var client = factory.CreateClient();
+        using (var first = await client.PostAsync(RefreshPath, null))
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        busy = true;
+
+        using var response = await client.PostAsync(RefreshPath, null);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var text = await response.Content.ReadAsStringAsync();
+        using var body = JsonDocument.Parse(text);
+        var status = CodexKind(body).GetProperty("status");
+        Assert.Equal("signed_in", status.GetProperty("state").GetString());
+        Assert.True(status.GetProperty("refreshFailed").GetBoolean());
+        Assert.DoesNotContain("private diagnostic detail", text, StringComparison.Ordinal);
+    });
+
     // AC83. The call takes no account argument, so it can only ever reach the caller's own.
     [PostgreSqlFact]
     public Task Erase_AnswersWithTheEmptiedAccountAndReportsAFenceOrFailureWithoutDetail() => WithOwnerAsync(async (owner, connectionString) =>
@@ -199,7 +225,7 @@ public sealed class CodexAuthEndpointTests
         var service = new StubAccountService
         {
             ReadAccount = _ => Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, RequiresOpenaiAuth: false)),
-            EraseAccount = _ => { erased++; return Task.CompletedTask; }
+            EraseAccount = _ => { erased++; return Task.FromResult(1L); }
         };
         await using (var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString))
         using (var client = factory.CreateClient())
@@ -346,6 +372,94 @@ public sealed class CodexAuthEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(1, reconciler.CallCount);
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Poll_ConcurrentTerminalReadsPreserveSuccessWhenCatalogFails(bool busy) => WithOwnerAsync(async (owner, connectionString) =>
+    {
+        var token = TestContext.Current.CancellationToken;
+        var catalogStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowCatalogFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogReads = 0;
+        var nativePolls = 0;
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false)),
+            PollLogin = (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref nativePolls) == 2)
+                    secondPollStarted.TrySetResult();
+                return Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Succeeded, ExpiresAt));
+            },
+            ListModels = async (_, _, _, cancellationToken) =>
+            {
+                Interlocked.Increment(ref catalogReads);
+                catalogStarted.TrySetResult();
+                await allowCatalogFailure.Task.WaitAsync(cancellationToken);
+                throw busy
+                    ? new ProviderAuthenticationCapacityException(new InvalidOperationException("busy catalog"))
+                    : new CodexAppServerProtocolException("bounded fixture catalog failure");
+            }
+        };
+        var reconciler = new StubProviderReconciler();
+        await using var factory = new CodexAuthFactory(service, reconciler, user: owner, connectionString: connectionString);
+        using var client = factory.CreateClient();
+        await StartLoginAsync(client);
+        const string pollPath = "/api/provider-plugins/codex/authentication/login/opaque-login-id";
+        var first = client.GetAsync(pollPath, token);
+        Task<HttpResponseMessage>? second = null;
+        try
+        {
+            await catalogStarted.Task.WaitAsync(token);
+            second = client.GetAsync(pollPath, token);
+            await secondPollStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            Assert.False(second.IsCompleted);
+        }
+        finally { allowCatalogFailure.TrySetResult(); }
+
+        using var originalResponse = await first;
+        using var concurrentResponse = await second!;
+        Assert.Equal(HttpStatusCode.OK, originalResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, concurrentResponse.StatusCode);
+        Assert.Contains("\"succeeded\"", await originalResponse.Content.ReadAsStringAsync(token), StringComparison.Ordinal);
+        Assert.Contains("\"succeeded\"", await concurrentResponse.Content.ReadAsStringAsync(token), StringComparison.Ordinal);
+        Assert.Equal(1, catalogReads);
+        Assert.Equal(0, reconciler.CallCount);
+        using var account = await client.GetAsync("/api/account/providers", token);
+        using var body = JsonDocument.Parse(await account.Content.ReadAsStringAsync(token));
+        var status = body.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == "codex")
+            .GetProperty("status");
+        Assert.Equal("signed_in", status.GetProperty("state").GetString());
+        Assert.True(status.GetProperty("refreshFailed").GetBoolean());
+    });
+
+    [Fact]
+    public async Task Poll_BusyAccountVerificationCanFinishOnTheNextPoll()
+    {
+        var reads = 0;
+        var service = new StubAccountService
+        {
+            PollLogin = (_, _, _) => Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Succeeded, ExpiresAt)),
+            ReadAccount = _ => Interlocked.Increment(ref reads) == 1
+                ? throw new ProviderAuthenticationCapacityException(new InvalidOperationException("busy account observation"))
+                : Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false))
+        };
+        await using var factory = new CodexAuthFactory(service);
+        using var client = factory.CreateClient();
+        await StartLoginAsync(client);
+        const string path = "/api/provider-plugins/codex/authentication/login/opaque-login-id";
+
+        using var waiting = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, waiting.StatusCode);
+        Assert.Contains("\"pending\"", await waiting.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using var finished = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, finished.StatusCode);
+        Assert.Contains("\"succeeded\"", await finished.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(2, reads);
     }
 
     [Fact]
@@ -581,21 +695,21 @@ public sealed class CodexAuthEndpointTests
 
         public Task ReconcileAsync(
             Guid ownerUserId,
-            IReadOnlyList<ProviderModel> visibleModels,
+            NativeAccountMetadata observation,
             CancellationToken cancellationToken = default)
         {
             if (Failure is not null) throw Failure;
             CallCount++;
             OwnerUserId = ownerUserId;
-            VisibleModels = visibleModels;
+            VisibleModels = observation.Models;
             return Task.CompletedTask;
         }
     }
 
     private sealed class StubAccountService : ICodexAccountService
     {
-        internal Func<CancellationToken, Task> EraseAccount { get; init; } = _ => Task.CompletedTask;
-        public Task EraseAccountAsync(CancellationToken cancellationToken = default) => EraseAccount(cancellationToken);
+        internal Func<CancellationToken, Task<long>> EraseAccount { get; init; } = _ => Task.FromResult(1L);
+        public Task<long> EraseAccountAsync(CancellationToken cancellationToken = default) => EraseAccount(cancellationToken);
         internal Func<CancellationToken, Task<CodexAccountStatus>> ReadAccount { get; init; } =
             _ => Task.FromResult(new CodexAccountStatus(null, null, null, null, true));
         internal Func<string?, uint?, bool?, CancellationToken, Task<CodexAppServerProtocol.ModelListResponse>> ListModels { get; init; } =

@@ -12,13 +12,14 @@ export function ProviderWaitNotice({ wait, providerName, serverClockOffset }: {
 }) {
   const now = useNow()
   const text = providerWaitNoticeText(wait, providerName, serverNow(serverClockOffset, now))
+  const resuming = wait.resuming && wait.executionCleanup === undefined
   return (
-    <article className={`provider-activity provider-wait${wait.resuming ? ' resuming' : ''}`} aria-label="Provider outage">
+    <article className={`provider-activity provider-wait${resuming ? ' resuming' : ''}`} aria-label="Provider wait">
       <div className="message-header" role="status"><strong>{text.headline}</strong></div>
       <p>
         <span role="timer" aria-live="off">{text.elapsed}</span>
         {' · '}
-        <span role="timer" aria-live="off">{text.next}</span>
+        {wait.resuming ? <span>{text.next}</span> : <span role="timer" aria-live="off">{text.next}</span>}
       </p>
     </article>
   )

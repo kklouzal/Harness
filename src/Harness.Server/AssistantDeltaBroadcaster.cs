@@ -100,14 +100,14 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         if (!reasoning) SpeechTap?.Text(runId, text);
     }
 
-    internal Subscription? Subscribe(Guid ownerUserId, Guid conversationId)
+    internal Subscription? Subscribe(Guid ownerUserId, Guid conversationId, bool trackDurableToolChanges = false)
     {
         lock (_hubLifecycleGate)
         {
             if (Volatile.Read(ref _disposed) != 0) return null;
             var key = new ConversationKey(ownerUserId, conversationId);
             var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
-            var subscription = hub.Subscribe();
+            var subscription = hub.Subscribe(trackDurableToolChanges);
             if (subscription is null) RemoveIfIdle(key, hub);
             return subscription;
         }
@@ -115,11 +115,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
 
     // Callers notify after their commit, so a stream that reloads sees the change; the background workers woken here
     // read it the same way.
-    internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId)
+    internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId, Guid? toolExecutionId = null)
     {
         _changes?.Signal();
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
-            hub.NotifyDurableStateChanged();
+            hub.NotifyDurableStateChanged(toolExecutionId);
         SpeechTap?.Changed(ownerUserId, conversationId);
     }
 
@@ -311,6 +311,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         internal LatestEventStream<ProviderProgressEvent> ProviderProgress { get; }
         internal LatestEventStream<ToolProgressEvent> ToolProgress { get; }
         internal ChannelReader<bool> DurableStateChanges { get; }
+        internal Guid[]? TakeChangedTools() => _hub.TakeChangedTools(_id);
         // The hub's current provider-turn boundary. A read item with an older boundary is
         // superseded even when the reader has not yet observed the newer reset: channel reads
         // complete asynchronously, so a reset can be published before its read task completes.
@@ -376,7 +377,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             }
         }
 
-        internal Subscription? Subscribe()
+        internal Subscription? Subscribe(bool trackDurableToolChanges)
         {
             lock (_gate)
             {
@@ -406,7 +407,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 var providerProgress = new LatestEventStream<ProviderProgressEvent>();
                 var toolProgress = new LatestEventStream<ToolProgressEvent>();
                 _subscribers.Add(id, new Subscriber(
-                    channel, toolCalls, providerProgress, toolProgress, durableStateChanges));
+                    channel, toolCalls, providerProgress, toolProgress, durableStateChanges, trackDurableToolChanges));
                 if (_runId is Guid runId)
                 {
                     channel.Writer.TryWrite(new DeltaEvent(
@@ -490,14 +491,25 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             }
         }
 
-        internal void NotifyDurableStateChanged()
+        internal void NotifyDurableStateChanged(Guid? toolExecutionId)
         {
             lock (_gate)
             {
                 if (_disposed) return;
                 foreach (var subscriber in _subscribers.Values)
+                {
+                    subscriber.RecordDurableChange(toolExecutionId);
                     subscriber.DurableStateChanges.Writer.TryWrite(true);
+                }
             }
+        }
+
+        // The channel is only a coalescing wake. Read the sticky change summary
+        // under the same lock used to publish it, before reading the database.
+        internal Guid[]? TakeChangedTools(Guid id)
+        {
+            lock (_gate)
+                return _subscribers.TryGetValue(id, out var subscriber) ? subscriber.TakeChangedTools() : null;
         }
 
         internal void ResetProviderTurn(Guid runId)
@@ -712,13 +724,38 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             Channel<ToolCallStartedEvent> toolCalls,
             LatestEventStream<ProviderProgressEvent> providerProgress,
             LatestEventStream<ToolProgressEvent> toolProgress,
-            Channel<bool> durableStateChanges)
+            Channel<bool> durableStateChanges,
+            bool trackDurableToolChanges)
         {
             internal Channel<DeltaEvent> Channel { get; } = channel;
             internal Channel<ToolCallStartedEvent> ToolCalls { get; } = toolCalls;
             internal LatestEventStream<ProviderProgressEvent> ProviderProgress { get; } = providerProgress;
             internal LatestEventStream<ToolProgressEvent> ToolProgress { get; } = toolProgress;
             internal Channel<bool> DurableStateChanges { get; } = durableStateChanges;
+            private HashSet<Guid>? _changedTools;
+            private bool _unclassifiedChange;
+
+            internal void RecordDurableChange(Guid? toolExecutionId)
+            {
+                if (!trackDurableToolChanges || _unclassifiedChange) return;
+                if (toolExecutionId is { } id)
+                {
+                    var tools = _changedTools ??= [];
+                    tools.Add(id);
+                    if (tools.Count <= SubscriberCapacity) return;
+                }
+
+                _unclassifiedChange = true;
+                _changedTools = null;
+            }
+
+            internal Guid[]? TakeChangedTools()
+            {
+                var result = _unclassifiedChange ? null : _changedTools?.ToArray() ?? [];
+                _unclassifiedChange = false;
+                _changedTools = null;
+                return result;
+            }
             internal bool Dropped;
         }
     }

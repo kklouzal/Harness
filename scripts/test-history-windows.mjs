@@ -803,13 +803,10 @@ try {
   // GET channel-chatter semantics (the newest `limit` items strictly between `after` and `before`, here sent newest
   // first), the channel-chatter user event, and the transcript's history windows as the range.
   const screenshots = process.env.HARNESS_HISTORY_SCREENSHOTS || null
-  const chatterScore = (overrides = {}) => ({ release: 'rc2.1', latencyMs: 12.3, error: null, agentProbability: 0.04, unclear: 0.1, toGroup: 0.6,
-    top: { label: 'Alice', isAgent: false, probability: 0.81 },
-    people: [{ label: 'Fixture agent', isAgent: true, probability: 0.04 }, { label: 'Alice', isAgent: false, probability: 0.81 },
-      { label: 'Carol', isAgent: false, probability: 0.15 }],
-    decisions: { live: 'ignore', liveReason: 'none' }, roster: null, ...overrides })
+  const chatterScore = (overrides = {}) => ({ modelRevision: 'fixture-model-revision', outcome: 'scored', probability: 0.04,
+    inferenceMs: 12.3, ...overrides })
   const chatterItem = (n, occurredAt, overrides = {}) => ({ eventId: id('fffffff1', n), occurredAt, channelMode: 'voice', speaker: 'Bob',
-    text: `Chatter ${n}`, state: 'dormant', messageId: null, score: chatterScore(), ...overrides })
+    text: `Chatter ${n}`, state: 'dormant', messageId: null, decision: { live: 'ignore', reason: 'none' }, score: chatterScore(), ...overrides })
   const chatterRoute = (items, reads) => (url) => {
     const after = url.searchParams.get('after'), before = url.searchParams.get('before'), limit = Number(url.searchParams.get('limit'))
     const beforeEventId = url.searchParams.get('beforeEventId')
@@ -830,12 +827,10 @@ try {
     const items = [
       chatterItem(1, at(1, 10), { text: 'Is anyone up for pizza?' }),
       chatterItem(2, at(2, 30), { state: 'carried', channelMode: 'text', speaker: 'Carol', text: 'The build is red again' }),
-      chatterItem(3, at(3, 1), { state: 'admitted', messageId: userMessage(3).id, speaker: 'Alice', text: 'Question 3', score: chatterScore({
-        agentProbability: 0.97, unclear: 0.02, toGroup: 0.01, top: { label: 'Fixture agent', isAgent: true, probability: 0.97 },
-        decisions: { live: 'respond', liveReason: 'call' } }) }),
-      chatterItem(4, at(3, 40), { text: 'Fixture agent would know this', score: chatterScore({ agentProbability: 0.9995,
-        top: { label: 'Fixture agent', isAgent: true, probability: 0.9995 },
-        decisions: { live: 'ignore', liveReason: 'mention' } }) }),
+      chatterItem(3, at(3, 1), { state: 'admitted', messageId: userMessage(3).id, speaker: 'Alice', text: 'Question 3',
+        decision: { live: 'respond', reason: 'model' }, score: null }),
+      chatterItem(4, at(3, 40), { text: 'Fixture agent would know this',
+        decision: { live: 'ignore', reason: 'mention' }, score: chatterScore({ probability: 0.9995 }) }),
       chatterItem(5, at(3, 45), { text: null, score: null }),
     ]
     const reads = []
@@ -853,7 +848,7 @@ try {
       assert.deepEqual(reads, [{ after: null, before: null, limit: 200 }])
     })
 
-    await check('chatter: dormant and carried messages are gray bubbles at their time; an admitted one gets its score line under its own bubble', async () => {
+    await check('chatter: dormant and carried messages are gray bubbles at their time; an admitted one gets its reply decision under its own bubble', async () => {
       const keys = await historyKeys(page)
       const at = (key) => keys.indexOf(key)
       const run1Tools = keys.find((key) => key.startsWith('tool-group:') && key.includes(chat.runs[0].id))
@@ -868,25 +863,24 @@ try {
       assert.equal(await dormant.getByRole('time').count(), 1)
       const carried = transcript.locator('article.chatter-bubble[data-state="carried"]')
       assert.match(await carried.innerText(), /Carol[\s\S]*Carried into the next addressed turn[\s\S]*text/)
-      assert.equal(await transcript.locator('article.chatter-bubble').filter({ hasText: 'Text no longer kept' }).locator('.chatter-score-none').innerText(), 'Not scored')
-      const attached = page.getByRole('group', { name: 'Audience score of Alice' })
-      assert.match(await attached.innerText(), /For Fixture agent \(agent\) 97%[\s\S]*agent 97%[\s\S]*Live: respond/)
+      const pruned = transcript.locator('article.chatter-bubble').filter({ hasText: 'Text no longer kept' })
+      assert.match(await pruned.locator('.chatter-score').innerText(), /Live: ignore\s+not addressed/)
+      const attached = page.getByRole('group', { name: 'Reply decision for Alice' })
+      assert.match(await attached.innerText(), /Live: respond\s+model decision/)
+      assert.equal(await attached.locator('details').count(), 0)
     })
 
-    await check('chatter: the score line shows whom it was for and what Harness did, and opens by keyboard', async () => {
+    await check('chatter: the live reason stays visible and Sidechat details open by keyboard', async () => {
       const line = transcript.locator('article.chatter-bubble').filter({ hasText: 'Fixture agent would know this' }).locator('details.chatter-score')
       const summary = line.locator('summary')
-      assert.match(await summary.innerText(), /For Fixture agent \(agent\) 99\.9%[\s\S]*agent 99\.9%[\s\S]*unclear 10%[\s\S]*group 60%/)
-      assert.deepEqual(await line.locator('.chatter-decision').allTextContents(), ['Live: ignore'])
-      assert.doesNotMatch(await summary.innerText(), /Legacy|Shadow/)
+      assert.match(await summary.innerText(), /Live: ignore\s+name only mentioned/)
       await summary.focus()
       await page.keyboard.press('Enter')
       assert.equal(await line.evaluate((element) => element.open), true)
       const details = await line.locator('.chatter-score-details').innerText()
-      for (const expected of [/Alice\s+81%/, /Carol\s+15%/, /Fixture agent \(agent\)\s+4%/, /Live\s+ignore \(name only mentioned\)/,
-        /Latency\s+12\.3 ms/, /Release\s+rc2\.1/]) assert.match(details, expected)
-      // Highest probability first.
-      assert.deepEqual(await line.locator('tbody th').allInnerTexts(), ['Alice', 'Carol', 'Fixture agent (agent)'])
+      for (const expected of [/Sidechat outcome\s+scored/, /Reply probability\s+99\.9%/,
+        /Inference time\s+12\.3 ms/, /Model revision\s+fixture-model-revision/]) assert.match(details, expected)
+      assert.equal(await line.getByRole('table').count(), 0)
       if (screenshots) await page.screenshot({ path: `${screenshots}/chatter-desktop-dark.png` })
     })
 

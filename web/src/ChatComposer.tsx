@@ -1,4 +1,4 @@
-import { lazy, memo, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import { lazy, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run, SkillChip } from './appTypes.ts'
 import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
@@ -72,6 +72,8 @@ type ChatComposerProps = {
   activeRun: Run | null
   pendingCompaction: boolean
   expandReasoningBlocks: boolean
+  expandTools: boolean
+  setExpandTools: (value: boolean) => void
   showInjections: boolean
   clearingContext: boolean
   manualCompacting: boolean
@@ -101,7 +103,7 @@ export const ChatComposer = memo(function ChatComposer({
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
-  expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
+  expandReasoningBlocks, expandTools, setExpandTools, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
@@ -162,27 +164,60 @@ export const ChatComposer = memo(function ChatComposer({
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
   const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
-  // Typing on a short phone screen, styles.css sets aside the view toggles, the composer's label, the pane switch and
+  // Typing on a short phone screen, styles.css sets aside the channel chatter toggle, the composer's label, the pane switch and
   // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
   const [moreShown, setMoreShown] = useState(false)
   // The skill picker belongs to the conversation it was opened in. A queued message being edited keeps its skills.
   const [skillPickerFor, setSkillPickerFor] = useState<string | null>(null)
   const skillPickerOpen = skillPickerFor !== null && skillPickerFor === selectedConversationId && !editedQueuedTurn
+  const [displayOptionsFor, setDisplayOptionsFor] = useState<string | null>(null)
+  const displayOptionsOpen = displayOptionsFor !== null && displayOptionsFor === selectedConversationId
+  const displayOptionsId = useId()
+  const displayButton = useRef<HTMLButtonElement>(null)
+  const displayPanel = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!displayOptionsOpen) return
+    displayPanel.current?.querySelector('input')?.focus()
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !displayPanel.current?.contains(event.target)
+        && !displayButton.current?.contains(event.target)) setDisplayOptionsFor(null)
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [displayOptionsOpen])
   return (<>
     <form className="message-form" data-composer-more={moreShown || undefined} onSubmit={postMessage}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMoreShown(false) }}>
       <label htmlFor="message">{messageLabel}</label>
       {/* Top right, on the label's row. */}
-      <span className="composer-skill-attach">
+      <div className="composer-skill-attach" onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setDisplayOptionsFor(null)
+      }}>
         <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
           data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
-          onClick={() => setSkillPickerFor(skillPickerOpen ? null : selectedConversationId)}
+          onClick={() => { setDisplayOptionsFor(null); setSkillPickerFor(skillPickerOpen ? null : selectedConversationId) }}
           title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
           <Icon name="sparkles" />{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
         </button>
         {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
           returnFocus={textarea} staged={stagedSkills} />}
-      </span>
+        <button aria-controls={displayOptionsOpen ? displayOptionsId : undefined} aria-expanded={displayOptionsOpen}
+          aria-haspopup="dialog" aria-label="Conversation display options" className="composer-skill-button"
+          disabled={!selectedConversationId} ref={displayButton}
+          onClick={() => { setSkillPickerFor(null); setDisplayOptionsFor(displayOptionsOpen ? null : selectedConversationId) }}
+          title="Conversation display options" type="button"><Icon name="gear" /></button>
+        {displayOptionsOpen && <div aria-label="Conversation display options" className="skill-picker composer-display-options"
+          id={displayOptionsId} ref={displayPanel} role="dialog" onKeyDown={(event) => {
+            if (event.key !== 'Escape') return
+            event.preventDefault()
+            event.stopPropagation()
+            setDisplayOptionsFor(null)
+            displayButton.current?.focus()
+          }}>
+          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
+            expandTools={expandTools} setExpandTools={setExpandTools} setShowInjections={setShowInjections} showInjections={showInjections} />
+        </div>}
+      </div>
       {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
         <label>
           Context to continue
@@ -410,11 +445,14 @@ export const ChatComposer = memo(function ChatComposer({
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
         <button aria-expanded={moreShown} className="composer-more" onClick={() => setMoreShown((shown) => !shown)}
-          onMouseDown={(event) => event.preventDefault()} title="Show the top bar, the view toggles, the Runtime strip and the way back to the list while typing" type="button">
+          onMouseDown={(event) => event.preventDefault()} title="Show the top bar, channel options, the Runtime strip and the way back to the list while typing" type="button">
           More
         </button>
-        <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
-          setShowInjections={setShowInjections} showInjections={showInjections} setShowChatter={setShowChatter} showChatter={showChatter} />
+        {showChatter !== null && <div className="composer-view-toggles"><label className="reasoning-expand-toggle"
+          title="Show other channel messages and the agent’s reply decisions.">
+          <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
+          Show channel chatter
+        </label></div>}
         <ConfirmButton
           key={selectedConversationId}
           className="manual-compaction"
@@ -452,13 +490,10 @@ export const ChatComposer = memo(function ChatComposer({
   </>)
 })
 
-/** Expand Reasoning and Show Injections: how the transcript is shown. They sit in the composer, and beside the
- * read-only note of a subagent's transcript, which has no composer. */
-export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, setExpandReasoningBlocks, setShowInjections, showChatter = null, setShowChatter }: {
-  expandReasoningBlocks: boolean; showInjections: boolean
-  setExpandReasoningBlocks: (value: boolean) => void; setShowInjections: (value: boolean) => void
-  /** Show channel chatter where the conversation has it; null hides the toggle. */
-  showChatter?: boolean | null; setShowChatter?: (value: boolean) => void
+/** Display settings for the composer menu and the read-only subagent transcript. */
+export function TranscriptViewToggles({ expandReasoningBlocks, expandTools, showInjections, setExpandReasoningBlocks, setExpandTools, setShowInjections }: {
+  expandReasoningBlocks: boolean; expandTools: boolean; showInjections: boolean
+  setExpandReasoningBlocks: (value: boolean) => void; setExpandTools: (value: boolean) => void; setShowInjections: (value: boolean) => void
 }) {
   return <div className="composer-view-toggles">
     <label className="reasoning-expand-toggle">
@@ -469,10 +504,9 @@ export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, s
       <input checked={showInjections} onChange={(event) => setShowInjections(event.target.checked)} type="checkbox" />
       Show Injections
     </label>
-    {showChatter !== null && setShowChatter && <label className="reasoning-expand-toggle"
-      title="Show the channel's other messages that did not reach the agent, and how Audience scored whom each message was for.">
-      <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
-      Show channel chatter
-    </label>}
+    <label className="reasoning-expand-toggle">
+      <input checked={expandTools} onChange={(event) => setExpandTools(event.target.checked)} type="checkbox" />
+      Expand Tools
+    </label>
   </div>
 }

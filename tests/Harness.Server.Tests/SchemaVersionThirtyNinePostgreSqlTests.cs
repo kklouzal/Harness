@@ -38,6 +38,7 @@ public sealed class SchemaVersionThirtyNinePostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema39-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
 
         var (agent, account, conversation, binding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
@@ -103,8 +104,8 @@ public sealed class SchemaVersionThirtyNinePostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("audience", await Detail(byThreshold));
-        Assert.Equal("audience", await Detail(waiting));
+        Assert.Equal("model", await Detail(byThreshold));
+        Assert.Equal("model", await Detail(waiting));
         Assert.Equal("-", await Detail(byQuestion));
         Assert.Equal("-", await Detail(ignored));
         Assert.Equal("-", await Detail(admitted));

@@ -544,7 +544,9 @@ internal sealed record ChannelInboundEnvelope(
     IReadOnlyList<ChannelAttachmentReference>? Attachments = null,
     Guid? QuestionId = null,
     string? CommandName = null,
-    string? NativeUserName = null);
+    string? NativeUserName = null,
+    bool? VoiceOthersSpeaking = null,
+    int? VoiceSpeechMilliseconds = null);
 
 /// <summary>
 /// What an adapter refused before it could deliver it (an over-long command argument, more files than a message may
@@ -575,6 +577,9 @@ internal static class ChannelCommandArgument
 
 internal static class ChannelInboundContract
 {
+    // The Cloak receiver caps each PCM segment at VOICE_MAX_UTTERANCE_MS in bridge.mjs.
+    internal const int MaximumVoiceSpeechMilliseconds = 60_000;
+
     internal static ChannelInboundEnvelope Validate(ChannelInboundEnvelope input)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -601,6 +606,11 @@ internal static class ChannelInboundContract
                 || input.Address.ThreadId is not null))
             throw new ChannelProtocolException(
                 "Channel adapter returned an invalid channel mode.");
+        if (input.VoiceOthersSpeaking is not null && input.ChannelMode != "voice")
+            throw new ChannelProtocolException("Channel adapter returned voice overlap for a non-voice message.");
+        if (input.VoiceSpeechMilliseconds is { } milliseconds
+            && (input.ChannelMode != "voice" || milliseconds is < 0 or > MaximumVoiceSpeechMilliseconds))
+            throw new ChannelProtocolException("Channel adapter returned invalid detected voice speech length.");
         var address = ChannelManagementValidation.ValidateNativeAddress(input.Address);
         var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             input.NativeUserId, "Native user ID");

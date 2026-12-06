@@ -118,15 +118,28 @@ try {
   assert.equal(await page.getByRole('status', { name: 'Assistant working' }).count(), 0)
   checks.push('A paused run shows its outage row (provider, failure, ticking down time and countdown) and its kept partial output')
 
-  // Resuming: the provider answered and the run waits for a worker.
-  fixtureRuns = [{ ...pausedRun, providerWait: { ...pausedRun.providerWait, resuming: true, outageSince: null, nextAttemptAt: null, failure: null } }]
+  const recoveredWait = { ...pausedRun.providerWait, resuming: true, outageSince: null, nextAttemptAt: null, failure: null }
+  fixtureRuns = [{ ...pausedRun, providerWait: { ...recoveredWait, executionCleanup: 'pending' } }]
   await emit('conversation-state', snapshot())
-  await waitRow.getByRole('status').filter({ hasText: 'Fixture provider answered' }).waitFor()
+  await waitRow.getByRole('status').filter({ hasText: 'Fixture provider answered. Execution cleanup is in progress.' }).waitFor()
+  assert.match(await waitRow.textContent(), /The reply will resume when cleanup finishes/)
+  assert.equal(await waitRow.evaluate(row => row.classList.contains('resuming')), false)
+
+  fixtureRuns = [{ ...pausedRun, providerWait: { ...recoveredWait, executionCleanup: 'blocked' } }]
+  await emit('conversation-state', snapshot())
+  await waitRow.getByRole('status').filter({ hasText: 'Fixture provider answered. Execution cleanup is blocked.' }).waitFor()
+  assert.match(await waitRow.textContent(), /Harness is recovering the execution environment/)
+  assert.equal(await waitRow.evaluate(row => row.classList.contains('resuming')), false)
+
+  // Settlement proof removes the execution hold. Now the run can wait for a worker.
+  fixtureRuns = [{ ...pausedRun, providerWait: recoveredWait }]
+  await emit('conversation-state', snapshot())
+  await waitRow.getByRole('status').getByText('Fixture provider answered', { exact: true }).waitFor()
   assert.match(await waitRow.textContent(), /paused 2 min 1\d s · resuming the reply…/)
   fixtureRuns = [pausedRun]
   await emit('conversation-state', snapshot())
   await waitRow.getByRole('status').filter({ hasText: 'Fixture provider is not responding' }).waitFor()
-  checks.push('A resuming run says the provider answered and the reply is resuming')
+  checks.push('Provider recovery displays pending and blocked execution cleanup until the reply can resume')
 
   // Each opening of the System status menu reads the outages and lists them.
   const statusSummary = page.locator('.system-status summary')

@@ -148,7 +148,7 @@ internal sealed class RunWorker(
             var claim = execution.Claim;
             pauses?.Claimed(claim.Id);
             // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
-            var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run);
+            var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run, execution.Identity.ForegroundScopeId);
             var paused = false;
 
             // A single admission signal may represent several queued conversations.
@@ -280,6 +280,7 @@ internal sealed class RunWorker(
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     },
                     failed: exception => RecordRunCleanupFailureAsync(claim, exception, execution, runtime, stoppingToken.IsCancellationRequested));
+                if (paused) deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             }
         }
     }
@@ -292,22 +293,38 @@ internal sealed class RunWorker(
     internal static async Task CloseRunResourcesAsync(RunClaim claim, RetainedExecRuntime runtime, CodingRunHooks? coding,
         SubagentStore? subagents, CancellationToken stoppingToken, bool paused = false)
     {
+        Exception? failure = null;
+        var scopeClosed = false;
         try
         {
             await CloseRunScopeAsync(runtime, claim.AgentId, claim.Id, stoppingToken, ShutdownScopeCloseBudget);
-            if (paused || stoppingToken.IsCancellationRequested) return;
-            // D1.8: the turn commit; it records its own failures and never throws.
-            if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
-            if (claim.IsSubagent && subagents is not null)
+            scopeClosed = true;
+            if (!paused && !stoppingToken.IsCancellationRequested)
             {
-                using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                settlement.CancelAfter(TimeSpan.FromSeconds(7));
-                await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+                // D1.8: the turn commit; it records its own failures and never throws.
+                if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
+                if (claim.IsSubagent && subagents is not null)
+                {
+                    using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    settlement.CancelAfter(TimeSpan.FromSeconds(7));
+                    await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+                }
             }
         }
+        catch (Exception cleanupFailure) { failure = cleanupFailure; }
         // Anything a failed close left running is still live work, which pins the Pod without this lease.
-        finally { await runtime.DisposeAsync(); }
+        try { await runtime.DisposeAsync(); }
+        catch (Exception releaseFailure)
+        {
+            failure = failure is null ? releaseFailure : new AggregateException(failure, releaseFailure);
+        }
+        if (failure is null) return;
+        if (scopeClosed) throw new PostSettlementCleanupException(failure);
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
+
+    private sealed class PostSettlementCleanupException(Exception failure) :
+        InvalidOperationException("Foreground execution was settled before run cleanup failed.", failure);
 
     /// <summary>
     /// How long a run's scope close may still take once the server is stopping. A shutdown cancels the run itself, but a close
@@ -330,7 +347,15 @@ internal sealed class RunWorker(
         // Disposed before `close` (reverse declaration order), and its Dispose waits for a running callback, so CancelAfter
         // never reaches a disposed source. An already-cancelled token runs the callback here, synchronously.
         using var shutdown = stoppingToken.Register(() => close.CancelAfter(shutdownBudget));
-        await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token);
+        try { await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token); }
+        catch (Exception first) when (!stoppingToken.IsCancellationRequested
+            && first is HttpRequestException or IOException or TimeoutException)
+        {
+            // A lost reply can hide a successful close. Re-observe the same irrevocably
+            // fenced scope before treating its generation as blocked. No tool was dispatched.
+            try { await runtime.CloseInteractiveSessionsAsync(agentId, runId, close.Token); }
+            catch (Exception second) { throw new AggregateException("Foreground scope close could not be confirmed.", first, second); }
+        }
     }
 
     // A run that ended while paused (cancelled, stopped, deleted): what its worker would have done at its end. Its
@@ -362,9 +387,8 @@ internal sealed class RunWorker(
 
     /// <summary>
     /// A run's cleanup failed. Its conversation stays held only while something of the run can still be running, that is
-    /// until the generation it used is proved stopped. A run that never reached an execution environment (no command,
-    /// session or browser) has nothing there to wait for: what failed is bookkeeping, which only a subagent's settlement
-    /// can fail, so it is released at once and that settlement is tried again. What is recorded says which of these holds.
+    /// until the generation it used is proved stopped. A run that already proved its foreground scope closed or never
+    /// reached an execution environment can release the conversation immediately and retry subagent bookkeeping.
     /// While the server stops (<paramref name="serverStopping"/>) the hold ends with this process, and what proves the run's
     /// commands stopped is the next start's generation recovery, which joins them before that generation admits anything
     /// (OwnerGenerationRecovery); the record says so instead of telling the person the conversation waits.
@@ -374,8 +398,9 @@ internal sealed class RunWorker(
         RunClaim claim, RunExecutionSettlement.Execution execution, Guid? generation, Exception exception, bool serverStopping = false)
     {
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var unconfirmedGeneration = exception is PostSettlementCleanupException ? null : generation;
         bool stopped;
-        var restartProves = generation is not null && serverStopping;
+        var restartProves = unconfirmedGeneration is not null && serverStopping;
         if (restartProves)
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
@@ -383,17 +408,17 @@ internal sealed class RunWorker(
                 claim.Id);
             stopped = false;
         }
-        else if (generation is { } used)
+        else if (unconfirmedGeneration is { } used)
         {
             if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
                 "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
                 claim.Id);
-            stopped = await ReleaseWithGenerationAsync(settlement, ownerRuntimes, subagents, logger, claim, execution, used);
+            stopped = await ReleaseWithGenerationAsync(settlement, ownerRuntimes, subagents, broadcaster, logger, claim, execution, used);
         }
         else
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
-                "Cleanup of run {RunId} failed, but the run used no execution environment, so nothing of it can still be running; its conversation is released",
+                "Cleanup of run {RunId} failed after foreground execution was settled; its conversation is released",
                 claim.Id);
             execution.ReleaseProvedStopped();
             stopped = true;
@@ -413,12 +438,15 @@ internal sealed class RunWorker(
     // Returns whether the generation was already proved stopped, which releases the conversation now. A row that left this
     // generation only ever does so through Stopped; otherwise the generation's own stop releases it later.
     private static async Task<bool> ReleaseWithGenerationAsync(RunExecutionSettlement settlement, IOwnerRuntimes ownerRuntimes,
-        SubagentStore? subagents, ILogger logger, RunClaim claim, RunExecutionSettlement.Execution execution, Guid generation)
+        SubagentStore? subagents, AssistantDeltaBroadcaster broadcaster, ILogger logger, RunClaim claim,
+        RunExecutionSettlement.Execution execution, Guid generation)
     {
         Func<Task>? settled = claim.IsSubagent && subagents is not null
             ? () => CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, CancellationToken.None)
             : null;
-        settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled);
+        settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled,
+            () => broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId));
+        broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         try
         {
@@ -443,6 +471,10 @@ internal sealed class RunWorker(
 
     // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
     // serverStopping: not proved, but the server is stopping, so the hold ends with it and the next start proves it.
+    internal const string ForegroundCleanupHistory = "Harness could not confirm foreground session cleanup at the time.";
+    internal const string ForegroundCleanupWaiting = "Harness could not confirm foreground session cleanup." +
+        " This conversation waits until its execution environment is proved stopped; queued work remains queued.";
+
     internal static Task<bool> TryRecordCleanupFailureAsync(
         string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default,
         bool stopped = false, bool serverStopping = false) =>
@@ -452,7 +484,9 @@ internal sealed class RunWorker(
             var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
-                SET error = LEFT(COALESCE(NULLIF(error, '') || E'\n', '') || @error, 1000)
+                SET error = CASE WHEN NULLIF(error, '') IS NULL THEN @error
+                    WHEN char_length(error) + 1 + char_length(@error) <= 1000 THEN error || E'\n' || @error
+                    ELSE error END
                 WHERE id = @id AND owner_user_id = @owner;
                 """, connection);
             command.Parameters.AddWithValue("id", runId);
@@ -463,8 +497,7 @@ internal sealed class RunWorker(
                     ? "Harness could not confirm this run's command cleanup before the server stopped. This does not hold the " +
                       "conversation: when the server starts again, it confirms those commands stopped before running anything in " +
                       "the execution environment."
-                    : "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
-                      "environment is proved stopped; queued work remains queued.");
+                    : ForegroundCleanupHistory);
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 
@@ -915,6 +948,22 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        var usesNativeContinuation = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0;
+        var usesInlineTools = (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0;
+        async Task<string> ReadContinuationScopeAsync()
+        {
+            var capability = providerNativeContinuation
+                ?? throw new UnsupportedProviderCapabilityException(
+                    provider.Type, nameof(IProviderNativeContinuationCapability));
+            return ProviderResultContract.ValidateContinuationScope(
+                await capability.GetContinuationScopeAsync(provider, cancellationToken));
+        }
+
+        // Codex validates this account fence under its native turn lease. Capturing it before
+        // model discovery keeps a concurrent sign-in from admitting stale model capabilities.
+        string? continuationScope = provider.Type == ProviderTypes.Codex && usesNativeContinuation && usesInlineTools
+            ? await ReadContinuationScopeAsync()
+            : null;
         HarnessProviderModelSupport modelSupport;
         try
         {
@@ -925,6 +974,12 @@ internal sealed class RunWorker(
         {
             throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new(), logger, cancellationToken);
         }
+        if (provider.Type == ProviderTypes.Codex
+            && claim.ProviderReasoningEffort is { } effort
+            && modelSupport.ReasoningEfforts is { } supportedEfforts
+            && !supportedEfforts.Contains(effort, StringComparer.Ordinal))
+            throw new ProviderUnavailableException(
+                "The saved reasoning effort is no longer offered by the selected Codex model. Choose a supported effort or Provider default.");
         var replayPolicy = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0
             ? ProviderReasoningReplayPolicy.Unknown : modelSupport.ReplayPolicy;
         // Passive restart notices must reach native as well as deferred providers
@@ -1040,24 +1095,15 @@ internal sealed class RunWorker(
                 cancellationToken);
         var messages = context.Messages;
         using var mediaLeases = new MediaMemoryLeases();
-        if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
+        if (usesInlineTools)
         {
-            string? continuationScope = null;
-            if ((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0)
-            {
-                var continuationCapability = providerNativeContinuation
-                    ?? throw new UnsupportedProviderCapabilityException(
-                        provider.Type, nameof(IProviderNativeContinuationCapability));
-                continuationScope = ProviderResultContract.ValidateContinuationScope(
-                    await continuationCapability.GetContinuationScopeAsync(
-                        provider, cancellationToken));
-            }
+            if (usesNativeContinuation) continuationScope ??= await ReadContinuationScopeAsync();
             await ExecuteInlineToolRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, modelSupport, context,
                 executionRoot, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryEditQueue,
-                (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
+                usesNativeContinuation,
                 continuationScope,
                 providerPromptMetrics,
                 providerDisplayName,
@@ -1207,6 +1253,11 @@ internal sealed class RunWorker(
             return refreshed;
         }
 
+        var pressureNotices = new ExecutionPressureNotice(ownerRuntimes, claim.OwnerUserId);
+        Guid? pressureReceipt = null;
+        bool pressureReadPending = false;
+        ExecutionPressureNotice.Candidate? pressureCandidate = null;
+
         while (true)
         {
             if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
@@ -1289,6 +1340,7 @@ internal sealed class RunWorker(
             var streamedReasoningBytes = 0;
             var toolCallStarted = false;
             var providerCallStarted = false;
+            ExecutionPressureNotice.Candidate? sentPressure = null;
             HarnessTurnResult? attemptTurn = null;
             ProviderTransientRetry.Decision? transientRetry = null;
             IHarnessCompletionLimitFailure? outputLimitCut = null;
@@ -1303,15 +1355,34 @@ internal sealed class RunWorker(
                     messages = await skillSession.SubmitAsync(messages, cancellationToken);
                 messages = await SubmitGoalInputAsync(goalSession, messages, logger, claim.Id, cancellationToken);
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                IReadOnlyList<HarnessMessage> outbound = continuationMessage is null ? messages : [.. messages, continuationMessage];
+                var outboundCompletionTokens = maxCompletionTokens;
+                if (pressureReadPending && !stepLimitNoticeSent)
+                {
+                    pressureReadPending = false;
+                    pressureCandidate = await pressureNotices.ReadAsync(cancellationToken);
+                }
+                if (pressureReceipt is { } pressureSource && !stepLimitNoticeSent
+                    && pressureCandidate is { } pressure
+                    && await TryProjectExecutionPressureAsync(outbound, pressureSource, pressure.Text,
+                        provider, promptMetrics, toolCatalog.Tools, runtimeSettingsAccessor, claim.ProviderReasoningEffort,
+                        replayPolicy, maxCompletionTokens, cancellationToken) is { } projected
+                    && pressureNotices.IsCurrent(pressure))
+                {
+                    outbound = projected.Messages;
+                    outboundCompletionTokens = projected.MaxCompletionTokens;
+                    sentPressure = pressure;
+                }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
-                contextInjections.CaptureRequest(messages, toolCatalog.Tools);
+                contextInjections.CaptureRequest(sentPressure is null ? messages
+                    : continuationMessage is null ? outbound : outbound.Take(messages.Count).ToArray(), toolCatalog.Tools);
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
                 attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
-                        continuationMessage is null ? messages : [.. messages, continuationMessage],
+                        outbound,
                         provider.Model,
                         Tools: toolCatalog.Tools,
                         ContentDeltaCallback: delta =>
@@ -1339,7 +1410,7 @@ internal sealed class RunWorker(
                             activityTracker?.ProviderProgress(claim.Id);
                             return ValueTask.CompletedTask;
                         },
-                        MaxCompletionTokens: maxCompletionTokens,
+                        MaxCompletionTokens: outboundCompletionTokens,
                         ReasoningEffort: claim.ProviderReasoningEffort,
                         ThinkingTokenBudget: -1,
                         ToolChoice: toolChoice,
@@ -1582,6 +1653,9 @@ internal sealed class RunWorker(
                 continue;
             }
             retrySeed = null;
+            pressureReceipt = null;
+            pressureCandidate = null;
+            if (sentPressure is not null) pressureNotices.Delivered(sentPressure);
             providerSteps++;
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
@@ -1842,6 +1916,9 @@ internal sealed class RunWorker(
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
             }
 
+            pressureReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
+            pressureReadPending = pressureReceipt.HasValue;
+
             // D1.7: the completed group is a tool-group checkpoint when it could change files.
             if (contextTools.Coding is { } groupCoding && acceptedCalls.Any(MayChangeFiles))
                 await groupCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
@@ -1877,6 +1954,9 @@ internal sealed class RunWorker(
                 messages.Add(HarnessMessage.User(steeredNote is null ? steered.Content : steeredNote + "\n\n" + steered.Content));
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
+                    foreach (var change in chatter)
+                        notificationBroadcaster.NotifyChannelChatter(claim.OwnerUserId, change.ConversationId, change.EventId);
                 if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
                 ledgerRefresh?.Request();
             }
@@ -2074,10 +2154,12 @@ internal sealed class RunWorker(
         }
         var usageAccumulator = new RunUsageAccumulator();
         var resumeContextCheckpoint = false;
+        var restoreMissingCodexThread = false;
         var toolSequence = 0;
         var runSequence = 1;
         string? pendingTerminalContent = null;
         Guid? pendingQuestionExecutionId = null;
+        var pressureNotices = new ExecutionPressureNotice(ownerRuntimes, claim.OwnerUserId);
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -2216,6 +2298,31 @@ internal sealed class RunWorker(
 
         while (true)
         {
+            if (restoreMissingCodexThread)
+            {
+                // This retry follows an exact pre-turn rejection. The already projected canonical
+                // history includes the current run's original input and frames, and has no effects
+                // from the rejected attempt. Forget only the missing continuation.
+                await ClearProviderContinuationAsync(connectionString, claim, continuationId!, cancellationToken);
+                continuationId = null;
+                restoreMissingCodexThread = false;
+                messages = context.Messages.ToList();
+                if (skillStore is not null)
+                {
+                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                        context.AgentId, context.Compaction?.Id,
+                        context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                        cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
+                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
+                        claim.Id, cancellationToken);
+                }
+                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
+                    connectionString, claim, provider, providerPromptMetrics, context, true, null, continuationScope, true,
+                    logger, timeProvider, cancellationToken);
+                messages = await PrepareGoalInputAsync(goalSession, messages, false, false, goalLedgerObserver,
+                    logger, claim, cancellationToken);
+                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.MaxNativeContextContentBytes, context.ReplayPolicy);
+            }
             if (await toolCatalog.RefreshAsync(cancellationToken))
             {
                 preparedMaxCompletionTokens = null;
@@ -2272,6 +2379,7 @@ internal sealed class RunWorker(
             using var callbackGate = new SemaphoreSlim(1, 1);
             var activeCallbacks = new HashSet<Task>();
             var callbacksClosed = false;
+            var callbackAdmitted = false;
             Exception? callbackFailure = null;
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
@@ -2285,6 +2393,7 @@ internal sealed class RunWorker(
                 {
                     if (callbacksClosed)
                         throw new InvalidOperationException("The provider turn no longer accepts tool callbacks.");
+                    callbackAdmitted = true;
                     var task = start();
                     activeCallbacks.Add(task);
                     _ = task.ContinueWith(completed =>
@@ -2460,6 +2569,13 @@ internal sealed class RunWorker(
                     // retain it for the next supported request/compaction boundary.
                     await ObserveCompletedToolAsync();
                     var modelFacing = ModelFacingResult(parsedCall, toolResult.Content);
+                    if (toolResult.TerminalContent is null && contextTools.Pending?.ExecutionId != parsedCall.ExecutionId
+                        && await pressureNotices.ReadAsync(callbackCancellationToken) is { } pressure)
+                    {
+                        var decorated = ExecutionPressureNotice.Decorate(modelFacing, pressure.Text, MaxProviderResponseBytes);
+                        if (!ReferenceEquals(decorated, modelFacing)) pressureNotices.Delivered(pressure);
+                        modelFacing = decorated;
+                    }
                     contextInjections.CaptureNativeToolResult(parsedCall.ExecutionId, parsedCall.Call.ProviderCallId, modelFacing);
                     return new HarnessToolResult(
                         modelFacing, toolResult.Success,
@@ -2613,6 +2729,14 @@ internal sealed class RunWorker(
             }
             catch (Exception exception)
             {
+                if (exception is CodexContinuationMissingException && provider.Type == ProviderTypes.Codex
+                    && continuationId is not null && !callbackAdmitted && reportedUsage is null
+                    && streamedAssistantBytes == 0 && streamedReasoningBytes == 0
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    restoreMissingCodexThread = true;
+                    continue;
+                }
                 // The success path below never runs here, so this is the one record. A
                 // cancelled run still records what it consumed, within a short bound.
                 if (reportedUsage is { PromptTokens: long, CompletionTokens: long } billed)
@@ -3592,7 +3716,7 @@ internal sealed class RunWorker(
         await PersistToolStartedAsync(
             context.ConnectionString, context.Claim, call.ExecutionId, cancellationToken);
         context.DeltaBroadcaster?.NotifyDurableStateChanged(
-            context.Claim.OwnerUserId, context.Claim.ConversationId);
+            context.Claim.OwnerUserId, context.Claim.ConversationId, toolExecutionId: call.ExecutionId);
 
         try
         {
@@ -3918,7 +4042,7 @@ internal sealed class RunWorker(
                     result,
                     content,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, result.Status == "succeeded");
             }
 
@@ -3952,7 +4076,7 @@ internal sealed class RunWorker(
                     auditResult,
                     content,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, auditResult.Status == "succeeded");
             }
 
@@ -3989,7 +4113,7 @@ internal sealed class RunWorker(
                     status,
                     error,
                     cancellationToken);
-                NotifyChanged();
+                NotifyToolReceiptChanged();
                 return new(content, status == "succeeded");
             }
 
@@ -4662,6 +4786,10 @@ internal sealed class RunWorker(
             NotifyChanged();
             return new(content, Success: false);
         }
+
+        void NotifyToolReceiptChanged() =>
+            context.DeltaBroadcaster?.NotifyDurableStateChanged(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                toolExecutionId: context.Coding?.Mode == CodingMode.Build ? null : call.ExecutionId);
 
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
@@ -5639,6 +5767,51 @@ internal sealed class RunWorker(
         return new PreparedPrompt(messages, maxCompletionTokens);
     }
 
+    private static async Task<(IReadOnlyList<HarnessMessage> Messages, int MaxCompletionTokens)?> TryProjectExecutionPressureAsync(
+        IReadOnlyList<HarnessMessage> messages, Guid toolExecutionId, string notice, ProviderConfig provider,
+        IProviderPromptMetricsCapability metrics, IReadOnlyList<HarnessToolDefinition> tools,
+        IRuntimeSettingsAccessor? settings, string? reasoningEffort,
+        ProviderReasoningReplayPolicy replayPolicy, int admittedCompletionTokens, CancellationToken cancellationToken)
+    {
+        if (settings is null) return null;
+        var index = -1;
+        for (var candidate = messages.Count - 1; candidate >= 0; candidate--)
+            if (messages[candidate].Kind == HarnessMessageKind.ToolResult && messages[candidate].SourceMessageId == toolExecutionId)
+            {
+                index = candidate;
+                break;
+            }
+        if (index < 0 || messages[index].Content is not { } original) return null;
+        var decorated = ExecutionPressureNotice.Decorate(original, notice, MaxProviderResponseBytes);
+        if (ReferenceEquals(original, decorated)) return null;
+        var projected = messages.ToArray();
+        projected[index] = messages[index].WithContent(decorated);
+        if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
+            return null;
+
+        // Optional telemetry may never cause context compaction, exhaust the
+        // provider budget, or turn a healthy base prompt into a provider outage.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline.Token));
+            if (metadata.Capability.ContextMaximum is not int maximum) return null;
+            var count = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(
+                provider, projected, HarnessToolChoice.Auto, tools,
+                new HarnessPromptMeasurementOptions(reasoningEffort), deadline.Token));
+            var reserved = (await settings.GetAsync(deadline.Token)).ReservedCompletionTokens;
+            var available = (long)maximum - count - reserved;
+            return available < 1 ? null : (projected, (int)Math.Min(admittedCompletionTokens, available));
+        }
+        catch (Exception error) when (error is ProviderUnavailableException or ProviderContextUnavailableException
+            or ProviderProtocolException or HttpRequestException or IOException or TimeoutException
+            || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
     private static async Task<int> CalculateCompletionAdmissionAsync(
         ProviderConfig provider,
         List<HarnessMessage> messages,
@@ -5749,7 +5922,7 @@ internal sealed class RunWorker(
         None,
         /// <summary>The server stopped under it.</summary>
         AfterInterruption,
-        /// <summary>Its execution environment was lost. Only once: a turn a recovery wake started does not resume again.</summary>
+        /// <summary>Its execution environment was lost. A recovery turn may continue again after recorded progress and a distinct interruption.</summary>
         AfterEnvironmentLoss
     }
 
@@ -5770,20 +5943,20 @@ internal sealed class RunWorker(
                 error = CASE
                     WHEN status = 'pending' THEN 'Run failed before this tool began.'
                     WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
-                    ELSE 'Run failed while this tool was executing.'
+                    ELSE @interrupted_tool
                 END,
                 provider_result_content = CASE
                     WHEN provider_turn_id IS NULL THEN provider_result_content
                     ELSE jsonb_build_object('error', CASE
                         WHEN status = 'pending' THEN 'Run failed before this tool began.'
                         WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
-                        ELSE 'Run failed while this tool was executing.'
+                        ELSE @interrupted_tool
                     END)::text
                 END
             WHERE run_id = @id AND owner_user_id = @owner AND status IN ('pending', 'running')
               AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.owner_user_id = @owner AND runs.status = 'running');
 
-            WITH disposition AS (
+            WITH RECURSIVE disposition AS (
                 SELECT EXISTS (
                     SELECT 1 FROM cron_job_runs
                     WHERE run_id=@id AND cancellation_requested_at IS NOT NULL
@@ -5795,7 +5968,20 @@ internal sealed class RunWorker(
                     error = CASE WHEN disposition.cancelled THEN NULL ELSE @error END
                 FROM disposition
                 WHERE id = @id AND owner_user_id = @owner AND status = 'running'
-                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
+                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status,
+                          execution_scope_id, autonomous_epoch
+            ), recovery_chain (id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch) AS (
+                SELECT id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch
+                FROM failed WHERE @environment_loss AND status='failed'
+                UNION
+                SELECT parent.id, parent.owner_user_id, parent.conversation_id, parent.execution_scope_id,
+                       parent.autonomous_epoch
+                FROM recovery_chain child
+                JOIN conversation_wakes wake ON wake.delivered_run_id=child.id AND wake.kind='runtime'
+                    AND wake.delivery_kind='turn' AND wake.owner_user_id=child.owner_user_id
+                JOIN runs parent ON parent.id=wake.source_id AND parent.owner_user_id=child.owner_user_id
+                    AND parent.conversation_id=child.conversation_id AND parent.execution_scope_id=child.execution_scope_id
+                    AND parent.autonomous_epoch=child.autonomous_epoch AND parent.status='failed'
             ), recovery_wakes AS (
                 INSERT INTO conversation_wakes (
                     id, owner_user_id, conversation_id, kind, source_id,
@@ -5805,12 +5991,43 @@ internal sealed class RunWorker(
                 FROM failed
                 WHERE @resume AND status='failed'
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=failed.id)
-                  -- Bounded to one resume: a repeatable loss (the same command exhausting memory again) ends here. Only a
-                  -- turn a recovery wake started counts ('turn' deliveries are autonomous, so their source is a failed run);
-                  -- a passive runtime notice handed to an ordinary turn at a boundary does not.
-                  AND (NOT @once OR NOT EXISTS (SELECT 1 FROM conversation_wakes prior
+                  -- A passive runtime notice does not make a turn a recovery attempt. An autonomous
+                  -- recovery must record successful work before losing a different, identifiable command.
+                  AND (NOT @environment_loss OR NOT EXISTS (
+                      SELECT 1 FROM conversation_wakes prior
                       WHERE prior.delivered_run_id=failed.id AND prior.delivery_kind='turn'
-                        AND prior.owner_user_id=failed.owner_user_id AND prior.kind='runtime'))
+                        AND prior.owner_user_id=failed.owner_user_id AND prior.kind='runtime'
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM LATERAL (
+                                SELECT min(command) AS command, min(started_at) AS started_at
+                                FROM tool_executions
+                                WHERE owner_user_id=failed.owner_user_id AND run_id=failed.id
+                                  AND provider_tool_name='exec' AND error=@interrupted_tool
+                                HAVING count(*)=1
+                            ) current_loss
+                            CROSS JOIN LATERAL (
+                                SELECT min(command) AS command
+                                FROM tool_executions
+                                WHERE owner_user_id=failed.owner_user_id AND run_id=prior.source_id
+                                  AND provider_tool_name='exec' AND error=@interrupted_tool
+                                HAVING count(*)=1
+                            ) previous_loss
+                            WHERE current_loss.command COLLATE "C" <> previous_loss.command COLLATE "C"
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM recovery_chain ancestor
+                                  JOIN tool_executions earlier ON earlier.run_id=ancestor.id AND earlier.owner_user_id=ancestor.owner_user_id
+                                  WHERE ancestor.id<>failed.id AND earlier.provider_tool_name='exec'
+                                    AND earlier.error=@interrupted_tool
+                                    AND earlier.command COLLATE "C"=current_loss.command COLLATE "C"
+                              )
+                              AND EXISTS (
+                                  SELECT 1 FROM tool_executions progress
+                                  WHERE progress.owner_user_id=failed.owner_user_id AND progress.run_id=failed.id
+                                    AND progress.status='succeeded' AND progress.completed_at <= current_loss.started_at
+                              )
+                        )
+                  ))
                 ON CONFLICT (kind, source_id) DO NOTHING
             )
             UPDATE execution_scopes c
@@ -5830,7 +6047,8 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
         command.Parameters.AddWithValue("resume", resume != RunResume.None);
-        command.Parameters.AddWithValue("once", resume == RunResume.AfterEnvironmentLoss);
+        command.Parameters.AddWithValue("environment_loss", resume == RunResume.AfterEnvironmentLoss);
+        command.Parameters.AddWithValue("interrupted_tool", "Run failed while this tool was executing.");
         command.Parameters.AddWithValue("recovery_notice",
             resume == RunResume.AfterEnvironmentLoss ? EnvironmentLossRecoveryNotice : InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_failed", "Run failed while this MCP tool was executing. "

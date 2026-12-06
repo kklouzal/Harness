@@ -135,6 +135,7 @@ class AmbientCapture:
     preroll: deque = field(default_factory=lambda: deque(maxlen=AMBIENT_PREROLL_FRAMES))
     remainder: bytes = b""
     replay_frames: int = FIRMWARE_REPLAY_FRAMES
+    received_audio: bool = False
 
 
 @dataclass
@@ -277,9 +278,12 @@ class VoiceSession:
     def publish_ready(self):
         self.output({"type": "status", "state": "ready"})
         self.ready = True
-        if self.turn is not None and self.turn.phase == "pending":
-            self.publish_turn(self.turn)
-        elif self.turn is not None and self.turn.ambient is not None and self.turn.phase in {"capture", "ending"}:
+        turn = self.turn
+        if turn is None:
+            return
+        if turn.phase == "pending":
+            self.publish_turn(turn)
+        elif turn.phase in {"capture", "ending"} and turn.ambient is not None and turn.ambient.received_audio:
             self.set_listening(True)
 
     def publish_turn(self, turn):
@@ -299,8 +303,6 @@ class VoiceSession:
             ambient = AmbientCapture()
         self.turn = turn = Turn(deadline=self.loop.time() + TURN_TIMEOUT, ambient=ambient)
         self.set_timeout(turn, AMBIENT_IDLE_TIMEOUT if ambient is not None else CAPTURE_TIMEOUT)
-        if ambient is not None:
-            self.set_listening(True)
         # The pinned client sends VoiceAssistantResponse(port=0) for API audio.
         return 0
 
@@ -312,6 +314,11 @@ class VoiceSession:
             self.cancel(signal_device=True)
             return
         if turn.ambient is not None:
+            if not data:
+                return
+            if not turn.ambient.received_audio:
+                turn.ambient.received_audio = True
+                self.set_listening(True)
             speech = turn.speech
             if turn.append_ambient(data):
                 self.end_capture(turn)

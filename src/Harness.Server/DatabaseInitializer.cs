@@ -3554,7 +3554,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 50;
+    internal const int SchemaVersion = 54;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3583,7 +3583,7 @@ internal sealed class DatabaseInitializer(
 
     // A fresh schema (no version record and no tables), or one from OldestMigratableSchemaVersion up to this build's. A
     // database without a version record but with tables predates versioning; a newer one belongs to a newer build.
-    private static async Task RequireMigratableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    private static async Task<int> ReadMigratableVersionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
         // In the schema this migration creates in (the first on the search path), not one later on it. Two statements: a
         // query naming a table that exists nowhere fails when it is planned, whatever the branch.
@@ -3597,14 +3597,14 @@ internal sealed class DatabaseInitializer(
             await reader.ReadAsync(cancellationToken);
             (versioned, populated) = (reader.GetBoolean(0), reader.GetBoolean(1));
         }
-        if (!versioned && !populated) return; // Fresh.
+        if (!versioned && !populated) return 0; // Fresh.
         object? found = null;
         if (versioned)
         {
             await using var read = new NpgsqlCommand("SELECT version FROM harness_schema_version", connection, transaction);
             found = await read.ExecuteScalarAsync(cancellationToken);
         }
-        if (found is int version && version is >= OldestMigratableSchemaVersion and <= SchemaVersion) return;
+        if (found is int version && version is >= OldestMigratableSchemaVersion and <= SchemaVersion) return version;
         throw new InvalidOperationException(found is int newer && newer > SchemaVersion
             ? $"The database schema version is {newer}, newer than this build's {SchemaVersion}; nothing was migrated."
             : $"The database schema version is {(found is int older ? older : "absent")}, older than {OldestMigratableSchemaVersion}, "
@@ -3691,7 +3691,7 @@ internal sealed class DatabaseInitializer(
             guard.Parameters.AddWithValue("key", MigrationLockKey);
             await guard.ExecuteNonQueryAsync(cancellationToken);
         }
-        await RequireMigratableAsync(connection, transaction, cancellationToken);
+        var installedVersion = await ReadMigratableVersionAsync(connection, transaction, cancellationToken);
         await using var command = new NpgsqlCommand(BootstrapSql, connection, transaction);
         var runtimeDefaults = RuntimeSettingsDefaults.FromConfiguration(configuration);
         command.Parameters.AddWithValue(
@@ -3873,25 +3873,15 @@ internal sealed class DatabaseInitializer(
         // (MultiUserMemoryLookups.TeamRootSql), after schema 33's step.
         await using (var lookupTeamRoot = new NpgsqlCommand(MultiUserMemoryLookups.TeamRootSql, connection, transaction))
             await lookupTeamRoot.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 35: shadow scores of channel chatter and the unaddressed-message disposition detail
-        // (ChannelAddresseeScores.SchemaSql), after schema 34's step.
-        await using (var addresseeScores = new NpgsqlCommand(ChannelAddresseeScores.SchemaSql, connection, transaction))
-            await addresseeScores.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 36: a multi-user binding's Audience threshold and the "audience" live reason (ChannelAudienceAdmission.SchemaSql),
-        // after schema 35's step.
-        await using (var audienceThreshold = new NpgsqlCommand(ChannelAudienceAdmission.SchemaSql, connection, transaction))
-            await audienceThreshold.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 37: a score's roster source and crowd (AudienceRoster.SchemaSql), after schema 36's step.
-        await using (var audienceRoster = new NpgsqlCommand(AudienceRoster.SchemaSql, connection, transaction))
-            await audienceRoster.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 38: a score follows its event's text, retired with an edit and stripped of its labels with a delete
-        // (ChannelAddresseeScores.RetireSql), after schema 37's step.
-        await using (var retireScores = new NpgsqlCommand(ChannelAddresseeScores.RetireSql, connection, transaction))
-            await retireScores.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 39: an event the Audience threshold alone admitted says so (ChannelAudienceAdmission.AdmittedDetailSql),
-        // after schema 38's step.
-        await using (var audienceDetail = new NpgsqlCommand(ChannelAudienceAdmission.AdmittedDetailSql, connection, transaction))
-            await audienceDetail.ExecuteNonQueryAsync(cancellationToken);
+        // Schemas 35–39 supplied the score, threshold, roster, retirement and detail read by the final import.
+        // Once removed, the legacy schema must never be recreated by a repeated migration.
+        if (installedVersion < 52)
+        {
+            await using var legacyChatter = new NpgsqlCommand(LegacyChannelAddresseeSchema.ScoresSql
+                + LegacyChannelAdmissionSchema.AudienceThresholdSql + LegacyChannelAddresseeSchema.RosterSql
+                + LegacyChannelAddresseeSchema.RetireSql + LegacyChannelAdmissionSchema.AudienceDetailSql, connection, transaction);
+            await legacyChatter.ExecuteNonQueryAsync(cancellationToken);
+        }
         // Schema 40: an agent's gender (AgentGender.SchemaSql), after schema 39's step.
         await using (var agentGender = new NpgsqlCommand(AgentGender.SchemaSql, connection, transaction))
             await agentGender.ExecuteNonQueryAsync(cancellationToken);
@@ -3912,20 +3902,41 @@ internal sealed class DatabaseInitializer(
         // Schema 45: Dream chunk attempts for the self-tuning start budget (DreamSelfTuning.SchemaSql), after schema 44's step.
         await using (var dreamAttempts = new NpgsqlCommand(DreamSelfTuning.SchemaSql, connection, transaction))
             await dreamAttempts.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 46: a chatter score keeps only the live decision (ChannelAddresseeScores.LiveOnlySql), after schema 45's step.
-        await using (var liveOnlyScores = new NpgsqlCommand(ChannelAddresseeScores.LiveOnlySql, connection, transaction))
+        // Schema 46: a legacy chatter score keeps only the live decision.
+        if (installedVersion < 52)
+        {
+            await using var liveOnlyScores = new NpgsqlCommand(LegacyChannelAddresseeSchema.LiveOnlySql, connection, transaction);
             await liveOnlyScores.ExecuteNonQueryAsync(cancellationToken);
+        }
         // Schema 47: a team wait may name the members it waits for (SubagentSchema.WaitMembersSql), after schema 46's step.
         await using (var waitMembers = new NpgsqlCommand(SubagentSchema.WaitMembersSql, connection, transaction))
             await waitMembers.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 48: private voice devices and the captured per-run origin.
+        // Schema 48: store the overlap reported by the bridge with the voice inbox receipt.
+        await using (var voiceOverlap = new NpgsqlCommand(ChannelInboxStore.VoiceOverlapSchemaSql, connection, transaction))
+            await voiceOverlap.ExecuteNonQueryAsync(cancellationToken);
+        // Schemas 49–50 introduced separate voice decisions and SHA-256 scorer identities.
+        if (installedVersion < 52)
+        {
+            await using var legacySidechat = new NpgsqlCommand(LegacyChannelAdmissionSchema.VoiceScoresSql
+                + LegacyChannelAdmissionSchema.WeightDigestSql, connection, transaction);
+            await legacySidechat.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // Schema 51: retain the detected speech length of the original receipt.
+        await using (var voiceSpeech = new NpgsqlCommand(ChannelInboxStore.VoiceSpeechSchemaSql, connection, transaction))
+            await voiceSpeech.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 52: import decisions and binding enablement once, then drop the superseded model storage.
+        if (installedVersion < 52)
+        {
+            await using var modelCutover = new NpgsqlCommand(LegacyChannelAdmissionSchema.SourceRetirementSql
+                + SidechatSchema.RemoveAudienceSql, connection, transaction);
+            await modelCutover.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // Schema 53: private voice devices and deferred work bound to the authority that started it.
         await using (var voiceDevices = new NpgsqlCommand(
-            EsphomeVoiceStore.SchemaSql + ActiveMemoryCalibrationRequestSchema.VoiceDevicesSql, connection, transaction))
+            EsphomeVoiceStore.SchemaSql + ActiveMemoryCalibrationRequestSchema.VoiceDevicesSql
+                + EsphomeVoiceLineage.SchemaSql, connection, transaction))
             await voiceDevices.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 49: keep deferred work within the voice authority that started it.
-        await using (var voiceLineage = new NpgsqlCommand(EsphomeVoiceLineage.SchemaSql, connection, transaction))
-            await voiceLineage.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 50: existing voice devices stay on wake-word listening until their owner opts in.
+        // Schema 54: existing voice devices stay on wake-word listening until their owner opts in.
         await using (var voiceListening = new NpgsqlCommand(EsphomeVoiceStore.ListeningModeSql, connection, transaction))
             await voiceListening.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.

@@ -120,9 +120,9 @@ internal static class ProviderAuthenticationEndpoints
             {
                 var status = ProviderResultContract.Validate(
                     await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
-                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
+                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && (!status.Authenticated || status.Unresolved))
                     return Unavailable();
-                if (status.Authenticated)
+                if (status.Authenticated && !status.Unresolved)
                     await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             }
             return completion.State switch
@@ -162,9 +162,9 @@ internal static class ProviderAuthenticationEndpoints
             {
                 var status = ProviderResultContract.Validate(
                     await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
-                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
+                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && (!status.Authenticated || status.Unresolved))
                     return Unavailable();
-                if (status.Authenticated)
+                if (status.Authenticated && !status.Unresolved)
                     await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             }
             return completion.State switch
@@ -227,9 +227,9 @@ internal static class ProviderAuthenticationEndpoints
             {
                 var status = ProviderResultContract.Validate(
                     await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
-                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
+                if (completion.State == ProviderAuthenticationCompletionState.Succeeded && (!status.Authenticated || status.Unresolved))
                     return Unavailable();
-                if (status.Authenticated)
+                if (status.Authenticated && !status.Unresolved)
                     await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
             }
             return completion.State switch

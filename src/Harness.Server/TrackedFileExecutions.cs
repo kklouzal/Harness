@@ -2,7 +2,10 @@ using System.Diagnostics;
 
 internal sealed record ExecFileFence(Guid RuntimeInstanceId, long Generation);
 internal sealed record ExecFileRuntimeState(ExecFileFence Fence, bool Resetting, int Occupied, int Retained, int Capacity);
-internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId);
+internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId)
+{
+    internal const string ClosedCommandError = "Foreground execution scope is closed; no command was dispatched.";
+}
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
 internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null,
     bool PendingLiveOwner = false);
@@ -95,7 +98,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             if (scope is not null && (scope.AgentId == Guid.Empty || scope.RunId == Guid.Empty))
                 throw new ArgumentException("Foreground execution requires an agent/run scope.");
             if (scope is not null && _closedForegroundScopes.Contains(scope))
-                throw new InvalidOperationException("Foreground execution scope is closed; no command was dispatched.");
+                throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
             if (_entries.TryGetValue(executionId, out var previous))
             {
                 if (previous.CancelledBeforeDispatch) return previous.Completion.Task;

@@ -162,7 +162,7 @@ export type Agent = {
   systemPrompt: string
   /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
   stepLimit: number | null
-  /** The Audience threshold's third-person check in voice channels ("she"/"her" or "he"/"him"); null: not set, no check. */
+  /** Pronouns used to identify third-person references in voice; null when unset. */
   gender: 'female' | 'male' | null
 }
 
@@ -400,8 +400,10 @@ export type PendingSteering = {
 export type RunProviderWait = {
   /** When this run paused. */
   since: string
-  /** The provider answered; the run waits for a worker to continue. */
+  /** The provider answered and the run can continue after execution cleanup. */
   resuming: boolean
+  /** The previous attempt is still settling, or its execution environment must be retired. */
+  executionCleanup?: 'pending' | 'blocked'
   /** The provider outage's start; null once resuming. */
   outageSince: string | null
   /** The next probe; null once resuming. */
@@ -705,6 +707,8 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null
   coverage?: ConversationLiveCoverage
+  /** The server explicitly invalidates history when a change is not covered by the live window. */
+  targetedHistoryInvalidation?: true
   /** Coding conversations only (codingApi.decodeCodingSnapshot). */
   coding?: CodingSnapshot
   /** The conversation's listed subagents (subagents.ts); absent when none is listed. */

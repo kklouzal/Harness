@@ -857,6 +857,11 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
         internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
+        internal Func<Guid, CancellationToken, Task>? CloseScopeOverride { get; init; }
+        internal ExecutionPressure? Pressure { get; init; }
+        public Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) => Task.FromResult(Pressure);
+        internal List<Guid> CommandScopes { get; } = [];
+        private readonly HashSet<Guid> _closedScopes = [];
         public int CallCount { get; private set; }
         public Guid AgentId { get; private set; }
         public Guid InteractiveSessionId { get; } = Guid.NewGuid();
@@ -871,7 +876,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             Guid executionId,
             CancellationToken cancellationToken)
         {
+            if (_closedScopes.Contains(runId))
+                throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
             CallCount++;
+            CommandScopes.Add(runId);
             AgentId = root.AgentId;
             if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
@@ -916,7 +924,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
 
         public Task CloseInteractiveSessionsAsync(
-            Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+            Guid agentId, Guid runId, CancellationToken cancellationToken)
+        {
+            _closedScopes.Add(runId);
+            return CloseScopeOverride?.Invoke(runId, cancellationToken) ?? Task.CompletedTask;
+        }
 
         public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
             Task.CompletedTask;
@@ -966,12 +978,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             Task.CompletedTask;
     }
 
-    private sealed class StaticNativeContinuationCapability :
+    private sealed class StaticNativeContinuationCapability(Action? observed = null) :
         IProviderNativeContinuationCapability
     {
         public Task<string> GetContinuationScopeAsync(
             ProviderConfig provider,
-            CancellationToken cancellationToken) => Task.FromResult("test-scope");
+            CancellationToken cancellationToken)
+        {
+            observed?.Invoke();
+            return Task.FromResult("test-scope");
+        }
     }
 
     private static MemoryStore CreateMemoryStore(Fixture fixture, bool failEmbeddings = false, bool hangEmbeddings = false)
@@ -1356,7 +1372,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         bool supportsImageToolResults = false,
         bool supportsVideoToolResults = false,
         bool supportsSamplingSeed = false,
-        bool supportsAudioToolResults = false)
+        bool supportsAudioToolResults = false,
+        IReadOnlyList<string>? reasoningEfforts = null,
+        Action? modelSupportRead = null)
         : IProviderTurnExecutor
     {
         public string ProviderType => providerType;
@@ -1365,10 +1383,94 @@ public sealed partial class RunWorkerPostgreSqlTests
         public bool SupportsAudioToolResults => supportsAudioToolResults;
         public bool SupportsSamplingSeed => supportsSamplingSeed;
 
+        public Task<HarnessProviderModelSupport> GetModelSupportAsync(ProviderConfig provider, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            modelSupportRead?.Invoke();
+            return Task.FromResult(new HarnessProviderModelSupport(
+                SupportsImageToolResults, SupportsVideoToolResults, Audio: SupportsAudioToolResults,
+                ReasoningEfforts: reasoningEfforts));
+        }
+
         public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,
             HarnessTurnRequest request,
             CancellationToken cancellationToken) => execute(provider, request, cancellationToken);
+    }
+
+    public sealed class CodexRunAdmissionCases
+    {
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task MissingCodexThreadRebuildsOnlyBeforeTurnActivity(bool streamed)
+        {
+            var fixture = await CreateFixture();
+            const ProviderCapabilities capabilities = ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution;
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var workspace = Workspace(fixture);
+                var first = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, first,
+                    providerTurnExecutor: new DelegateTurnExecutor((_, _, _) => Task.FromResult(
+                        new HarnessTurnResult("old-thread", "first-turn", "Saved answer.", null, [],
+                            new(null, null, null), HarnessFinishReason.Completed))),
+                    providerCapabilities: capabilities);
+                var secondId = await QueueToolReplayContinuationAsync(fixture);
+                var second = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                Assert.Equal(secondId, second.Id);
+                var attempts = 0;
+                var executor = new DelegateTurnExecutor(async (_, request, _) =>
+                {
+                    if (++attempts == 1)
+                    {
+                        Assert.Equal("old-thread", request.ContinuationId);
+                        Assert.Single(request.Messages);
+                        if (streamed) await request.ContentDeltaCallback!("Already streamed.");
+                        throw new CodexContinuationMissingException();
+                    }
+                    Assert.Null(request.ContinuationId);
+                    Assert.Contains(request.Messages, item => item.Content == "Saved answer.");
+                    Assert.Equal("Continue after failed tool correction.", request.Messages[^1].Content);
+                    return new HarnessTurnResult("new-thread", "second-turn", "Recovered answer.", null, [],
+                        new(null, null, null), HarnessFinishReason.Completed);
+                });
+                Task ExecuteSecondAsync() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, second,
+                    providerTurnExecutor: executor, providerCapabilities: capabilities);
+                if (streamed)
+                    await Assert.ThrowsAsync<CodexContinuationMissingException>(ExecuteSecondAsync);
+                else
+                {
+                    await ExecuteSecondAsync();
+                    Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, second.Id, fixture.ConversationId)).Status);
+                }
+                Assert.Equal(streamed ? 1 : 2, attempts);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task AStaleSavedCodexEffortStopsBeforeNativeDispatch()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                var observed = new List<string>();
+                var executor = new DelegateTurnExecutor(
+                    (_, _, _) => throw new InvalidOperationException("Native dispatch must not run."),
+                    reasoningEfforts: ["low"], modelSupportRead: () => observed.Add("model"));
+                var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => ExecuteClaimedRunAsync(
+                    fixture.ConnectionString, null, Workspace(fixture), null, claim with { ProviderReasoningEffort = "high" },
+                    providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    providerNativeContinuation: new StaticNativeContinuationCapability(() => observed.Add("account"))));
+                Assert.Contains("Provider default", error.Message, StringComparison.Ordinal);
+                Assert.Equal(["account", "model"], observed);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
     }
 
     private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory

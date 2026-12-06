@@ -93,9 +93,9 @@ internal static class HarnessProviderLimits
     // production agent history, 4.3 for mixed code/docs/logs and at most 6.6 for
     // any single sampled file.
     internal const int MaxConversationContextContentBytes = 8_388_608;
-    // Native-continuation (Codex) transcript text. Its history is injected in one
-    // 1 MiB app-server message, and without a tokenizer its maintenance uses this
-    // as the explicitly labeled UTF-8 storage-pressure maximum.
+    // Native-continuation transcript text. Without a tokenizer its maintenance
+    // uses this as the explicitly labeled UTF-8 storage-pressure maximum. The
+    // Codex app-server measures the escaped JSON request separately.
     internal const int MaxNativeContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     // Serialized private/auxiliary requests (plain completions and their prompt

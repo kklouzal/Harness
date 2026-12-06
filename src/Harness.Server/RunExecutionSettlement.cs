@@ -11,7 +11,7 @@ internal sealed class RunExecutionSettlement
     internal const int MaximumDeletionLeases = PlaywrightSessionManager.MaximumSessions;
     private readonly SemaphoreSlim _claimGate = new(1, 1);
     private readonly OwnerRotation _claimRotation = new();
-    private readonly Dictionary<Guid, ClaimIdentity> _conversations = [];
+    private readonly Dictionary<Guid, Execution> _conversations = [];
     private readonly HashSet<DeletionOwner> _deletions = [];
     private int _pendingDeletionAdmissions;
     private bool _deletionAdmissionClosed;
@@ -33,7 +33,7 @@ internal sealed class RunExecutionSettlement
     }
     internal bool HoldsAgent(Guid agentId)
     {
-        lock (_conversations) return _conversations.Values.Any(claim => claim.AgentId == agentId);
+        lock (_conversations) return _conversations.Values.Any(execution => execution.Claim.AgentId == agentId);
     }
 
     internal async Task<Execution?> ClaimAsync(
@@ -68,9 +68,10 @@ internal sealed class RunExecutionSettlement
                     var claim = await RunWorker.ClaimAsync(connectionString, cancellationToken, excluded,
                         deletingAgents, deletingRoots, _claimRotation);
                     if (claim is null) return null;
+                    var execution = new Execution(this, claim, released);
                     lock (_conversations)
-                        _conversations.Add(claim.ConversationId, new(claim.AgentId, claim.Id));
-                    return new Execution(this, claim, released);
+                        _conversations.Add(claim.ConversationId, execution);
+                    return execution;
                 }
             }
             finally { _claimGate.Release(); }
@@ -257,9 +258,9 @@ internal sealed class RunExecutionSettlement
                 if (overlapping.Length != 0)
                     return new(overlapping.Any(lease => lease.RequiresRecovery)
                         ? DeletionAdmissionStatus.Unavailable : DeletionAdmissionStatus.Active);
-                if (wholeAgent && _conversations.Values.Any(claim => claim.AgentId == agentId))
+                if (wholeAgent && _conversations.Values.Any(execution => execution.Claim.AgentId == agentId))
                     return new(DeletionAdmissionStatus.Active);
-                guarded = wholeAgent ? [] : [.. _conversations.Where(pair => pair.Value.AgentId == agentId).Select(pair => pair.Key)];
+                guarded = wholeAgent ? [] : [.. _conversations.Where(pair => pair.Value.Claim.AgentId == agentId).Select(pair => pair.Key)];
                 roots = wholeAgent ? [] : [.. _deletions.Where(lease => lease.AgentId == agentId).Select(lease => lease.RootConversationId!.Value)];
                 recoveryRoots = wholeAgent ? [] : [.. _deletions.Where(lease => lease.AgentId == agentId && lease.RequiresRecovery).Select(lease => lease.RootConversationId!.Value)];
             }
@@ -429,15 +430,46 @@ internal sealed class RunExecutionSettlement
         }
     }
 
-    private sealed record GenerationQuarantine(Execution Execution, Guid OwnerUserId, Guid Generation, Func<Task>? Settled);
+    private sealed record GenerationQuarantine(
+        Execution Execution, Guid OwnerUserId, Guid Generation, Func<Task>? Settled, Action? NotifyChanged);
+
+    internal bool IsGenerationQuarantined(Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        lock (_quarantined)
+            return _quarantined.Any(item => item.OwnerUserId == ownerUserId
+                && item.Execution.Claim.ConversationId == conversationId && item.Execution.Claim.Id == runId);
+    }
+
+    internal bool HasGenerationQuarantine(Guid ownerUserId, Guid generation)
+    {
+        lock (_quarantined)
+            return _quarantined.Any(item => item.OwnerUserId == ownerUserId && item.Generation == generation);
+    }
+
+    internal (Guid OwnerUserId, Guid Generation)[] GenerationsAwaitingTermination()
+    {
+        lock (_quarantined)
+            return [.. _quarantined.Select(item => (item.OwnerUserId, item.Generation)).Distinct()];
+    }
+
+    internal bool IsCleanupPending(Guid ownerUserId, Guid conversationId, Guid runId)
+    {
+        Execution? execution;
+        lock (_conversations)
+            if (!_conversations.TryGetValue(conversationId, out execution)
+                || execution.Claim.OwnerUserId != ownerUserId || execution.Claim.Id != runId)
+                return false;
+        return execution.CleanupPending;
+    }
 
     /// <summary>
     /// A cleanup that failed on one lifecycle generation has only that generation left to fear: once its processes are proved gone
     /// (spec 13.5) nothing of the run can still be running, so its conversation can go on without restarting the server for everyone.
     /// </summary>
-    internal void QuarantineUntilGenerationEnds(Execution execution, Guid ownerUserId, Guid generation, Func<Task>? settled = null)
+    internal void QuarantineUntilGenerationEnds(Execution execution, Guid ownerUserId, Guid generation,
+        Func<Task>? settled = null, Action? notifyChanged = null)
     {
-        lock (_quarantined) _quarantined.Add(new(execution, ownerUserId, generation, settled));
+        lock (_quarantined) _quarantined.Add(new(execution, ownerUserId, generation, settled, notifyChanged));
     }
 
     /// <summary>Called only with the proof. Returns how many conversations this releases.</summary>
@@ -456,18 +488,28 @@ internal sealed class RunExecutionSettlement
             try { if (item.Settled is { } settled) await settled(); }
             catch (Exception failure) { (failures ??= []).Add(failure); }
             item.Execution.ReleaseProvedStopped();
+            try { item.NotifyChanged?.Invoke(); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
         }
         if (failures is not null) throw new AggregateException("Settling released runs failed.", failures);
         return ended.Length;
     }
 
-    private void Release(RunWorker.RunClaim claim, Action released)
+    internal Guid ForegroundScopeId(Guid conversationId, Guid runId)
     {
+        lock (_conversations)
+            return _conversations.TryGetValue(conversationId, out var current) && current.Claim.Id == runId
+                ? current.Identity.ForegroundScopeId : runId;
+    }
+
+    private void Release(Execution execution, Action released)
+    {
+        var claim = execution.Claim;
         TaskCompletionSource? capacity;
         lock (_conversations)
         {
             if (!_conversations.TryGetValue(claim.ConversationId, out var current)
-                || current != new ClaimIdentity(claim.AgentId, claim.Id))
+                || !ReferenceEquals(current, execution))
                 throw new InvalidOperationException("Run settlement no longer owns this conversation guard.");
             _conversations.Remove(claim.ConversationId);
             capacity = _capacityChanged;
@@ -477,7 +519,7 @@ internal sealed class RunExecutionSettlement
         released();
     }
 
-    private readonly record struct ClaimIdentity(Guid AgentId, Guid RunId);
+    internal readonly record struct ClaimIdentity(Guid AgentId, Guid RunId, Guid ForegroundScopeId);
 
     // One stable native owner survives distinct HTTP/controller lifetimes. The
     // record, pending context and controller are all bounded by the same eight
@@ -645,7 +687,12 @@ internal sealed class RunExecutionSettlement
         private bool _cleanupFailed;
         private bool _released;
         internal RunWorker.RunClaim Claim { get; } = claim;
+        // Pausing permanently fences the previous attempt. A resumed claim must
+        // never reopen it, since requests from the previous attempt can arrive late.
+        internal ClaimIdentity Identity { get; } = new(claim.AgentId, claim.Id,
+            claim.ResumeStateJson is null ? claim.Id : Guid.NewGuid());
         internal bool OwnedBy(RunExecutionSettlement candidate) => ReferenceEquals(owner, candidate);
+        internal bool CleanupPending { get { lock (_gate) return _cleanupPending && !_cleanupConfirmed; } }
 
         internal void BeginCleanup()
         {
@@ -667,7 +714,7 @@ internal sealed class RunExecutionSettlement
                 _cleanupConfirmed = true;
                 release = ReleaseReadyLocked();
             }
-            if (release) owner.Release(Claim, released);
+            if (release) owner.Release(this, released);
         }
 
         // Cleared by proof that nothing of the run can still be running: its generation's processes ended, or it never
@@ -682,7 +729,7 @@ internal sealed class RunExecutionSettlement
                 _cleanupConfirmed = true;
                 release = ReleaseReadyLocked();
             }
-            if (release) owner.Release(Claim, released);
+            if (release) owner.Release(this, released);
         }
 
         internal void RetainAfterCleanupFailure()
@@ -710,7 +757,7 @@ internal sealed class RunExecutionSettlement
                 _disposed = true;
                 release = ReleaseReadyLocked();
             }
-            if (release) owner.Release(Claim, released);
+            if (release) owner.Release(this, released);
         }
     }
 }

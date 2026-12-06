@@ -12,8 +12,8 @@ internal static class ChannelAgentNameMatcher
 
     /// <summary>
     /// Whether the text calls the agent by name ("Only respond when named", docs/channels.md#only-when-addressed): the name
-    /// is present (<see cref="IsPresent"/>, with its equivalences) and Audience's rules read it as a call
-    /// (<see cref="AudienceRules.NameUse"/>, guide 0.3: at the start, after a greeting or lead-in, set off by commas, or at
+    /// is present (<see cref="IsPresent"/>, with its equivalences) and the name cue rules read it as a call
+    /// (<see cref="ChannelNameCueRules.NameUse"/>, guide 0.3: at the start, after a greeting or lead-in, set off by commas, or at
     /// the end after a comma). "tell Claudia", "Claudia's idea" and "talking to Claudia" are mentions. The forms tried are
     /// the name as written and without its punctuation. A name whose letters the reference's a-z reading would lose
     /// ("Élise") is read with every script's letters; a name it cannot read at all (punctuation only) counts as called
@@ -68,7 +68,7 @@ internal static class ChannelAgentNameMatcher
                 var word = transcript[start..index];
                 start = -1;
                 if (IsSpeechVariant(word, agentName)
-                    && AudienceRules.NameUse(word, transcript, word.Any(character => character > 0x7F)) == AudienceRules.Call)
+                    && ChannelNameCueRules.NameUse(word, transcript, word.Any(character => character > 0x7F)) == ChannelNameCueRules.Call)
                     return true;
             }
             index += width;
@@ -118,10 +118,10 @@ internal static class ChannelAgentNameMatcher
         foreach (var form in plain.Length > 0 && plain != agentName ? [agentName, plain] : new[] { agentName })
         {
             var unicode = form.Any(character => character > 0x7F && char.IsLetterOrDigit(character));
-            switch (AudienceRules.NameUse(form, transcript, unicode))
+            switch (ChannelNameCueRules.NameUse(form, transcript, unicode))
             {
-                case AudienceRules.Call: return ChannelNameUse.Called;
-                case AudienceRules.Mention: read = true; break;
+                case ChannelNameCueRules.Call: return ChannelNameUse.Called;
+                case ChannelNameCueRules.Mention: read = true; break;
             }
         }
         return read ? ChannelNameUse.Mentioned : ChannelNameUse.Called;

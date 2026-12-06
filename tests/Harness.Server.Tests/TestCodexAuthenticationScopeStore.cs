@@ -77,7 +77,7 @@ internal sealed class TestCodexAuthenticationScopeStore : ICodexAuthenticationSc
             return Task.FromResult(attempt);
         }
     }
-    public Task CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome)
+    public Task<long> CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome)
     {
         lock (_gate)
         {
@@ -85,7 +85,7 @@ internal sealed class TestCodexAuthenticationScopeStore : ICodexAuthenticationSc
             if (outcome == CodexAuthenticationOutcome.Succeeded) { _generation++; _pending = null; }
             else if (outcome == CodexAuthenticationOutcome.Unchanged) _pending = attempt.PreviousPending;
             _active = null;
-            return Task.CompletedTask;
+            return Task.FromResult(_generation);
         }
     }
 }

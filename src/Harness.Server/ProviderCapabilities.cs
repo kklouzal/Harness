@@ -220,12 +220,55 @@ internal interface IProviderSpeechToTextCapability
 internal sealed record ProviderTextToSpeechRequest(
     string Text,
     string? Voice = null,
-    string? ContextId = null);
+    string? ContextId = null,
+    ProviderZonosExpression? Expression = null,
+    double? OutputGain = null);
+
+internal readonly record struct VoiceSynthesisDecision(ProviderZonosExpression? Expression, double? OutputGain);
+
+[Flags]
+internal enum VoiceSynthesisControls
+{
+    None = 0,
+    Expression = 1,
+    OutputGain = 2,
+}
+
+/// <summary>Optional native Zonos strengths. An omitted value lets the provider use its default.</summary>
+internal sealed record ProviderZonosExpression(
+    double? Valence = null,
+    double? Arousal = null,
+    double? Projection = null,
+    double? Pace = null,
+    double? Chatty = null,
+    double? Lively = null,
+    double? Hesitant = null,
+    double? Happy = null,
+    double? Sad = null,
+    double? Calm = null,
+    double? Angry = null,
+    double? Scared = null,
+    double? Confused = null)
+{
+    internal bool HasValues => Valence.HasValue || Arousal.HasValue || Projection.HasValue || Pace.HasValue
+        || Chatty.HasValue || Lively.HasValue || Hesitant.HasValue || Happy.HasValue || Sad.HasValue
+        || Calm.HasValue || Angry.HasValue || Scared.HasValue || Confused.HasValue;
+
+    internal bool IsValid => InRange(Valence, -1) && InRange(Arousal, -1) && InRange(Projection, -1) && InRange(Pace, -1)
+        && InRange(Chatty, -1) && InRange(Lively, -1) && InRange(Hesitant, -1)
+        && InRange(Happy, 0) && InRange(Sad, 0) && InRange(Calm, 0) && InRange(Angry, 0)
+        && InRange(Scared, 0) && InRange(Confused, 0);
+
+    // Ordered comparisons reject NaN and both infinities as well as values outside the axis range.
+    private static bool InRange(double? value, double minimum) =>
+        value is not { } strength || strength >= minimum && strength <= 1;
+}
 
 internal sealed record ProviderSpeechAudio(
     string MediaType,
     int? SampleRate = null,
-    int? ChannelCount = null);
+    int? ChannelCount = null,
+    bool? OutputGainAcknowledged = null);
 
 internal static class ProviderSpeechContract
 {
@@ -255,7 +298,9 @@ internal static class ProviderSpeechContract
             || request.Text.Length > MaxTextCharacters
             || request.Text != request.Text.Trim()
             || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength)
-            || !ProviderResultContract.ValidOptionalText(request.ContextId, MaxContextIdLength))
+            || !ProviderResultContract.ValidOptionalText(request.ContextId, MaxContextIdLength)
+            || request.Expression is { IsValid: false }
+            || (request.OutputGain is { } gain && !(gain >= 0 && gain <= 1)))
             throw new ArgumentException("Text-to-speech input is invalid.", nameof(request));
         return request;
     }

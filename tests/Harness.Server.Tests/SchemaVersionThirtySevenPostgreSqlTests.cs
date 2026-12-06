@@ -36,6 +36,7 @@ public sealed class SchemaVersionThirtySevenPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema37-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
 
         var (agent, account, conversation, binding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
@@ -91,11 +92,12 @@ public sealed class SchemaVersionThirtySevenPostgreSqlTests
             Assert.Contains($"version is 36 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
-        // Up again, twice: the old rows have no roster and the catalog is a fresh schema's.
+        // Up again, twice: all four actual reasons survive without roster data.
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_addressee_scores WHERE roster_source IS NOT NULL"));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT to_regclass('channel_addressee_scores') IS NULL"));
+        Assert.Equal(4L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_chatter_history WHERE live_reason='call'"));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 }

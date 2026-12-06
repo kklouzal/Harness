@@ -91,7 +91,9 @@ public sealed class RunLoopPolicyTests
             Assert.True(delays.Distinct().Count() > 32, "jitter spreads retries across runs and positions");
             Assert.Equal(delays, Enumerable.Range(0, 64).Select(position => ProviderTransientRetry.Backoff(Run, position, attempt)));
         }
-        Assert.NotEqual(ProviderTransientRetry.Backoff(Run, 3, 2), ProviderTransientRetry.Backoff(Guid.NewGuid(), 3, 2));
+        // These fixed runs occupy different millisecond buckets. Random runs can legitimately collide.
+        var otherRun = Guid.Parse("8e0a7f2c-3d1b-4c55-9a6e-0b7d2f4c1a94");
+        Assert.NotEqual(ProviderTransientRetry.Backoff(Run, 3, 2), ProviderTransientRetry.Backoff(otherRun, 3, 2));
     }
 
     [Fact]

@@ -165,6 +165,9 @@ builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();
+builder.Services.AddSingleton<VoiceExpressionSelector>();
+builder.Services.AddHttpClient(VoiceExpressionSelector.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
 builder.Services.AddSingleton<Automatic1111Transport>();
 builder.Services.AddSingleton<GradioAudioTransport>();
 builder.Services.AddSingleton<LlamaCppRerankTransport>();
@@ -267,11 +270,9 @@ builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
     sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>());
-builder.Services.AddSingleton(sp => AudienceModelHost.FromConfiguration(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
-builder.Services.AddSingleton<IAudienceLiveModel, AudienceLiveModel>();
-builder.Services.AddSingleton<ChannelAudienceAdmission>();
-builder.Services.AddSingleton<ChannelAddresseeShadowWorker>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelAddresseeShadowWorker>());
+builder.Services.AddSingleton<VoiceSidechatAdmission>();
+builder.Services.AddSingleton<ChannelReplyAdmission>();
+builder.Services.AddSingleton<ChannelChatterNotifier>();
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelActivityWorker>();

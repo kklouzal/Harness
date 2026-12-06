@@ -50,10 +50,11 @@ the utterance. The socket sends `TTS_START`, `TTS_END`, and `RUN_END` to play a
 reply. LibreEcho confirms playback after draining the speaker.
 
 Continuous listening also requires LibreEcho's `esphome_server_wake` setting.
-When the unmuted device requests an ambient stream, the bridge reports
-`listening` and accepts API audio. It discards the first second of samples to
-exclude the device's replay from its microphone ring buffer. While looking for
-speech it holds only 300 ms of rolling pre-roll plus an incomplete 20 ms frame.
+When the unmuted device requests an ambient stream, the bridge accepts API
+audio and reports `listening` on the first valid chunk with samples. It discards
+the first second of samples to exclude the device's replay from its microphone
+ring buffer. Before speech onset, the bridge keeps up to 300 ms of rolling
+pre-roll plus an incomplete 20 ms frame.
 The bridge requests EOS after 900 ms of trailing silence or at the 20-second
 utterance limit. The bridge sends an utterance only after the end marker for its
 request. A native stop or a spontaneous end marker discards the capture.

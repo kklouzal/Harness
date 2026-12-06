@@ -54,7 +54,7 @@ try {
   const configuration = source
     .replace(/^\s*(listen 8443 ssl|http2 on|ssl_protocols [^;]+|include \/run\/harness-tls\/tls-active\.conf);$/gm, '')
     .replace('listen 80;', `listen 127.0.0.1:${port};`)
-    .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
+    .replaceAll('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace('/run/harness-proxy-key.conf', proxyKeyConfiguration)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
     .replace('/usr/share/nginx/html', path.join(repository, 'web/dist'));

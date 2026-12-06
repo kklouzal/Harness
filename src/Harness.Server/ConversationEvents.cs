@@ -24,6 +24,7 @@ internal static class ConversationEvents
         AssistantDeltaBroadcaster deltaBroadcaster,
         SseBaselineIdGenerator baselineIds,
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILoggerFactory loggerFactory)
     {
@@ -47,7 +48,9 @@ internal static class ConversationEvents
             return;
         }
         var liveWindow = liveWindowValue == "true";
-        using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
+        var targetedHistory = liveWindow && context.Request.Query.TryGetValue("targetedHistory", out var targetedValue)
+            && targetedValue.Count == 1 && targetedValue[0] == "true";
+        using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId, trackDurableToolChanges: targetedHistory);
         if (subscription is null)
         {
             await ApiErrors.WriteAsync(
@@ -93,6 +96,7 @@ internal static class ConversationEvents
                     currentIdentity.User.Id,
                     queryPlan,
                     ownerRuntimes,
+                    settlement,
                     schedulingPolicy,
                     logger,
                     cancellationToken);
@@ -110,7 +114,7 @@ internal static class ConversationEvents
             }
 
             ReadOnlyMemory<byte> serialized;
-            try { (snapshot, serialized) = PrepareSnapshot(snapshot); }
+            try { (snapshot, serialized) = PrepareSnapshot(snapshot with { TargetedHistoryInvalidation = targetedHistory ? true : null }); }
             catch (SnapshotTransportLimitException)
             {
                 await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
@@ -204,19 +208,22 @@ internal static class ConversationEvents
                 {
                     await pendingDurableStateChange;
                     pendingDurableStateChange = null;
+                    var changedTools = targetedHistory ? subscription.TakeChangedTools() : null;
+                    if (changedTools is { Length: 0 }) continue;
                     var current = await ReadSnapshotAsync(
                         connectionString,
                         conversationId,
                         currentIdentity.User.Id,
                         queryPlan,
                         ownerRuntimes,
+                        settlement,
                         schedulingPolicy,
                         logger,
                         cancellationToken,
                         snapshot.InteractiveSessions);
                     if (current is null) break;
 
-                    var prepared = PrepareSnapshot(current);
+                    var prepared = PrepareSnapshot(current with { TargetedHistoryInvalidation = snapshot.TargetedHistoryInvalidation });
                     current = prepared.Snapshot;
                     var currentSerialized = prepared.Serialized;
                     if (!currentSerialized.Span.SequenceEqual(serialized.Span))
@@ -229,7 +236,8 @@ internal static class ConversationEvents
                     // Publish the window first, then invalidate history: the canonical
                     // reads start after this durable view rather than racing its delivery.
                     // Partial windows cannot attest older simultaneous edits/deletions.
-                    if (current.Coverage is { HistoryComplete: false })
+                    if (current.Coverage is { HistoryComplete: false }
+                        && (!targetedHistory || NeedsHistoryRepair(changedTools, current.ToolExecutions)))
                         await WriteEventAsync(context.Response, "conversation-history-invalidated",
                             JsonSerializer.SerializeToUtf8Bytes(new { conversationId }, JsonOptions), cancellationToken);
                     snapshot = current;
@@ -283,6 +291,8 @@ internal static class ConversationEvents
                 {
                     var interactiveSessions = await TryListInteractiveSessionsAsync(
                         ownerRuntimes,
+                        settlement,
+                        conversationId,
                         connectionString,
                         currentIdentity.User.Id,
                         snapshot.AgentId,
@@ -348,6 +358,14 @@ internal static class ConversationEvents
         try { await task; }
         catch (OperationCanceledException canceled) when (owner.IsCancellationRequested && canceled.CancellationToken == owner) { }
         catch (ChannelClosedException closed) when (closed.InnerException is null) { }
+    }
+
+    internal static bool NeedsHistoryRepair(Guid[]? changedTools, IReadOnlyList<ToolExecutionResponse> visibleTools)
+    {
+        // A missing tool row may have been shed by a row or byte limit, or
+        // displaced when its run ended. Only a transmitted receipt proves coverage.
+        if (changedTools is null) return true;
+        return changedTools.Any(id => !visibleTools.Any(tool => tool.Id == id));
     }
 
     // Reflection-based .NET 10 stream serialization flushes between properties
@@ -755,6 +773,7 @@ internal static class ConversationEvents
         Guid ownerUserId,
         SnapshotQueryPlan queryPlan,
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILogger logger,
         CancellationToken cancellationToken,
@@ -826,7 +845,7 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            runs.Add(RunResponse.Read(reader));
+            runs.Add(RunResponse.Read(reader, settlement: settlement));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -898,7 +917,7 @@ internal static class ConversationEvents
         }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
-            ownerRuntimes, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
+            ownerRuntimes, settlement, conversationId, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
         var interactiveSessions = listedInteractiveSessions
             ?? interactiveFallback
             ?? [];
@@ -938,6 +957,8 @@ internal static class ConversationEvents
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
         IOwnerRuntimes ownerRuntimes,
+        RunExecutionSettlement settlement,
+        Guid conversationId,
         string connectionString,
         Guid ownerUserId,
         Guid agentId,
@@ -951,9 +972,12 @@ internal static class ConversationEvents
         try
         {
             // Passive: a stopped environment has no sessions to report, and this never starts one.
+            var scopeId = settlement.ForegroundScopeId(conversationId, activeRun.Id);
             IReadOnlyList<InteractiveSessionSummary> harness = ownerRuntimes.TryRunning(ownerUserId) is { } runtime
-                ? await runtime.ListInteractiveSessionsAsync(agentId, activeRun.Id, cancellationToken)
+                ? await runtime.ListInteractiveSessionsAsync(agentId, scopeId, cancellationToken)
                 : [];
+            if (scopeId != activeRun.Id)
+                harness = harness.Select(session => session with { RunId = activeRun.Id }).ToArray();
             var devices = await DeviceTerminals.ListAsync(connectionString, ownerUserId, agentId, activeRun.Id, cancellationToken);
             return devices.Count == 0 ? harness : [.. harness, .. devices];
         }
@@ -1011,7 +1035,9 @@ internal static class ConversationEvents
         [property: System.Text.Json.Serialization.JsonIgnore]
         DateTime ServerTime,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        LiveCoverage? Coverage);
+        LiveCoverage? Coverage,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        bool? TargetedHistoryInvalidation = null);
 
     private sealed record LiveCoverage(bool MessagesComplete, bool ReasoningComplete, bool RunsComplete, bool ToolsComplete, bool CompactionsComplete)
     {

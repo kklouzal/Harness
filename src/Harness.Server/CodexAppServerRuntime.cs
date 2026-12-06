@@ -326,14 +326,29 @@ internal sealed class CodexAppServerRuntime(
             }
             else
             {
-                var resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
-                    CodexAppServerProtocol.ThreadResumeMethod,
-                    new CodexAppServerProtocol.ThreadResumeParams(
-                        ThreadId: RequireId(execution.ThreadId, "thread"),
-                        Cwd: execution.Cwd,
-                        Model: execution.Model,
-                        ModelProvider: execution.ModelProvider,
-                        Config: IsolatedThreadConfig), executionTimeout, cancellationToken);
+                var requestedThread = RequireId(execution.ThreadId, "thread");
+                CodexAppServerProtocol.ThreadResumeResponse resumed;
+                try
+                {
+                    resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
+                        CodexAppServerProtocol.ThreadResumeMethod,
+                        new CodexAppServerProtocol.ThreadResumeParams(
+                            ThreadId: requestedThread,
+                            Cwd: execution.Cwd,
+                            Model: execution.Model,
+                            ModelProvider: execution.ModelProvider,
+                            Config: IsolatedThreadConfig,
+                            // Codex restores its own history even when the response
+                            // is metadata-only. Harness has no use for the echoed turns.
+                            ExcludeTurns: true), executionTimeout, cancellationToken);
+                }
+                catch (CodexAppServerRemoteException failure) when (failure.Code == -32600
+                    && string.Equals(failure.ExactMessage, $"no rollout found for thread id {requestedThread}", StringComparison.Ordinal))
+                {
+                    // The pinned app-server refuses this resume before a turn or tool callback can start.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new CodexContinuationMissingException(failure);
+                }
                 threadId = RequireMatchingId(resumed.Thread?.Id, execution.ThreadId, "resumed thread");
                 nativeModel = RequireBoundedId(resumed.Model, "model", ProviderConfig.MaxModelLength);
                 nativeCwd = RequireNativeCwd(resumed.Cwd);
@@ -1515,3 +1530,6 @@ internal sealed class CodexAppServerRuntime(
         catch { }
     }
 }
+
+internal sealed class CodexContinuationMissingException(Exception? inner = null)
+    : CodexAppServerProtocolException("The saved Codex continuation is unavailable.", inner);

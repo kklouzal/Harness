@@ -442,6 +442,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
+  const [expandTools, setExpandTools] = useState(false)
   const [showInjections, setShowInjections] = useState(false)
   // Show channel chatter: on unless this account turned it off in this browser; offered only where the conversation has it.
   const { session: accountSession } = useAccountSession()
@@ -1306,6 +1307,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolOutput(toolOutputLoader)
     let stopEvents = () => {}
     let receivedSnapshot = false
+    let receivedConnectionSnapshot = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     let invalidSnapshots = 0
@@ -1455,15 +1457,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
       receivedSnapshot = true
       // The first read checks a snapshot that arrives during it when it lands (the snapshot waits for it), and so does
-      // a later read for a complete one: its rows are compared with what the read returned. Only a partial window
-      // cannot vouch for older rows the read may predate, so it asks for another read.
+      // a later read for a complete one. A partial connection baseline can miss older changes from before the
+      // subscription. After it, a server advertising targeted invalidation explicitly signals uncovered changes.
       if (historyReadInFlight) {
-        if (snapshot.coverage?.historyComplete === false) historyReadRequested = true
-        else if (!loadState.initialRestPending) {
+        if (snapshot.coverage?.historyComplete === false) {
+          if (!receivedConnectionSnapshot || snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+        } else if (!loadState.initialRestPending) {
           if (snapshot.coverage?.historyComplete === true) completeSnapshotDuringRead = snapshot
           else historyReadRequested = true
         }
       }
+      receivedConnectionSnapshot = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
@@ -1549,7 +1553,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
       // Older succeeded tool rows arrive with output sizes; their output is read on demand.
-      sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
         events.addEventListener('server-time', (event) => {
@@ -1590,6 +1594,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
       () => {
         liveConnected = true
+        receivedConnectionSnapshot = false
         resetPartial()
         // A reconnect may have missed any number of durable notifications, including
         // mutations outside the newly visible suffix. Reload once, with coalescing.
@@ -3974,7 +3979,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           conversationId={selectedConversation.id} revision={`${latestRun.id}:${latestRun.status}`} />}
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
-          expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} showInjections={showInjections} />
+          expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} />
         : <McpLiveContext.Provider value={mcpLive}><div
           className="messages"
           ref={chatHistory.scrollerRef}
@@ -4020,6 +4025,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               editTurn={activeRun || pendingCompaction || queueBlocksIdleActions || editedQueuedTurn || sendingTurnEdit
                 ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
+              expandTools={expandTools}
               injections={showInjections ? contextInjections : null}
               chatter={chatterSource}
               olderRowsHidden={chatHistory.hasOlder}
@@ -4037,6 +4043,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ChatLiveTail
               assistantName={conversationAgentName}
               expandReasoningBlocks={expandReasoningBlocks}
+              expandTools={expandTools}
               latestFailedCompaction={latestFailedCompaction}
               maintenanceFailures={maintenanceFailures}
               conversationId={selectedConversationId}
@@ -4087,7 +4094,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         </>}
         {selectedConversation && shownSubagent && <div className="subagent-transcript-footer">
           <SubagentReadOnlyNote />
-          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
+          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} setExpandTools={setExpandTools} setExpandReasoningBlocks={setExpandReasoningBlocks}
             setShowInjections={setShowInjections} showInjections={showInjections} />
         </div>}
         {selectedConversation && !shownSubagent && <ChatComposer
@@ -4133,6 +4140,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           retryFailedQueuedTurn={stableRetryFailedQueuedTurn}
           selectedConversationId={selectedConversationId}
           setComposerDrafts={setComposerDrafts}
+          expandTools={expandTools}
+          setExpandTools={setExpandTools}
           setExpandReasoningBlocks={setExpandReasoningBlocks}
           setShowInjections={setShowInjections}
           showInjections={showInjections}

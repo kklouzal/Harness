@@ -21,9 +21,10 @@ internal interface INativeProviderMetadata
 {
     Task<NativeAccountMetadata?> ReadAsync(Guid owner, string kind, CancellationToken cancellationToken);
     Task SaveAccountAsync(Guid owner, string kind, NativeAuthStatusReply status, DateTimeOffset verifiedAt, CancellationToken cancellationToken);
-    Task SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long? authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken);
+    Task<bool> SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken);
     /// <summary>A check could not finish. What the last good one learned stays, flagged as possibly out of date.</summary>
-    Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken);
+    Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken,
+        DateTimeOffset? notNewerThan = null, long? generation = null);
     /// <summary>The account was erased: nothing about it remains here but the fact and its new generation.</summary>
     Task SaveErasedAsync(Guid owner, string kind, long? authGeneration, DateTimeOffset verifiedAt, CancellationToken cancellationToken);
 }
@@ -56,6 +57,16 @@ internal sealed class NativeProviderMetadataStore(IConfiguration configuration) 
 {
     private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
+    // Account generations supersede timestamps when both observations prove
+    // their epochs. Ordering by observation start protects same-epoch changes
+    // and an unresolved observation whose generation cannot be attributed.
+    private const string IsCurrentObservation = """
+        CASE WHEN native_provider_metadata.auth_generation IS NOT NULL AND EXCLUDED.auth_generation IS NOT NULL
+            AND native_provider_metadata.auth_generation <> EXCLUDED.auth_generation
+        THEN native_provider_metadata.auth_generation < EXCLUDED.auth_generation
+        ELSE native_provider_metadata.account_verified_at IS NULL OR native_provider_metadata.account_verified_at <= EXCLUDED.account_verified_at END
+        """;
+
     public async Task<NativeAccountMetadata?> ReadAsync(Guid owner, string kind, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, cancellationToken);
@@ -87,15 +98,22 @@ internal sealed class NativeProviderMetadataStore(IConfiguration configuration) 
     public async Task SaveAccountAsync(Guid owner, string kind, NativeAuthStatusReply status, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             INSERT INTO native_provider_metadata (owner_user_id, native_kind, authenticated, account_type, display_identifier, plan_type,
                 auth_generation, auth_unresolved, account_verified_at)
             VALUES (@owner, @kind, @authenticated, @type, @identifier, @plan, @generation, @unresolved, @at)
             ON CONFLICT (owner_user_id, native_kind) DO UPDATE SET
                 authenticated=EXCLUDED.authenticated, account_type=EXCLUDED.account_type, display_identifier=EXCLUDED.display_identifier,
                 plan_type=EXCLUDED.plan_type, auth_generation=EXCLUDED.auth_generation, auth_unresolved=EXCLUDED.auth_unresolved,
-                account_verified_at=EXCLUDED.account_verified_at, refresh_failed=FALSE
-            WHERE native_provider_metadata.account_verified_at IS NULL OR native_provider_metadata.account_verified_at <= EXCLUDED.account_verified_at
+                account_verified_at=EXCLUDED.account_verified_at, refresh_failed=FALSE,
+                catalog_auth_generation=CASE
+                    WHEN NOT EXCLUDED.authenticated OR EXCLUDED.auth_unresolved
+                        OR native_provider_metadata.auth_generation IS DISTINCT FROM EXCLUDED.auth_generation
+                        OR native_provider_metadata.account_type IS DISTINCT FROM EXCLUDED.account_type
+                        OR native_provider_metadata.display_identifier IS DISTINCT FROM EXCLUDED.display_identifier
+                        OR native_provider_metadata.plan_type IS DISTINCT FROM EXCLUDED.plan_type
+                    THEN NULL ELSE native_provider_metadata.catalog_auth_generation END
+            WHERE {IsCurrentObservation}
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("kind", kind);
@@ -109,48 +127,54 @@ internal sealed class NativeProviderMetadataStore(IConfiguration configuration) 
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long? authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
+    public async Task<bool> SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            INSERT INTO native_provider_metadata (owner_user_id, native_kind, models, catalog_auth_generation, catalog_image, catalog_verified_at)
-            VALUES (@owner, @kind, @models::jsonb, @generation, @image, @at)
-            ON CONFLICT (owner_user_id, native_kind) DO UPDATE SET
-                models=EXCLUDED.models, catalog_auth_generation=EXCLUDED.catalog_auth_generation,
-                catalog_image=EXCLUDED.catalog_image, catalog_verified_at=EXCLUDED.catalog_verified_at
-            WHERE native_provider_metadata.catalog_verified_at IS NULL OR native_provider_metadata.catalog_verified_at <= EXCLUDED.catalog_verified_at
+            UPDATE native_provider_metadata
+            SET models=@models::jsonb, catalog_auth_generation=@generation, catalog_image=@image,
+                catalog_verified_at=@at, refresh_failed=FALSE
+            WHERE owner_user_id=@owner AND native_kind=@kind AND authenticated AND NOT auth_unresolved
+                AND auth_generation=@generation AND account_verified_at <= @at
+                AND (catalog_auth_generation IS DISTINCT FROM @generation OR catalog_verified_at IS NULL OR catalog_verified_at <= @at)
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("kind", kind);
         command.Parameters.AddWithValue("models", JsonSerializer.Serialize(models, NativeBridgeJson.Options));
-        command.Parameters.Add(new NpgsqlParameter<long?>("generation", NpgsqlTypes.NpgsqlDbType.Bigint) { TypedValue = authGeneration });
+        command.Parameters.AddWithValue("generation", authGeneration);
         command.Parameters.Add(new NpgsqlParameter<string?>("image", NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = image });
         command.Parameters.AddWithValue("at", verifiedAt);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
-    public async Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken)
+    public async Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken,
+        DateTimeOffset? notNewerThan = null, long? generation = null)
     {
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             INSERT INTO native_provider_metadata (owner_user_id, native_kind, refresh_failed) VALUES (@owner, @kind, TRUE)
             ON CONFLICT (owner_user_id, native_kind) DO UPDATE SET refresh_failed=TRUE
+            WHERE (@at IS NULL OR native_provider_metadata.account_verified_at IS NULL OR native_provider_metadata.account_verified_at <= @at)
+                AND (@generation IS NULL OR native_provider_metadata.auth_generation=@generation)
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("kind", kind);
+        command.Parameters.Add(new NpgsqlParameter<DateTimeOffset?>("at", NpgsqlTypes.NpgsqlDbType.TimestampTz) { TypedValue = notNewerThan });
+        command.Parameters.Add(new NpgsqlParameter<long?>("generation", NpgsqlTypes.NpgsqlDbType.Bigint) { TypedValue = generation });
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task SaveErasedAsync(Guid owner, string kind, long? authGeneration, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             INSERT INTO native_provider_metadata (owner_user_id, native_kind, authenticated, auth_generation, account_verified_at)
             VALUES (@owner, @kind, FALSE, @generation, @at)
             ON CONFLICT (owner_user_id, native_kind) DO UPDATE SET
                 authenticated=FALSE, account_type=NULL, display_identifier=NULL, plan_type=NULL, auth_generation=EXCLUDED.auth_generation,
                 auth_unresolved=FALSE, account_verified_at=EXCLUDED.account_verified_at, models=NULL, catalog_auth_generation=NULL,
                 catalog_image=NULL, catalog_verified_at=NULL, refresh_failed=FALSE
+            WHERE {IsCurrentObservation}
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("kind", kind);
@@ -178,8 +202,15 @@ internal sealed class NativeLoginRegistry(
         internal Guid? Session { get; } = session;
         // The Pod it runs in, when that is not the owner's own.
         internal Guid? SignInPod { get; set; }
-        // Its outcome, readable after its Pod has gone.
-        internal ProviderAuthenticationCompletion? Final { get; set; }
+        // Its outcome, readable after its Pod has gone. Terminal native replies can
+        // be observed by concurrent poll/cancel requests, but only one verifies it.
+        private ProviderAuthenticationCompletion? _final;
+        internal ProviderAuthenticationCompletion? Final
+        {
+            get => Volatile.Read(ref _final);
+            set => Volatile.Write(ref _final, value);
+        }
+        internal SemaphoreSlim VerifyCompletion { get; } = new(1, 1);
         internal Guid OperationId { get; } = Guid.NewGuid();
         internal string? LoginId { get; set; }
         internal bool Settled { get; set; }
@@ -371,20 +402,21 @@ internal abstract class NativeWorkerProviderAdapter(
     // A catalog belongs to the account and CLI build that listed it (spec 9.2.4): a new sign-in's account or a new
     // image may not have these models. It is simply unknown then, until something verifies it again.
     private IReadOnlyList<ProviderModel>? UsableCatalog(NativeAccountMetadata? known) =>
-        known?.Models is { } models && known.CatalogAuthGeneration == known.AuthGeneration && known.CatalogImage == nativeImage ? models : null;
+        known is { Authenticated: true, Unresolved: false, AuthGeneration: not null, Models: { } models }
+        && known.CatalogAuthGeneration == known.AuthGeneration && known.CatalogImage == nativeImage ? models : null;
 
     /// <summary>What Account → Providers shows: the owner's last-known row and the catalog that still counts. Starts nothing.</summary>
-    internal async Task<(NativeAccountMetadata? Known, IReadOnlyList<ProviderModel> Models)> ReadLastKnownAsync(Guid owner, CancellationToken cancellationToken)
+    internal async Task<(NativeAccountMetadata? Known, IReadOnlyList<ProviderModel>? Models)> ReadLastKnownAsync(Guid owner, CancellationToken cancellationToken)
     {
         var known = await metadata.ReadAsync(owner, kind, cancellationToken);
-        return (known, UsableCatalog(known) ?? []);
+        return (known, UsableCatalog(known));
     }
 
     internal Task<ProviderLiveRefresh> RefreshOwnerAsync(Guid owner, CancellationToken cancellationToken) =>
         RefreshCoreAsync(owner, AccountSnapshot(kind), Guid.Empty, cancellationToken);
 
-    internal Task MarkRefreshFailedAsync(Guid owner, CancellationToken cancellationToken) =>
-        metadata.MarkRefreshFailedAsync(owner, kind, cancellationToken);
+    internal Task MarkRefreshFailedAsync(Guid owner, CancellationToken cancellationToken, DateTimeOffset? notNewerThan = null) =>
+        metadata.MarkRefreshFailedAsync(owner, kind, cancellationToken, notNewerThan);
 
     /// <summary>
     /// Erases this kind's whole native account for its owner (AC83). The worker moves the generation behind the same fence a
@@ -392,16 +424,17 @@ internal abstract class NativeWorkerProviderAdapter(
     /// </summary>
     internal async Task EraseAccountAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken)
     {
+        var started = timeProvider.GetUtcNow();
         await using var lease = await AcquireAsync(actor.OwnerUserId, OwnerRuntimePurpose.NativeLogin, cancellationToken);
         NativeAuthScope scope;
         try { scope = await lease.Native.EraseAccountAsync(new(kind, OperationId: Guid.NewGuid(), BrowserSessionId: actor.SessionId), cancellationToken); }
         catch (Exception exception) when (exception is not ProviderAuthenticationCapacityException && ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             // It may have gone part of the way, so the last-known account no longer stands. The next check reports what the worker knows.
-            await metadata.SaveAccountAsync(actor.OwnerUserId, kind, new(false, null, null, null, null, Unresolved: true), timeProvider.GetUtcNow(), cancellationToken);
+            await metadata.SaveAccountAsync(actor.OwnerUserId, kind, new(false, null, null, null, null, Unresolved: true), started, cancellationToken);
             throw;
         }
-        await metadata.SaveErasedAsync(actor.OwnerUserId, kind, scope.Generation, timeProvider.GetUtcNow(), cancellationToken);
+        await metadata.SaveErasedAsync(actor.OwnerUserId, kind, scope.Generation, started, cancellationToken);
     }
 
     // ---- Explicit: wakes the Pod, validates, and leaves the result for the next passive read.
@@ -417,27 +450,51 @@ internal abstract class NativeWorkerProviderAdapter(
 
     private async Task<ProviderLiveRefresh> RefreshCoreAsync(Guid owner, NativeProviderSnapshot snapshot, Guid providerId, CancellationToken cancellationToken)
     {
-        await using var lease = await AcquireAsync(owner, OwnerRuntimePurpose.Native, cancellationToken);
-        return await VerifyAsync(lease.Native, owner, snapshot, providerId, cancellationToken);
+        var started = timeProvider.GetUtcNow();
+        try
+        {
+            await using var lease = await AcquireAsync(owner, OwnerRuntimePurpose.Native, cancellationToken);
+            return await VerifyAsync(lease.Native, owner, snapshot, providerId, started, cancellationToken);
+        }
+        catch (ProviderAuthenticationCapacityException exception)
+        {
+            await MarkRefreshFailedAsync(owner, cancellationToken, started);
+            throw new ProviderUnavailableException("The native account is busy. Wait for its current operation and check again.", exception);
+        }
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+        {
+            await MarkRefreshFailedAsync(owner, cancellationToken, started);
+            throw;
+        }
     }
 
-    private async Task<ProviderLiveRefresh> VerifyAsync(INativeWorkerClient worker, Guid owner, NativeProviderSnapshot snapshot, Guid providerId, CancellationToken cancellationToken)
+    private async Task<ProviderLiveRefresh> VerifyAsync(INativeWorkerClient worker, Guid owner, NativeProviderSnapshot snapshot,
+        Guid providerId, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
     {
         var call = new NativeCall(kind, providerId, snapshot.Revision, Guid.NewGuid());
         var status = await worker.ReadAuthenticationAsync(call, cancellationToken);
-        var verifiedAt = timeProvider.GetUtcNow();
         ProviderResultContract.Validate(new ProviderAuthenticationStatus(status.Authenticated, status.AccountType, status.DisplayIdentifier, status.PlanType));
         await metadata.SaveAccountAsync(owner, kind, status, verifiedAt, cancellationToken);
         IReadOnlyList<ProviderModel>? models = null;
-        try
+        if (status is { Authenticated: true, Unresolved: false, AuthGeneration: { } generation })
         {
-            var catalog = await worker.ListModelsAsync(call with { OperationId = Guid.NewGuid() }, snapshot, cancellationToken);
-            models = ProviderModelCatalogContract.Normalize(catalog.Models);
-            await metadata.SaveCatalogAsync(owner, kind, models, catalog.AuthGeneration, nativeImage, timeProvider.GetUtcNow(), cancellationToken);
-        }
-        catch (Exception exception) when (exception is ProviderUnavailableException or ProviderProtocolException)
-        {
-            // The account was verified above, whatever its catalog did. A signed-out account may not have one at all.
+            try
+            {
+                var catalog = await worker.ListModelsAsync(call with { OperationId = Guid.NewGuid() }, snapshot, cancellationToken);
+                if (catalog.AuthGeneration == generation)
+                {
+                    var observed = ProviderModelCatalogContract.Normalize(catalog.Models);
+                    if (await metadata.SaveCatalogAsync(owner, kind, observed, generation, nativeImage, verifiedAt, cancellationToken))
+                        models = observed;
+                }
+            }
+            catch (Exception exception) when (exception is ProviderAuthenticationCapacityException
+                || ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+            {
+                // Account verification stands independently of catalog discovery.
+            }
+            if (models is null)
+                await metadata.MarkRefreshFailedAsync(owner, kind, cancellationToken, verifiedAt, generation);
         }
         return new(new(status.Authenticated, status.AccountType, status.DisplayIdentifier, status.PlanType, true, verifiedAt,
             OwnerRuntimeStates.Ready, status.Unresolved), models);
@@ -517,15 +574,29 @@ internal abstract class NativeWorkerProviderAdapter(
         ProviderAuthenticationCompletion result = new(completion.State, completion.ExpiresAt);
         // Unavailable is the worker failing to say: the sign-in may still be going, so its Pod stays until a pass or the deadline ends it.
         if (completion.State is ProviderAuthenticationCompletionState.Pending or ProviderAuthenticationCompletionState.Unavailable) return result;
-        record.Final = result;
-        try { await VerifyAsync(worker, record.Owner, AccountSnapshot(kind), Guid.Empty, cancellationToken); }
-        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+        await record.VerifyCompletion.WaitAsync(cancellationToken);
+        try
         {
-            // The worker's durable record stands, and the next check reads it. Last-known is older until then.
-            await metadata.MarkRefreshFailedAsync(record.Owner, kind, cancellationToken);
+            if (record.Final is { } final) return final;
+            var started = timeProvider.GetUtcNow();
+            try { await VerifyAsync(worker, record.Owner, AccountSnapshot(kind), Guid.Empty, started, cancellationToken); }
+            catch (ProviderAuthenticationCapacityException)
+            {
+                // The native receipt is terminal, but a busy worker did not
+                // verify its account yet. A follow-up can finish that read.
+                await MarkRefreshFailedAsync(record.Owner, cancellationToken, started);
+                return new(ProviderAuthenticationCompletionState.Pending, completion.ExpiresAt);
+            }
+            catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+            {
+                // The worker's durable record stands, and the next check reads it. Last-known is older until then.
+                await MarkRefreshFailedAsync(record.Owner, cancellationToken, started);
+            }
+            record.Final = result;
+            if (record.SignInPod is { } signIn) await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
+            return result;
         }
-        if (record.SignInPod is { } signIn) await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
-        return result;
+        finally { record.VerifyCompletion.Release(); }
     }
 
     // A sign-in Pod that went without a recorded outcome can never say how it ended (found in staging, by losing one). Failed is what a person can
@@ -573,14 +644,6 @@ internal abstract class NativeWorkerProviderAdapter(
         var worker = RunningWorker(record);
         return await CompletionAsync(record, worker, await worker.SubmitLoginCodeAsync(
             new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, authorizationCode, cancellationToken), cancellationToken);
-    }
-
-    /// <summary>The reconciler's catalog: what a just-finished refresh or sign-in left, or else a fresh read, an explicit one that may start the Pod.</summary>
-    internal async Task<IReadOnlyList<ProviderModel>> ReadVerifiedModelsAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        if (UsableCatalog(await metadata.ReadAsync(owner, kind, cancellationToken)) is { } models) return models;
-        return (await RefreshCoreAsync(owner, AccountSnapshot(kind), Guid.Empty, cancellationToken)).Models
-            ?? throw new ProviderUnavailableException("This provider's models could not be verified.");
     }
 
     /// <summary>An explicit owner diagnostic, which needs that owner's worker and nothing else.</summary>

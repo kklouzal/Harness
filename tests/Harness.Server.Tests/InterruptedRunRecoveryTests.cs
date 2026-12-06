@@ -64,8 +64,12 @@ public sealed class InterruptedRunRecoveryTests
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner); }
     }
 
-    [PostgreSqlFact]
-    public async Task EnvironmentLossQueuesOneContinuationThatDoesNotResumeAgain()
+    [PostgreSqlTheory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task EnvironmentLossRecoversAgainOnlyAfterProgressAndADifferentCommand(
+        bool madeProgress, bool sameCommand, bool shouldContinue)
     {
         var fixture = await CreateFixtureAsync();
         try
@@ -86,6 +90,7 @@ public sealed class InterruptedRunRecoveryTests
                 notice.Parameters.AddWithValue("run", fixture.Run);
                 Assert.Equal(1, await notice.ExecuteNonQueryAsync());
             }
+            await RecordExecAsync(fixture.Run, "first operation", succeeded: false, sequence: 1);
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run, lost,
                 resume: RunWorker.RunResume.AfterEnvironmentLoss);
             await using (var wake = new NpgsqlCommand(
@@ -106,13 +111,16 @@ public sealed class InterruptedRunRecoveryTests
                 DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
             Assert.NotNull(continuation);
 
-            // The continuation loses its environment too: it ends there instead of queueing another.
             await using (var start = new NpgsqlCommand(
                 "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@run", connection))
             {
                 start.Parameters.AddWithValue("run", continuation!.RunId);
                 Assert.Equal(1, await start.ExecuteNonQueryAsync());
             }
+            if (madeProgress)
+                await RecordExecAsync(continuation.RunId, "verified work", succeeded: true, sequence: 1);
+            await RecordExecAsync(continuation.RunId, sameCommand ? "first operation" : "later operation",
+                succeeded: false, sequence: 2);
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, continuation.RunId, lost,
                 resume: RunWorker.RunResume.AfterEnvironmentLoss);
             await using var verify = new NpgsqlCommand("""
@@ -123,7 +131,44 @@ public sealed class InterruptedRunRecoveryTests
             await using var reader = await verify.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal("failed", reader.GetString(0));
-            Assert.Equal(0L, reader.GetInt64(1));
+            Assert.Equal(shouldContinue ? 1L : 0L, reader.GetInt64(1));
+            await reader.DisposeAsync();
+            var next = await store.TryQueueDueRunAsync(fixture.Owner, fixture.Conversation, "llama.cpp",
+                fixture.Origin, DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
+            Assert.Equal(shouldContinue, next is not null);
+            if (next is not null)
+            {
+                await using var start = new NpgsqlCommand(
+                    "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@run", connection);
+                start.Parameters.AddWithValue("run", next.RunId);
+                Assert.Equal(1, await start.ExecuteNonQueryAsync());
+                await RecordExecAsync(next.RunId, "verified later work", succeeded: true, sequence: 1);
+                await RecordExecAsync(next.RunId, "first operation", succeeded: false, sequence: 2);
+                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, next.RunId, lost,
+                    resume: RunWorker.RunResume.AfterEnvironmentLoss);
+                Assert.Null(await store.TryQueueDueRunAsync(fixture.Owner, fixture.Conversation, "llama.cpp",
+                    fixture.Origin, DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken));
+            }
+
+            async Task RecordExecAsync(Guid run, string text, bool succeeded, int sequence)
+            {
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                        provider_call_id,provider_tool_name,provider_turn_id,provider_arguments_json,command,status,exit_code,requested_at,started_at,completed_at)
+                    SELECT gen_random_uuid(),owner_user_id,agent_id,id,@run,@seq,@seq,@seq::text,'exec',gen_random_uuid(),
+                        jsonb_build_object('command',@command)::text,@command,
+                        CASE WHEN @succeeded THEN 'succeeded' ELSE 'running' END,
+                        CASE WHEN @succeeded THEN 0 END,statement_timestamp(),statement_timestamp(),
+                        CASE WHEN @succeeded THEN statement_timestamp() END
+                    FROM conversations WHERE id=@conversation
+                    """, connection);
+                insert.Parameters.AddWithValue("run", run);
+                insert.Parameters.AddWithValue("seq", sequence);
+                insert.Parameters.AddWithValue("command", text);
+                insert.Parameters.AddWithValue("succeeded", succeeded);
+                insert.Parameters.AddWithValue("conversation", fixture.Conversation);
+                Assert.Equal(1, await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+            }
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner); }
     }

@@ -43,6 +43,7 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(upgraded.ConnectionString, $"schema38-upgrade-{Guid.NewGuid():N}", "Upgrade");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var cs = upgraded.ConnectionString;
+        await ExecuteAsync(cs, SchemaVersionFiftyTwoPostgreSqlTests.RestoreSchemaFiftyOneSql);
 
         var (agent, account, conversation, binding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
@@ -120,12 +121,14 @@ public sealed class SchemaVersionThirtyEightPostgreSqlTests
             Assert.Contains($"version is 37 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
-        // Up again, twice: the row of the message deleted meanwhile loses its labels, and the catalog is a fresh schema's.
+        // Up again, twice: the deleted-message diagnostics reduce to their actual labels-free chatter reasons.
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
-        Assert.Equal("numbers/0.2", await State(deletedBefore));
-        Assert.Equal("numbers/0.2", await State(markedBefore));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT to_regclass('channel_addressee_scores') IS NULL"));
+        Assert.Equal(2L, await ScalarAsync<long>(cs, """
+            SELECT count(*) FROM channel_chatter_history WHERE event_id IN (@deleted,@marked) AND live_reason='none'
+            """, ("deleted", deletedBefore), ("marked", markedBefore)));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 }

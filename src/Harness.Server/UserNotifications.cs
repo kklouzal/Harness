@@ -120,7 +120,7 @@ internal sealed class UserNotificationBroadcaster : IDisposable
     internal void NotifyConversationChanged(Guid ownerUserId, ConversationDirectoryChange change) =>
         Broadcast(ownerUserId, new(null, false, change));
 
-    /// <summary>A channel chatter item of the conversation was recorded or changed (ChannelAddresseeShadowWorker).</summary>
+    /// <summary>A channel chatter item of the conversation was recorded or changed (ChannelChatterNotifier).</summary>
     internal void NotifyChannelChatter(Guid ownerUserId, Guid conversationId, Guid eventId) =>
         Broadcast(ownerUserId, new(null, false, null, new(conversationId, eventId)));
 

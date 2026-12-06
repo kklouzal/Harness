@@ -5,6 +5,37 @@ namespace Harness.Server.Tests;
 public sealed class AssistantDeltaBroadcasterTests
 {
     [Fact]
+    public void DurableToolSummaryCoalescesWithoutLosingAnUnclassifiedChange()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        using var fast = broadcaster.Subscribe(owner, conversation, trackDurableToolChanges: true)!;
+        using var slow = broadcaster.Subscribe(owner, conversation, trackDurableToolChanges: true)!;
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        broadcaster.NotifyDurableStateChanged(owner, conversation, first);
+        Assert.True(fast.DurableStateChanges.TryRead(out _));
+        Assert.Equal([first], Assert.IsType<Guid[]>(fast.TakeChangedTools()));
+        broadcaster.NotifyDurableStateChanged(owner, conversation, second);
+        Assert.True(slow.DurableStateChanges.TryRead(out _));
+        Assert.Equal(2, slow.TakeChangedTools()!.Intersect([first, second]).Count());
+        Assert.False(slow.DurableStateChanges.TryRead(out _));
+
+        broadcaster.NotifyDurableStateChanged(owner, conversation);
+        broadcaster.NotifyDurableStateChanged(owner, conversation, first);
+        Assert.Null(fast.TakeChangedTools());
+        Assert.Null(slow.TakeChangedTools());
+        Assert.Empty(fast.TakeChangedTools()!);
+
+        for (var index = 0; index <= AssistantDeltaBroadcaster.SubscriberCapacity; index++)
+            broadcaster.NotifyDurableStateChanged(owner, conversation, Guid.NewGuid());
+        Assert.Null(fast.TakeChangedTools());
+        Assert.Null(slow.TakeChangedTools());
+    }
+
+    [Fact]
     public async Task StartingRunCannotBeOrphanedByConcurrentIdleRemoval()
     {
         using var removalReached = new ManualResetEventSlim();

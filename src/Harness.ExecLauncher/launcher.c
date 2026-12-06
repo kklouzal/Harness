@@ -782,17 +782,24 @@ static int signal_children(pid_t parent_pid, int signal_number)
 // Admission must already be closed. ECHILD with __WALL includes children whose
 // clone exit signal is not SIGCHLD; neither WNOHANG's zero nor a /proc census
 // proves that a subreaper has no remaining child capable of creating work.
+static int reap_owned_children_now(void)
+{
+    for (int reaped = 0; reaped < 4096; reaped++) {
+        int status;
+        pid_t child = waitpid(-1, &status, WNOHANG | __WALL);
+        if (child > 0 || (child < 0 && errno == EINTR)) continue;
+        if (child < 0) return errno == ECHILD ? 1 : -1;
+        break;
+    }
+    return 0;
+}
+
 static int reap_owned_children(void)
 {
     const struct timespec delay = { .tv_sec = 0, .tv_nsec = 10000000L };
     for (int attempt = 0; attempt < 20; attempt++) {
-        for (int reaped = 0; reaped < 4096; reaped++) {
-            int status;
-            pid_t child = waitpid(-1, &status, WNOHANG | __WALL);
-            if (child > 0 || (child < 0 && errno == EINTR)) continue;
-            if (child < 0) return errno == ECHILD;
-            break;
-        }
+        int result = reap_owned_children_now();
+        if (result != 0) return result > 0;
         nanosleep(&delay, NULL);
     }
     return 0;

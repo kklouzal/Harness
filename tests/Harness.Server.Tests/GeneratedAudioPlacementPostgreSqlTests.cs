@@ -227,14 +227,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
             MediaState: "ready", CanListen: true, CanSpeak: true);
     }
 
-    private sealed class SpeechTextProvider : IProviderPlugin, IProviderTextToSpeechCapability
+    private sealed class SpeechTextProvider(string? type = null) : IProviderPlugin, IProviderTextToSpeechCapability
     {
         internal List<string> Requests { get; } = [];
         internal List<string?> ContextIds { get; } = [];
+        internal List<ProviderZonosExpression?> Expressions { get; } = [];
+        internal List<double?> OutputGains { get; } = [];
         internal string? FailOn { get; init; }
         internal Func<string, Task>? OnSynthesize { get; init; }
 
-        public ProviderPluginDescriptor Descriptor { get; } = new("test-voice-speech", "Test voice speech", ProviderCapabilities.TextToSpeech, []);
+        public ProviderPluginDescriptor Descriptor { get; } = new(type ?? "test-voice-speech", "Test voice speech", ProviderCapabilities.TextToSpeech, []);
 
         public async Task<ProviderSpeechAudio> SynthesizeAsync(ProviderConfig provider, ProviderTextToSpeechRequest request,
             Stream destination, CancellationToken cancellationToken)
@@ -243,6 +245,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             if (OnSynthesize is not null) await OnSynthesize(request.Text);
             Requests.Add(request.Text);
             ContextIds.Add(request.ContextId);
+            Expressions.Add(request.Expression);
+            OutputGains.Add(request.OutputGain);
             await destination.WriteAsync(Encoding.UTF8.GetBytes("speech:" + request.Text), cancellationToken);
             return new("audio/wav");
         }

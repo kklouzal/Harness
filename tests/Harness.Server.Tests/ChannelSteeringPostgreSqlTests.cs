@@ -1,3 +1,4 @@
+using Npgsql;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -29,6 +30,61 @@ public sealed partial class ChannelTransportPostgreSqlTests
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ChannelSteeringPostgreSqlCases
     {
+        [PostgreSqlFact]
+        public async Task BoundaryDeliveryReturnsChatterAndItsAlreadyCarriedPeerAfterCommit()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-steering-chatter-{Guid.NewGuid():N}", "Boundary chatter"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId, peer) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(cs, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id, multiUser: true);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = SteeringInboxWorker(factory);
+                await inbox.ReceiveAsync(account, Envelope("first", "allowed", "First message"), token);
+                var first = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(first, token);
+                var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", first.Id);
+                await ExecuteAsync(cs, "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", run, owner.Id);
+                var claim = new RunWorker.RunClaim(run, owner.Id, conversation.Id, Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+                    null, "model", null, TimeSpan.FromSeconds(30));
+
+                await inbox.ReceiveAsync(account, Envelope("second", "allowed", "Boundary message"), token);
+                var waiting = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(waiting, token);
+                await using (var connection = new NpgsqlConnection(cs))
+                {
+                    await connection.OpenAsync(token);
+                    await using var carry = new NpgsqlCommand("""
+                        INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
+                            native_scope_id, native_conversation_id, native_user_id, native_message_id, content,
+                            status, disposition, binding_id, conversation_id, context_event_id)
+                        VALUES (@peer, @owner, @account, 'already-carried', 'message', 'group', 'server', 'channel', 'allowed',
+                            'already-carried', 'Carried context', 'ignored', 'agent_name_not_present', @binding, @conversation, @waiting);
+                        """, connection);
+                    carry.Parameters.AddWithValue("peer", peer);
+                    carry.Parameters.AddWithValue("owner", owner.Id);
+                    carry.Parameters.AddWithValue("account", accountId);
+                    carry.Parameters.AddWithValue("binding", bindingId);
+                    carry.Parameters.AddWithValue("conversation", conversation.Id);
+                    carry.Parameters.AddWithValue("waiting", waiting.Id);
+                    await carry.ExecuteNonQueryAsync(token);
+                }
+
+                var delivery = Assert.IsType<RunSteeringStore.BoundaryDelivery>(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+                Assert.Equal([new(conversation.Id, waiting.Id), new(conversation.Id, peer)], delivery.Chatter);
+                Assert.Equal("admitted", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+                Assert.Null(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        }
+
         [PostgreSqlFact]
         public async Task TextInputDuringAnActiveRunSteersItAtTheNextBoundaryOrStaysTheNextTurn()
         {

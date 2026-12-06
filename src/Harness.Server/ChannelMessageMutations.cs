@@ -16,7 +16,7 @@ internal sealed class ChannelMessageMutationService(
     ILogger<ChannelMessageMutationService> logger,
     AssistantDeltaBroadcaster broadcaster,
     GoalLedgerObserver? goalLedgerObserver = null,
-    ChannelAddresseeShadowWorker? addresseeShadow = null)
+    ChannelChatterNotifier? chatter = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -141,6 +141,7 @@ internal sealed class ChannelMessageMutationService(
         var cleanupGeneration = new ChannelSourceGeneration(
             owner, account.Id, source.Id, source.MutationRevision);
         IReadOnlyList<ChannelAttachmentReference>? retainedAttachments = null;
+        Guid[] releasedContext = [];
         var discardAllAttachments = false;
         var stateChanged = false;
         // An utterance carried by a combined voice turn is final: rewriting or cancelling that turn
@@ -280,6 +281,7 @@ internal sealed class ChannelMessageMutationService(
             const string removeSql = """
                 UPDATE channel_inbound_events
                 SET status='ignored', disposition='message_deleted', content=NULL,
+                    voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                     lease_until=NULL, updated_at=clock_timestamp()
                 WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL
                   AND source_mutation_revision=@revision
@@ -291,7 +293,7 @@ internal sealed class ChannelMessageMutationService(
             if (await remove.ExecuteScalarAsync(cancellationToken) is long removedRevision)
             {
                 cleanupGeneration = cleanupGeneration with { Revision = removedRevision };
-                await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
+                releasedContext = await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
                 disposition = "queued_message_deleted";
                 mutationStatus = "applied";
                 discardAllAttachments = true;
@@ -325,7 +327,7 @@ internal sealed class ChannelMessageMutationService(
                       AND attachment.message_id=message.id;
 
                     UPDATE channel_inbound_events
-                    SET content=@deleted_marker,
+                    SET content=@deleted_marker, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                         disposition='message_deleted', updated_at=clock_timestamp()
                     WHERE id=@id AND source_mutation_revision=@revision
                     RETURNING source_mutation_revision;
@@ -349,7 +351,7 @@ internal sealed class ChannelMessageMutationService(
                         ?? throw new InvalidOperationException("Channel deletion source changed before publication."))
                 };
                 cancelledRunId = cancelled.StartedAt is null ? null : deleteRunId;
-                await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
+                releasedContext = await ChannelAddressedTurns.ReleaseAsync(connection, transaction, source.Id, cancellationToken);
                 stateChanged = true;
                 disposition = source.RunStatus == "queued"
                     ? "queued_run_deleted" : "running_run_deleted";
@@ -371,12 +373,9 @@ internal sealed class ChannelMessageMutationService(
         // Announced now, not after the steering handoff (up to 15 s) and file cleanup (up to 10 s) below: they would
         // delay it, and a failure in either would withhold it from open streams and the workers.
         AnnounceCommitted(owner, stateChanged ? source.ConversationId : null);
-        // A changed message of a multi-user Cloak binding is chatter: its page hears of it, and an edit is scored again.
-        if (mutationStatus == "applied" && addresseeShadow is not null)
-        {
-            using var chatterAnnouncement = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await addresseeShadow.AnnounceMutationAsync(owner, source.Id, input.Kind == "edit", chatterAnnouncement.Token);
-        }
+        if (mutationStatus == "applied" && chatter is not null)
+            await chatter.AnnounceMutationAsync(owner, [source.Id, .. releasedContext], source.HistoricalChatterConversationId,
+                CancellationToken.None);
         if (steeredRunId is { } steeredId && steeredGeneration is { } generation)
         {
             var accepted = false;
@@ -480,8 +479,9 @@ internal sealed class ChannelMessageMutationService(
                    e.native_reply_content, e.conversation_id,
                    e.native_scope_id, e.native_conversation_id,
                    e.native_thread_id, e.native_attachments::text, e.source_mutation_revision,
-                   e.sender_label, e.reply_label
+                   e.sender_label, e.reply_label, h.conversation_id
             FROM channel_inbound_events e
+            LEFT JOIN channel_chatter_history h ON h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired
             WHERE e.owner_user_id=@owner AND e.account_id=@account
               AND e.kind='message' AND e.native_message_id=@message_id
               AND e.native_scope_id IS NOT DISTINCT FROM @scope_id
@@ -514,7 +514,8 @@ internal sealed class ChannelMessageMutationService(
                 reader.GetString(11),
                 null, null, reader.GetInt64(12),
                 reader.IsDBNull(13) ? null : reader.GetString(13),
-                reader.IsDBNull(14) ? null : reader.GetString(14)));
+                reader.IsDBNull(14) ? null : reader.GetString(14),
+                HistoricalChatterConversationId: reader.IsDBNull(15) ? null : reader.GetGuid(15)));
         return result;
     }
 
@@ -561,6 +562,7 @@ internal sealed class ChannelMessageMutationService(
         const string sql = """
             UPDATE channel_inbound_events
             SET content=@content, native_attachments=@attachments,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                 turn_revision=turn_revision + 1,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
@@ -592,6 +594,7 @@ internal sealed class ChannelMessageMutationService(
         const string sql = """
             WITH changed AS (UPDATE channel_inbound_events
             SET content=@source_content, native_attachments=@attachments,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
             WHERE id=@source_id AND status='admitted' AND run_id=@run_id
@@ -854,7 +857,8 @@ internal sealed class ChannelMessageMutationService(
         string? ReplyLabel,
         // The admitted run also carries other inbound events: a combined voice turn
         // (ChannelVoiceCoalescing), whose user message no per-message rewrite can express.
-        bool SharedRun = false);
+        bool SharedRun = false,
+        Guid? HistoricalChatterConversationId = null);
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {
