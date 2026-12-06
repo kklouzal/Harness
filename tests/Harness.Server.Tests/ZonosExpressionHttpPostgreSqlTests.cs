@@ -413,8 +413,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var calibration = await ReadDecisionResourceAsync("VoiceExpressionJev2Calibration.json", token);
             var questionsHash = Convert.ToHexStringLower(SHA256.HashData(questions));
             var calibrationHash = Convert.ToHexStringLower(SHA256.HashData(calibration));
-            Assert.Equal("5bccfb56e719edb29d1ac6792959f0ad621c9d3a384937dfe05b51fe281a886c", questionsHash);
-            Assert.Equal("bbc79adf9c676169fe720ae9ba230daaa41f2bf30aaac8a9d0fffbccd096a4df", calibrationHash);
+            Assert.Equal("fc0fcdd3d65f11eba608e19a1c56e46609a039b60b5fb8bdeed9e26a0c2b76d8", questionsHash);
+            Assert.Equal("cd3a63b6a54146f0e571df9e207b0b8090beefcfefa7caa2c14463d8fce3447e", calibrationHash);
             using var document = JsonDocument.Parse(questions);
             var axes = document.RootElement.EnumerateObject().Select(question => (question.Name,
                 Signed: question.Name is "valence" or "arousal" or "projection" or "pace" or "chatty" or "lively" or "hesitant")).ToArray();

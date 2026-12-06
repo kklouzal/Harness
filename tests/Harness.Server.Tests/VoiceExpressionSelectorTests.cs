@@ -87,7 +87,7 @@ public sealed class VoiceExpressionSelectorTests
     {
         using var questionsStream = typeof(VoiceExpressionSelector).Assembly.GetManifestResourceStream(
             "VoiceExpressionJev2Questions.json")!;
-        Assert.Equal("5BCCFB56E719EDB29D1AC6792959F0AD621C9D3A384937DFE05B51FE281A886C",
+        Assert.Equal("FC0FCDD3D65F11EBA608E19A1C56E46609A039B60B5FB8BDEED9E26A0C2B76D8",
             Convert.ToHexString(SHA256.HashData(questionsStream)));
         questionsStream.Position = 0;
         using var expectedQuestions = JsonDocument.Parse(questionsStream);

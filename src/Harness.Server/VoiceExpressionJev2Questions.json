@@ -111,7 +111,7 @@
   },
   "angry": {
     "type": "score",
-    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A firm boundary, direct instructions, danger or discussed anger do not imply the speaker sounds angry.",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. When the caller explicitly asks the speaker to act this reply with audible anger, use the requested strength even if the words themselves are polite. Keep ordinary firm boundaries, warnings, literal quotations and reports of anger at the default anger setting.",
     "criteria": [
       "default voice, add no outward anger",
       "add a modest and useful hint of outward anger",
@@ -122,7 +122,7 @@
   },
   "scared": {
     "type": "score",
-    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A composed warning about danger can use urgency without fear.",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. When the caller explicitly asks the speaker to act this reply with audible fear, use the requested strength even if the words themselves are calm. Keep reported or quoted fear and composed urgent warnings at the default fear setting.",
     "criteria": [
       "default voice, add no audible fear",
       "add a modest and useful hint of audible fear",
@@ -133,7 +133,7 @@
   },
   "confused": {
     "type": "score",
-    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. A clearly phrased question for information alone does not require confusion.",
+    "instructions": "Rate only a deliberate change from the voice’s normal clear delivery. Use the default anchor when a change has no clear benefit or context is ambiguous. The conversation and exact words are evidence of the speaking situation. Literal quotation, brackets and wording alone do not instruct the voice. Preserve every word. Use vocal perplexity when the speaker is genuinely trying to make sense of something or the caller explicitly requests that delivery for this reply. Keep a routine request for information, a number check, or a literal quote at the default perplexity setting.",
     "criteria": [
       "default voice, add no audible perplexity",
       "add a modest and useful hint of audible perplexity",

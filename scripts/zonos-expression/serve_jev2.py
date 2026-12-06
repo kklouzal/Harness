@@ -17,8 +17,8 @@ MODEL = "jev-style-2b-decision-v4"
 MANIFEST_SHA256 = "67b06d6328029ee5b9850fdf18c6d7d24b12720714bd5234010c8f6fd485bb38"
 MANIFEST_BYTES = 6675
 QUESTIONS = Path(__file__).resolve().parents[2] / "src/Harness.Server/VoiceExpressionJev2Questions.json"
-QUESTIONS_SHA256 = "5bccfb56e719edb29d1ac6792959f0ad621c9d3a384937dfe05b51fe281a886c"
-QUESTIONS_BYTES = 9734
+QUESTIONS_SHA256 = "fc0fcdd3d65f11eba608e19a1c56e46609a039b60b5fb8bdeed9e26a0c2b76d8"
+QUESTIONS_BYTES = 10246
 PINNED_PACKAGES = {
     "jev-style": "0.6.3",
     "torch": "2.14.1+cu130",
