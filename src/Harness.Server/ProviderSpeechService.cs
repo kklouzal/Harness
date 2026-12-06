@@ -27,7 +27,7 @@ internal sealed class ProviderSpeechService(
         ProviderTextToSpeechRequest request,
         Stream destination,
         CancellationToken cancellationToken,
-        Func<CancellationToken, Task<ProviderZonosExpression?>>? selectExpression = null)
+        Func<VoiceSynthesisControls, CancellationToken, Task<VoiceSynthesisDecision?>>? selectVoice = null)
     {
         if (ownerUserId == Guid.Empty)
             throw new ArgumentException("Owner user ID is required.", nameof(ownerUserId));
@@ -43,9 +43,23 @@ internal sealed class ProviderSpeechService(
             throw new ProviderUnavailableException(
                 $"No enabled text-to-speech default provider is configured; no speech was synthesized. An Administrator can set one in {GenerationProviderFailures.Settings}.");
 
-        if (selectExpression is not null && provider.Type == ProviderTypes.OpenAiTextToSpeech
-            && OpenAiSpeechProviderConfiguration.ZonosExpressionEnabled(provider))
-            request = request with { Expression = await selectExpression(cancellationToken) };
+        if (selectVoice is not null && provider.Type == ProviderTypes.OpenAiTextToSpeech)
+        {
+            var providerConfiguration = provider.Configuration;
+            var allowExpression = OpenAiSpeechProviderConfiguration.ZonosExpressionEnabled(provider, providerConfiguration);
+            var allowOutputGain = OpenAiSpeechProviderConfiguration.ZonosOutputGainEnabled(provider, providerConfiguration);
+            if (allowExpression || allowOutputGain)
+            {
+                var controls = (allowExpression ? VoiceSynthesisControls.Expression : VoiceSynthesisControls.None)
+                    | (allowOutputGain ? VoiceSynthesisControls.OutputGain : VoiceSynthesisControls.None);
+                var decision = await selectVoice(controls, cancellationToken);
+                request = request with
+                {
+                    Expression = allowExpression ? decision?.Expression : request.Expression,
+                    OutputGain = allowOutputGain ? decision?.OutputGain : request.OutputGain,
+                };
+            }
+        }
 
         return ProviderSpeechContract.Validate(await capability!.SynthesizeAsync(
             provider, request, destination, cancellationToken));

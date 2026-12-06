@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -120,6 +121,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         }
         var expression = input.Expression is { HasValues: true } supplied
             && OpenAiSpeechProviderConfiguration.ZonosExpressionEnabled(provider, configuration) ? supplied : null;
+        var outputGain = input.OutputGain is { } gain && gain != 1
+            && OpenAiSpeechProviderConfiguration.ZonosOutputGainEnabled(provider, configuration) ? input.OutputGain : null;
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model = provider.Model,
@@ -128,6 +131,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             response_format = "wav",
             context_id = input.ContextId,
             expression,
+            output_gain = outputGain,
         }, RequestJsonOptions);
         if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
             throw new InvalidOperationException("Text-to-speech request exceeded the 4 MiB limit.");
@@ -136,6 +140,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
             provider, "v1/audio/speech", requestBytes);
+        if (outputGain.HasValue) request.Options.Set(ProviderHttp.SameOriginOnlyOption, true);
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -163,7 +168,17 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             await destination.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
         }
         wave.Complete();
-        return new ProviderSpeechAudio("audio/wav");
+        return new ProviderSpeechAudio("audio/wav", OutputGainAcknowledged: outputGain is { } requestedGain
+            ? AcknowledgesOutputGain(response.Headers, requestedGain) : null);
+    }
+
+    private static bool AcknowledgesOutputGain(HttpResponseHeaders headers, double requested)
+    {
+        if (!headers.TryGetValues("X-Output-Gain", out var values)) return false;
+        using var entries = values.GetEnumerator();
+        return entries.MoveNext()
+            && double.TryParse(entries.Current, NumberStyles.Float, CultureInfo.InvariantCulture, out var acknowledged)
+            && acknowledged == requested && !entries.MoveNext();
     }
 
     private static Task<JsonDocument> ReadBoundedJsonAsync(
@@ -225,6 +240,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 internal static class OpenAiSpeechProviderConfiguration
 {
     internal const string ZonosExpressionKey = "zonosExpression";
+    internal const string ZonosOutputGainKey = "zonosOutputGain";
 
     internal static readonly ProviderConfigurationFieldDescriptor BaseUrl = new(
         "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
@@ -246,6 +262,11 @@ internal static class OpenAiSpeechProviderConfiguration
     internal static bool ZonosExpressionEnabled(ProviderConfig provider, JsonElement? configuration = null) =>
         provider.Type == ProviderTypes.OpenAiTextToSpeech
         && (configuration ?? provider.Configuration).TryGetProperty(ZonosExpressionKey, out var value)
+        && value.ValueKind == JsonValueKind.True;
+
+    internal static bool ZonosOutputGainEnabled(ProviderConfig provider, JsonElement? configuration = null) =>
+        provider.Type == ProviderTypes.OpenAiTextToSpeech
+        && (configuration ?? provider.Configuration).TryGetProperty(ZonosOutputGainKey, out var value)
         && value.ValueKind == JsonValueKind.True;
 }
 
@@ -297,7 +318,10 @@ internal sealed class OpenAiTextToSpeechProviderAdapter(
                           "Preserve all other characters and the original message. Disabled by default."),
             new(
                 OpenAiSpeechProviderConfiguration.ZonosExpressionKey, "Zonos speech expression", ProviderConfigurationFieldType.Boolean,
-                HelpText: "Allow Harness to send optional speech expression strengths to a Zonos-compatible endpoint. Disabled by default.")
+                HelpText: "Allow Harness to send optional speech expression strengths to a Zonos-compatible endpoint. Disabled by default."),
+            new(
+                OpenAiSpeechProviderConfiguration.ZonosOutputGainKey, "Zonos quiet output gain", ProviderConfigurationFieldType.Boolean,
+                HelpText: "Allow Jev2 to lower the level of explicit quiet replies on a Zonos endpoint that supports output_gain. Disabled by default.")
         ]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;

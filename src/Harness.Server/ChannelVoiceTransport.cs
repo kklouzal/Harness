@@ -1113,7 +1113,8 @@ internal sealed class ChannelVoiceOutboxWorker(
         internal long SynthesisMs;
         internal bool ExpressionDecided;
         internal long? ExpressionMs;
-        internal ProviderZonosExpression? Expression;
+        internal VoiceSynthesisDecision? VoiceDecision;
+        internal int UnacknowledgedGainChunks;
         // Silence between consecutive speech segments, as the bridge timed their playback.
         internal long PauseMaxMs;
         internal long PauseTotalMs;
@@ -1156,6 +1157,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                         characters = reply.Characters,
                         synthesisMs = reply.SynthesisMs,
                         expressionMs = reply.ExpressionMs,
+                        unacknowledgedGainChunks = reply.UnacknowledgedGainChunks,
                         deadAirWaitMs = reply.First?.WaitedMs,
                         deadAirOutcome = reply.First?.WaitOutcome,
                         attempt = item.AttemptNumber,
@@ -1643,22 +1645,25 @@ internal sealed class ChannelVoiceOutboxWorker(
                     var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     try
                     {
-                        async Task<ProviderZonosExpression?> SelectExpressionAsync(CancellationToken token)
+                        async Task<VoiceSynthesisDecision?> SelectVoiceAsync(VoiceSynthesisControls controls, CancellationToken token)
                         {
                             if (!reply.ExpressionDecided)
                             {
                                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                                reply.Expression = await expressions!.SelectAsync(item, chunk, token);
+                                reply.VoiceDecision = await expressions!.SelectAsync(item, chunk, token, controls);
                                 reply.ExpressionMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                                 reply.ExpressionDecided = true;
                             }
-                            return reply.Expression;
+                            return reply.VoiceDecision;
                         }
 
                         var previousExpressionMs = reply.ExpressionMs ?? 0;
                         await WriteOwnedAudioAsync(spool, async (destination, token) =>
-                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk, ContextId: item.Id.ToString("N")),
-                                destination, token, expressions?.Enabled == true ? SelectExpressionAsync : null), preparation.Token);
+                        {
+                            var audio = await speech.SynthesizeAsync(item.OwnerUserId, new(chunk, ContextId: item.Id.ToString("N")),
+                                destination, token, expressions?.Enabled == true ? SelectVoiceAsync : null);
+                            if (audio.OutputGainAcknowledged is false) reply.UnacknowledgedGainChunks++;
+                        }, preparation.Token);
                         // The once-per-reply decision must not distort the later chunk-size predictor.
                         synthesisMs -= (reply.ExpressionMs ?? 0) - previousExpressionMs;
                     }

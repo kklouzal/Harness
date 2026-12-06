@@ -221,7 +221,18 @@ internal sealed record ProviderTextToSpeechRequest(
     string Text,
     string? Voice = null,
     string? ContextId = null,
-    ProviderZonosExpression? Expression = null);
+    ProviderZonosExpression? Expression = null,
+    double? OutputGain = null);
+
+internal readonly record struct VoiceSynthesisDecision(ProviderZonosExpression? Expression, double? OutputGain);
+
+[Flags]
+internal enum VoiceSynthesisControls
+{
+    None = 0,
+    Expression = 1,
+    OutputGain = 2,
+}
 
 /// <summary>Optional native Zonos strengths. An omitted value lets the provider use its default.</summary>
 internal sealed record ProviderZonosExpression(
@@ -256,7 +267,8 @@ internal sealed record ProviderZonosExpression(
 internal sealed record ProviderSpeechAudio(
     string MediaType,
     int? SampleRate = null,
-    int? ChannelCount = null);
+    int? ChannelCount = null,
+    bool? OutputGainAcknowledged = null);
 
 internal static class ProviderSpeechContract
 {
@@ -287,7 +299,8 @@ internal static class ProviderSpeechContract
             || request.Text != request.Text.Trim()
             || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength)
             || !ProviderResultContract.ValidOptionalText(request.ContextId, MaxContextIdLength)
-            || request.Expression is { IsValid: false })
+            || request.Expression is { IsValid: false }
+            || (request.OutputGain is { } gain && !(gain >= 0 && gain <= 1)))
             throw new ArgumentException("Text-to-speech input is invalid.", nameof(request));
         return request;
     }

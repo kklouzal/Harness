@@ -1,0 +1,8 @@
+{
+  "type": "choice",
+  "instructions": "Decide if the caller explicitly requests a reduction in the audible volume of this exact spoken reply. Ground the request in message_being_answered and use speech only to resolve what the request refers to. A request to turn down this speaker, to speak more quietly, or to whisper this line all count. Affective or acting directions alone, fictional descriptions, quotes, examples, superseded directions, and nearby listeners leave the volume at its usual level. Choose the usual level whenever the request is unclear.",
+  "criteria": {
+    "default": "Use the usual audible level. The caller gives no clear current request to lower this reply's audible level.",
+    "lower": "Reduce the audible level. The caller clearly asks this speaker to lower the level of the current reply, including a direct whisper instruction."
+  }
+}

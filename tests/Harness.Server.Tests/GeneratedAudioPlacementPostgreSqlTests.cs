@@ -232,6 +232,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal List<string> Requests { get; } = [];
         internal List<string?> ContextIds { get; } = [];
         internal List<ProviderZonosExpression?> Expressions { get; } = [];
+        internal List<double?> OutputGains { get; } = [];
         internal string? FailOn { get; init; }
         internal Func<string, Task>? OnSynthesize { get; init; }
 
@@ -245,6 +246,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Requests.Add(request.Text);
             ContextIds.Add(request.ContextId);
             Expressions.Add(request.Expression);
+            OutputGains.Add(request.OutputGain);
             await destination.WriteAsync(Encoding.UTF8.GetBytes("speech:" + request.Text), cancellationToken);
             return new("audio/wav");
         }

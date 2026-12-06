@@ -82,8 +82,10 @@ public sealed class VoiceExpressionSelectorTests
         Assert.Null(await EvaluateAsync(ValidAnswers.Replace("\"answers\":{", "\"answers\":{},\"answers\":{", StringComparison.Ordinal)));
     }
 
-    [Fact]
-    public async Task Jev2UsesThePinnedQuestionsAndOmitsAWeakRoutineDecision()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Jev2WithoutSourceUsesThePinnedQuestionsAndOmitsAWeakRoutineDecision(bool allowOutputGain)
     {
         using var questionsStream = typeof(VoiceExpressionSelector).Assembly.GetManifestResourceStream(
             "VoiceExpressionJev2Questions.json")!;
@@ -99,7 +101,37 @@ public sealed class VoiceExpressionSelectorTests
         });
 
         var selector = CreateSelector(handler, variant: "jev2", model: null);
-        Assert.Null(await selector.SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken));
+        var controls = VoiceSynthesisControls.Expression
+            | (allowOutputGain ? VoiceSynthesisControls.OutputGain : VoiceSynthesisControls.None);
+        Assert.Null(await selector.SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken, controls));
+    }
+
+    [Theory]
+    [InlineData("canonical", "test-decision-model")]
+    [InlineData("jev2", null)]
+    public async Task GainWithoutAdmittedContextDoesNotMakeAnUnusedDecision(string variant, string? model)
+    {
+        using var handler = new DecisionHandler(Jev2RoutineAnswer(),
+            (_, _) => throw new InvalidOperationException("No decision request is expected."));
+        var selector = CreateSelector(handler, variant: variant, model: model);
+        Assert.Null(await selector.SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken,
+            VoiceSynthesisControls.OutputGain));
+    }
+
+    [Theory]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.29,"lower":0.71}}""", true)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.34,"lower":0.66}}""", false)]
+    [InlineData("""{"type":"choice","choice":"default","probabilities":{"default":0.3,"lower":0.7}}""", false)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0,"lower":0}}""", false)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0.1,"lower":0.9,"whisper":0}}""", false)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":0,"lower":1e9999}}""", false)]
+    [InlineData("""{"type":"choice","choice":"lower","probabilities":{"default":"0.1","lower":0.9}}""", false)]
+    [InlineData("""{"type":"score","choice":"lower","probabilities":{"default":0.1,"lower":0.9}}""", false)]
+    [InlineData("""{"type":"choice","choice":"\uD800","probabilities":{"default":0.1,"lower":0.9}}""", false)]
+    public void QuietOutputRequiresThePinnedChoiceAndDirectionalSupport(string answer, bool expected)
+    {
+        using var json = JsonDocument.Parse(answer);
+        Assert.Equal(expected, VoiceExpressionSelector.SelectsQuietOutput(json.RootElement));
     }
 
     [Fact]
@@ -112,11 +144,11 @@ public sealed class VoiceExpressionSelectorTests
 
         Assert.Null(await CreateSelector(boundary, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
         var signed = Assert.IsType<ProviderZonosExpression>(
-            await CreateSelector(strong, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token));
+            (await CreateSelector(strong, variant: "jev2", model: null).SelectAsync(Reply(), FirstReply, token))?.Expression);
         Assert.True(signed.Projection < -0.10);
         Assert.NotNull(signed.Chatty);
         var positive = Assert.IsType<ProviderZonosExpression>(
-            await CreateSelector(unipolar, variant: "jev2", model: "jev-style-2b-decision-v4").SelectAsync(Reply(), FirstReply, token));
+            (await CreateSelector(unipolar, variant: "jev2", model: "jev-style-2b-decision-v4").SelectAsync(Reply(), FirstReply, token))?.Expression);
         Assert.True(positive.Calm is > 0 and < 0.01);
         Assert.NotNull(positive.Chatty);
     }
@@ -142,7 +174,7 @@ public sealed class VoiceExpressionSelectorTests
         });
         using var handler = new DecisionHandler(answer, null);
         var current = Assert.IsType<ProviderZonosExpression>(
-            await CreateSelector(handler).SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken));
+            (await CreateSelector(handler).SelectAsync(Reply(), FirstReply, TestContext.Current.CancellationToken))?.Expression);
         Assert.Equal(0.01, current.Valence!.Value, 12);
         Assert.Null(current.Calm);
     }
@@ -170,7 +202,7 @@ public sealed class VoiceExpressionSelectorTests
             await release.Task.WaitAsync(ct);
         });
         var selector = CreateSelector(handler, slots: configuredLimit);
-        var active = new List<Task<ProviderZonosExpression?>>(limit);
+        var active = new List<Task<VoiceSynthesisDecision?>>(limit);
         try
         {
             for (var index = 0; index < limit; index++)
@@ -226,7 +258,7 @@ public sealed class VoiceExpressionSelectorTests
     {
         var token = TestContext.Current.CancellationToken;
         using var handler = new DecisionHandler(answer, inspectRequest);
-        return await CreateSelector(handler).SelectAsync(Reply(), FirstReply, token);
+        return (await CreateSelector(handler).SelectAsync(Reply(), FirstReply, token))?.Expression;
     }
 
     // Native ordinal scores from the synthetic plain-reading CH15 Jev2 receipt.

@@ -11,6 +11,8 @@ internal sealed class VoiceExpressionSelector(
     private const int MaximumResponseBytes = 64 * 1024;
     private const int LastLevel = 4;
     private const double WeakSignedStrength = 0.10;
+    private const string QuietAction = "quiet_action";
+    private const double QuietOutputGain = 0.5;
 
     private static readonly JsonSerializerOptions RequestJson = new()
     {
@@ -31,11 +33,13 @@ internal sealed class VoiceExpressionSelector(
 
     internal bool Enabled => _endpoint is not null;
 
-    internal async Task<ProviderZonosExpression?> SelectAsync(ChannelVoiceOutboxItem item, string speech,
-        CancellationToken cancellationToken)
+    internal async Task<VoiceSynthesisDecision?> SelectAsync(ChannelVoiceOutboxItem item, string speech,
+        CancellationToken cancellationToken, VoiceSynthesisControls controls = VoiceSynthesisControls.Expression)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_endpoint is null || !_slots.Wait(0, cancellationToken)) return null;
+        var selectExpression = controls.HasFlag(VoiceSynthesisControls.Expression);
+        var allowOutputGain = controls.HasFlag(VoiceSynthesisControls.OutputGain) && _policy.SupportsOutputGain;
+        if (_endpoint is null || (!selectExpression && !allowOutputGain) || !_slots.Wait(0, cancellationToken)) return null;
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         bounded.CancelAfter(_budget);
         try
@@ -47,12 +51,14 @@ internal sealed class VoiceExpressionSelector(
                 if (!source.Current) return null;
                 context = source.Text;
             }
+            var selectGain = allowOutputGain && !string.IsNullOrWhiteSpace(context);
+            if (!selectExpression && !selectGain) return null;
             using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint);
             request.Content = JsonContent.Create(new
             {
                 model = _policy.Model,
                 state = new { speech, message_being_answered = context },
-                questions = _policy.Questions
+                questions = selectGain ? Jev2GainQuestions.Value : _policy.Questions
             }, options: RequestJson);
             // This opt-in speech decision route has no reason to forward text across an HTTP redirect.
             using var client = clients.CreateClient(HttpClientName);
@@ -63,7 +69,7 @@ internal sealed class VoiceExpressionSelector(
                 static () => new ProviderProtocolException("Speech expression response exceeded its size limit."),
                 "Speech expression response was not valid JSON.", new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false }, bounded.Token);
             bounded.Token.ThrowIfCancellationRequested();
-            try { return Parse(document.RootElement, _policy); }
+            try { return Parse(document.RootElement, _policy, selectExpression, selectGain); }
             catch (InvalidOperationException)
             {
                 // A JSON string can contain malformed escaped Unicode rejected on access.
@@ -87,15 +93,22 @@ internal sealed class VoiceExpressionSelector(
         }
     }
 
-    private static ProviderZonosExpression? Parse(JsonElement response, DecisionPolicy policy)
+    private static VoiceSynthesisDecision? Parse(JsonElement response, DecisionPolicy policy, bool selectExpression, bool selectGain)
     {
         if (response.ValueKind != JsonValueKind.Object
             || !response.TryGetProperty("answers", out var answers)
             || answers.ValueKind != JsonValueKind.Object) return null;
 
         var scores = new Dictionary<string, double>(StringComparer.Ordinal);
+        double? outputGain = null;
         foreach (var output in answers.EnumerateObject())
         {
+            if (selectGain && output.NameEquals(QuietAction))
+            {
+                if (SelectsQuietOutput(output.Value) && HasStringValue(response, "model", Jev2.Model))
+                    outputGain = QuietOutputGain;
+                continue;
+            }
             if (!policy.Questions.TryGetProperty(output.Name, out _) || output.Value.ValueKind != JsonValueKind.Object
                 || !output.Value.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String
                 || type.GetString() != "score" || !output.Value.TryGetProperty("score", out var number)
@@ -104,6 +117,7 @@ internal sealed class VoiceExpressionSelector(
                 || !scores.TryAdd(output.Name, value)) return null;
         }
         if (scores.Count != Axes.Length) return null;
+        if (!selectExpression) return outputGain.HasValue ? new(null, outputGain) : null;
 
         var useExpression = !policy.OmitWeakExpression;
         double? Axis(string name, bool signed = false)
@@ -122,11 +136,39 @@ internal sealed class VoiceExpressionSelector(
             Chatty: Axis("chatty", true), Lively: Axis("lively", true), Hesitant: Axis("hesitant", true),
             Happy: Axis("happy"), Sad: Axis("sad"), Calm: Axis("calm"),
             Angry: Axis("angry"), Scared: Axis("scared"), Confused: Axis("confused"));
-        return useExpression ? selectedExpression : null;
+        return useExpression || outputGain.HasValue
+            ? new(useExpression ? selectedExpression : null, outputGain)
+            : null;
+    }
+
+    internal static bool SelectsQuietOutput(JsonElement answer)
+    {
+        if (answer.ValueKind != JsonValueKind.Object
+            || !HasStringValue(answer, "type", "choice") || !HasStringValue(answer, "choice", "lower")
+            || !answer.TryGetProperty("probabilities", out var probabilities) || probabilities.ValueKind != JsonValueKind.Object
+            || probabilities.EnumerateObject().Count() != 2
+            || !TryGetProbability(probabilities, "default", out var usual)
+            || !TryGetProbability(probabilities, "lower", out var lower)) return false;
+
+        return lower > usual && lower >= 2 * usual && Math.Abs(lower + usual - 1) <= 0.000251;
+    }
+
+    private static bool HasStringValue(JsonElement parent, string name, string expected)
+    {
+        if (!parent.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.String) return false;
+        try { return property.GetString() == expected; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private static bool TryGetProbability(JsonElement probabilities, string name, out double value)
+    {
+        value = 0;
+        return probabilities.TryGetProperty(name, out var probability) && probability.ValueKind == JsonValueKind.Number
+            && probability.TryGetDouble(out value) && value >= 0 && value <= 1;
     }
 
     private sealed record DecisionPolicy(string? Model, JsonElement Questions, VoiceExpressionCalibration Calibration,
-        bool OmitWeakExpression = false);
+        bool OmitWeakExpression = false, bool SupportsOutputGain = false);
 
     private static DecisionPolicy ReadPolicy(IConfiguration configuration)
     {
@@ -157,7 +199,22 @@ internal sealed class VoiceExpressionSelector(
             using var stream = OpenResource("VoiceExpressionJev2Calibration.json");
             settings.AddJsonStream(stream);
             return new(Model, LoadQuestions("VoiceExpressionJev2Questions.json"),
-                new(settings, Axes), OmitWeakExpression: true);
+                new(settings, Axes), OmitWeakExpression: true, SupportsOutputGain: true);
+        }
+    }
+
+    private static class Jev2GainQuestions
+    {
+        internal static readonly JsonElement Value = Load();
+
+        private static JsonElement Load()
+        {
+            using var stream = OpenResource("VoiceExpressionJev2QuietAction.json");
+            using var action = JsonDocument.Parse(stream);
+            var questions = Jev2.Policy.Questions.EnumerateObject().ToDictionary(
+                question => question.Name, question => question.Value, StringComparer.Ordinal);
+            questions.Add(QuietAction, action.RootElement);
+            return JsonSerializer.SerializeToElement(questions);
         }
     }
 

@@ -82,3 +82,18 @@ loads the model and makes one synthetic decision on its native worker using
 the embedded Harness questions before opening the loopback listener. Startup
 includes this warmup. A later request shape can still require kernel
 compilation. Harness uses the voice profile when a decision misses its deadline.
+
+### Quiet output level
+
+On an evaluation provider that advertises `output_gain` in `/openapi.json`,
+enable its **Zonos quiet output gain** option and start the Jev2 launcher with
+`--warmup-output-gain`. This warms the additional request shape on the same
+worker before binding. With an admitted source message, the reply decision
+can lower the level when the source explicitly asks for quieter speech or a
+whisper. Harness uses a linear gain of 0.5 for that action and applies it to
+each of the reply's existing chunks. The provider scales the synthesized
+audio before encoding, and its codec context still uses the generated speech.
+
+Harness checks `X-Output-Gain` for each requested gain. Playback uses the
+valid returned audio if the acknowledgement is missing or mismatched. The
+delivery activity records the number of unacknowledged chunks.
