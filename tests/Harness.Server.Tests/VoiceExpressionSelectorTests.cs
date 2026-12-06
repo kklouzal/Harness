@@ -80,6 +80,51 @@ public sealed class VoiceExpressionSelectorTests
         Assert.Null(await EvaluateAsync(ValidAnswers.Replace("\"answers\":{", "\"answers\":{},\"answers\":{", StringComparison.Ordinal)));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task BusyDecisionSlotsDoNotQueueOrChangeTheActiveDecisions(int? configuredLimit)
+    {
+        var limit = configuredLimit ?? 1;
+        var token = TestContext.Current.CancellationToken;
+        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused",
+            ["Channels:VoiceExpression:Endpoint"] = "http://127.0.0.1:9000/v1/decision",
+            ["Channels:VoiceExpression:MaxConcurrentDecisions"] = configuredLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        }).Build();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        using var handler = new DecisionHandler(ValidAnswers, async (_, ct) =>
+        {
+            Interlocked.Increment(ref calls);
+            await release.Task.WaitAsync(ct);
+        });
+        var selector = new VoiceExpressionSelector(configuration, new DecisionClients(handler), new ChannelVoiceOutboxStore(configuration));
+        var active = new List<Task<ProviderZonosExpression?>>(limit);
+        try
+        {
+            for (var index = 0; index < limit; index++)
+                active.Add(selector.SelectAsync(Item(), FirstReply, token));
+            Assert.Null(await selector.SelectAsync(Item(), FirstReply, token));
+            Assert.Equal(limit, Volatile.Read(ref calls));
+        }
+        finally
+        {
+            release.TrySetResult();
+            // Keep the handler alive for every in-flight synthetic model request even during assertion failure.
+            var results = await Task.WhenAll(active);
+            Assert.All(results, result => Assert.NotNull(result));
+        }
+
+        Assert.NotNull(await selector.SelectAsync(Item(), FirstReply, token));
+        Assert.Equal(limit + 1, Volatile.Read(ref calls));
+
+        static ChannelVoiceOutboxItem Item() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1,
+            new("server", "room"), FirstReply, BindingActive: true);
+    }
+
     private static async Task<ProviderZonosExpression?> EvaluateAsync(string answer,
         Func<HttpRequestMessage, CancellationToken, Task>? inspectRequest = null)
     {

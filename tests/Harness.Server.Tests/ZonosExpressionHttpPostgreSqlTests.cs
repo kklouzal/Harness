@@ -49,6 +49,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.False(string.IsNullOrWhiteSpace(model), "Set HARNESS_TEST_ZONOS_EXPRESSION_MODEL.");
             var endpoint = Environment.GetEnvironmentVariable("HARNESS_TEST_ZONOS_EXPRESSION_ENDPOINT");
             Assert.False(string.IsNullOrWhiteSpace(endpoint), "Set HARNESS_TEST_ZONOS_EXPRESSION_ENDPOINT.");
+            var mode = Environment.GetEnvironmentVariable("HARNESS_TEST_ZONOS_EXPRESSION_MODE") ?? "serial";
+            Assert.Contains(mode, new[] { "serial", "concurrent" });
+            var concurrent = mode == "concurrent";
             var passes = 2;
             if (Environment.GetEnvironmentVariable("HARNESS_TEST_ZONOS_EXPRESSION_PASSES") is { } configuredPasses)
             {
@@ -56,6 +59,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.InRange(passes, 2, 10);
                 Assert.Equal(0, passes % 2);
             }
+            if (concurrent) Assert.Equal(2, passes);
             var report = Path.GetFullPath(configuredReport!);
             Assert.False(Directory.Exists(report), "The report directory must be new.");
             if (OperatingSystem.IsWindows()) Directory.CreateDirectory(report);
@@ -63,6 +67,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var token = TestContext.Current.CancellationToken;
             await using var results = new FileStream(Path.Combine(report, "trials.jsonl"), FileMode.CreateNew, FileAccess.Write);
             await using var writer = new StreamWriter(results);
+            using var writing = new SemaphoreSlim(1);
             using var clients = new MeasuringClients();
             var speech = new ProviderSpeechService(
                 new SpeechRegistry(new(Guid.NewGuid(), null, "Synthetic Zonos", ProviderTypes.OpenAiTextToSpeech,
@@ -73,9 +78,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 ["Channels:VoiceExpression:Endpoint"] = endpoint,
                 ["Channels:VoiceExpression:Model"] = model,
+                ["Channels:VoiceExpression:MaxConcurrentDecisions"] = "1",
             };
             var (calibrationSha256, expectedQuestionsSha256) = await ApplyCalibrationAsync(settings, token);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+            var concurrentConfiguration = new ConfigurationBuilder().AddInMemoryCollection(settings)
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Channels:VoiceExpression:MaxConcurrentDecisions"] = "2" }).Build();
             await using var questions = typeof(VoiceExpressionSelector).Assembly.GetManifestResourceStream("VoiceExpressionQuestions.json");
             Assert.NotNull(questions);
             var questionsSha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(questions, token));
@@ -83,7 +91,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await writer.WriteLineAsync(JsonSerializer.Serialize(new
             {
                 type = "intent",
-                version = 1,
+                version = 2,
+                mode,
+                independentDeliveriesPerArm = concurrent ? 2 : 1,
+                decisionSlotsCompared = concurrent ? new[] { 1, 2 } : new[] { 1 },
                 capturedAt = DateTimeOffset.UtcNow,
                 model,
                 questionsSha256,
@@ -93,72 +104,135 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 profileSeed = ProfileSeed,
                 seedSource = "Zonos profile default; application request has no seed override",
                 onset = "First two consecutive 20 ms mono PCM16 windows at or above -40 dBFS RMS; simulated zero bridge delay",
-                measuredFrom = "entry to real claimed voice worker delivery, before sending any HTTP request",
-                passes,
-                order = "alternating baseline-first and candidate-first per case; one paired warmup reported separately",
+                measuredFrom = concurrent
+                    ? "both claimed deliveries reaching first spool preparation, before decision or synthesis requests"
+                    : "entry to real claimed voice worker delivery, before sending any HTTP request",
+                measuredCohorts = concurrent ? Scenarios.Length - 1 : passes * (Scenarios.Length - 1),
+                order = "rotating the arm order per cohort; one warmup cohort reported separately",
             }, Json));
             await writer.FlushAsync(token);
 
             await WithVoiceFixtureAsync("zonos-http-benchmark", async voice =>
             {
                 var selector = new VoiceExpressionSelector(configuration, clients, voice.Outbox);
+                if (concurrent)
+                    await WithVoiceFixtureAsync("zonos-http-overlap", second => RunPairsAsync(voice, second, selector,
+                        new VoiceExpressionSelector(concurrentConfiguration, clients, voice.Outbox)), coalescing: false);
+                else
+                    await RunPairsAsync(voice, null, selector, null);
+            }, coalescing: false);
+            output.WriteLine("Synthetic Zonos application-path evidence written to {0}.", report);
+
+            async Task RunPairsAsync(VoiceFixture voice, VoiceFixture? secondVoice, VoiceExpressionSelector selector,
+                VoiceExpressionSelector? twoSlots)
+            {
                 var usedContexts = new HashSet<string>(StringComparer.Ordinal);
                 var pair = 0;
                 var steeredMeasured = 0;
-                var measuredScenarios = Enumerable.Range(0, passes).SelectMany(_ => Scenarios.Skip(1));
+                var arms = twoSlots is null
+                    ? new (string Name, VoiceExpressionSelector? Selector)[] { ("baseline", null), ("candidate", selector) }
+                    : new (string Name, VoiceExpressionSelector? Selector)[] { ("baseline", null), ("max1", selector), ("max2", twoSlots) };
+                var measuredScenarios = Enumerable.Range(0, twoSlots is null ? passes : 1).SelectMany(_ => Scenarios.Skip(1));
                 foreach (var scenario in Scenarios.Take(1).Concat(measuredScenarios))
                 {
-                    var baselineFirst = pair % 2 == 0;
-                    var first = await RunTrialAsync(!baselineFirst, pair, scenario, voice, speech, selector, clients, report, writer, token);
-                    var second = await RunTrialAsync(baselineFirst, pair, scenario, voice, speech, selector, clients, report, writer, token);
-                    var (baseline, candidateTrial) = baselineFirst ? (first, second) : (second, first);
-                    foreach (var result in new[] { baseline, candidateTrial })
+                    var secondScenario = Scenarios[1 + pair % (Scenarios.Length - 1)];
+                    var trials = new Dictionary<string, Trial[]>(StringComparer.Ordinal);
+                    for (var offset = 0; offset < arms.Length; offset++)
                     {
-                        Assert.Equal("played", result.State);
-                        Assert.Equal(2, result.Played.Length);
-                        var requests = result.Requests.Where(request => request.Route == "speech").ToArray();
-                        Assert.Equal(new[] { scenario.First, scenario.Second }, requests.Select(request => request.Input));
-                        Assert.All(requests, request =>
+                        var arm = arms[(offset + pair) % arms.Length];
+                        trials.Add(arm.Name, await RunArmAsync(arm.Name, arm.Selector));
+                    }
+                    var baseline = trials["baseline"];
+                    for (var lane = 0; lane < baseline.Length; lane++)
+                    {
+                        var currentScenario = lane == 0 ? scenario : secondScenario;
+                        foreach (var trial in trials.Values)
+                            VerifyTrial(currentScenario, trial[lane], usedContexts);
+                        Assert.DoesNotContain(baseline[lane].Requests, request => request.Route == "decision");
+                        Assert.All(baseline[lane].Requests, request => Assert.Null(request.Expression));
+                        foreach (var (treatment, treatmentTrials) in trials.Where(entry => entry.Key != "baseline"))
                         {
-                            Assert.Equal(Profile, request.Voice);
-                            Assert.Equal(result.Context, request.Context);
-                            Assert.Equal((int)HttpStatusCode.OK, request.Status);
-                        });
-                        Assert.True(usedContexts.Add(result.Context), "Each reply must have its own new context.");
+                            var candidate = treatmentTrials[lane];
+                            var applied = VerifyTreatment(currentScenario, candidate);
+                            if (applied && pair != 0) steeredMeasured++;
+                            await writer.WriteLineAsync(JsonSerializer.Serialize(new
+                            {
+                                type = "pair", pair, lane, treatment, scenario = currentScenario.Name, applied, warmup = pair == 0,
+                                addedEstimatedOnsetMs = candidate.Played[0].EstimatedOnsetMs - baseline[lane].Played[0].EstimatedOnsetMs
+                            }, Json));
+                        }
                     }
-                    Assert.DoesNotContain(baseline.Requests, request => request.Route == "decision");
-                    Assert.All(baseline.Requests, request => Assert.Null(request.Expression));
-                    var decisionRequests = candidateTrial.Requests.Where(request => request.Route == "decision").ToArray();
-                    Assert.InRange(decisionRequests.Length, 0, 1);
-                    if (decisionRequests is [var modelRequest])
-                    {
-                        Assert.Equal(scenario.First, modelRequest.Input);
-                        Assert.Contains(scenario.Prompt, modelRequest.Context!);
-                    }
-                    var steered = candidateTrial.Requests.Where(request => request.Route == "speech").ToArray();
-                    Assert.Equal(steered[0].Expression, steered[1].Expression);
-                    var applied = steered[0].Expression is not null;
-                    if (applied)
-                    {
-                        Assert.Equal((int)HttpStatusCode.OK, Assert.Single(decisionRequests).Status);
-                        if (scenario.Name != "warmup") steeredMeasured++;
-                    }
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(new
-                    {
-                        type = "pair", pair, scenario = scenario.Name, applied,
-                        addedEstimatedOnsetMs = candidateTrial.Played[0].EstimatedOnsetMs - baseline.Played[0].EstimatedOnsetMs
-                    }, Json));
                     await writer.FlushAsync(token);
                     pair++;
+
+                    async Task<Trial[]> RunArmAsync(string arm, VoiceExpressionSelector? armSelector)
+                    {
+                        // The setup helper claims the global inbox head. Isolate the two synthetic
+                        // arrivals before overlapping the owner-scoped playback preparation.
+                        var firstItem = await PrepareTrialAsync(voice, scenario, token);
+                        if (secondVoice is null)
+                            return [await RunTrialAsync(arm, pair, 0, scenario, voice, firstItem, speech, armSelector, clients,
+                                report, writer, writing, null, token)];
+
+                        var secondItem = await PrepareTrialAsync(secondVoice, secondScenario, token);
+                        var barrier = new PreparationBarrier();
+                        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        lifetime.CancelAfter(TimeSpan.FromSeconds(30));
+                        return await Task.WhenAll(RunLaneAsync(0, scenario, voice, firstItem),
+                            RunLaneAsync(1, secondScenario, secondVoice, secondItem));
+
+                        async Task<Trial> RunLaneAsync(int lane, Scenario laneScenario, VoiceFixture laneVoice, ChannelVoiceOutboxItem item)
+                        {
+                            try
+                            {
+                                return await RunTrialAsync(arm, pair, lane, laneScenario, laneVoice, item, speech, armSelector,
+                                    clients, report, writer, writing, barrier, lifetime.Token);
+                            }
+                            catch
+                            {
+                                await lifetime.CancelAsync();
+                                throw;
+                            }
+                        }
+                    }
                 }
                 Assert.True(steeredMeasured > 0, "No measured pair exercised actual Zonos expression steering.");
-            }, coalescing: false);
-            output.WriteLine("Synthetic Zonos application-path evidence written to {0}.", report);
+            }
         }
 
-        private static async Task<Trial> RunTrialAsync(bool steering, int pair, Scenario scenario, VoiceFixture voice,
-            ProviderSpeechService speech, VoiceExpressionSelector selector, MeasuringClients clients, string report,
-            StreamWriter writer, CancellationToken token)
+        private static void VerifyTrial(Scenario scenario, Trial result, HashSet<string> usedContexts)
+        {
+            Assert.Equal("played", result.State);
+            Assert.Equal(2, result.Played.Length);
+            var requests = result.Requests.Where(request => request.Route == "speech").ToArray();
+            Assert.Equal(new[] { scenario.First, scenario.Second }, requests.Select(request => request.Input));
+            Assert.All(requests, request =>
+            {
+                Assert.Equal(Profile, request.Voice);
+                Assert.Equal(result.Context, request.Context);
+                Assert.Equal((int)HttpStatusCode.OK, request.Status);
+            });
+            Assert.True(usedContexts.Add(result.Context), "Each reply must have its own new context.");
+        }
+
+        private static bool VerifyTreatment(Scenario scenario, Trial candidate)
+        {
+            var decisionRequests = candidate.Requests.Where(request => request.Route == "decision").ToArray();
+            Assert.InRange(decisionRequests.Length, 0, 1);
+            if (decisionRequests is [var modelRequest])
+            {
+                Assert.Equal(scenario.First, modelRequest.Input);
+                Assert.Contains(scenario.Prompt, modelRequest.Context!);
+            }
+            var steered = candidate.Requests.Where(request => request.Route == "speech").ToArray();
+            Assert.Equal(steered[0].Expression, steered[1].Expression);
+            if (steered[0].Expression is null) return false;
+            Assert.Equal((int)HttpStatusCode.OK, Assert.Single(decisionRequests).Status);
+            return true;
+        }
+
+        private static async Task<ChannelVoiceOutboxItem> PrepareTrialAsync(VoiceFixture voice, Scenario scenario,
+            CancellationToken token)
         {
             var reply = $"{scenario.First} {scenario.Second}";
             Assert.Equal(new[] { scenario.First, scenario.Second }, ChannelVoiceOutboxWorker.Pieces(reply));
@@ -169,18 +243,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await voice.Outbox.ProjectTerminalRunsAsync(token, [voice.Owner]);
             var item = Require(await voice.Outbox.ClaimAsync(token, [voice.Owner]));
             Assert.Equal(run, item.SourceRunId);
+            Assert.Equal(voice.Owner, item.OwnerUserId);
+            return item;
+        }
 
-            var arm = steering ? "candidate" : "baseline";
+        private static async Task<Trial> RunTrialAsync(string arm, int pair, int lane, Scenario scenario, VoiceFixture voice,
+            ChannelVoiceOutboxItem item, ProviderSpeechService speech, VoiceExpressionSelector? selector, MeasuringClients clients,
+            string report, StreamWriter writer, SemaphoreSlim writing, PreparationBarrier? barrier, CancellationToken token)
+        {
             var root = Directory.CreateTempSubdirectory("harness-zonos-http-");
             try
             {
                 var settings = new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(
                     new Dictionary<string, string?> { ["Channels:Cloak:MediaRootPath"] = root.FullName }).Build());
                 var activity = voice.Services.GetRequiredService<ChannelVoiceActivityLog>();
-                var sample = clients.Begin();
-                var player = new MeasuringPlayer(new CloakSpoolOwnership(settings), item.Target, sample.Start, report, $"{pair:D2}-{arm}");
+                var sample = clients.Begin(barrier);
+                var player = new MeasuringPlayer(new CloakSpoolOwnership(settings), item.Target, sample, report, $"{pair:D2}-{arm}-{lane}");
                 using var worker = new ChannelVoiceOutboxWorker(voice.Outbox, new(), player, speech, settings,
-                    new(), NullLogger<ChannelVoiceOutboxWorker>.Instance, activity, expressions: steering ? selector : null)
+                    new(), NullLogger<ChannelVoiceOutboxWorker>.Instance, activity, expressions: selector)
                 { QuietAgainAfter = TimeSpan.FromHours(1) };
                 Trial trial;
                 try
@@ -189,7 +269,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 finally
                 {
-                    var done = MillisecondsSince(sample.Start);
+                    var done = sample.Elapsed();
                     var receipt = await ScalarAsync<string>(voice.Cs, """
                         SELECT COALESCE(max(detail::text),'{}') FROM channel_voice_activity
                         WHERE outbox_id=@id AND kind='agent_speech'
@@ -197,10 +277,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     var state = await ScalarAsync<string>(voice.Cs,
                         "SELECT status FROM channel_voice_outbox WHERE id=@id", item.Id);
                     using var detail = JsonDocument.Parse(receipt);
-                    trial = new("trial", pair, scenario.Name, arm, item.Id.ToString("N"), state, done,
+                    trial = new("trial", pair, lane, scenario.Name, arm, item.Id.ToString("N"), state, done,
                         detail.RootElement.Clone(), [.. sample.Requests], [.. player.Played], player.Failure);
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(trial, Json));
-                    await writer.FlushAsync(CancellationToken.None);
+                    await writing.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(trial, Json));
+                        await writer.FlushAsync(CancellationToken.None);
+                    }
+                    finally { writing.Release(); }
                 }
                 return trial;
             }
@@ -241,22 +326,48 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         private sealed record Scenario(string Name, string Prompt, string First, string Second);
-        private sealed record Trial(string Type, int Pair, string Scenario, string Arm, string Context, string State,
+        private sealed record Trial(string Type, int Pair, int Lane, string Scenario, string Arm, string Context, string State,
             double DeliveryMs, JsonElement Activity, RequestSample[] Requests, PlayedSample[] Played, string? Failure);
         private sealed record RequestSample(string Route, string? Input, string? Context, string? Voice, string? Expression,
             double RequestAtMs, double HeadersAtMs, int? Status, string? ErrorType);
         private sealed record PlayedSample(string File, string Sha256, double HandoffMs, double OffsetMs,
             double EstimatedOnsetMs, double DurationMs);
-        private sealed record HttpTrial(long Start, ConcurrentQueue<RequestSample> Requests);
+        private sealed record HttpTrial(long Start, PreparationBarrier? Barrier, ConcurrentQueue<RequestSample> Requests)
+        {
+            internal double Elapsed()
+            {
+                var release = Barrier?.ReleasedAt ?? 0;
+                return MillisecondsSince(release > 0 ? release : Start);
+            }
+        }
+
+        // Align only the first spool per delivery so the two real selection/synthesis paths overlap.
+        private sealed class PreparationBarrier
+        {
+            private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _arrived;
+            private long _releasedAt;
+            internal long ReleasedAt => Volatile.Read(ref _releasedAt);
+
+            internal Task WaitAsync(CancellationToken token)
+            {
+                if (Interlocked.Increment(ref _arrived) == 2)
+                {
+                    Volatile.Write(ref _releasedAt, Stopwatch.GetTimestamp());
+                    _ready.SetResult();
+                }
+                return _ready.Task.WaitAsync(token);
+            }
+        }
 
         private sealed class MeasuringClients : IHttpClientFactory, IDisposable
         {
             private readonly ProbeHandler _handler = new();
 
-            internal HttpTrial Begin()
+            internal HttpTrial Begin(PreparationBarrier? barrier)
             {
-                var trial = new HttpTrial(Stopwatch.GetTimestamp(), new());
-                _handler.Trial = trial;
+                var trial = new HttpTrial(Stopwatch.GetTimestamp(), barrier, new());
+                _handler.Trial.Value = trial;
                 return trial;
             }
 
@@ -274,12 +385,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             UseProxy = false
         })
         {
-            internal HttpTrial Trial { get; set; } = null!;
+            internal AsyncLocal<HttpTrial?> Trial { get; } = new();
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
             {
-                var trial = Trial;
-                var start = MillisecondsSince(trial.Start);
+                var trial = Trial.Value ?? throw new InvalidOperationException("No benchmark trial owns the HTTP request.");
+                var start = trial.Elapsed();
                 var speech = request.RequestUri!.AbsolutePath == "/v1/audio/speech";
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
                 string? Read(JsonElement element, string key) => element.TryGetProperty(key, out var value) ? value.GetString() : null;
@@ -293,36 +404,44 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     var response = await base.SendAsync(request, token);
                     trial.Requests.Enqueue(new(speech ? "speech" : "decision", input, context, voice, expression, start,
-                        MillisecondsSince(trial.Start), (int)response.StatusCode, null));
+                        trial.Elapsed(), (int)response.StatusCode, null));
                     return response;
                 }
                 catch (Exception ex)
                 {
                     trial.Requests.Enqueue(new(speech ? "speech" : "decision", input, context, voice, expression, start,
-                        MillisecondsSince(trial.Start), null, ex.GetType().Name));
+                        trial.Elapsed(), null, ex.GetType().Name));
                     throw;
                 }
             }
         }
 
-        private sealed class MeasuringPlayer(CloakSpoolOwnership spools, ChannelVoiceTarget target, long start,
+        private sealed class MeasuringPlayer(CloakSpoolOwnership spools, ChannelVoiceTarget target, HttpTrial sample,
             string report, string name) : IChannelVoicePlayer
         {
             private readonly ChannelVoiceSession _session = new("connected", target.ScopeId, target.ConversationId,
                 MediaReady: true, MediaState: "ready", CanListen: true, CanSpeak: true);
+            private bool _firstPreparation = true;
             internal List<PlayedSample> Played { get; } = [];
             internal string? Failure { get; private set; }
 
             public Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(Guid accountId, string audioPath, CancellationToken token) =>
                 Task.FromResult<CloakSpoolOwnership.Lease?>(spools.Reserve(accountId, audioPath, ".audio", "N"));
 
-            public Task<ChannelVoiceSession> ReadPlaybackSessionAsync(Guid accountId, CancellationToken token) =>
-                Task.FromResult(_session);
+            public async Task<ChannelVoiceSession> ReadPlaybackSessionAsync(Guid accountId, CancellationToken token)
+            {
+                if (_firstPreparation)
+                {
+                    _firstPreparation = false;
+                    if (sample.Barrier is { } barrier) await barrier.WaitAsync(token);
+                }
+                return _session;
+            }
 
             public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget playbackTarget,
                 CloakSpoolOwnership.Lease spool, CancellationToken token, bool awaitQuiet = false, bool continues = false)
             {
-                var handoff = MillisecondsSince(start);
+                var handoff = sample.Elapsed();
                 try
                 {
                     var wave = await File.ReadAllBytesAsync(spool.Path, token);

@@ -26,3 +26,22 @@ python scripts/zonos-expression/score_native.py \
 ```
 
 Set `Channels:VoiceExpression:Endpoint` and `Channels:VoiceExpression:Model` to those endpoint and model values for the Harness integration. Calibration belongs in `Channels:VoiceExpression:Calibration`, where it maps the continuous scores after the model responds.
+
+## Verified warm Kev configuration
+
+Use the pinned native CUDA runtime and checkpoint with the embedded
+`src/Harness.Server/VoiceExpressionQuestions.json`. The development-derived
+`kev-canonical-calibration.json` records the calibration and the question manifest
+digest. Map its gain, biasMix, deadzone, and neutral fields into
+`Channels:VoiceExpression:Calibration` for the app.
+
+The tested client configuration used a 1000 ms expression deadline. The opt-in
+application benchmark exercised one and two concurrent decisions with the real
+Zonos speech request, fresh delivery contexts, and a fake player. Two slots let
+both replies obtain expression without an app queue. Set
+`Channels:VoiceExpression:MaxConcurrentDecisions=2` only for a backend sized
+and tested for overlapping requests. The default stays at one for other models.
+
+The paired benchmark estimates first sound from the delivered PCM waveform and
+the outbox worker timing. It does not reproduce bridge transmission, audio
+device buffering, GPU tenant contention, or cold scorer startup.

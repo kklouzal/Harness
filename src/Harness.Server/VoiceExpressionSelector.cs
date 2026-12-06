@@ -27,8 +27,8 @@ internal sealed class VoiceExpressionSelector(
     private readonly TimeSpan _budget = ReadBudget(configuration);
     private readonly VoiceExpressionCalibration _calibration = new(
         configuration.GetSection("Channels:VoiceExpression:Calibration"), Axes);
-    // An optional decision never queues behind another reply on the same local engine.
-    private readonly SemaphoreSlim _slot = new(1, 1);
+    // Optional speech decisions never queue in the sender.
+    private readonly SemaphoreSlim _slots = CreateSlots(configuration);
 
     internal bool Enabled => _endpoint is not null;
 
@@ -36,7 +36,7 @@ internal sealed class VoiceExpressionSelector(
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_endpoint is null || !_slot.Wait(0, cancellationToken)) return null;
+        if (_endpoint is null || !_slots.Wait(0, cancellationToken)) return null;
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         bounded.CancelAfter(_budget);
         try
@@ -84,7 +84,7 @@ internal sealed class VoiceExpressionSelector(
         }
         finally
         {
-            _slot.Release();
+            _slots.Release();
         }
     }
 
@@ -139,6 +139,16 @@ internal sealed class VoiceExpressionSelector(
             || endpoint.UserInfo.Length != 0 || endpoint.Fragment.Length != 0 || endpoint.Query.Length != 0)
             throw new InvalidOperationException("Channels:VoiceExpression:Endpoint must be an HTTP(S) URL without credentials, a query or a fragment.");
         return endpoint;
+    }
+
+    private static SemaphoreSlim CreateSlots(IConfiguration configuration)
+    {
+        var value = configuration["Channels:VoiceExpression:MaxConcurrentDecisions"];
+        if (value is null) return new(1, 1);
+        if (!int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var slots)
+            || slots is < 1 or > 2)
+            throw new InvalidOperationException("Channels:VoiceExpression:MaxConcurrentDecisions must be 1 or 2.");
+        return new(slots, slots);
     }
 
     private static TimeSpan ReadBudget(IConfiguration configuration)
