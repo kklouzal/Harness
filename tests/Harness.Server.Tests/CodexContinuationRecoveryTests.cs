@@ -31,7 +31,9 @@ public sealed partial class CodexAppServerClientTests
             {
                 await ReplyAsync(process, resume, new
                 {
-                    thread = new { id = threadId }, model = "fixture-model", cwd = "/workspace"
+                    thread = new { id = threadId },
+                    model = "fixture-model",
+                    cwd = "/workspace"
                 });
                 using var turn = await process.ReadClientMessageAsync();
                 Assert.Equal("turn/start", turn.RootElement.GetProperty("method").GetString());

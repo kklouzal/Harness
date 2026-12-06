@@ -929,7 +929,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
             null, reason, deadline, Token));
         fixture.Connector.ComponentsGone = false;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
+        { ["ConnectionStrings:Postgres"] = ConnectionString }).Build();
         using var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings),
             fixture.Pods, fixture.Connector, [], configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 

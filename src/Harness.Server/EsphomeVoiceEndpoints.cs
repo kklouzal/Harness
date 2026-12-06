@@ -29,8 +29,18 @@ internal static class EsphomeVoiceEndpoints
         var state = item.Enabled ? presence.Read(item.Id, item.Revision) : ("disabled", (string?)null);
         return new
         {
-            item.Id, item.Name, item.Host, item.Port, item.AgentId, item.ConversationId, item.Enabled,
-            item.DisabledTools, item.ActiveMemory, item.ActiveMemorySummarize, item.StopPhrases, item.Revision,
+            item.Id,
+            item.Name,
+            item.Host,
+            item.Port,
+            item.AgentId,
+            item.ConversationId,
+            item.Enabled,
+            item.DisabledTools,
+            item.ActiveMemory,
+            item.ActiveMemorySummarize,
+            item.StopPhrases,
+            item.Revision,
             hasEncryptionKey = true,
             status = state.Item1,
             lastError = state.Item2

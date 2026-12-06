@@ -165,9 +165,19 @@ public sealed class OpenAiSpeechProviderAdapterTests
             Chatty: 0.3, Lively: -0.4, Hesitant: -0.5, Happy: 0, Sad: 0.2, Calm: 1, Angry: 0.6, Scared: 0.4, Confused: 0.9);
         var expected = new Dictionary<string, double>
         {
-            ["valence"] = -1, ["arousal"] = 1, ["projection"] = -0.2, ["pace"] = 0, ["chatty"] = 0.3,
-            ["lively"] = -0.4, ["hesitant"] = -0.5, ["happy"] = 0, ["sad"] = 0.2, ["calm"] = 1,
-            ["angry"] = 0.6, ["scared"] = 0.4, ["confused"] = 0.9,
+            ["valence"] = -1,
+            ["arousal"] = 1,
+            ["projection"] = -0.2,
+            ["pace"] = 0,
+            ["chatty"] = 0.3,
+            ["lively"] = -0.4,
+            ["hesitant"] = -0.5,
+            ["happy"] = 0,
+            ["sad"] = 0.2,
+            ["calm"] = 1,
+            ["angry"] = 0.6,
+            ["scared"] = 0.4,
+            ["confused"] = 0.9,
         };
         var adapter = TextToSpeech(new StubHandler(async request =>
         {

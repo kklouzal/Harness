@@ -158,8 +158,11 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
         {
             var updated = row with
             {
-                Models = models, CatalogAuthGeneration = authGeneration, CatalogImage = image,
-                CatalogVerifiedAt = verifiedAt, RefreshFailed = false
+                Models = models,
+                CatalogAuthGeneration = authGeneration,
+                CatalogImage = image,
+                CatalogVerifiedAt = verifiedAt,
+                RefreshFailed = false
             };
             if (_rows.TryUpdate(key, updated, row))
                 return Task.FromResult(true);

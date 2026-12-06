@@ -106,7 +106,10 @@ internal sealed class EsphomeVoiceRuntime(
                 {
                     await SendAsync(process.StandardInput, new
                     {
-                        type = "configure", host = device.Host, port = device.Port, encryptionKey = Convert.ToBase64String(key)
+                        type = "configure",
+                        host = device.Host,
+                        port = device.Port,
+                        encryptionKey = Convert.ToBase64String(key)
                     }, lifetime.Token);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }

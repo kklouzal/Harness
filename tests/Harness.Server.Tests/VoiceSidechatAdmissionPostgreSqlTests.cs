@@ -347,7 +347,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Empty(seen);
 
                 await inbox.ReceiveAsync(account, Envelope("text-model", "allowed", "What do you think about this?") with
-                    { OccurredAt = at.AddSeconds(1) }, token);
+                { OccurredAt = at.AddSeconds(1) }, token);
                 var target = Require(await inbox.ClaimAsync(token));
                 var processing = worker.ProcessAsync(target, token);
                 try
@@ -392,7 +392,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     UPDATE runs SET status='running' WHERE id=@id;
                     """, active);
                 await inbox.ReceiveAsync(account, Envelope("text-pending-answer", "allowed", questionAnswer) with
-                    { OccurredAt = at.AddSeconds(2) }, token);
+                { OccurredAt = at.AddSeconds(2) }, token);
                 var waitingAnswer = Require(await inbox.ClaimAsync(token));
                 await worker.ProcessAsync(waitingAnswer, token);
                 Assert.Equal("received/always", await Status(connectionString, waitingAnswer.Id));

@@ -24,7 +24,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal ChannelVoiceOutboxWorker Worker { get; private set; } = null!;
         internal RecordingVoicePlayer Player { get; private set; } = null!;
         internal SpeechTextProvider Tts { get; } = new(zonosExpression.HasValue || zonosOutputGain ? ProviderTypes.OpenAiTextToSpeech : null)
-            { FailOn = failSynthesisOf };
+        { FailOn = failSynthesisOf };
         internal ChannelVoicePlaybackStops Stops { get; } = new((_, _) => Task.CompletedTask);
         internal Guid Run { get; private set; }
         internal VoiceFixture Voice => voice;
@@ -155,13 +155,17 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 axis => axis.Name,
                 axis => axis.Name == "quiet_action"
                     ? (object)new { type = "choice", choice = "lower", probabilities = new { @default = 0.2, lower = 0.8 } }
-                    : new { type = "score", score = axis.Name switch
+                    : new
                     {
-                        "valence" => 2.5,
-                        "happy" => 1,
-                        "sad" or "calm" or "angry" or "scared" or "confused" => 0,
-                        _ => 2,
-                    } });
+                        type = "score",
+                        score = axis.Name switch
+                        {
+                            "valence" => 2.5,
+                            "happy" => 1,
+                            "sad" or "calm" or "angry" or "scared" or "confused" => 0,
+                            _ => 2,
+                        }
+                    });
             var model = responseModel ?? payload.RootElement.GetProperty("model").GetString();
             return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { model, answers }) };
         }

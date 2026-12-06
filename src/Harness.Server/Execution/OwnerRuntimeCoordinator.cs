@@ -869,8 +869,11 @@ internal sealed class OwnerRuntimeCoordinator(
                 await store.TransitionAsync(row.OwnerUserId, starting, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "server_restarted", null, cancellationToken);
                 HoldUntilStopped(row.OwnerUserId, starting);
             }
-            else if (row is { State: OwnerRuntimeStates.Draining or OwnerRuntimeStates.Unavailable or OwnerRuntimeStates.Quarantined,
-                Generation: { } retiring })
+            else if (row is
+            {
+                State: OwnerRuntimeStates.Draining or OwnerRuntimeStates.Unavailable or OwnerRuntimeStates.Quarantined,
+                Generation: { } retiring
+            })
                 HoldUntilStopped(row.OwnerUserId, retiring);
         }
         await ReconcileOnceAsync(cancellationToken);
