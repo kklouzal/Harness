@@ -53,7 +53,7 @@ internal static class ChannelToolSwitches
                  WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation AND r.disabled_tools IS NOT NULL
                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1),
                 (SELECT voice.disabled_tools FROM esphome_voice_devices voice
-                 WHERE voice.owner_user_id=@owner AND voice.conversation_id=@conversation),
+                 WHERE voice.owner_user_id=@owner AND voice.conversation_id=@conversation AND NOT voice.needs_private_conversation),
                 harness_run_tool_exclusions(@owner,@conversation))
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);

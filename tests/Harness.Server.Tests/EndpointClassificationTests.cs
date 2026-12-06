@@ -159,6 +159,7 @@ public sealed class EndpointClassificationTests
         "GET /api/devices/installers/{platform}/{architecture}",
         "GET /api/devices/support",
         "GET /api/devices/voice",
+        "GET /api/devices/voice/conversations",
         "GET /api/devices/voice/tools",
         "GET /api/devices/{id}/approved-folders",
         "GET /api/devices/{id}/usage",

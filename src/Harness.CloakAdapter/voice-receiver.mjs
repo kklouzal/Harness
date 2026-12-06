@@ -82,7 +82,7 @@ export function createVoiceFrameReceiver(session, {
         throw new Error('Cloak voice tap admission is full; the receive stream failed.')
       const source = { identity: audio.identity, audio, iterator: audio.frames[Symbol.asyncIterator](),
         pending: null, returning: null, returned: false, retired: false, started: false,
-        endQueued: false, next: null, lastMuted: false, mutedAt: null, settling: null }
+        endQueued: false, next: null, lastMuted: false, lastMuteAt: null, settling: null }
       sources.add(source)
       tails.set(source.identity, source)
       if (previous) { previous.next = source; void retire(previous).catch(() => {}) }
@@ -127,14 +127,14 @@ export function createVoiceFrameReceiver(session, {
   return {
     close,
     control,
-    muteObservedAt(sourceId) { return sourceId.mutedAt },
+    muteObservedAt(sourceId) { return sourceId.lastMuteAt },
     refreshMuteState(isMuted) {
       for (const source of sources) {
         const muted = isMuted(source.identity)
         if (source.lastMuted === muted) continue
         source.lastMuted = muted
-        source.mutedAt = muted ? now() : null
-        control({ kind: 'source_mute_changed', identity: source.identity, sourceId: source, receivedAt: source.mutedAt })
+        if (muted) source.lastMuteAt = now()
+        control({ kind: 'source_mute_changed', identity: source.identity, sourceId: source, receivedAt: muted ? source.lastMuteAt : null })
       }
     },
     [Symbol.asyncIterator]() {

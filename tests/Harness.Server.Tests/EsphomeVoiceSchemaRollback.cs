@@ -7,7 +7,18 @@ namespace Harness.Server.Tests;
 // Test fixtures for restoring historical catalogs. These do not settle live voice work.
 public sealed class EsphomeVoiceSchemaRollback
 {
-    internal const string RestoreSchemaFiftyTwoSql = """
+    internal const string RestoreSchemaFiftyThreeSql = """
+        DO $restore_voice_evidence$ BEGIN
+            IF (SELECT version FROM harness_schema_version) <> 54 THEN RETURN; END IF;
+            DROP TRIGGER channel_inbound_events_retire_playback_evidence ON channel_inbound_events;
+            DROP FUNCTION harness_retire_voice_playback_evidence();
+            ALTER TABLE channel_inbound_events DROP COLUMN voice_unstarted_outbox_id;
+            ALTER TABLE esphome_voice_devices DROP COLUMN needs_private_conversation;
+            UPDATE harness_schema_version SET version=53;
+        END $restore_voice_evidence$;
+        """;
+
+    internal const string RestoreSchemaFiftyTwoSql = RestoreSchemaFiftyThreeSql + """
         DO $restore_esphome$ DECLARE current_ddl text; restored_ddl text; BEGIN
             IF (SELECT version FROM harness_schema_version) <> 53 THEN RETURN; END IF;
 

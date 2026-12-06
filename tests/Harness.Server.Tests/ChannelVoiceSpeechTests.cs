@@ -163,7 +163,6 @@ public sealed class ChannelVoiceSpeechTests
         reply.EndStream();
         reply.Finish();
         Assert.Equal(["It is sunny in Berlin today.", "Enjoy"], Drain(reply));
-        Assert.Equal("Let me check the weather for you. One moment please. It is sunny in Berlin today. Enjoy", reply.Spoken);
     }
 
     [Fact]

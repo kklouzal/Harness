@@ -193,7 +193,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
       />
       <WorkspaceBody className="settings-body devices-body">
         {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setFormDirty} state={ssh} />}
-        {voicePane && <VoiceDevicesContent openConversation={openConversation} pane={voicePane} request={request}
+        {voicePane && <VoiceDevicesContent key={voicePane.kind === 'voice-device' ? voicePane.id : voicePane.kind}
+          openConversation={openConversation} pane={voicePane} request={request}
           saved={(next) => setPaneNow((current) => current === voicePane ? next : current)}
           select={setPane} setDirty={(dirty) => { if (paneRef.current === voicePane) setFormDirty(dirty) }} state={voice} />}
         {!sshPane && !voicePane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}

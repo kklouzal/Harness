@@ -43,7 +43,8 @@ internal sealed record ChannelInboundReceipt(
     bool? VoiceOthersSpeaking = null,
     int? VoiceSpeechMilliseconds = null,
     bool RecordedModelWake = false,
-    Guid? RecordedConversationId = null);
+    Guid? RecordedConversationId = null,
+    Guid? VoiceUnstartedOutboxId = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -84,6 +85,27 @@ internal sealed class ChannelInboxStore(
         ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_others_speaking boolean;
         """;
 
+    // The exact first delivery whose local bridge was still waiting to submit any audio when it emitted this receipt.
+    internal const string VoiceUnstartedOutboxSchemaSql = """
+        ALTER TABLE channel_inbound_events ADD COLUMN voice_unstarted_outbox_id uuid
+            CONSTRAINT channel_inbound_events_voice_unstarted_outbox_check
+            CHECK (voice_unstarted_outbox_id IS NULL OR (channel_mode='voice' AND voice_unstarted_outbox_id <> '00000000-0000-0000-0000-000000000000'));
+        -- Only the original capture can attest a quiet wait. In particular a pre-54 archived event
+        -- cannot acquire this evidence later. An edit or a prune may remove it and retires its score.
+        CREATE FUNCTION harness_retire_voice_playback_evidence() RETURNS trigger LANGUAGE plpgsql AS $evidence$
+        BEGIN
+            IF NEW.voice_unstarted_outbox_id IS NOT NULL THEN
+                RAISE EXCEPTION 'only the original voice capture can attest unstarted playback' USING ERRCODE='23514';
+            END IF;
+            DELETE FROM channel_sidechat_scores WHERE event_id=NEW.id AND owner_user_id=NEW.owner_user_id;
+            RETURN NULL;
+        END $evidence$;
+        CREATE TRIGGER channel_inbound_events_retire_playback_evidence AFTER UPDATE OF voice_unstarted_outbox_id
+            ON channel_inbound_events FOR EACH ROW
+            WHEN (NEW.voice_unstarted_outbox_id IS DISTINCT FROM OLD.voice_unstarted_outbox_id)
+            EXECUTE FUNCTION harness_retire_voice_playback_evidence();
+        """;
+
     internal const string VoiceSpeechSchemaSql = """
         ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS voice_speech_milliseconds integer
             CONSTRAINT channel_inbound_events_voice_speech_milliseconds_check
@@ -111,7 +133,7 @@ internal sealed class ChannelInboxStore(
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name, native_user_name,
                 native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition,
-                voice_others_speaking, voice_speech_milliseconds)
+                voice_others_speaking, voice_speech_milliseconds, voice_unstarted_outbox_id)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
@@ -120,7 +142,7 @@ internal sealed class ChannelInboxStore(
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
                 @question_id, @command_name, @user_name, @reply_user_name,
                 @binding_id, @route_generation, @connection_generation, @status, @disposition,
-                @voice_others_speaking, @voice_speech_milliseconds);
+                @voice_others_speaking, @voice_speech_milliseconds, @voice_unstarted_outbox_id);
             """;
         var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
             new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
@@ -138,6 +160,7 @@ internal sealed class ChannelInboxStore(
                     QuestionId = null,
                     VoiceOthersSpeaking = null,
                     VoiceSpeechMilliseconds = null,
+                    VoiceUnstartedOutboxId = null,
                 };
                 await using var command = new NpgsqlCommand(sql, connection, transaction);
                 command.Parameters.AddWithValue("status", authorized ? "received" : "ignored");
@@ -169,6 +192,8 @@ internal sealed class ChannelInboxStore(
                     (object?)kept.VoiceOthersSpeaking ?? DBNull.Value;
                 command.Parameters.Add("voice_speech_milliseconds", NpgsqlDbType.Integer).Value =
                     (object?)kept.VoiceSpeechMilliseconds ?? DBNull.Value;
+                command.Parameters.Add("voice_unstarted_outbox_id", NpgsqlDbType.Uuid).Value =
+                    (object?)kept.VoiceUnstartedOutboxId ?? DBNull.Value;
                 AddNullableText(command, "reply_message_id", kept.RepliedTo?.NativeMessageId);
                 AddNullableText(command, "reply_user_id", kept.RepliedTo?.NativeUserId);
                 command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
@@ -219,7 +244,7 @@ internal sealed class ChannelInboxStore(
             e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
             harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation),
             EXISTS (SELECT 1 FROM channel_bindings b WHERE b.id=e.binding_id AND b.sidechat_enabled AND b.multi_user AND b.require_agent_name),
-            e.voice_others_speaking, e.voice_speech_milliseconds, {ChannelReplyAdmission.WaitingForModelSql}, e.conversation_id
+            e.voice_others_speaking, e.voice_speech_milliseconds, {ChannelReplyAdmission.WaitingForModelSql}, e.conversation_id, e.voice_unstarted_outbox_id
             """;
 
     private const string ClaimSql = $"""
@@ -317,7 +342,8 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
             reader.IsDBNull(33) ? null : reader.GetInt64(33),
             reader.GetBoolean(34), reader.GetBoolean(35), reader.IsDBNull(36) ? null : reader.GetBoolean(36),
-            reader.IsDBNull(37) ? null : reader.GetInt32(37), reader.GetBoolean(38), reader.IsDBNull(39) ? null : reader.GetGuid(39));
+            reader.IsDBNull(37) ? null : reader.GetInt32(37), reader.GetBoolean(38), reader.IsDBNull(39) ? null : reader.GetGuid(39),
+            reader.IsDBNull(40) ? null : reader.GetGuid(40));
     }
 
     internal async Task<bool> FinishAsync(
@@ -823,7 +849,7 @@ internal sealed class ChannelInboxWorker(
             : await replyAdmission.ScoreAsync(receipt, prepared.ConversationId!.Value, cancellationToken);
         // A message nobody addressed to the agent is recorded without fetching its files (ChannelAddressedTurns).
         if (receipt.Attachments.Count > 0 && modelVerdict is not { Admits: true }
-            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken, modelVerdict)
+            && await ChannelAddressedTurns.TryStampUnaddressedAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken, modelVerdict)
                 is { Skip: true } skip)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
@@ -1039,7 +1065,7 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds, conversation_id
+                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds, conversation_id, voice_unstarted_outbox_id
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -1065,7 +1091,8 @@ internal sealed class ChannelInboxWorker(
             var overlap = reader.IsDBNull(10) ? (bool?)null : reader.GetBoolean(10);
             var speechMilliseconds = reader.IsDBNull(11) ? (int?)null : reader.GetInt32(11);
             if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision
-                || overlap != receipt.VoiceOthersSpeaking || speechMilliseconds != receipt.VoiceSpeechMilliseconds)
+                || overlap != receipt.VoiceOthersSpeaking || speechMilliseconds != receipt.VoiceSpeechMilliseconds
+                || (reader.IsDBNull(13) ? (Guid?)null : reader.GetGuid(13)) != receipt.VoiceUnstartedOutboxId)
             {
                 await reader.DisposeAsync();
                 return await RequeueChangedSourceAsync();

@@ -3415,7 +3415,8 @@ test('voice receive consumes already-live merged tracks and filters before PCM w
 test('voice source completion counts only current speaking peers', { timeout: 5_000 }, async t => {
   for (const [peerState, expectedOverlap] of [
     ['stays', true], ['leaves', false], ['rejoins', false],
-    ['mutes before target end', false], ['mutes after target end', true],
+    ['mutes before target end', false], ['unmutes before target end without new PCM', false],
+    ['mutes after target end', true],
     ['buffered speaking frame arrives after mute', true],
     ['buffered speaking frame arrives at mute time', true],
     ['mute time coincides with target end', true], ['mute time is unknown', true],
@@ -3460,9 +3461,14 @@ test('voice source completion counts only current speaking peers', { timeout: 5_
               version++
             }
           }
-          if (peerState === 'mutes before target end' || hasBufferedFrame) {
+          if (peerState === 'mutes before target end' || peerState === 'unmutes before target end without new PCM' || hasBufferedFrame) {
             clock++
             mutePeer()
+            if (peerState === 'unmutes before target end without new PCM') {
+              clock++
+              muted = false
+              receiver.refreshMuteState(isSpeakerMuted)
+            }
             if (hasBufferedFrame) {
               if (peerState === 'buffered speaking frame arrives after mute') clock++
               progress.emit('deliver-buffered-frame')
@@ -5791,6 +5797,29 @@ test('the voice stop command needs no room and carries no audio', () => {
   assert.doesNotThrow(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op' }))
   assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', audioPath: '/x.audio' }), /Unexpected/)
   assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', scopeId: 's', conversationId: 'c' }), /Unexpected/)
+})
+
+test('only the first play still waiting in the capture room can attest an unheard delivery', async () => {
+  const interlock = new VoicePlaybackInterlock()
+  const media = {}, connection = { serverId: 'server', channelId: 'channel' }
+  const delivery = '28a5f1ce-81de-441e-92b2-9ce7d3d9108a'
+  const command = { type: 'voice_play', operationId: 'play', scopeId: 'server', conversationId: 'channel',
+    audioPath: '/spool/reply.audio', awaitQuiet: true, firstDeliveryId: delivery }
+  assert.equal(validateVoiceCommand(command), command)
+  assert.throws(() => validateVoiceCommand({ ...command, firstDeliveryId: 'not-a-delivery' }))
+  assert.throws(() => validateVoiceCommand({ ...command, awaitQuiet: false }))
+  const observe = () => interlock.unstartedDelivery(media, connection)
+  assert.equal(observe(), null)
+  await interlock.waitBeforeFirstAudio(command, media, async () => {
+    assert.equal(observe(), delivery)
+    assert.equal(interlock.unstartedDelivery({}, connection), null)
+    assert.equal(interlock.unstartedDelivery(media, { ...connection, channelId: 'other' }), null)
+    assert.equal(interlock.unstartedDelivery(media, { ...connection, serverId: 'other' }), null)
+  })
+  assert.equal(observe(), null)
+  await assert.rejects(interlock.waitBeforeFirstAudio(command, media, async () => { throw new Error('left room') }))
+  assert.equal(observe(), null)
+  await interlock.waitBeforeFirstAudio({ ...command, firstDeliveryId: undefined }, media, async () => assert.equal(observe(), null))
 })
 
 test('a voice play received before a stop is stopped by it, even while it waits in the voice queue', async () => {

@@ -19,6 +19,9 @@ internal static class EsphomeVoiceEndpoints
             _ = identity.User;
             return Results.Ok(new { tools = VoiceTools.Select(tool => new { tool.Name, tool.Group, tool.Label }) });
         });
+        app.MapGet("/api/devices/voice/conversations", static async (Guid agentId, Guid? deviceId, CurrentIdentity identity,
+            EsphomeVoiceStore store, CancellationToken token) =>
+            Results.Ok(await store.ListConversationsAsync(identity.User.Id, agentId, deviceId, token)));
         app.MapPost("/api/devices/voice", CreateAsync);
         app.MapPut("/api/devices/voice/{id:guid}", UpdateAsync);
         app.MapDelete("/api/devices/voice/{id:guid}", DeleteAsync);
@@ -26,7 +29,8 @@ internal static class EsphomeVoiceEndpoints
 
     private static object View(EsphomeVoiceRegistration item, EsphomeVoicePresence presence)
     {
-        var state = item.Enabled ? presence.Read(item.Id, item.Revision) : ("disabled", (string?)null);
+        var state = item.Enabled ? presence.Read(item.Id, item.Revision) : ("disabled",
+            item.NeedsPrivateConversation ? "Choose a private Chat conversation before enabling this satellite." : null);
         return new
         {
             item.Id,
@@ -125,11 +129,18 @@ internal static class EsphomeVoiceEndpoints
             request.Enabled ?? true, disabled, memory, ActiveMemorySettings.ApiSummarize(summarize), stop);
     }
 
-    private static async Task<IResult> DeleteAsync(Guid id, CurrentIdentity identity, EsphomeVoiceStore store,
+    private static async Task<IResult> DeleteAsync(Guid id, Guid? expectedRevision, CurrentIdentity identity, EsphomeVoiceStore store,
         EsphomeVoicePresence presence, CancellationToken token)
     {
         var owner = identity.User.Id;
-        if (!await store.DeleteAsync(owner, id, token)) return ApiErrors.NotFound("voice device");
+        try
+        {
+            if (!await store.DeleteAsync(owner, id, expectedRevision, token)) return ApiErrors.NotFound("voice device");
+        }
+        catch (EsphomeVoiceSaveException error)
+        {
+            return Results.Json(new { error = error.Message }, statusCode: error.StatusCode);
+        }
         presence.Remove(id);
         return Results.NoContent();
     }

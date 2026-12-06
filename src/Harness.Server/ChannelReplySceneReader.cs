@@ -70,6 +70,12 @@ internal static class ChannelReplySceneReader
         command.Parameters.Add("connection", NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
     }
 
+    // Only this receipt's witnessed first handoff can be excluded. All earlier and unrelated deliveries
+    // retain their original interruption and continuation semantics, including uncertain playbacks.
+    internal const string MightHaveStartedSql = "o.id IS DISTINCT FROM @unstarted";
+    internal static void AddUnstartedPlaybackParameter(NpgsqlCommand command, ChannelInboundReceipt receipt) =>
+        command.Parameters.Add("unstarted", NpgsqlDbType.Uuid).Value = (object?)receipt.VoiceUnstartedOutboxId ?? DBNull.Value;
+
     internal sealed record Binding(string ChannelMode, string AgentName, Guid ConversationId, string? BotId,
         ChannelVoiceRoom? Room = null, string? AgentGender = null);
 
@@ -106,7 +112,7 @@ internal static class ChannelReplySceneReader
             CROSS JOIN LATERAL (
                 SELECT COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
             ) timing
-            WHERE o.binding_id=@binding AND o.owner_user_id=@owner
+            WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND {MightHaveStartedSql}
               AND o.route_generation=@route AND o.connection_generation=@connection
               -- Start fresh can leave existing audio playing in this same room after its run has ended.
               AND (r.conversation_id=@conversation OR timing.ended_at >= @at)
@@ -120,6 +126,7 @@ internal static class ChannelReplySceneReader
             command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
             command.Parameters.AddWithValue("event", receipt.Id);
             AddVoiceScopeParameters(command, receipt, binding.ConversationId);
+            AddUnstartedPlaybackParameter(command, receipt);
             command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
             command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, at - VoiceHistoryWindow);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

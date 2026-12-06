@@ -61,8 +61,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("ignored/agent_name_not_present", await Disposition((await SendAsync(Envelope("three", "allowed", "the renovation is done"))).Id));
 
                 // Its files are not fetched (this worker has no adapter that could): it is recorded before staging.
-                var withFile = await SendAsync(Envelope("file", "allowed", "see attached") with
-                { Attachments = [new("native-file", "notes.txt", "file", "text/plain", null, new("server", "channel", null))] });
+                await inbox.ReceiveAsync(account, Envelope("file", "allowed", "see attached") with
+                { Attachments = [new("native-file", "notes.txt", "file", "text/plain", null, new("server", "channel", null))] },
+                    CancellationToken.None);
+                var withFile = Require(await inbox.ClaimAsync(CancellationToken.None));
+                // A stale receipt cannot stamp the new source with its previous decision.
+                await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET attempt_count=attempt_count+1 WHERE id=@id", withFile.Id);
+                var stale = await ChannelAddressedTurns.TryStampUnaddressedAsync(connectionString, withFile,
+                    conversation.Id, CancellationToken.None);
+                Assert.False(stale.Skip);
+                Assert.True(await ScalarAsync<bool>(connectionString,
+                    "SELECT conversation_id IS NULL FROM channel_inbound_events WHERE id=@id", withFile.Id));
+                await worker.ProcessAsync(withFile with { AttemptCount = withFile.AttemptCount + 1 }, CancellationToken.None);
                 Assert.Equal("ignored/agent_name_not_present", await Disposition(withFile.Id));
 
                 // The name addresses the agent: one turn, with the four as context in the multi-user form. Text that

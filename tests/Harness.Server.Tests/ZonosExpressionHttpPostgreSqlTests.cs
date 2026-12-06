@@ -824,7 +824,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
 
             public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget playbackTarget,
-                CloakSpoolOwnership.Lease spool, CancellationToken token, bool awaitQuiet = false, bool continues = false)
+                CloakSpoolOwnership.Lease spool, CancellationToken token, bool awaitQuiet = false, bool continues = false, Guid? firstDeliveryId = null)
             {
                 var handoff = sample.Elapsed();
                 try

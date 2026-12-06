@@ -13,6 +13,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         [PostgreSqlTheory]
         [InlineData("playing", false, "same", false, "reference_guard")]
+        [InlineData("playing", false, "waiting", false, "outside_continuation")]
+        [InlineData("playing", false, "wrong_delivery", false, "reference_guard")]
+        [InlineData("played", false, "waiting_after_question", false, "question_shortcut")]
+        [InlineData("played", false, "waiting_after_statement", false, "scored")]
+        [InlineData("played", false, "waiting_after_active", true, "reference_guard")]
         [InlineData("indeterminate", true, "same", false, "outside_continuation")]
         [InlineData("played", true, "same", false, "outside_continuation")]
         [InlineData("played", false, "same", false, "question_shortcut")]
@@ -57,21 +62,26 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var currentConversation = conversation.Id;
                 var epoch = DateTime.UtcNow.AddSeconds(30);
 
-                async Task<ChannelInboundReceipt> SayAsync(string id, string content, int milliseconds)
+                async Task<ChannelInboundReceipt> SayAsync(string id, string content, int milliseconds, Guid? unstarted = null)
                 {
-                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", content) with
+                    var envelope = Envelope(id, "allowed", content) with
                     {
                         Address = new("server", room, null),
                         ChannelMode = "voice",
                         OccurredAt = epoch.AddMilliseconds(milliseconds),
                         VoiceOthersSpeaking = false,
-                    }, token);
+                        VoiceUnstartedOutboxId = unstarted
+                    };
+                    await inbox.ReceiveAsync(account, envelope, token);
+                    if (unstarted.HasValue)
+                        await inbox.ReceiveAsync(account, envelope with { VoiceUnstartedOutboxId = Guid.NewGuid() }, token);
                     var receipt = Require(await inbox.ClaimAsync(token));
+                    Assert.Equal(unstarted, receipt.VoiceUnstartedOutboxId);
                     await worker.ProcessAsync(receipt, token);
                     return receipt;
                 }
 
-                async Task FinishAndPlayAsync(Guid eventId, string reply, int milliseconds, string playbackStatus, bool hasError,
+                async Task<Guid> FinishAndPlayAsync(Guid eventId, string reply, int milliseconds, string playbackStatus, bool hasError,
                     int settleAfterMilliseconds = 1)
                 {
                     var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", eventId);
@@ -86,7 +96,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                             CASE WHEN @status IN ('played', 'indeterminate') THEN @at + @elapsed * interval '1 millisecond' END,
                             @at - interval '1 millisecond', @at + (@elapsed + 1) * interval '1 millisecond',
                             CASE WHEN @error THEN 'Playback was interrupted before all of this was heard.' END
-                        FROM channel_inbound_events WHERE id=@event;
+                        FROM channel_inbound_events WHERE id=@event RETURNING id;
                         """, db);
                     insert.Parameters.AddWithValue("event", eventId);
                     insert.Parameters.AddWithValue("reply", reply);
@@ -94,14 +104,21 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     insert.Parameters.AddWithValue("at", epoch.AddMilliseconds(milliseconds));
                     insert.Parameters.AddWithValue("error", hasError);
                     insert.Parameters.AddWithValue("elapsed", settleAfterMilliseconds);
-                    Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
+                    return Assert.IsType<Guid>(await insert.ExecuteScalarAsync(token));
                 }
 
                 const string priorHuman = "Runner, let's plan the other meeting";
                 var opening = await SayAsync("opening", priorHuman, 0);
                 Assert.Equal("admitted/call", await Status(cs, opening.Id));
                 const string priorQuestion = "Should we start now?";
-                await FinishAndPlayAsync(opening.Id, priorQuestion, 2, status, incomplete, settledAfterUtterance ? 4 : 1);
+                var precedingText = scope == "waiting_after_statement" ? "We can start soon." : priorQuestion;
+                var delivery = await FinishAndPlayAsync(opening.Id, precedingText, 2, status, incomplete, settledAfterUtterance ? 4 : 1);
+                Guid? unstarted = scope switch { "waiting" => delivery, "wrong_delivery" => Guid.NewGuid(), _ => null };
+                if (scope.StartsWith("waiting_after_", StringComparison.Ordinal))
+                {
+                    var next = await SayAsync("waiting-run", "Runner, give me a moment", 3);
+                    unstarted = await FinishAndPlayAsync(next.Id, "Still in the quiet wait.", 4, "playing", false);
+                }
 
                 if (scope == "room")
                 {
@@ -126,14 +143,20 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     currentConversation = rotation.Rotation!.ConversationId;
                 }
 
-                var answer = await SayAsync("answer", "Yes, please.", 5);
+                var answer = await SayAsync("answer", "Yes, please.", 5, unstarted);
                 if (scope == "room") Assert.NotEqual(opening.RouteGeneration, answer.RouteGeneration);
                 else Assert.Equal(opening.RouteGeneration, answer.RouteGeneration);
-                Assert.Empty(requests);
-                if (expected == "question_shortcut")
+                if (expected == "scored")
+                {
+                    var scene = Assert.Single(requests);
+                    Assert.Contains(scene.History, line => line.Text == precedingText);
+                    Assert.DoesNotContain(scene.History, line => line.Text == "Still in the quiet wait.");
+                }
+                else Assert.Empty(requests);
+                if (expected is "question_shortcut" or "scored")
                 {
                     Assert.Equal("admitted/model", await Status(cs, answer.Id));
-                    Assert.Equal("question_shortcut/true/true/model", await Decision(cs, answer.Id));
+                    Assert.Equal(expected + "/true/true/model", await Decision(cs, answer.Id));
                 }
                 else
                 {
@@ -141,7 +164,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     Assert.Equal(expected + "/false/false/none", await Decision(cs, answer.Id));
                 }
 
-                if (scope != "same" && expected == "outside_continuation")
+                if (scope is ("room" or "fresh") && expected == "outside_continuation")
                 {
                     const string currentHuman = "Runner, explain the new plan";
                     const string currentAnswer = "The new plan starts tomorrow.";

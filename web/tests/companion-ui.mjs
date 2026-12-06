@@ -121,6 +121,11 @@ async function open(browser, origin, width, height, s) {
     if (pathname === '/api/devices/support') return json(s.support)
     if (pathname === '/api/devices' && method === 'GET') return json(s.list)
     if (pathname === '/api/devices/voice' && method === 'GET') return json({ devices: s.voiceDevices })
+    if (pathname === '/api/devices/voice/conversations' && method === 'GET') {
+      const available = url.searchParams.get('agentId') === agentId &&
+        s.voiceDevices.every(item => item.conversationId !== conversationId || item.id === url.searchParams.get('deviceId'))
+      return json(available ? [{ id: conversationId, title: 'Fixture conversation' }] : [])
+    }
     if (pathname === '/api/devices/voice/tools') return json(bindingToolCatalog)
     if (pathname === '/api/devices/voice' && method === 'POST') {
       const { encryptionKey, ...fields } = request.postDataJSON()
@@ -135,6 +140,11 @@ async function open(browser, origin, width, height, s) {
       const row = { ...current, ...fields }
       s.voiceDevices[0] = row
       return json(row)
+    }
+    if (pathname === `/api/devices/voice/${voiceDeviceId}` && method === 'DELETE') {
+      if (url.searchParams.get('expectedRevision') !== s.voiceDevices[0]?.revision) return json({ error: 'The voice binding changed.' }, 409)
+      s.voiceDevices = []
+      return route.fulfill({ status: 204 })
     }
     if (pathname === '/api/devices/enrollments' && method === 'POST') {
       const body = request.postDataJSON()
@@ -1168,7 +1178,60 @@ try {
       } finally {
         releaseSave()
       }
+      // The only private conversation is already assigned. The add form must not offer it again.
+      await form.getByLabel('Agent', { exact: true }).selectOption(agentId)
+      await form.getByText('This agent has no available private conversations. Create one in Chat.').waitFor()
+      assert.equal(await form.getByLabel('Private conversation').locator('option').count(), 1)
+      await form.getByRole('button', { name: 'Cancel' }).click()
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard' }).click()
+      await page.getByRole('table', { name: 'Voice satellites and their bindings' }).getByRole('button', { name: 'Saved while leaving' }).click()
+      await form.getByLabel('Name', { exact: true }).fill('Keep my draft')
+      await page.getByRole('button', { name: 'Open voice transcript' }).click()
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await form.getByLabel('Name', { exact: true }).inputValue(), 'Keep my draft')
+      // A new revision between reading the device and confirming removal survives a stale request.
+      await form.getByRole('button', { name: 'Remove Saved while leaving' }).click()
+      s.voiceDevices[0] = { ...s.voiceDevices[0], revision: voiceRevision }
+      await form.getByRole('button', { name: 'Confirm remove Saved while leaving' }).click({ delay: 550 })
+      await form.getByText('The saved binding changed.', { exact: false }).waitFor()
+      assert.equal(await form.getByRole('button', { name: 'Remove Saved while leaving' }).isDisabled(), true)
+      await form.getByRole('button', { name: 'Reload binding', exact: true }).click()
+      await form.getByRole('button', { name: 'Confirm binding reload' }).click({ delay: 550 })
+      await form.getByRole('button', { name: 'Remove Saved while leaving' }).click()
+      await form.getByRole('button', { name: 'Confirm remove Saved while leaving' }).click({ delay: 550 })
+      await page.getByText('No voice satellites', { exact: true }).waitFor()
       assert.equal(await noPageOverflow(page), true)
+      assert.deepEqual(s.errors, [])
+    } finally {
+      await context.close()
+    }
+  })
+  await check('a disabled satellite with a retired destination can be repaired', async () => {
+    const s = state()
+    s.role = 'User'
+    const oldConversation = '22222222-2222-4222-8222-222222222223'
+    s.voiceDevices.push({ id: voiceDeviceId, revision: voiceRevision, name: 'Legacy Echo', host: '192.168.1.12', port: 6053,
+      agentId, conversationId: oldConversation, enabled: false, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+      stopPhrases: ['stop'], hasEncryptionKey: true, status: 'disabled', lastError: 'Choose a private Chat conversation before enabling this satellite.' })
+    const { page, context } = await open(browser, origin, 1400, 1000, s)
+    try {
+      await go(page, origin, 'devices')
+      await page.getByRole('button', { name: /Voice satellites.*Private voice bindings/ }).click()
+      const table = page.getByRole('table', { name: 'Voice satellites and their bindings' })
+      await table.getByRole('button', { name: 'Legacy Echo' }).click()
+      const form = page.getByRole('region', { name: 'Voice binding settings' })
+      await form.getByRole('option', { name: 'Saved conversation (unavailable)' }).waitFor({ state: 'attached' })
+      await form.getByLabel('Name', { exact: true }).fill('Repaired Echo')
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await table.getByRole('button', { name: 'Repaired Echo' }).click()
+      assert.equal(s.writes.findLast(write => write.method === 'PUT').body.conversationId, oldConversation)
+      await form.getByLabel('Binding enabled').check()
+      assert.equal(await form.getByRole('button', { name: 'Save binding' }).isDisabled(), true)
+      await form.getByLabel('Private conversation').selectOption(conversationId)
+      await form.getByRole('button', { name: 'Save binding' }).click()
+      await table.getByRole('button', { name: 'Repaired Echo' }).waitFor()
+      assert.equal(s.voiceDevices[0].enabled, true)
+      assert.equal(s.voiceDevices[0].conversationId, conversationId)
       assert.deepEqual(s.errors, [])
     } finally {
       await context.close()

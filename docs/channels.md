@@ -302,7 +302,11 @@ The packaged Sidechat INT8 models score inside the server process on ONNX Runtim
 same-conversation history preceding the message. Voice decisions preserve the crowd, reference and playback guards:
 a clear answer to the agent's question can pass immediately, while a continuation needs confirmed playback to the
 same speaker within ten seconds, or within sixty seconds if none of the last eight turns came from another human.
-A question shortcut uses only a confirmed, uninterrupted reply in this conversation.
+A question shortcut uses the transcript of a confirmed, uninterrupted reply in this conversation. Harness records the
+segments the bridge finished playing, including a marker for generated clips. When the bridge emits an utterance
+while the exact first delivery is still waiting for quiet in the same room, schema 54 preserves its ID on that
+utterance. Sidechat excludes that delivery from the guard and history for this utterance. Earlier playbacks and
+uncertain handoffs keep their usual guards after restarts, source edits and room changes.
 
 For a scored continuation, Harness uses the roster observed at the utterance time and names previously recorded
 for those participants on the same account and server. The speaker and the bot are excluded. Sidechat gets two

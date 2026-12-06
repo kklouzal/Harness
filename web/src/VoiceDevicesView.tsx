@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
-import type { Agent, Conversation } from './appTypes.ts'
+import type { Agent } from './appTypes.ts'
 import { ConfirmButton, WorkspaceEmptyState, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { bindingActiveMemoryAvailability, type BindingSummarize } from './activeMemory.ts'
 import { BindingActiveMemoryField } from './BindingActiveMemoryField.tsx'
@@ -12,8 +12,8 @@ import { keepFocusInSection } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { decodeVoiceDevice, decodeVoiceDevices, voiceDeviceStatus, type VoiceDevice } from './voiceDevices.ts'
-import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
+import { decodeVoiceConversations, decodeVoiceDevice, decodeVoiceDevices, voiceDeviceStatus, type VoiceConversation, type VoiceDevice } from './voiceDevices.ts'
+import { decodeAgents } from './workspaceContracts.ts'
 
 const VOICE_DEVICES = '/api/devices/voice'
 const REFRESH_MS = 15_000
@@ -97,26 +97,28 @@ export function VoiceDevicesContent({ pane, state, request, select, saved, setDi
   setDirty: (dirty: boolean) => void
   openConversation?: ((agentId: string, conversationId: string) => void) | undefined
 }) {
-  const [removing, setRemoving] = useState<string | null>(null)
+  const [removing, setRemoving] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const { devices, error, load, saveDevice, forgetDevice } = state
 
   async function remove(device: VoiceDevice) {
-    setRemoving(device.id)
+    setRemoving(true)
     setActionError(null)
     try {
-      await request<void>(`${VOICE_DEVICES}/${encodeURIComponent(device.id)}`, { method: 'DELETE' })
+      await request<void>(`${VOICE_DEVICES}/${encodeURIComponent(device.id)}?expectedRevision=${encodeURIComponent(device.revision)}`, { method: 'DELETE' })
       forgetDevice(device.id)
+      setDirty(false)
       saved({ kind: 'voice-list' })
     } catch (failure) {
       setActionError(failureText(failure, 'This voice satellite could not be removed.'))
+      if (failure instanceof ApiError && (failure.status === 409 || failure.status === 404)) void load()
     } finally {
-      setRemoving(null)
+      setRemoving(false)
     }
   }
 
   const loadError = error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>
-  if (pane.kind === 'voice-add') return <VoiceDeviceForm key="new" request={request} setDirty={setDirty} onSave={(item) => { saveDevice(item); saved({ kind: 'voice-device', id: item.id }) }} cancel={() => select({ kind: 'voice-list' })} />
+  if (pane.kind === 'voice-add') return <VoiceDeviceForm request={request} setDirty={setDirty} onSave={(item) => { saveDevice(item); saved({ kind: 'voice-device', id: item.id }) }} cancel={() => select({ kind: 'voice-list' })} />
   if (!devices) return <>{loadError}{!error && <p className="muted" role="status">Loading voice satellites…</p>}</>
   if (pane.kind === 'voice-device') {
     const device = devices.find((item) => item.id === pane.id)
@@ -131,14 +133,13 @@ export function VoiceDevicesContent({ pane, state, request, select, saved, setDi
         {device.lastError && <p className="error" role="status">{device.lastError}</p>}
         {openConversation && <div className="form-actions"><button onClick={() => openConversation(device.agentId, device.conversationId)} type="button">Open voice transcript</button></div>}
       </section>
-      <VoiceDeviceForm key={device.id} device={device} request={request} setDirty={setDirty}
+      <VoiceDeviceForm device={device} request={request} setDirty={setDirty}
         onSave={(item) => { saveDevice(item); saved({ kind: 'voice-list' }) }} cancel={() => select({ kind: 'voice-list' })}
-        reload={load} remove={() => void remove(device)} removing={removing !== null} />
+        reload={load} remove={() => void remove(device)} removing={removing} />
     </>
   }
   return <>
     {loadError}
-    {actionError && <p className="error" role="alert">{actionError}</p>}
     {devices.length === 0 ? <WorkspaceEmptyState description="Add a voice satellite to connect a speaker to one of your agents." title="No voice satellites" /> : <table className="devices-table">
       <caption className="visually-hidden">Voice satellites and their bindings</caption>
       <thead><tr><th scope="col">Satellite</th><th scope="col">Address</th><th scope="col">Status</th></tr></thead>
@@ -198,7 +199,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
   const revision = useRef(device?.revision)
   const [draft, setDraft] = useState(initial.current)
   const [agents, setAgents] = useState<Agent[] | null>(null)
-  const [conversations, setConversations] = useState<{ agentId: string; items: Conversation[] } | null>(null)
+  const [conversations, setConversations] = useState<{ agentId: string; items: VoiceConversation[] } | null>(null)
   const [tools, setTools] = useState<BindingTool[] | null>(null)
   const [toolsError, setToolsError] = useState<string | null>(null)
   const [agentsError, setAgentsError] = useState<string | null>(null)
@@ -223,22 +224,25 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
   }, [request, retry])
 
   const agentId = draft.agentId
+  const deviceId = device?.id
   useEffect(() => {
     if (!agentId) return
     const controller = new AbortController()
     const { signal } = controller
-    void request<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`, { signal })
-      .then((value) => decodeConversations(value, agentId))
+    const query = new URLSearchParams({ agentId })
+    if (deviceId) query.set('deviceId', deviceId)
+    void request<unknown>(`${VOICE_DEVICES}/conversations?${query}`, { signal })
+      .then(decodeVoiceConversations)
       .then((items) => {
         if (!signal.aborted) {
-          setConversations({ agentId, items: items.filter(item => item.projectId === null && item.parentConversationId === null) })
+          setConversations({ agentId, items })
           setConversationError(null)
         }
       }).catch((failure) => {
         if (!signal.aborted) setConversationError(failureText(failure, 'Conversations could not be read.'))
       })
     return () => controller.abort()
-  }, [request, retry, agentId])
+  }, [request, retry, agentId, deviceId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -255,7 +259,9 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
   const availableConversations = conversations?.agentId === agentId ? conversations.items : null
   const agentExists = agents?.some(agent => agent.id === agentId) ?? false
   const conversationExists = availableConversations?.some(item => item.id === draft.conversationId) ?? false
-  const oldConversationMissing = draft.conversationId && !conversationExists
+  const oldConversationMissing = draft.conversationId && availableConversations && !conversationExists
+  const canSaveConversation = conversationExists || (oldConversationMissing && !draft.enabled &&
+    agentId === device?.agentId && draft.conversationId === device.conversationId)
 
   function update(next: Partial<VoiceDraft>) {
     const value = { ...draft, ...next }
@@ -287,7 +293,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
     const host = draft.host.trim()
     const encryptionKey = draft.encryptionKey.trim()
     if (!name || !ipv4Address(host)) { setError('Enter a name and a valid IPv4 address.'); return }
-    if (!agentExists || !conversationExists) { setError('Choose an agent and a private conversation.'); return }
+    if (!agentExists || !canSaveConversation) { setError('Choose an agent and a private conversation.'); return }
     if ((!device?.hasEncryptionKey || encryptionKey) && !/^[A-Za-z0-9+/]{43}=$/u.test(encryptionKey)) {
       setError('Enter the 32-byte ESPHome encryption key shown on the satellite.'); return
     }
@@ -311,7 +317,10 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
       onSave(returned)
     } catch (failure) {
       setError(failureText(failure, 'The voice binding could not be saved.'))
-      if (failure instanceof ApiError && failure.status === 409) void reload?.()
+      if (failure instanceof ApiError && failure.status === 409) {
+        setRetry(current => current + 1)
+        void reload?.()
+      }
     } finally {
       setSaving(false)
     }
@@ -332,7 +341,9 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
         <option value="">Choose a conversation</option>
         {oldConversationMissing && <option value={draft.conversationId}>Saved conversation (unavailable)</option>}
         {availableConversations?.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-      </select><small id={`${id}-conversation-help`}>The conversation sets the provider, model and thinking level. You can create a private conversation in Chat.</small></label>
+      </select><small id={`${id}-conversation-help`}>{availableConversations?.length === 0
+        ? 'This agent has no available private conversations. Create one in Chat.'
+        : 'The conversation sets the provider, model and thinking level. You can create a private conversation in Chat.'}</small></label>
       {(agentsError || conversationError) && <div className="error channel-provider-selection-error" role="alert"><span>{agentsError ?? conversationError}</span><button onClick={() => setRetry(current => current + 1)} type="button">Retry</button></div>}
       <BindingStopWordsField agentName="" disabled={busy} help="After waking the satellite, say one of these on its own to end that request. Use the satellite’s cancel control to interrupt playback. The default phrase is “stop”." phrases={draft.stopPhrases} onChange={(stopPhrases) => update({ stopPhrases })} />
       <BindingToolsField disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use when someone speaks to this satellite. The wake word starts listening for anyone nearby. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
@@ -341,12 +352,12 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
       {error && <p className="error" role="alert">{error}</p>}
       {stale && <p className="error" role="status">The saved binding changed. Reload it before saving again.</p>}
       <div className="workspace-toolbar">
-        <button disabled={busy || stale || !agentExists || !conversationExists || (!device && !tools)} type="submit">{saving ? 'Saving…' : 'Save binding'}</button>
+        <button disabled={busy || stale || !agentExists || !canSaveConversation || (!device && !tools)} type="submit">{saving ? 'Saving…' : 'Save binding'}</button>
         <button disabled={busy} onClick={cancel} type="button">Cancel</button>
         {stale && (dirty
           ? <ConfirmButton confirmLabel="Confirm binding reload" disabled={busy} message="Reload the saved binding and discard your unsaved changes?" onConfirm={reloadBinding}>Reload binding</ConfirmButton>
           : <button disabled={busy} onClick={reloadBinding} type="button">Reload binding</button>)}
-        {device && remove && <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${device.name}`} disabled={busy} label={`Remove ${device.name}`} message={`Remove ${device.name} and stop its voice binding? Its conversation remains in Chat.`} onConfirm={remove}>Remove</ConfirmButton>}
+        {device && remove && <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${device.name}`} disabled={busy || stale} label={`Remove ${device.name}`} message={`Remove ${device.name} and stop its voice binding? Its conversation remains in Chat.`} onConfirm={remove}>Remove</ConfirmButton>}
       </div>
     </form>
   </section>

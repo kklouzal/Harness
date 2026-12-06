@@ -27,7 +27,7 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
             JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id AND r.conversation_id=@conversation
             LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
                 AND origin.owner_user_id=o.owner_user_id AND origin.binding_id=o.binding_id
-            WHERE o.route_generation=@route AND o.connection_generation=@connection
+            WHERE o.route_generation=@route AND o.connection_generation=@connection AND {ChannelReplySceneReader.MightHaveStartedSql}
               AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
               AND (o.first_audio_at < @at OR (o.first_audio_at IS NULL AND o.status='played' AND o.completed_at < @at))
             ORDER BY heard_at DESC, o.id DESC LIMIT 8
@@ -111,7 +111,10 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
         command.Parameters.AddWithValue("attempt", receipt.AttemptCount);
         command.Parameters.AddWithValue("source", receipt.SourceMutationRevision);
         if (voice)
+        {
             ChannelReplySceneReader.AddVoiceScopeParameters(command, receipt, binding.ConversationId);
+            ChannelReplySceneReader.AddUnstartedPlaybackParameter(command, receipt);
+        }
         else
         {
             command.Parameters.AddWithValue("conversation", binding.ConversationId);

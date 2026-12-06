@@ -25,6 +25,8 @@ Keep only a successful export and record its digest and query inputs privately. 
 
 The retained-scene export groups by binding. It cannot reconstruct the current live policy across route-generation or conversation changes, or recover the exact participant names and audible playback phase at an utterance. Use the recorded decision and score as historical observations. The `reference_only` sidecar preserves the earlier Audience rule's input for independent comparisons, including unconfirmed question text that the current live shortcut rejects.
 
+The replay preserves the original benchmark's playback timing. Since schema 54, the live bridge can identify the exact reply still waiting to send its first audio when it emits an utterance. The live scorer excludes that reply from what the speaker could have heard. Earlier receipts have no such observation, and the historical replay does not apply it.
+
 For a frozen training sample, pass `target_ids` as a PostgreSQL UUID array. This filters target events while retaining their prior conversation history. Verify every selected ID appears in the export. Use complete sessions to measure false wakes per room-hour.
 
 For a speaker-name experiment, add `-v include_display_names=true` and keep a separate scene file. This adds up to 40 code points of the native display name stored with each human utterance. The pseudonymous speaker and addressee identifiers still link turns, even when people have identical names or rename themselves. The export contains participant names and belongs on the private evaluation host.

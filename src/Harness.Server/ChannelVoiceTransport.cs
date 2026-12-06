@@ -17,7 +17,8 @@ internal sealed record CloakVoiceUtterance(
     DateTime? StartedAt = null,
     DateTime? EndedAt = null,
     string? NativeUserName = null,
-    JsonElement? Turn = null)
+    JsonElement? Turn = null,
+    Guid? UnstartedDeliveryId = null)
 {
     // What the voice models saw. Diagnostics must never fail an utterance, so malformed or oversized
     // data is left out. Admission takes only the bounded overlap and detected speech measurements.
@@ -105,11 +106,18 @@ internal sealed record CloakVoiceUtterance(
                 || !value.TryGetProperty("timingSource", out var timingSource)
                 || timingSource.ValueKind != JsonValueKind.String || timingSource.GetString() != "receiver"))
             throw new ChannelProtocolException("Cloak returned invalid receiver voice timing metadata.");
+        Guid? unstartedDelivery = null;
+        if (value.TryGetProperty("unstartedDeliveryId", out var pending))
+        {
+            if (sessionId == Guid.Empty || pending.ValueKind != JsonValueKind.String || !pending.TryGetGuid(out var id) || id == Guid.Empty)
+                throw new ChannelProtocolException("Cloak returned invalid first playback evidence.");
+            unstartedDelivery = id;
+        }
         return new(Required(value, "eventKey"), Required(value, "messageId"),
             Required(value, "scopeId"), Required(value, "conversationId"),
             Required(value, "userId"), displayName,
             Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt, userName,
-            ReadTurn(value));
+            ReadTurn(value), unstartedDelivery);
     }
 }
 
@@ -453,7 +461,7 @@ internal sealed class ChannelVoiceIngressWorker(
                         utterance.NativeMessageId, null, transcription.Text,
                         utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName,
                         VoiceOthersSpeaking: utterance.OthersSpeaking,
-                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds), requestToken);
+                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds, VoiceUnstartedOutboxId: utterance.UnstartedDeliveryId), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);
@@ -913,7 +921,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         string status,
         string? error,
         CancellationToken cancellationToken,
-        // What a delivery that followed its run's stream set out to speak; the row began with only its start.
+        // The confirmed playback transcript, when at least one segment completed.
         string? content = null)
     {
         if (status is not ("played" or "skipped" or "indeterminate"))
@@ -951,7 +959,7 @@ internal interface IChannelVoicePlayer
     /// <summary>Plays the spool and completes when it has played; awaitQuiet holds it until the room is quiet.</summary>
     /// <param name="continues">More of the same reply may follow: the bridge keeps music ducked and waiting meanwhile.</param>
     Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target, CloakSpoolOwnership.Lease spool,
-        CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false);
+        CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false, Guid? firstDeliveryId = null);
 
     /// <summary>Sets the account's warning that a reply could not be spoken (its failure), or clears it (null).</summary>
     Task ReportVoiceSpeechAsync(Guid accountId, string? failure);
@@ -1110,6 +1118,10 @@ internal sealed class ChannelVoiceOutboxWorker(
         internal int Clips;
         internal int ClipsPlayed;
         internal int Characters;
+        // Only the playback consumer appends, after the bridge confirms each segment. A generated clip
+        // has no known transcript and must not turn planned trailing text into a heard question.
+        internal readonly StringBuilder Transcript = new();
+        internal bool LastWasClip;
         internal long SynthesisMs;
         internal bool ExpressionDecided;
         internal long? ExpressionMs;
@@ -1391,11 +1403,11 @@ internal sealed class ChannelVoiceOutboxWorker(
                         reply.Outcome = source.EndNote is not null ? first ? "skipped_run_cancelled" : "interrupted_run_cancelled"
                             : first ? "skipped_nothing_to_speak" : "played";
                         await store.CompleteAsync(item, first ? "skipped" : "played",
-                            source.EndNote ?? (first ? "The run ended with nothing to speak." : null), cancellationToken, live?.Spoken);
+                            source.EndNote ?? (first ? "The run ended with nothing to speak." : null), cancellationToken, reply.Transcript.ToString());
                         if (reply.ChunksPlayed > 0 && source.EndNote is null) await ReportSpeechAsync(item, null);
                         return;
                     case PreparedKind.Stopped:
-                        await StoppedAsync(item, reply, first, live, cancellationToken);
+                        await StoppedAsync(item, reply, first, cancellationToken);
                         return;
                     case PreparedKind.SettledElsewhere:
                         reply.Outcome = "skipped_settled_elsewhere";
@@ -1406,7 +1418,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                             reply.Outcome = "interrupted_run_paused";
                             await store.CompleteAsync(item, "played",
                                 "The run paused while its provider is unavailable; the rest of its reply was not spoken.",
-                                cancellationToken, live?.Spoken);
+                                cancellationToken, reply.Transcript.ToString());
                         }
                         // Nothing was heard: the row is given back and spoken whole when the run has ended.
                         else if (await store.ReleaseAsync(item, cancellationToken)) reply.Record = false;
@@ -1416,7 +1428,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                         {
                             var (status, outcome, error) = MediaLost(first);
                             reply.Outcome = outcome;
-                            await store.CompleteAsync(item, status, error, cancellationToken, live?.Spoken);
+                            await store.CompleteAsync(item, status, error, cancellationToken, reply.Transcript.ToString());
                             return;
                         }
                     case PreparedKind.SynthesisFailed:
@@ -1428,7 +1440,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                         await store.CompleteAsync(item, first ? "skipped" : "played", first
                             ? $"Text-to-speech failed before any of this reply was played: {next.Error}"
                             : $"Text-to-speech failed after {reply.ChunksPlayed + reply.ClipsPlayed} segment(s) of this reply were played; the rest was not spoken: {next.Error}",
-                            cancellationToken, live?.Spoken);
+                            cancellationToken, reply.Transcript.ToString());
                         return;
                 }
                 var (chunk, clip) = next.Segment;
@@ -1445,7 +1457,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                         // The run paused for its provider meanwhile: nothing is heard, the reply is given back whole.
                         if (prepared.Reader.TryPeek(out var after) && after.Kind == PreparedKind.Paused) continue;
                     }
-                    if (stop.IsCancellationRequested) { await StoppedAsync(item, reply, first, live, cancellationToken); return; }
+                    if (stop.IsCancellationRequested) { await StoppedAsync(item, reply, first, cancellationToken); return; }
                     // More of the reply may follow unless its end is already known.
                     var continues = next.Continues
                         && !(prepared.Reader.TryPeek(out var following) && following.Kind != PreparedKind.Segment);
@@ -1463,7 +1475,13 @@ internal sealed class ChannelVoiceOutboxWorker(
                         {
                             transferred = true;
                             var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, playing.Token,
-                                awaitQuiet, continues);
+                                awaitQuiet, continues, firstSegment ? item.Id : null);
+                            if (chunk is not null || !reply.LastWasClip)
+                            {
+                                if (reply.Transcript.Length > 0) reply.Transcript.Append(' ');
+                                reply.Transcript.Append(chunk ?? "[audio clip]");
+                            }
+                            reply.LastWasClip = chunk is null;
                             if (chunk is not null)
                             {
                                 reply.ChunksPlayed++;
@@ -1496,7 +1514,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                 catch (Exception) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
                     // The bridge ends the playing segment with a failure.
-                    await StoppedAsync(item, reply, first && !transferred, live, cancellationToken);
+                    await StoppedAsync(item, reply, first && !transferred, cancellationToken);
                     return;
                 }
                 catch (Exception exception) { primary = exception; throw; }
@@ -1717,12 +1735,12 @@ internal sealed class ChannelVoiceOutboxWorker(
 
     // The stop word ended this reply: what was heard stays played, a reply that never started is skipped.
     // Whatever the run still writes is not spoken either (the live reply is closed with its delivery).
-    private async Task StoppedAsync(ChannelVoiceOutboxItem item, SpokenReply reply, bool nothingPlayed, ChannelVoiceLiveReply? live,
+    private async Task StoppedAsync(ChannelVoiceOutboxItem item, SpokenReply reply, bool nothingPlayed,
         CancellationToken cancellationToken)
     {
         reply.Outcome = "stopped";
         await store.CompleteAsync(item, nothingPlayed ? "skipped" : "played",
-            "Stopped by the voice stop word; the rest of this reply was not played.", cancellationToken, live?.Spoken);
+            "Stopped by the voice stop word; the rest of this reply was not played.", cancellationToken, reply.Transcript.ToString());
     }
 
     /// <summary>

@@ -69,17 +69,19 @@ internal static class ChannelAddressedTurns
             ? ChannelAgentNameMatcher.NameMentionedDetail : null;
 
     /// <summary>
-    /// Before a message's files are downloaded: whether admission would record it as unaddressed anyway. A plain read
-    /// of what admission decides under its locks; text that may name a command is left to admission.
+    /// Before downloading files, stamp an unaddressed message under the owner, source, binding and agent locks.
+    /// An edit, rotation or rename preceding this decision must reach admission with its current context.
     /// </summary>
-    internal static async Task<(bool Skip, string? Detail)> WouldSkipAsync(string connectionString, ChannelInboundReceipt receipt,
+    internal static async Task<(bool Skip, string? Detail)> TryStampUnaddressedAsync(string connectionString, ChannelInboundReceipt receipt,
         Guid conversationId, CancellationToken cancellationToken, ChannelReplyAdmission.Verdict? modelVerdict = null)
     {
         if (receipt.ChannelMode != "text" || receipt.ConversationKind != "group" || receipt.QuestionId is not null
             || ChannelReplyAdmission.HasRecordedModelWake(receipt, conversationId)
             || receipt.BindingId is not { } bindingId || CommandNames.TryParseInvocation(receipt.Content, out _, out _))
             return (false, null);
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, receipt.OwnerUserId, cancellationToken);
+        if (!await ChannelSourceGeneration.FromReceipt(receipt).TryLockAsync(ownerDb.Connection, ownerDb.Transaction, cancellationToken))
+            return (false, null);
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id,
                    EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.owner_user_id=b.owner_user_id AND q.conversation_id=@conversation),
@@ -90,8 +92,12 @@ internal static class ChannelAddressedTurns
             LEFT JOIN channel_binding_subconversations sc ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
                 AND b.routing_mode='subconversation' AND sc.native_subconversation_id=@thread AND sc.native_available
             WHERE b.id=@binding AND b.owner_user_id=@owner AND b.require_agent_name
-              AND (b.routing_mode='single' OR sc.id IS NOT NULL) AND COALESCE(sc.conversation_id,b.conversation_id)=@conversation;
-            """, ownerDb.Connection);
+              AND harness_channel_lineage_current(b.id,@route,@connection)
+              AND (b.routing_mode='single' OR sc.id IS NOT NULL) AND COALESCE(sc.conversation_id,b.conversation_id)=@conversation
+            FOR SHARE OF b, agent;
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.Add("route", NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
+        command.Parameters.Add("connection", NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -109,7 +115,11 @@ internal static class ChannelAddressedTurns
                     && modelVerdict.AgentName == agentName && modelVerdict.AgentGender == agentGender);
             if (skip) detail = UnaddressedDetail(receipt.Content, agentName) ?? "none";
         }
-        if (skip) await StampAsync(ownerDb.Connection, null, receipt.Id, conversationId, cancellationToken);
+        if (skip)
+        {
+            await StampAsync(ownerDb.Connection, ownerDb.Transaction, receipt.Id, conversationId, cancellationToken);
+            await ownerDb.Transaction.CommitAsync(cancellationToken);
+        }
         return (skip, detail);
     }
 
@@ -123,7 +133,7 @@ internal static class ChannelAddressedTurns
     /// replaces it (Start fresh, /new, a changed agent or project, a re-created binding): a skipped event without the
     /// stamp is never carried.
     /// </summary>
-    internal static async Task StampAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid eventId, Guid conversationId,
+    internal static async Task StampAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid eventId, Guid conversationId,
         CancellationToken cancellationToken)
     {
         // An event that carried context before (admitted, then edited so that it no longer addresses the agent)
@@ -165,14 +175,14 @@ internal static class ChannelAddressedTurns
         await using var command = new NpgsqlCommand(editedContent is null
             ? """
               UPDATE channel_inbound_events
-              SET content=NULL, native_attachments='[]'::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
+              SET content=NULL, native_attachments='[]'::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL, voice_unstarted_outbox_id=NULL,
                   disposition='message_deleted', updated_at=clock_timestamp()
               WHERE id=@id AND status='ignored' AND disposition='agent_name_not_present' AND source_mutation_revision=@revision
               RETURNING source_mutation_revision;
               """
             : """
               UPDATE channel_inbound_events
-              SET content=@content, native_attachments=@attachments::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
+              SET content=@content, native_attachments=@attachments::jsonb, voice_others_speaking=NULL, voice_speech_milliseconds=NULL, voice_unstarted_outbox_id=NULL,
                   turn_revision=turn_revision + 1,
                   status='received', disposition='message_edited', available_at=clock_timestamp(), lease_until=NULL,
                   updated_at=clock_timestamp()
