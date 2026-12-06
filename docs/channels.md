@@ -302,6 +302,12 @@ The packaged Sidechat INT8 models score inside the server process on ONNX Runtim
 same-conversation history preceding the message. Voice decisions preserve the crowd, reference and playback guards:
 a clear answer to the agent's question can pass immediately, while a continuation needs confirmed playback to the
 same speaker within ten seconds, or within sixty seconds if none of the last eight turns came from another human.
+A question shortcut uses only a confirmed, uninterrupted reply in this conversation.
+
+For a scored continuation, Harness uses the roster observed at the utterance time and names previously recorded
+for those participants on the same account and server. The speaker and the bot are excluded. Sidechat gets two
+numeric cues from those names: whether any are known and whether the transcript contains a whole-name match.
+The existing crowd limit applies first and defaults to 14 other people.
 
 When `Channels__Sidechat__FirstContactEnabled=true`, the packaged CPU first-contact model can score before a confirmed
 reply. It requires known room presence, no other recent or overlapping speaker, at least 24 words and at least ten

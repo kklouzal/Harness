@@ -34,9 +34,10 @@ internal sealed class ChannelReplyRoster
 
     internal async Task<(string Source, ShadowCrowd Crowd)> ReadCrowdAsync(NpgsqlConnection connection,
         Guid ownerUserId, Guid bindingId, ChannelReplySceneReader.Binding binding, string speakerId, DateTime at,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ChannelInboundReceipt? voiceReceipt = null)
     {
-        await using var command = new NpgsqlCommand("""
+        var voiceScope = binding.ChannelMode == "voice" ? $"AND {ChannelReplySceneReader.VoiceHumanScopeSql}" : "";
+        await using var command = new NpgsqlCommand($"""
             SELECT count(DISTINCT e.native_user_id)::integer
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
@@ -44,12 +45,16 @@ internal sealed class ChannelReplyRoster
               AND e.native_user_id <> @speaker
               AND e.created_at >= @at - interval '7 days 1 hour' AND e.created_at < @at + interval '1 hour'
               AND COALESCE(e.occurred_at, e.created_at) >= @at - interval '5 minutes'
-              AND COALESCE(e.occurred_at, e.created_at) < @at;
+              AND COALESCE(e.occurred_at, e.created_at) < @at
+              {voiceScope};
             """, connection);
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("speaker", speakerId);
         command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
+        if (binding.ChannelMode == "voice")
+            ChannelReplySceneReader.AddVoiceScopeParameters(command,
+                voiceReceipt ?? throw new ArgumentNullException(nameof(voiceReceipt)), binding.ConversationId);
         var active = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
 
         if (binding.ChannelMode != "voice")
@@ -59,6 +64,6 @@ internal sealed class ChannelReplyRoster
 
         var bot = binding.BotId is { } botId ? NormalizedId(botId) : null;
         var others = present.Count(id => id != speakerId && NormalizedId(id) != bot);
-        return (ChannelReplyRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers));
+        return (ChannelReplyRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers, present));
     }
 }

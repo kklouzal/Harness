@@ -98,12 +98,13 @@ internal static class VoiceSidechatFeatures
             Flag(asked), Flag(partner == true), Flag(partner == false), Flag(partner is null),
             Flag(speakerLast), ownCount / 8f, agentCount / 8f, Math.Min(others.Count, 5) / 5f,
             (request.History.Count - start) / 8f,
-            // The evaluated request omits speech-over-agent and room-member names, and identifies its speaker.
-            0, 0, 1, 1, 0,
+            // Speech over the agent is unknown. Voice receipts identify their speaker.
+            0, 0, 1, 1, Flag(request.OtherPeople is { Count: > 0 }),
             Flag(calls.Any), Flag(calls.First), Flag(calls.Last),
             Flag(AgentRole.IsMatch(words)), Flag(DeviceWords.Any(word => lower.Contains(word, StringComparison.Ordinal))),
             Flag(text.Contains('?')), Flag(SecondPerson.IsMatch(words)), Flag(OpenCall.IsMatch(words)),
-            CountWords(text) / 30f, 0,
+            CountWords(text) / 30f,
+            Flag(request.OtherPeople?.Any(name => FindWholeName(text, name, 0) >= 0) == true),
             Flag(leading.Success && leading.Groups[1].Value != request.Agent),
             Flag(trailing.Success && trailing.Groups[1].Value != request.Agent),
         ];
@@ -131,22 +132,29 @@ internal static class VoiceSidechatFeatures
         var first = false;
         var last = false;
         var trimmed = text.AsSpan().TrimEnd(" ?.!,");
-        for (var start = 0; (start = text.IndexOf(name, start, StringComparison.Ordinal)) >= 0;)
+        for (var start = 0; (start = FindWholeName(text, name, start)) >= 0;)
         {
             var end = start + name.Length;
-            var before = start > 0 && Rune.DecodeLastFromUtf16(text.AsSpan(0, start), out var left, out _) == System.Buffers.OperationStatus.Done && IsWord(left);
-            var after = end < text.Length && Rune.DecodeFromUtf16(text.AsSpan(end), out var right, out _) == System.Buffers.OperationStatus.Done && IsWord(right);
-            if (before || after)
-            {
-                start++;
-                continue;
-            }
             any = true;
             first |= WithinCodePoints(text.AsSpan(0, start), 12);
             last |= end >= trimmed.Length || WithinCodePoints(trimmed[end..], 2);
             start = end;
         }
         return (any, first, last);
+    }
+
+    // Match Pipecat's ordinal literal and Python word boundaries for native names.
+    private static int FindWholeName(string text, string name, int from)
+    {
+        if (name.Length == 0) return -1;
+        for (var start = from; (start = text.IndexOf(name, start, StringComparison.Ordinal)) >= 0; start++)
+        {
+            var end = start + name.Length;
+            var before = start > 0 && Rune.DecodeLastFromUtf16(text.AsSpan(0, start), out var left, out _) == System.Buffers.OperationStatus.Done && IsWord(left);
+            var after = end < text.Length && Rune.DecodeFromUtf16(text.AsSpan(end), out var right, out _) == System.Buffers.OperationStatus.Done && IsWord(right);
+            if (!before && !after) return start;
+        }
+        return -1;
     }
 
     private static bool WithinCodePoints(ReadOnlySpan<char> text, int maximum)

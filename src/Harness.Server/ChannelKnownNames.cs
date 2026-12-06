@@ -61,4 +61,56 @@ internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvid
         }
         return (display, userName);
     }
+
+    /// <summary>Names already observed on this server for other people present when the voice turn arrived.</summary>
+    internal static async Task<IReadOnlyList<string>> ReadOtherPeopleAsync(NpgsqlConnection connection,
+        ChannelInboundReceipt receipt, string? botId, IReadOnlySet<string> present, DateTime at, CancellationToken cancellationToken)
+    {
+        var bot = botId is null ? null : ChannelReplyRoster.NormalizedId(botId);
+        var speaker = ChannelReplyRoster.NormalizedId(receipt.NativeUserId);
+        var peers = present.Where(id =>
+        {
+            var normalized = ChannelReplyRoster.NormalizedId(id);
+            return normalized != speaker && normalized != bot;
+        }).ToArray();
+        if (peers.Length == 0) return [];
+
+        // Audible presence is established separately. Look up names in one owner-scoped batch, using only evidence
+        // from this account and server that was already available when the target entered the inbox.
+        await using var command = new NpgsqlCommand("""
+            SELECT known.native_user_display_name, known.native_user_name
+            FROM channel_inbound_events target
+            CROSS JOIN unnest(@peers::text[]) AS member(id)
+            CROSS JOIN LATERAL (
+                SELECT e.native_user_display_name, e.native_user_name
+                FROM channel_inbound_events e
+                WHERE e.owner_user_id=target.owner_user_id AND e.account_id=target.account_id
+                  AND e.native_scope_id=target.native_scope_id AND e.native_user_id=member.id
+                  AND e.kind='message'
+                  AND (e.native_user_display_name IS NOT NULL OR e.native_user_name IS NOT NULL)
+                  AND e.payload_pruned_at IS NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
+                  AND e.created_at <= target.created_at AND COALESCE(e.occurred_at, e.created_at) <= @at
+                ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+            ) known
+            WHERE target.id=@event AND target.owner_user_id=@owner AND target.account_id=@account
+              AND target.kind='message' AND target.channel_mode='voice' AND target.native_scope_id IS NOT NULL;
+            """, connection);
+        command.Parameters.AddWithValue("peers", peers);
+        command.Parameters.Add("at", NpgsqlDbType.TimestampTz).Value = at;
+        command.Parameters.AddWithValue("event", receipt.Id);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("account", receipt.AccountId);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            // These are bounded native names, used for literal matching. Transcript label formatting would
+            // abbreviate or alter them, creating a cue for a name the participant never supplied.
+            if (!reader.IsDBNull(0) && reader.GetString(0) is { Length: > 0 } display)
+                names.Add(display);
+            if (!reader.IsDBNull(1) && reader.GetString(1) is { Length: > 0 } username)
+                names.Add(username);
+        }
+        return names.ToArray();
+    }
 }

@@ -76,8 +76,8 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
                 }
                 else
                 {
-                    var reference = await ChannelReplySceneReader.ReadVoiceSceneAsync(ownerDb.Connection, _roster, receipt.OwnerUserId,
-                        bindingId, binding, receipt.Id, receipt.NativeUserId, content, at, bounded.Token);
+                    var reference = await ChannelReplySceneReader.ReadVoiceSceneAsync(ownerDb.Connection, _roster, bindingId,
+                        binding, receipt, content, at, bounded.Token);
                     bounded.Token.ThrowIfCancellationRequested();
                     var decision = VoiceSidechatPolicy.ReferenceDecision(reference);
                     var maySeekFirstContact = decision == VoiceSidechatDecision.Score && receipt.VoiceOthersSpeaking == false
@@ -100,6 +100,12 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
                             firstContact = true;
                         else if (!VoiceSidechatPolicy.InContinuation(reference, scene.History, scene.Playback))
                             early = new(false, "outside_continuation");
+                        else if (reference.CrowdOrNone.PresentUserIds is { Count: > 0 } members)
+                        {
+                            var names = await ChannelKnownNames.ReadOtherPeopleAsync(ownerDb.Connection, receipt, binding.BotId,
+                                members, at, bounded.Token);
+                            scene = scene with { Request = scene.Request with { OtherPeople = names } };
+                        }
                     }
                 }
             }

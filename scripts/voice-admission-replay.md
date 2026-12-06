@@ -23,6 +23,8 @@ psql -X \
 
 Keep only a successful export and record its digest and query inputs privately. It contains transcript text even though speaker identifiers are pseudonyms. The reconstruction uses the current agent name and retained event dispositions and approximates the information available before a historical decision. It excludes revised or deleted messages and withholds the words of replies without confirmed completed playback. The baseline describes what Harness did. It is independent of the intent label.
 
+The retained-scene export groups by binding. It cannot reconstruct the current live policy across route-generation or conversation changes, or recover the exact participant names and audible playback phase at an utterance. Use the recorded decision and score as historical observations. The `reference_only` sidecar preserves the earlier Audience rule's input for independent comparisons, including unconfirmed question text that the current live shortcut rejects.
+
 For a frozen training sample, pass `target_ids` as a PostgreSQL UUID array. This filters target events while retaining their prior conversation history. Verify every selected ID appears in the export. Use complete sessions to measure false wakes per room-hour.
 
 For a speaker-name experiment, add `-v include_display_names=true` and keep a separate scene file. This adds up to 40 code points of the native display name stored with each human utterance. The pseudonymous speaker and addressee identifiers still link turns, even when people have identical names or rename themselves. The export contains participant names and belongs on the private evaluation host.
@@ -102,7 +104,7 @@ psql -X \
   -f scripts/voice-admission-overlap.sql > "$replay_dir/speech-activity.jsonl"
 ```
 
-The flag records whether another allowed speaker was talking when the target utterance ended. Missing telemetry stays `null` and duplicate activity matches cause an export error. `--speech-overlap "$replay_dir/speech-activity.jsonl"` requires complete Boolean evidence for the selected comparison. The bridge captures the flag before transcription and the server writes its activity log after storing the inbound receipt. A live admission policy would need the capture through the ingress path, where it can be available when the decision runs.
+The flag records whether another allowed speaker was talking when the target utterance ended. Missing telemetry stays `null` and duplicate activity matches cause an export error. `--speech-overlap "$replay_dir/speech-activity.jsonl"` requires complete Boolean evidence for the selected comparison. The bridge captures the flag before transcription. Live Sidechat reads it from the inbound receipt when present, and the activity log is written separately.
 
 ## Screen new sessions for adjudication
 

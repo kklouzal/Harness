@@ -74,4 +74,4 @@ internal sealed record VoiceSidechatLine(string Speaker, string Text, string Rol
 
 /// <summary>The pinned model sees local speaker aliases and utterances, never channel or account identifiers.</summary>
 internal sealed record VoiceSidechatRequest(string Agent, string Speaker, string Utterance,
-    IReadOnlyList<VoiceSidechatLine> History, bool? Alone);
+    IReadOnlyList<VoiceSidechatLine> History, bool? Alone, IReadOnlyList<string>? OtherPeople = null);

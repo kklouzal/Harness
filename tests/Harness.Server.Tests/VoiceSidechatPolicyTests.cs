@@ -123,6 +123,25 @@ public sealed class VoiceSidechatPolicyTests
     }
 
     [Theory]
+    [InlineData("Alex", "Can you check, Alex?", 1)]
+    [InlineData("Alex", "Can you check, alex?", 0)]
+    [InlineData("Alex", "Alexandra, can you check?", 0)]
+    [InlineData("Alex", "𐐀Alex", 0)]
+    [InlineData("A+B", "A+B, can you check?", 1)]
+    public void RoomNamesChangeOnlyThePinnedRosterFeatures(string name, string text, int mentioned)
+    {
+        var scene = new VoiceSidechatRequest("Claudia", "h1", text, [], null);
+        var original = VoiceSidechatFeatures.Numbers(scene, 0);
+        var withNames = VoiceSidechatFeatures.Numbers(scene with { OtherPeople = [name] }, 0);
+
+        Assert.Equal(0f, original[18]);
+        Assert.Equal(0f, original[28]);
+        original[18] = 1;
+        original[28] = mentioned;
+        Assert.Equal(original, withNames);
+    }
+
+    [Theory]
     [InlineData(", Sam", "?", 1)]
     [InlineData(", Sam", "and more", 0)]
     [InlineData(", Claudia", "?", 0)]
