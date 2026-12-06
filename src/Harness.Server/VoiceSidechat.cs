@@ -29,10 +29,8 @@ internal static class VoiceSidechatPolicy
             return VoiceSidechatDecision.Listen;
         var reply = reference.LastReply;
         if (reply is not null && reply.EndedAt >= reference.At) return VoiceSidechatDecision.Listen;
-        return reply is { AskedQuestion: true } && reply.TriggeredBy == reference.SpeakerNativeUserId
+        return reply is { AskedQuestion: true, OtherSpeakerIntervened: false } && reply.TriggeredBy == reference.SpeakerNativeUserId
             && reference.At - reply.EndedAt <= GroupWindow
-            && !reference.Earlier.Any(line => line.NativeUserId is { } other && other != reference.SpeakerNativeUserId
-                && line.At > (reply.StartedAt ?? reply.EndedAt) && line.At < reference.At)
             ? VoiceSidechatDecision.Respond : VoiceSidechatDecision.Score;
     }
 

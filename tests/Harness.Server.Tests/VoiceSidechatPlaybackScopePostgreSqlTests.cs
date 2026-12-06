@@ -20,6 +20,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
         [InlineData("played", false, "waiting_after_active", true, "reference_guard")]
         [InlineData("indeterminate", true, "same", false, "outside_continuation")]
         [InlineData("played", true, "same", false, "outside_continuation")]
+        [InlineData("played", false, "crowded_history", false, "scored_listen")]
+        [InlineData("played", false, "long_question", false, "scored_listen")]
+        [InlineData("played", false, "strict_boundaries", false, "question_shortcut")]
         [InlineData("played", false, "same", false, "question_shortcut")]
         [InlineData("played", false, "room", false, "outside_continuation")]
         [InlineData("played", false, "fresh", false, "outside_continuation")]
@@ -47,7 +50,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     () => new FakeSidechatModel(request =>
                     {
                         requests.Enqueue(request);
-                        return VoiceSidechatPolicy.Threshold;
+                        return expected == "scored_listen" ? 0 : VoiceSidechatPolicy.Threshold;
                     }));
                 await using var sidechat = new VoiceSidechatAdmission(configuration,
                     new ChannelReplyRoster(new FixedVoicePresence(), configuration), TimeProvider.System,
@@ -108,11 +111,40 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
 
                 const string priorHuman = "Runner, let's plan the other meeting";
-                var opening = await SayAsync("opening", priorHuman, 0);
+                var opening = await SayAsync("opening", priorHuman, scope == "long_question" ? -142_000 : -1_000);
                 Assert.Equal("admitted/call", await Status(cs, opening.Id));
                 const string priorQuestion = "Should we start now?";
                 var precedingText = scope == "waiting_after_statement" ? "We can start soon." : priorQuestion;
-                var delivery = await FinishAndPlayAsync(opening.Id, precedingText, 2, status, incomplete, settledAfterUtterance ? 4 : 1);
+                var questionStart = scope switch { "long_question" => -140_000, "crowded_history" or "strict_boundaries" => -300, _ => 2 };
+                var elapsed = questionStart < 0 ? 1 - questionStart : settledAfterUtterance ? 4 : 1;
+                var delivery = await FinishAndPlayAsync(opening.Id, precedingText, questionStart, status, incomplete, elapsed);
+                if (scope is "crowded_history" or "long_question" or "strict_boundaries")
+                {
+                    // A third person's interjection precedes 16 more turns by the focal speaker. For a long
+                    // question it can precede model history entirely. Ties at playback start/focal end stay out.
+                    await using var db = new NpgsqlConnection(cs);
+                    await db.OpenAsync(token);
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO channel_inbound_events (id,owner_user_id,account_id,binding_id,conversation_id,event_key,
+                            kind,conversation_kind,channel_mode,native_scope_id,native_conversation_id,native_user_id,
+                            native_message_id,content,status,disposition,route_generation,connection_generation,occurred_at)
+                        SELECT gen_random_uuid(),owner_user_id,account_id,binding_id,conversation_id,'chat-' || n,
+                            kind,conversation_kind,channel_mode,native_scope_id,native_conversation_id,
+                            CASE WHEN n IN (0,17) THEN 'other' ELSE native_user_id END,'fragment-' || n,'Earlier turn.',
+                            'ignored','agent_name_not_present',route_generation,connection_generation,
+                            @epoch + CASE WHEN n=0 THEN @interjection WHEN n=17 THEN 5 ELSE -30+n END * interval '1 millisecond'
+                        FROM channel_inbound_events CROSS JOIN generate_series(0,17) n WHERE id=@opening
+                        """, db);
+                    insert.Parameters.AddWithValue("opening", opening.Id);
+                    insert.Parameters.AddWithValue("epoch", epoch);
+                    insert.Parameters.AddWithValue("interjection", scope switch
+                    {
+                        "long_question" => -125_000,
+                        "strict_boundaries" => questionStart,
+                        _ => -50
+                    });
+                    Assert.Equal(18, await insert.ExecuteNonQueryAsync(token));
+                }
                 Guid? unstarted = scope switch { "waiting" => delivery, "wrong_delivery" => Guid.NewGuid(), _ => null };
                 if (scope.StartsWith("waiting_after_", StringComparison.Ordinal))
                 {
@@ -152,6 +184,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     Assert.Contains(scene.History, line => line.Text == precedingText);
                     Assert.DoesNotContain(scene.History, line => line.Text == "Still in the quiet wait.");
                 }
+                else if (expected == "scored_listen") Assert.Single(requests);
                 else Assert.Empty(requests);
                 if (expected is "question_shortcut" or "scored")
                 {
@@ -161,7 +194,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 else
                 {
                     Assert.Equal("ignored/none", await Status(cs, answer.Id));
-                    Assert.Equal(expected + "/false/false/none", await Decision(cs, answer.Id));
+                    var reason = expected == "scored_listen" ? "scored" : expected;
+                    Assert.Equal(reason + "/false/false/none", await Decision(cs, answer.Id));
                 }
 
                 if (scope is ("room" or "fresh") && expected == "outside_continuation")

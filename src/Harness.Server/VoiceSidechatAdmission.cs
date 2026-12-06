@@ -68,7 +68,7 @@ internal sealed class VoiceSidechatAdmission : IAsyncDisposable
                     early = crowd.Crowded ? new(false, "reference_guard") : null;
                     if (early is null)
                     {
-                        var reference = new ShadowScene("text", binding.AgentName, receipt.NativeUserId, content, at, [], null,
+                        var reference = new ShadowScene("text", binding.AgentName, receipt.NativeUserId, content, at, null,
                             source, crowd, binding.AgentGender);
                         scene = await VoiceSidechatScene.ReadAsync(ownerDb.Connection, bindingId, receipt, binding, reference, bounded.Token);
                         if (scene is null) early = new(false, "source_unavailable");

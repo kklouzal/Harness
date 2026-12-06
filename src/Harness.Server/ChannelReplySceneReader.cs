@@ -30,9 +30,9 @@ internal sealed record ShadowLine(DateTime At, string? NativeUserId, string Text
 
 /// <summary>
 /// The agent's last reply before the line: whom it answered, when it ended (playback end, or sent; a voice reply still
-/// playing ends at the line), when it began (playback start, or sent) and whether it ended with a question.
+/// playing ends at the line), whether it ended with a question and whether another person spoke since it started.
 /// </summary>
-internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt, DateTime? StartedAt = null, bool AskedQuestion = false)
+internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt, bool AskedQuestion = false, bool OtherSpeakerIntervened = false)
 {
     /// <summary>Whether a reply's text ends with a question mark (after trailing space, quotes and emphasis marks).</summary>
     internal static bool AsksQuestion(string text) => text.TrimEnd().TrimEnd('"', '\'', '*').EndsWith('?');
@@ -41,7 +41,7 @@ internal sealed record ShadowReply(string? TriggeredBy, DateTime EndedAt, DateTi
 /// <summary>Everything one score reads, from the database or a test (<c>AgentGender</c>: the agent's, not set when null).</summary>
 internal sealed record ShadowScene(
     string ChannelMode, string AgentName, string SpeakerNativeUserId, string Text, DateTime At,
-    IReadOnlyList<ShadowLine> Earlier, ShadowReply? LastReply,
+    ShadowReply? LastReply,
     string RosterSource = ChannelReplyRosterSource.Activity, ShadowCrowd? Crowd = null, string? AgentGender = null)
 {
     internal ShadowCrowd CrowdOrNone => Crowd ?? ShadowCrowd.None;
@@ -84,66 +84,54 @@ internal static class ChannelReplySceneReader
     {
         var (source, crowd) = await roster.ReadCrowdAsync(connection, receipt.OwnerUserId, bindingId, binding, receipt.NativeUserId, at,
             cancellationToken, voiceReceipt: receipt);
-        // The window's lines: humans' admitted and unaddressed messages and the agent's replies, each reply with the human
-        // whose message started its run.
-        var earlier = new List<ShadowLine>();
         ShadowReply? lastReply = null;
-        // Voice: a reply whose audio started before the line, played or still playing (scoring follows the line's decision
-        // within seconds, often while the reply still plays); one still playing has not ended, so it ends at the line. One
-        // whose playback was lost (indeterminate by recovery, no completion) ended at the latest when recovery settled it.
         await using (var command = new NpgsqlCommand($"""
-            SELECT COALESCE(e.occurred_at, e.created_at), e.native_user_id, e.content
-            FROM channel_inbound_events e
-            WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message' AND e.id<>@event
-              AND {VoiceHumanScopeSql}
-              AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
-              AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
-              AND e.created_at >= @from - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
-              AND COALESCE(e.occurred_at, e.created_at) >= @from AND COALESCE(e.occurred_at, e.created_at) < @at
-            ORDER BY 1 DESC, e.id DESC LIMIT 16;
-            SELECT COALESCE(o.first_audio_at, o.completed_at),
-                   timing.ended_at,
-                   CASE WHEN r.conversation_id=@conversation THEN o.content END, origin.native_user_id,
-                   o.status='played' AND o.last_error IS NULL AND o.completed_at < @at
-            FROM channel_voice_outbox o
-            JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
-            LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
-              AND origin.owner_user_id=o.owner_user_id AND origin.binding_id=o.binding_id AND r.conversation_id=@conversation
-            CROSS JOIN LATERAL (
-                SELECT COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
-            ) timing
-            WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND {MightHaveStartedSql}
-              AND o.route_generation=@route AND o.connection_generation=@connection
-              -- Start fresh can leave existing audio playing in this same room after its run has ended.
-              AND (r.conversation_id=@conversation OR timing.ended_at >= @at)
-              AND (o.status='played' AND o.completed_at IS NOT NULL OR o.status IN ('playing', 'indeterminate') AND o.first_audio_at IS NOT NULL)
-              AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
-              AND COALESCE(o.first_audio_at, o.completed_at) < @at
-            ORDER BY 1 DESC, o.id DESC LIMIT 8;
+            WITH latest AS (
+                SELECT COALESCE(o.first_audio_at, o.completed_at) AS started_at, timing.ended_at, origin.native_user_id,
+                       CASE WHEN r.conversation_id=@conversation AND o.status='played' AND o.last_error IS NULL
+                            AND o.completed_at < @at THEN o.content END AS confirmed_text
+                FROM channel_voice_outbox o
+                JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+                LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
+                  AND origin.owner_user_id=o.owner_user_id AND origin.binding_id=o.binding_id AND r.conversation_id=@conversation
+                CROSS JOIN LATERAL (
+                    SELECT COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
+                ) timing
+                WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND {MightHaveStartedSql}
+                  AND o.route_generation=@route AND o.connection_generation=@connection
+                  -- Start fresh can leave existing audio playing in this same room after its run has ended.
+                  AND (r.conversation_id=@conversation OR timing.ended_at >= @at)
+                  AND (o.status='played' AND o.completed_at IS NOT NULL OR o.status IN ('playing', 'indeterminate') AND o.first_audio_at IS NOT NULL)
+                  AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
+                  AND COALESCE(o.first_audio_at, o.completed_at) < @at
+                ORDER BY started_at DESC, o.id DESC LIMIT 1
+            )
+            SELECT p.native_user_id, p.ended_at, p.confirmed_text,
+                   CASE WHEN p.confirmed_text IS NOT NULL AND p.native_user_id=@speaker THEN EXISTS (
+                       SELECT 1 FROM channel_inbound_events e
+                       WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
+                         AND e.native_user_id<>@speaker AND {VoiceHumanScopeSql}
+                         AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
+                         AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
+                         AND e.created_at >= p.started_at - interval '10 minutes' AND e.created_at < @at + interval '10 minutes'
+                         AND COALESCE(e.occurred_at, e.created_at) > p.started_at AND COALESCE(e.occurred_at, e.created_at) < @at
+                   ) ELSE FALSE END
+            FROM latest p;
             """, connection))
         {
             command.Parameters.AddWithValue("binding", bindingId);
             command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-            command.Parameters.AddWithValue("event", receipt.Id);
+            command.Parameters.AddWithValue("speaker", receipt.NativeUserId);
             AddVoiceScopeParameters(command, receipt, binding.ConversationId);
             AddUnstartedPlaybackParameter(command, receipt);
             command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
             command.Parameters.AddWithValue("from", NpgsqlDbType.TimestampTz, at - VoiceHistoryWindow);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                earlier.Add(new(reader.GetDateTime(0), reader.GetString(1), reader.GetString(2)));
-            await reader.NextResultAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var trigger = reader.IsDBNull(3) ? null : reader.GetString(3);
-                var text = reader.IsDBNull(2) ? null : reader.GetString(2);
-                if (text is not null) earlier.Add(new(reader.GetDateTime(0), null, text, trigger));
-                // A stop or uncertain handoff can still guard against interruption, but cannot attest a heard question.
-                lastReply ??= new(trigger, reader.GetDateTime(1), reader.GetDateTime(0),
-                    text is not null && reader.GetBoolean(4) && ShadowReply.AsksQuestion(text));
-            }
+            if (await reader.ReadAsync(cancellationToken))
+                lastReply = new(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetDateTime(1),
+                    !reader.IsDBNull(2) && ShadowReply.AsksQuestion(reader.GetString(2)), reader.GetBoolean(3));
         }
-        return new(binding.ChannelMode, binding.AgentName, receipt.NativeUserId, content, at, earlier, lastReply, source, crowd, binding.AgentGender);
+        return new(binding.ChannelMode, binding.AgentName, receipt.NativeUserId, content, at, lastReply, source, crowd, binding.AgentGender);
     }
 
 }
