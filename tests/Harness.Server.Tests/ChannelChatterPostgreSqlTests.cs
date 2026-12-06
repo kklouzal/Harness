@@ -166,11 +166,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                                    (gen_random_uuid(), @owner, @binding, @second_agent, 'post-second', @second);
                         INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
                                 native_scope_id, native_conversation_id, native_thread_id, native_user_id, native_message_id, content,
-                                status, disposition, binding_id)
+                                status, disposition, binding_id, occurred_at)
                             VALUES (@exact, @owner, @account, 'exact', 'message', 'group', 'server', 'channel', 'post-first', 'allowed',
-                                'exact', 'In the first post', 'ignored', 'agent_name_not_present', @binding),
+                                'exact', 'In the first post', 'ignored', 'agent_name_not_present', @binding, now() - interval '1 minute'),
                                    (@unrelated, @owner, @account, 'unrelated', 'message', 'group', 'other-server', 'channel', 'post-first', 'allowed',
-                                'unrelated', 'In a different server', 'ignored', 'agent_name_not_present', @binding);
+                                'unrelated', 'In a different server', 'ignored', 'agent_name_not_present', @binding, now());
                         """, db);
                     setup.Parameters.AddWithValue("owner", owner.Id);
                     setup.Parameters.AddWithValue("account", account);
@@ -186,9 +186,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
                 async Task<Guid[]> EventsAsync(Guid conversation)
                 {
-                    using var response = await client.GetAsync($"/api/conversations/{conversation}/channel-chatter");
+                    // The newer wrong-scope candidate must not displace the owned post on a one-row page.
+                    using var response = await client.GetAsync($"/api/conversations/{conversation}/channel-chatter?limit=1");
                     Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                     using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                    Assert.False(document.RootElement.GetProperty("hasMoreBefore").GetBoolean());
                     return document.RootElement.GetProperty("items").EnumerateArray()
                         .Select(item => item.GetProperty("eventId").GetGuid()).ToArray();
                 }
@@ -411,9 +413,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     await seed.ExecuteNonQueryAsync();
                 }
                 await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner.Id, CancellationToken.None);
-                var (source, crowd) = await factory.Services.GetRequiredService<AudienceRoster>().ReadCrowdAsync(ownerDb.Connection,
+                var (source, crowd) = await factory.Services.GetRequiredService<ChannelReplyRoster>().ReadCrowdAsync(ownerDb.Connection,
                     owner.Id, bindingId, new("text", "Runner", conversation.Id, null), "allowed", DateTime.UtcNow, CancellationToken.None);
-                Assert.Equal(AudienceRosterSource.Activity, source);
+                Assert.Equal(ChannelReplyRosterSource.Activity, source);
                 Assert.Equal(1, crowd.Speakers);
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }

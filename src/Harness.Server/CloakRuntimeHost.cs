@@ -999,7 +999,8 @@ internal sealed class CloakRuntimeHost(
         CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken,
         bool awaitQuiet = false,
-        bool continues = false)
+        bool continues = false,
+        Guid? firstDeliveryId = null)
     {
         var transferred = false;
         Exception? primary = null;
@@ -1011,7 +1012,7 @@ internal sealed class CloakRuntimeHost(
             var process = await ReadReadyProcessAsync(accountId, cancellationToken)
                 ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
             transferred = true;
-            return await process.PlayOwnedAudioAsync(target, spool, cancellationToken, awaitQuiet, continues);
+            return await process.PlayOwnedAudioAsync(target, spool, cancellationToken, awaitQuiet, continues, firstDeliveryId);
         }
         catch (Exception exception) { primary = exception; throw; }
         finally

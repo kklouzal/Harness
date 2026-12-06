@@ -6,12 +6,12 @@ public sealed class ChannelReplyGuardTests
 {
     private static readonly DateTime At = new(2026, 11, 15, 18, 0, 0, DateTimeKind.Utc);
 
-    private static ShadowScene Scene(string text, ShadowReply? reply = null, IReadOnlyList<ShadowLine>? earlier = null, bool crowded = false,
+    private static ShadowScene Scene(string text, ShadowReply? reply = null, bool crowded = false,
         string mode = "voice", string? gender = AgentGender.Female) =>
-        new(mode, "Claudia", "me", text, At, earlier ?? [], reply, Crowd: new(null, 0, crowded), AgentGender: gender);
+        new(mode, "Claudia", "me", text, At, reply, Crowd: new(null, 0, crowded), AgentGender: gender);
 
-    private static ShadowReply Reply(double endedSecondsAgo, string to = "me", bool asked = false, double startedSecondsAgo = 30) =>
-        new(to, At.AddSeconds(-endedSecondsAgo), At.AddSeconds(-startedSecondsAgo), asked);
+    private static ShadowReply Reply(double endedSecondsAgo, string to = "me", bool asked = false, bool intervened = false) =>
+        new(to, At.AddSeconds(-endedSecondsAgo), asked, intervened);
 
     private static bool CanScore(ShadowScene scene) => VoiceSidechatPolicy.ReferenceDecision(scene) != VoiceSidechatDecision.Listen;
 
@@ -81,10 +81,7 @@ public sealed class ChannelReplyGuardTests
         Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(10.5, asked: true))));
         Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(5))));
         Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(5, to: "sam", asked: true))));
-        Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(5, asked: true), [new(At.AddSeconds(-8), "sam", "what")])));
-        // The speaker's own lines since, and anyone's before her reply began, do not count.
-        Assert.True(UsesQuestionShortcut(Scene("Yes.", Reply(5, asked: true),
-            [new(At.AddSeconds(-8), "me", "uh"), new(At.AddSeconds(-40), "sam", "earlier")])));
+        Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(5, asked: true, intervened: true))));
         Assert.False(UsesQuestionShortcut(Scene("Yes.", Reply(5, asked: true), mode: "text")));
         Assert.False(UsesQuestionShortcut(Scene("She asked me.", Reply(5, asked: true))));
     }

@@ -86,7 +86,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 ? [null] : Array.Empty<string?>(), player.SpeechReports);
             Assert.Equal("played", await ScalarAsync<string>(connectionString, "SELECT status FROM channel_voice_outbox WHERE id=@id", item.Id));
             var error = await ScalarAsync<object>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id);
-            if (stopDuring is null) Assert.IsType<DBNull>(error);
+            if (stopDuring is null)
+            {
+                Assert.IsType<DBNull>(error);
+                var transcript = new List<string>();
+                foreach (var segment in expected)
+                {
+                    if (segment.StartsWith("speech:", StringComparison.Ordinal)) transcript.Add(segment["speech:".Length..]);
+                    else if (transcript.LastOrDefault() != "[audio clip]") transcript.Add("[audio clip]");
+                }
+                Assert.Equal(string.Join(" ", transcript), await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM channel_voice_outbox WHERE id=@id", item.Id));
+            }
             else Assert.Equal("Stopped by the voice stop word; the rest of this reply was not played.", error);
             // At most the one segment prepared ahead of the stop was synthesized after it, and it was never played.
             var spoken = expected.Count(played => played.StartsWith("speech:", StringComparison.Ordinal));
@@ -207,12 +218,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Task.FromResult(Session);
 
         public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target,
-            CloakSpoolOwnership.Lease spool, CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false)
+            CloakSpoolOwnership.Lease spool, CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false, Guid? firstDeliveryId = null)
         {
             try
             {
                 // Only the first segment waits for the room to fall quiet.
                 if (OnlyFirstWaitsForQuiet) Assert.Equal(Played.Count == 0, awaitQuiet);
+                Assert.Equal(Played.Count == 0, firstDeliveryId.HasValue);
                 Quiet.Add(awaitQuiet);
                 Continues.Add(continues);
                 var played = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(spool.Path, cancellationToken));

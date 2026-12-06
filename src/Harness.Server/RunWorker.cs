@@ -755,7 +755,7 @@ internal sealed class RunWorker(
                 -- tools (MultiUserMemoryLookups), kept the same way.
                 disabled_tools = COALESCE(r.disabled_tools,
                     (SELECT voice.disabled_tools FROM esphome_voice_devices voice
-                     WHERE voice.owner_user_id=r.owner_user_id AND voice.conversation_id=r.conversation_id),
+                     WHERE voice.owner_user_id=r.owner_user_id AND voice.conversation_id=r.conversation_id AND NOT voice.needs_private_conversation),
                     harness_run_tool_exclusions(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id

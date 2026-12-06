@@ -436,7 +436,8 @@ internal static class RunSteeringStore
                 pending.Add((reader.GetGuid(0), reader.GetDateTime(1), reader.GetString(2), reader.GetString(3)));
         }
         // Text-channel input waiting behind this run, still first in its inbox and
-        // still authorized and routed to this conversation. Order is per address.
+        // still authorized and routed to this conversation. An edit must pass the
+        // inbox's address gate again when the binding requires the agent's name.
         var channel = new List<(Guid Id, DateTime CreatedAt, string Receipt, string Content, Guid BindingId, string Label,
             string? ReplyLabel, ChannelChatterChange[] Chatter)>();
         await using (var select = new NpgsqlCommand("""
@@ -473,7 +474,8 @@ internal static class RunSteeringStore
             WHERE e.owner_user_id=@owner AND e.steering_run_id=@run AND e.status='received'
               AND e.kind='message' AND e.channel_mode='text' AND e.content IS NOT NULL
               AND e.question_id IS NULL AND e.native_attachments='[]'::jsonb
-              AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending'
+              AND (e.disposition='waiting_for_steering_boundary'
+                   OR (e.disposition='message_edited' AND NOT b.require_agent_name))
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
               AND b.route_generation=e.route_generation AND a.connection_generation=e.connection_generation
               AND b.enabled AND b.native_available AND b.channel_mode='text' AND u.enabled
@@ -565,6 +567,7 @@ internal static class RunSteeringStore
                   UPDATE channel_inbound_events
                   SET status='admitted', disposition='steered_at_boundary', binding_id=@binding,
                       conversation_id=@conversation, sender_label=@sender_label, reply_label=@reply_label,
+                      disposition_detail=CASE WHEN disposition='message_edited' THEN 'always' ELSE disposition_detail END,
                       lease_until=NULL, error=NULL,
                       updated_at=clock_timestamp()
                   WHERE id=@id AND status='received';

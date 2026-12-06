@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -86,8 +87,36 @@ public sealed class EsphomeVoiceRuntimeTests
     [InlineData("https://harness.example/subpath", false)]
     [InlineData("https://harness.example/?secret=abc", false)]
     [InlineData("https://[fd00::1]/", false)]
+    [InlineData("https://harness.local:0/", false)]
+    [InlineData("https://harness_lab.local/", false)]
+    [InlineData("https://harness-.local/", false)]
     public void PlaybackRequiresAnHttpsOrigin(string address, bool accepted) =>
         Assert.Equal(accepted, EsphomeReplyAudio.ReadBaseUri(address) is not null);
+
+    [Fact]
+    public void PlaybackOriginUsesTheAsciiHostnameAcceptedByTheBridgeAndFirmware()
+    {
+        var origin = EsphomeReplyAudio.ReadBaseUri("https://höme.example.:8443/");
+        Assert.Equal("https://xn--hme-sna.example:8443/", origin?.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData("That’s   enough!", "that's enough", true)]
+    [InlineData("Arrête…", "arrête", true)]
+    [InlineData("Please stop the timer.", "stop", false)]
+    public void StandaloneStopPhrasesUseTheRegistrationWordBoundaries(string transcript, string phrase, bool expected)
+    {
+        Assert.Equal(expected, EsphomeVoiceTurns.IsStop(transcript, [phrase]));
+    }
+
+    [Fact]
+    public void OfflineStatusShowsKnownDiagnosticsAndKeepsUnrecognizedChildOutputPrivate()
+    {
+        var known = JsonSerializer.SerializeToElement(new { error = "ESPHome authentication or connection failed." });
+        Assert.Contains("encryption key", EsphomeVoiceRuntime.DisconnectReason(known), StringComparison.Ordinal);
+        var other = JsonSerializer.SerializeToElement(new { error = "secret from device" });
+        Assert.Equal("The voice transport disconnected.", EsphomeVoiceRuntime.DisconnectReason(other));
+    }
 
     [Fact]
     public async Task LineReaderCannotAccumulateAnOversizeOrTruncatedChildFrame()

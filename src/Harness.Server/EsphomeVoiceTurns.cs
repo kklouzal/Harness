@@ -45,6 +45,8 @@ internal sealed class EsphomeVoiceTurns(
             if (admitted is not { } run) return null;
             var reply = await WaitForReplyAsync(device, run, token);
             if (string.IsNullOrWhiteSpace(reply)) return null;
+            // Only a durably succeeded run yields text; its cancellation transaction would be a no-op.
+            runId = null;
             var spoken = reply.Trim();
             if (spoken.Length > MaximumReplyCharacters)
             {
@@ -164,14 +166,14 @@ internal sealed class EsphomeVoiceTurns(
         }
     }
 
-    private async Task<(string? Status, string? Text)> ReadRunAsync(Guid owner, Guid run, CancellationToken token)
+    internal async Task<(string? Status, string? Text)> ReadRunAsync(Guid owner, Guid run, CancellationToken token)
     {
         await using var db = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand($"""
             SELECT r.status, CASE WHEN r.status='succeeded' THEN (
                 SELECT m.content FROM messages m
                 WHERE m.run_id=r.id AND m.owner_user_id=r.owner_user_id AND m.role='assistant'
-                ORDER BY m.created_at DESC,m.id DESC LIMIT 1) ELSE NULL END
+                ORDER BY m.run_sequence DESC LIMIT 1) ELSE NULL END
             FROM runs r WHERE r.owner_user_id=@owner AND r.id=@run
                 AND r.transcript_hidden_by IS NULL AND {EsphomeVoiceLineage.RunCurrentSql("r")}
             """, db.Connection);
@@ -228,8 +230,9 @@ internal sealed class EsphomeVoiceTurns(
 
     internal static bool IsStop(string transcript, IReadOnlyList<string> phrases)
     {
-        var candidate = transcript.Trim().TrimEnd('.', ',', '!', '?');
-        return phrases.Any(phrase => string.Equals(candidate, phrase, StringComparison.OrdinalIgnoreCase));
+        // Configuration and speech must agree on Unicode normalization, apostrophes and word boundaries.
+        var candidate = string.Join(' ', ChannelVoiceStopWord.Tokens(transcript));
+        return phrases.Contains(candidate, StringComparer.Ordinal);
     }
 
     internal static byte[] ToWave(ReadOnlySpan<byte> pcm)

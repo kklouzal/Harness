@@ -468,8 +468,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.InRange(Math.Abs(usual + lowered - 1), 0, 0.000251);
                 if (selected == "lower" && lowered > usual && lowered >= 1.5 * usual) outputGain = 0.5;
             }
-            var expected = new Dictionary<string, double>(StringComparer.Ordinal);
-            var applied = false;
+            // A qualifying quiet request keeps the saved voice delivery and only lowers the rendered level.
+            if (outputGain.HasValue)
+            {
+                Assert.Null(expression);
+                return (false, outputGain);
+            }
+            var eligible = new List<(string Axis, double Strength, double Support)>();
             foreach (var (axis, signed) in contract.Axes)
             {
                 var answer = answers.GetProperty(axis);
@@ -478,19 +483,35 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.InRange(score, 0, 4);
                 var ordinal = score / 4;
                 var strength = contract.Calibration.Apply(axis, signed ? 2 * ordinal - 1 : ordinal, signed);
-                if (strength != 0) expected.Add(axis, strength);
-                if (Math.Abs(strength) > (signed ? 0.10 : 0)) applied = true;
+                var masses = answer.GetProperty("probabilities");
+                Assert.Equal(5, masses.EnumerateObject().Count());
+                var levels = Enumerable.Range(0, 5).Select(level =>
+                {
+                    var mass = masses.GetProperty(level.ToString(CultureInfo.InvariantCulture)).GetDouble();
+                    Assert.InRange(mass, 0, 1);
+                    return (Level: level, Mass: mass);
+                }).ToArray();
+                var total = levels.Sum(level => level.Mass);
+                Assert.InRange(Math.Abs(total - 1), 0, 0.000250000001);
+                Assert.InRange(Math.Abs(levels.Sum(level => level.Level * level.Mass) - score), 0, 0.000550000001);
+                var neutral = signed ? 2 : 0;
+                var support = levels.Where(level => Math.Sign(strength) * (level.Level - neutral) > 0)
+                    .Sum(level => level.Mass) / total;
+                if (Math.Abs(strength) > 0.10 && support > 0.5) eligible.Add((axis, strength, support));
             }
-            if (!applied)
+            if (eligible.Count == 0)
             {
                 Assert.Null(expression);
                 return (false, outputGain);
             }
             Assert.NotNull(expression);
             using var output = JsonDocument.Parse(expression, strict);
-            Assert.Equal(expected.Count, output.RootElement.EnumerateObject().Count());
-            foreach (var (axis, strength) in expected)
-                Assert.Equal(strength, output.RootElement.GetProperty(axis).GetDouble());
+            // Stable ordering leaves an exact magnitude/support tie in the pinned question manifest's order.
+            var primary = eligible.OrderByDescending(candidate => Math.Abs(candidate.Strength))
+                .ThenByDescending(candidate => candidate.Support).First();
+            var emitted = Assert.Single(output.RootElement.EnumerateObject());
+            Assert.Equal(primary.Axis, emitted.Name);
+            Assert.Equal(primary.Strength, emitted.Value.GetDouble());
             return (true, outputGain);
         }
 
@@ -678,7 +699,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             double DeliveryMs, JsonElement Activity, RequestSample[] Requests, PlayedSample[] Played, string? Failure);
         private sealed record RequestSample(string Route, string? Input, string? Context, string? Voice, string? Expression,
             double RequestAtMs, double HeadersAtMs, int? Status, string? ErrorType, string? Model = null,
-            [property: JsonIgnore] string? DecisionQuestions = null, [property: JsonIgnore] byte[]? DecisionBody = null,
+            [property: JsonIgnore] string? DecisionQuestions = null,
+            [property: JsonPropertyName("nativeDecisionBase64"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] byte[]? DecisionBody = null,
             double? OutputGain = null, string[]? OutputGainAcknowledgements = null, double? DecisionBodyAtMs = null,
             string? ReplayPeer = null, int? ReplayLane = null);
         private sealed record PlayedSample(string File, string Sha256, double HandoffMs, double OffsetMs,
@@ -824,7 +846,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
 
             public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget playbackTarget,
-                CloakSpoolOwnership.Lease spool, CancellationToken token, bool awaitQuiet = false, bool continues = false)
+                CloakSpoolOwnership.Lease spool, CancellationToken token, bool awaitQuiet = false, bool continues = false, Guid? firstDeliveryId = null)
             {
                 var handoff = sample.Elapsed();
                 try

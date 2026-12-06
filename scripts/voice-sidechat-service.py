@@ -58,6 +58,7 @@ def require_digest(path, expected, label):
 
 
 def load_scorer(folder, threads):
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     for name, expected in MODEL_HASHES.items():
         require_digest(folder / name, expected, name)
     for name, expected in RUNTIME_HASHES.items():

@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 37 (AudienceRoster.SchemaSql, docs/channels.md "Audience roster"): a score row's roster source, present and
+/// Schema 37 (LegacyChannelAddresseeSchema.RosterSql): a score row's roster source, present and
 /// active-speaker counts and crowded flag, all null on rows scored before, all set (present only for "presence") after.
 /// RestoreSchemaThirtySixSql is the release's down-SQL: it drops the constraint and the columns and stamps version 36. It
 /// acts only while the columns exist, so it composes with the earlier steps' down-SQL. Run the schema-36 image's

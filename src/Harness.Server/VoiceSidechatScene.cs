@@ -24,17 +24,18 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
                         THEN o.completed_at END AS confirmed_end
             FROM target t
             JOIN channel_voice_outbox o ON o.binding_id=@binding AND o.owner_user_id=@owner
-            LEFT JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+            JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id AND r.conversation_id=@conversation
             LEFT JOIN channel_inbound_events origin ON origin.id=COALESCE(r.channel_origin_event_id, o.source_event_id)
                 AND origin.owner_user_id=o.owner_user_id AND origin.binding_id=o.binding_id
-            WHERE o.source_run_id IS NOT NULL AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
+            WHERE o.route_generation=@route AND o.connection_generation=@connection AND {ChannelReplySceneReader.MightHaveStartedSql}
+              AND o.created_at >= @from - interval '10 minutes' AND o.created_at < @at
               AND (o.first_audio_at < @at OR (o.first_audio_at IS NULL AND o.status='played' AND o.completed_at < @at))
             ORDER BY heard_at DESC, o.id DESC LIMIT 8
         ), earlier_humans AS (
             SELECT e.id, COALESCE(e.occurred_at, e.created_at) AS at, e.native_user_id, e.content
             FROM target t
             JOIN channel_inbound_events e ON e.binding_id=@binding AND e.owner_user_id=@owner
-            WHERE e.kind='message' AND e.channel_mode='voice' AND e.conversation_kind='group' AND e.turn_revision=0
+            WHERE e.kind='message' AND {ChannelReplySceneReader.VoiceHumanScopeSql} AND e.turn_revision=0
               AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND (e.status='admitted' OR (e.status='ignored' AND e.disposition='agent_name_not_present'))
               AND e.created_at >= @from - interval '10 minutes' AND e.created_at <= t.created_at
@@ -109,7 +110,12 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
         command.Parameters.AddWithValue("event", receipt.Id);
         command.Parameters.AddWithValue("attempt", receipt.AttemptCount);
         command.Parameters.AddWithValue("source", receipt.SourceMutationRevision);
-        if (!voice)
+        if (voice)
+        {
+            ChannelReplySceneReader.AddVoiceScopeParameters(command, receipt, binding.ConversationId);
+            ChannelReplySceneReader.AddUnstartedPlaybackParameter(command, receipt);
+        }
+        else
         {
             command.Parameters.AddWithValue("conversation", binding.ConversationId);
             command.Parameters.AddWithValue("turn", receipt.TurnRevision);
@@ -154,7 +160,7 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
             }
         } while (await reader.ReadAsync(cancellationToken));
 
-        bool? alone = reference.RosterSource == AudienceRosterSource.Presence && reference.CrowdOrNone.Present is { } present
+        bool? alone = reference.RosterSource == ChannelReplyRosterSource.Presence && reference.CrowdOrNone.Present is { } present
             ? present == 0 : null;
         return new(new(reference.AgentName, speaker, reference.Text, lines, alone), history, playback);
     }

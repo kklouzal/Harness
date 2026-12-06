@@ -1,7 +1,7 @@
 /// <summary>A voice room as one native account sees it (the account's state namespace tells a re-created identity apart).</summary>
 internal readonly record struct ChannelVoiceRoom(Guid AccountId, Guid StateNamespace, string ScopeId, string ConversationId);
 
-/// <summary>Who was in a voice room at a given time, as far as this process observed it (docs/channels.md "Audience roster").</summary>
+/// <summary>Who was in a voice room at a given time, as far as this process observed it (used by the channel reply rules).</summary>
 internal interface IChannelVoicePresence
 {
     /// <summary>

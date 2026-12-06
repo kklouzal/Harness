@@ -326,7 +326,6 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     private readonly List<VoiceSpeechSegmenter.Piece> _pieces = [];
     private readonly Queue<Item> _ready = new();
     private readonly StringBuilder _turn = new();
-    private readonly StringBuilder _spoken = new();
     // Offsets in the current provider turn's text where released pieces ended.
     private readonly List<int> _boundaries = [];
     private readonly List<string> _calls = [];
@@ -352,9 +351,6 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     internal Guid RunId { get; } = runId;
 
     internal bool Begun { get { lock (_gate) return _begun; } }
-
-    /// <summary>Everything released for speech so far, as one text (the delivery's record).</summary>
-    internal string Spoken { get { lock (_gate) return _spoken.ToString(); } }
 
     /// <summary>The first released piece: the content a delivery begins with.</summary>
     internal string? FirstText { get { lock (_gate) return _ready.FirstOrDefault(item => item.Text is not null).Text; } }
@@ -578,7 +574,6 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
         {
             if (_closed) return;
             _ready.Enqueue(new(text));
-            _spoken.Append(_spoken.Length == 0 ? "" : " ").Append(text);
         }
     }
 
@@ -631,7 +626,6 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
             }
             else _budget -= text.Length;
             _ready.Enqueue(new(text));
-            _spoken.Append(_spoken.Length == 0 ? "" : " ").Append(text);
         }
         if (_pieces.Count > 0) Signal();
         _pieces.Clear();

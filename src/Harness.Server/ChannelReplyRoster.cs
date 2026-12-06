@@ -2,13 +2,13 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>The presence and recent activity limits shared by the channel reply rules.</summary>
-internal sealed class AudienceRoster
+internal sealed class ChannelReplyRoster
 {
     internal const int DefaultCrowdedPresent = 14;
     internal const int DefaultCrowdedSpeakers = 7;
     private readonly IChannelVoicePresence _presence;
 
-    public AudienceRoster(IChannelVoicePresence presence, IConfiguration configuration)
+    public ChannelReplyRoster(IChannelVoicePresence presence, IConfiguration configuration)
     {
         _presence = presence;
         CrowdedPresent = Setting(configuration, "CrowdedPresent", DefaultCrowdedPresent, 10_000);
@@ -34,9 +34,10 @@ internal sealed class AudienceRoster
 
     internal async Task<(string Source, ShadowCrowd Crowd)> ReadCrowdAsync(NpgsqlConnection connection,
         Guid ownerUserId, Guid bindingId, ChannelReplySceneReader.Binding binding, string speakerId, DateTime at,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ChannelInboundReceipt? voiceReceipt = null)
     {
-        await using var command = new NpgsqlCommand("""
+        var voiceScope = binding.ChannelMode == "voice" ? $"AND {ChannelReplySceneReader.VoiceHumanScopeSql}" : "";
+        await using var command = new NpgsqlCommand($"""
             SELECT count(DISTINCT e.native_user_id)::integer
             FROM channel_inbound_events e
             WHERE e.binding_id=@binding AND e.owner_user_id=@owner AND e.kind='message'
@@ -44,21 +45,25 @@ internal sealed class AudienceRoster
               AND e.native_user_id <> @speaker
               AND e.created_at >= @at - interval '7 days 1 hour' AND e.created_at < @at + interval '1 hour'
               AND COALESCE(e.occurred_at, e.created_at) >= @at - interval '5 minutes'
-              AND COALESCE(e.occurred_at, e.created_at) < @at;
+              AND COALESCE(e.occurred_at, e.created_at) < @at
+              {voiceScope};
             """, connection);
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("speaker", speakerId);
         command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, at);
+        if (binding.ChannelMode == "voice")
+            ChannelReplySceneReader.AddVoiceScopeParameters(command,
+                voiceReceipt ?? throw new ArgumentNullException(nameof(voiceReceipt)), binding.ConversationId);
         var active = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
 
         if (binding.ChannelMode != "voice")
-            return (AudienceRosterSource.Activity, new(null, active, active > CrowdedSpeakers));
+            return (ChannelReplyRosterSource.Activity, new(null, active, active > CrowdedSpeakers));
         if (binding.Room is not { } room || _presence.PresentAt(room, at) is not { } present)
-            return (AudienceRosterSource.RecentSpeakers, new(null, active, active > CrowdedSpeakers));
+            return (ChannelReplyRosterSource.RecentSpeakers, new(null, active, active > CrowdedSpeakers));
 
         var bot = binding.BotId is { } botId ? NormalizedId(botId) : null;
         var others = present.Count(id => id != speakerId && NormalizedId(id) != bot);
-        return (AudienceRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers));
+        return (ChannelReplyRosterSource.Presence, new(others, active, others > CrowdedPresent || active > CrowdedSpeakers, present));
     }
 }

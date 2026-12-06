@@ -427,7 +427,7 @@ try {
     }
     return null
   }, async ({ page, requests, check }) => {
-    const option = page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true })
+    const option = page.locator('input[aria-describedby="channel-binding-agent-name-help"]')
     const edit = async () => {
       await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Voice room/ }).click()
       await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
@@ -466,8 +466,8 @@ try {
       await page.getByText('Only when Fixture agent is called by name', { exact: true }).waitFor()
       await edit()
       assert.equal(await option.isChecked(), true)
-      assert.equal(await accessibleName(option), 'Only respond when agent name is spoken')
-      assert.match(await page.locator('#channel-binding-agent-name-help').textContent(), /Authorized speech is still transcribed.*calls it by its configured name.*does not/)
+      assert.equal(await accessibleName(option), 'Require the agent to be addressed')
+      assert.match(await page.locator('#channel-binding-agent-name-help').textContent(), /Authorized speech is still transcribed.*Name calls address the agent.*Sidechat reply decisions/)
       await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
       await option.uncheck()
       await save()
@@ -494,18 +494,18 @@ try {
       await page.getByLabel('Display name', { exact: true }).fill('Voice room')
     })
     await check('the requirement is one setting of a server channel: text shows it as mentioned-or-named and keeps it', async () => {
-      const addressed = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
+      const addressed = page.locator('input[aria-describedby="channel-binding-addressed-help"]')
       await option.check()
       await page.getByLabel('Channel format', { exact: true }).selectOption('text')
       assert.equal(await option.count(), 0)
       assert.equal(await addressed.isChecked(), true)
-      assert.match(await page.locator('#channel-binding-addressed-help').textContent(), /mentions the bot, replies to one of its messages, or calls the agent by name \(“Fixture agent”\).*context with the next message/)
+      assert.match(await page.locator('#channel-binding-addressed-help').textContent(), /Mentions of the bot, replies to its messages, and calls to the agent by name.*“Fixture agent”.*Sidechat reply decisions.*carried into the next addressed turn/)
       await save()
       assert.equal(nameTriggerSaves.at(-1).channelMode, 'text')
       assert.equal(nameTriggerSaves.at(-1).requireAgentName, true)
       assert.equal(nameTriggerSaves.at(-1).expectedRevision, 2)
       assert.equal(await page.getByText('Voice trigger', { exact: true }).count(), 0)
-      await page.getByText('Only messages that mention the bot or call Fixture agent by name', { exact: true }).waitFor()
+      await page.getByText('Mentions, replies, and name calls', { exact: true }).waitFor()
       await edit()
       await addressed.uncheck()
       await save()
@@ -645,7 +645,7 @@ try {
     })
     await check('Sidechat saves an explicit boolean, is inactive without named replies, and clears with multi-user', async () => {
       const sidechat = page.getByRole('checkbox', { name: 'Sidechat reply decisions', exact: true })
-      const named = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
+      const named = page.getByRole('checkbox', { name: 'Require the agent to be addressed', exact: true })
       const detail = page.locator('div:has(> dt:text-is("Sidechat reply decisions")) > dd').first()
       assert.equal(await detail.textContent(), 'off')
       await edit()
@@ -657,6 +657,8 @@ try {
       await save()
       assert.deepEqual([multiUserSaves.at(-1).requireAgentName, multiUserSaves.at(-1).sidechatEnabled], [true, true])
       assert.equal(await detail.textContent(), 'on')
+      assert.equal(await page.locator('div:has(> dt:text-is("Responds to")) > dd').textContent(),
+        'Mentions, replies, name calls, and Sidechat decisions')
       await edit()
       assert.equal(await sidechat.isChecked(), true)
       await sidechat.uncheck()

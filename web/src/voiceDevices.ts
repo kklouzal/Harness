@@ -1,4 +1,4 @@
-import { isRecord, isUuid } from './jsonValues.ts'
+import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
 import type { BindingSummarize } from './activeMemory.ts'
 
 export const VOICE_END_SILENCE_MIN_MS = 500
@@ -27,12 +27,25 @@ export type VoiceDevice = {
   lastError: string | null
 }
 
-const isText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
+const isText = (value: unknown): value is string => typeof value === 'string' && hasServerText(value)
 const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText)
 
 export function isVoiceEndSilenceMs(value: unknown): value is number {
   return typeof value === 'number' && value >= VOICE_END_SILENCE_MIN_MS && value <= VOICE_END_SILENCE_MAX_MS
     && value % VOICE_END_SILENCE_STEP_MS === 0
+}
+
+export type VoiceConversation = { id: string; title: string }
+
+export function decodeVoiceConversations(value: unknown): VoiceConversation[] {
+  if (!Array.isArray(value)) throw new Error('Voice conversation list is invalid.')
+  const seen = new Set<string>()
+  return value.map((row: unknown) => {
+    if (!isRecord(row) || !isUuid(row.id) || !isText(row.title) || seen.has(row.id))
+      throw new Error('Voice conversation list is invalid.')
+    seen.add(row.id)
+    return { id: row.id, title: row.title }
+  })
 }
 
 export function decodeVoiceDevice(value: unknown): VoiceDevice {

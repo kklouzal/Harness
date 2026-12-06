@@ -248,14 +248,15 @@ internal static class TestDatabase
         var names = InstanceScope.CreatedSchemas.Concat(ClassSchemas.Values.Where(schema => schema.IsValueCreated)
             .Select(schema => new NpgsqlConnectionStringBuilder(schema.Value).SearchPath!.Split(',')[0])).ToArray();
         if (names.Length == 0) return;
-        // Each drop removes a whole migrated schema; a few at once keep the end of the run short.
-        await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (name, token) =>
+        // A migrated schema holds thousands of relation and object locks until its DROP commits.
+        // Autocommit each drop before starting the next so cleanup uses one schema's lock budget.
+        await using var cleanupConnection = new NpgsqlConnection(baseConnection);
+        await cleanupConnection.OpenAsync();
+        foreach (var name in names)
         {
-            await using var connection = new NpgsqlConnection(baseConnection);
-            await connection.OpenAsync(token);
-            await using var drop = new NpgsqlCommand($"""DROP SCHEMA IF EXISTS "{name}" CASCADE""", connection);
-            await drop.ExecuteNonQueryAsync(token);
-        });
+            await using var drop = new NpgsqlCommand($"""DROP SCHEMA IF EXISTS "{name}" CASCADE""", cleanupConnection);
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 
     /// <summary>

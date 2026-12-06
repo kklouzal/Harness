@@ -390,6 +390,23 @@ const OUTPUT_LIMIT_FATAL_BYTES = Buffer.byteLength(OUTPUT_LIMIT_FATAL_LINE, 'utf
 export class VoicePlaybackInterlock {
   #generation = 0
   #stops = 0
+  #waiting = null
+
+  // The play queue admits one command at a time. The scope ends before any player or mixer handoff.
+  async waitBeforeFirstAudio(command, media, wait) {
+    if (!command.firstDeliveryId) return wait()
+    this.#waiting = { command, media }
+    try { return await wait() }
+    finally { this.#waiting = null }
+  }
+
+  unstartedDelivery(media, connection) {
+    const waiting = this.#waiting
+    if (!waiting || waiting.media !== media
+        || normalizedCloakId(waiting.command.scopeId) !== normalizedCloakId(connection.serverId)
+        || normalizedCloakId(waiting.command.conversationId) !== normalizedCloakId(connection.channelId)) return null
+    return waiting.command.firstDeliveryId
+  }
 
   begin() { return this.#generation }
 
@@ -2000,6 +2017,10 @@ export function validateVoiceCommand(command) {
   if (Object.hasOwn(command, 'awaitQuiet')
       && (command.type !== 'voice_play' || typeof command.awaitQuiet !== 'boolean'))
     throw new Error('Invalid Cloak voice playback wait setting.')
+  if (Object.hasOwn(command, 'firstDeliveryId')
+      && (command.type !== 'voice_play' || command.awaitQuiet !== true || typeof command.firstDeliveryId !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(command.firstDeliveryId)))
+    throw new Error('Invalid Cloak first playback delivery.')
   if (Object.hasOwn(command, 'continues')
       && (command.type !== 'voice_play' || typeof command.continues !== 'boolean'))
     throw new Error('Invalid Cloak voice playback continuation setting.')
@@ -2963,9 +2984,17 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       if (receivedAt < state.startedAt) throw new Error('Cloak voice receiver clock moved backwards.')
       const turn = state.segmenter.completedTurn
       if (turn) {
-        // Whether another allowed speaker was talking as this one ended, for later analysis.
-        turn.othersSpeaking = [...segmenters.values()].some(other =>
-          other !== state && other.segmenter.turn?.speaking === true)
+        // A source can end before the next frame prunes invalidated peers.
+        turn.othersSpeaking = false
+        for (const [peerIdentity, peer] of segmenters) {
+          if (peer === state || peer.invalid || peer.segmenter.turn?.speaking !== true
+              || !speakerAllowed(peerIdentity)) continue
+          // A mute invalidates older VAD even after unmute. Later or tied PCM still counts as overlap.
+          const mutedAt = muteObservedAt(peer.sourceId)
+          if (mutedAt !== null && peer.lastReceivedAt < mutedAt && mutedAt < receivedAt) continue
+          turn.othersSpeaking = true
+          break
+        }
       }
       await onUtterance(identity, pcm, {
         startedAt: new Date(state.startedAt).toISOString(),
@@ -3189,12 +3218,13 @@ async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBud
   await prepareVoiceUtteranceSpool(path, pcm, bufferBudget, () =>
     session === voiceMedia && voiceRuntime?.speakerAllowed(connection, identity) === true
       ? { sessionId: voiceContext?.currentId(), speakerEpoch: voiceRuntime.speakerEpoch(identity) }
-      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)),
+      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver,
+    voicePlaybackInterlock.unstartedDelivery(session, connection))),
   { onDropped: reason => emit({ type: 'error', error: `A voice utterance could not be written and was dropped: ${safeError(reason)}` }) })
 }
 
 // The speaker's visible name comes from the cache only: no lookup can delay the utterance.
-export function voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, resolver = null) {
+export function voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, resolver = null, unstartedDeliveryId = null) {
   return voiceUtteranceEnvelope({
     eventKey: `voice:${id}`,
     messageId: `voice:${id}`,
@@ -3207,6 +3237,7 @@ export function voiceUtteranceEvent(id, connection, identity, sessionId, path, t
     audioPath: path,
     mediaType: 'audio/wav',
     occurredAt: timing.endedAt,
+    ...(unstartedDeliveryId ? { unstartedDeliveryId } : {}),
     ...timing,
   })
 }
@@ -5849,8 +5880,9 @@ async function handleVoice(command, received = {}) {
       const waitStartedAt = performance.now()
       if (command.awaitQuiet === true) {
         const media = voiceMedia
-        waitOutcome = await waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true
-          && !voicePlaybackInterlock.stoppedSince(stopMark) })
+        waitOutcome = await voicePlaybackInterlock.waitBeforeFirstAudio(command, media, () =>
+          waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true
+            && !voicePlaybackInterlock.stoppedSince(stopMark) }))
         countVoiceDiagnostic(`dead-air-${waitOutcome}`)
       }
       const waitedMs = Math.round(performance.now() - waitStartedAt)

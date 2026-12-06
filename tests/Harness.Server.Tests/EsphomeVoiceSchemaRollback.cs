@@ -11,18 +11,21 @@ public sealed class EsphomeVoiceSchemaRollback
         DO $restore54$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 55 THEN RETURN; END IF;
 
-            ALTER TABLE esphome_voice_devices DROP COLUMN end_silence_ms;
+            ALTER TABLE esphome_voice_devices DROP COLUMN end_silence_ms,
+                DROP COLUMN require_agent_name, DROP COLUMN continuous_listening;
             UPDATE harness_schema_version SET version=54;
         END $restore54$;
         """;
 
     internal const string RestoreSchemaFiftyThreeSql = RestoreSchemaFiftyFourSql + """
-        DO $restore53$ BEGIN
+        DO $restore_voice_evidence$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 54 THEN RETURN; END IF;
-
-            ALTER TABLE esphome_voice_devices DROP COLUMN require_agent_name, DROP COLUMN continuous_listening;
+            DROP TRIGGER channel_inbound_events_retire_playback_evidence ON channel_inbound_events;
+            DROP FUNCTION harness_retire_voice_playback_evidence();
+            ALTER TABLE channel_inbound_events DROP COLUMN voice_unstarted_outbox_id;
+            ALTER TABLE esphome_voice_devices DROP COLUMN needs_private_conversation;
             UPDATE harness_schema_version SET version=53;
-        END $restore53$;
+        END $restore_voice_evidence$;
         """;
 
     internal const string RestoreSchemaFiftyTwoSql = RestoreSchemaFiftyThreeSql + """
@@ -104,16 +107,30 @@ public sealed class EsphomeVoiceSchemaRollback
             "UPDATE esphome_voice_devices SET end_silence_ms=550 WHERE id=@device", ("device", device)));
         Assert.Equal(PostgresErrorCodes.CheckViolation, invalidSilence.SqlState);
 
-        await ExecuteAsync(cs, """
-            UPDATE esphome_voice_devices SET continuous_listening=true, require_agent_name=true, end_silence_ms=3300 WHERE id=@device
-            """, ("device", device));
+        await ExecuteAsync(cs, "UPDATE esphome_voice_devices SET end_silence_ms=3300 WHERE id=@device", ("device", device));
         await ExecuteAsync(cs, RestoreSchemaFiftyFourSql + RestoreSchemaFiftyFourSql);
         Assert.Equal(54, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         Assert.True(await ScalarAsync<bool>(cs, """
-            SELECT continuous_listening AND require_agent_name AND revision=@revision AND end_silence_ms=2000
+            SELECT NOT continuous_listening AND NOT needs_private_conversation AND revision=@revision AND end_silence_ms=2000
             FROM esphome_voice_devices WHERE id=@device
             """, ("device", device), ("revision", revision)));
+
+        // The other version-54 schema already allowed continuous listening but lacked the playback evidence.
+        await ExecuteAsync(cs, RestoreSchemaFiftyThreeSql + EsphomeVoiceStore.ListeningModeSql + """
+            UPDATE harness_schema_version SET version=54;
+            UPDATE esphome_voice_devices SET continuous_listening=true, require_agent_name=true WHERE id=@device;
+            """, ("device", device));
+        await TestDatabase.EnsureMigratedAsync(configuration, token);
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT continuous_listening AND require_agent_name AND NOT needs_private_conversation
+                AND revision=@revision AND end_silence_ms=2000
+            FROM esphome_voice_devices WHERE id=@device
+            """, ("device", device), ("revision", revision)));
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_inbound_events'::regclass
+                AND attname='voice_unstarted_outbox_id' AND NOT attisdropped)
+            """));
 
         await ExecuteAsync(cs, RestoreSchemaFiftyTwoSql + RestoreSchemaFiftyTwoSql);
         Assert.Equal(52, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));

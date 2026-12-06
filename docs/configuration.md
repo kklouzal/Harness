@@ -136,6 +136,17 @@ Native CLIs run only in each owner's native worker, at fixed image paths with ve
 
 `HARNESS_PORT` controls the external web port and `HARNESS_BIND_ADDRESS` (default `127.0.0.1`) the host address it is published on; neither is a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
+## Private ESPHome voice devices
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `VoiceDevices:AllowedNetworks` | Empty | Private IPv4 CIDRs approved for connections on TCP 6053. Use a reserved device address with a `/32` prefix for a single satellite. |
+| `VoiceDevices:PlaybackBaseUrl` | Unset | LAN HTTPS origin the device uses to fetch reply audio. |
+| `VoiceDevices:PythonPath` | `/opt/harness-esphome/bin/python` | Interpreter for the pinned ESPHome bridge environment. |
+| `VoiceDevices:BridgePath` | `/opt/harness-esphome/bridge.py` | ESPHome bridge entry point. |
+
+See [Voice devices](voice-devices.md) for Kubernetes and Compose settings, certificate trust, pairing and playback checks.
+
 ## Live voice context
 
 Cloak voice context uses the following server deployment keys. Environment
@@ -146,7 +157,7 @@ are independent of the binding's Allowed Users and agent-name trigger options.
 | Key | Default | Accepted range | Meaning |
 | --- | --- | --- | --- |
 | `Channels:VoiceExpression:Endpoint` | unset | HTTP(S) URL | Complete URL of a self-hosted typed decision endpoint for opted-in Zonos voice replies. |
-| `Channels:VoiceExpression:Variant` | `canonical` | `canonical` or `jev2` | Use the canonical question set or the experimental Jev-Style 2B-v4 question set and its fixed calibration. |
+| `Channels:VoiceExpression:Variant` | `canonical` | `canonical` or `jev2` | Use the canonical question set or the Jev-Style 2B-v4 questions with calibrated, sparse expression selection. |
 | `Channels:VoiceExpression:Model` | unset | model identifier | Optional model requested from the decision endpoint. The Jev2 variant requests `jev-style-2b-decision-v4`. |
 | `Channels:VoiceExpression:DeadlineMilliseconds` | `1000` | `1`–`1000` | Deadline for optional context lookup and decision. |
 | `Channels:VoiceExpression:MaxConcurrentDecisions` | `1` | `1` or `2` | Maximum locally outstanding requests to the decision backend. Further replies use the voice default. Cancelling a request can leave inference running on the backend. |

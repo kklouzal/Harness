@@ -23,7 +23,7 @@ The manifests define one Harness server Pod and one web replica in namespace `ha
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer and Certificate objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. Owner Pods receive neither that token nor any Kubernetes API permission.
 - This site's server uses `https://172.16.0.12:6443/` on `k8s-cp-03` for managed HTTPS and owner Pod operations. Before moving the server, a probe Pod on `k8s-wk-01` reached that endpoint with the projected CA and the Harness service account. Other deployments retain the generic in-cluster default unless they configure a verified HTTPS API origin. The October 6 audit recorded earlier service-VIP timeouts. [October 6 release report](../../review/end-to-end-release-20261006/REPORT.md)
-- The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. Each owner's execution container separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`. The server has a `4608Mi` memory limit (4 GiB plus 512 MiB for the [Audience model](../../docs/channels.md#audience-scoring)) and the execution container a `4Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that container, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
+- The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. Each owner's execution container separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`. The server has a `4608Mi` memory limit (including headroom for [Sidechat](../../docs/channels.md#sidechat-reply-decisions)) and the execution container a `4Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that container, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
 ## Time zone
 
@@ -199,6 +199,10 @@ node -e '
   }
 }' | kubectl apply -f -
 ```
+
+## Private voice satellite
+
+The site server manifest allows the reserved Echo2 address `192.168.251.183/32` on TCP 6053. Echo2 fetches playback audio from `https://harness.ad.kklouzal.com/` on TCP 443. Preserve these server settings when updating this installation. For another site, set its own approved device networks and reachable HTTPS origin. See [Voice devices](../../docs/voice-devices.md) for pairing and playback checks.
 
 ## HTTPS and browser notifications
 
@@ -440,6 +444,10 @@ Back the key up with the database: replacing it ends every session and makes sav
 ## Language-pack tools volume
 
 The `harness-tools-wk-01` PV/PVC in `worker-storage.yaml` uses `/srv/harness/tools` on `k8s-wk-01`. The permission initializer makes it `1654:1654` mode `0755`. The server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`). Each owner Pod mounts it **read-only** at `/opt/harness-tools` in the execution container, where the command sandbox grants read and execute for the language servers, formatters and toolchains. Install packs from **Settings → Language packs**. The server verifies each artifact's size and SHA-256, extracts it into `.staging/` on the same volume and publishes it by rename. The volume holds only verified upstream release files. Apply the server and exec images built from the same commit because the execution runtime's language endpoints and the server's language tools ship together. [Language packs](../../docs/language-packs.md)
+
+## Voice milestone upgrade (schema 54)
+
+Quiesce the existing server and verify a restorable database backup before applying the matching migration, server and web release. The migration records optional evidence from Cloak when a voice turn finishes before a particular queued reply starts. Historical events retain their original decisions. Older ESPHome registrations on ineligible conversations must be retargeted before reactivation. Verify that existing eligible devices reconnect and keep their credentials and private conversations. See [Voice devices](../../docs/voice-devices.md).
 
 ## Sidechat cutover (schema 52)
 

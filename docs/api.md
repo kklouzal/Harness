@@ -579,6 +579,21 @@ Owner routes for [native companions](companion.md), called by the Devices page. 
 | `GET /api/devices/{id}/approved-folders` | — | The device's [approved folders](companion.md#device-protections): `{ deviceId, os, home, folders [{ path, createdBy (default\|user\|confirmation), createdAt }], defaults, maxFolders, revision }`. `revision` advances with every change (0 until the list is first written). `os` and `home` are as the device last reported them (null before its first connection); `defaults` are the folders Harness writes at that first report (`<home>/Harness` and the OS temp folders). `404 not_found` for an unknown device. |
 | `PUT /api/devices/{id}/approved-folders` | `{ expectedRevision, folders: [path] }` | Replaces the list when it is still at `expectedRevision` (the `revision` it was read at) and returns the same view; a folder already listed keeps its `createdBy`. Each path is absolute for the device's OS (on Windows a drive or UNC path, either separator, compared without case), with no empty, `.` or `..` part, and one the policy lets be approved: never a root (`/`, `X:\`, `\\server\share`), the home folder or one above it, a system folder or anything in it (`/etc`, `/usr`, `/boot`, `/System`, `X:\Windows`, `X:\Program Files*`, `X:\ProgramData`, …) or a protected location (`~/.ssh`, autostart folders, …); a trailing separator is dropped. At most 64. `400 { error, field }` naming `expectedRevision`, `folders` or `folders[i]`; `404 not_found`; `409 { error, code }`: `revision_conflict` when the list changed since it was read (a card may have added a folder; reload and retry), `device_os_unknown` before the device has reported its OS. An empty list is kept: the defaults are not written again. |
 
+### Private ESPHome voice satellites
+
+The signed-in owner manages [voice satellites](voice-devices.md) through these routes.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/devices/voice` | Returns `{ devices }` with connection status, last error, binding settings and revision. The encryption key is write-only. |
+| `GET /api/devices/voice/tools` | Returns `{ tools }` with the available built-in tool names, groups and labels. |
+| `GET /api/devices/voice/conversations?agentId=…` | Lists eligible private conversations as `[{ id, title }]`. Include `deviceId` while editing to include that device's existing eligible conversation. |
+| `POST /api/devices/voice` | Registers a satellite with its private IPv4 address, ESPHome key, agent, conversation and binding settings. |
+| `PUT /api/devices/voice/{id}` | Updates the binding at `expectedRevision`. Omit `encryptionKey` to retain the saved key. A revision conflict returns 409. |
+| `DELETE /api/devices/voice/{id}?expectedRevision=…` | Removes the binding and preserves its conversation. Supply the revision to reject an intervening edit with 409. |
+
+For playback the device fetches `GET /api/voice-device-audio/{ticket}` over HTTPS. The temporary ticket authorizes only the current turn's WAV.
+
 ### Device routes
 
 The companion's own routes, `/api/companion/*`, exist only behind the [companion proxy](companion.md#the-companion-proxy), which admits them with its own key; the web proxy answers them `404`. None takes a browser session: enrollment and renewal carry their own proof, and the rest the device's client certificate as the proxy reports it. Wire shapes are in [the HTTP contract](../src/Harness.Companion/docs/http-contract.md); handlers in [`CompanionEndpoints.cs`](../src/Harness.Server/Companion/CompanionEndpoints.cs).

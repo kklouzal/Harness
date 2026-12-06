@@ -29,10 +29,8 @@ internal static class VoiceSidechatPolicy
             return VoiceSidechatDecision.Listen;
         var reply = reference.LastReply;
         if (reply is not null && reply.EndedAt >= reference.At) return VoiceSidechatDecision.Listen;
-        return reply is { AskedQuestion: true } && reply.TriggeredBy == reference.SpeakerNativeUserId
+        return reply is { AskedQuestion: true, OtherSpeakerIntervened: false } && reply.TriggeredBy == reference.SpeakerNativeUserId
             && reference.At - reply.EndedAt <= GroupWindow
-            && !reference.Earlier.Any(line => line.NativeUserId is { } other && other != reference.SpeakerNativeUserId
-                && line.At > (reply.StartedAt ?? reply.EndedAt) && line.At < reference.At)
             ? VoiceSidechatDecision.Respond : VoiceSidechatDecision.Score;
     }
 
@@ -53,7 +51,7 @@ internal static class VoiceSidechatPolicy
     internal static bool IsFirstContactCandidate(ShadowScene reference, int? speechMilliseconds)
     {
         if (speechMilliseconds is null or < MinimumFirstContactSpeechMilliseconds
-            || reference.RosterSource != AudienceRosterSource.Presence
+            || reference.RosterSource != ChannelReplyRosterSource.Presence
             || reference.CrowdOrNone.Present is null || reference.CrowdOrNone.Speakers != 0)
             return false;
 
@@ -74,4 +72,4 @@ internal sealed record VoiceSidechatLine(string Speaker, string Text, string Rol
 
 /// <summary>The pinned model sees local speaker aliases and utterances, never channel or account identifiers.</summary>
 internal sealed record VoiceSidechatRequest(string Agent, string Speaker, string Utterance,
-    IReadOnlyList<VoiceSidechatLine> History, bool? Alone);
+    IReadOnlyList<VoiceSidechatLine> History, bool? Alone, IReadOnlyList<string>? OtherPeople = null);

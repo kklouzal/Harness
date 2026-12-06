@@ -279,7 +279,10 @@ class VoiceSession:
             else:
                 self.finish_silently(turn)
         else:
-            self.cancel(signal_device=True)
+            playing = turn.phase == "playback"
+            self.cancel(notify=not playing, signal_device=True)
+            if playing:
+                self.notify("playback", turn, state="unconfirmed")
 
     def publish_ready(self):
         self.output({"type": "status", "state": "ready"})

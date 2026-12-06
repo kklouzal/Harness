@@ -478,14 +478,13 @@ internal sealed class StorageGovernanceStore
                 native_reply_occurred_at=NULL, native_reply_content=NULL,
                 native_reply_user_display_name=NULL, native_reply_user_name=NULL, reply_label=NULL,
                 native_mentions='[]'::jsonb, native_attachments='[]'::jsonb,
-                voice_others_speaking=NULL, voice_speech_milliseconds=NULL,
+                voice_others_speaking=NULL, voice_speech_milliseconds=NULL, voice_unstarted_outbox_id=NULL,
                 payload_pruned_at=clock_timestamp(), updated_at=clock_timestamp()
             FROM candidates
             WHERE event.id=candidates.id
             RETURNING event.id
             )
-            -- A shadow score names the people of the scene (personal data like the text): its names go with the payload
-            -- (the content trigger, ChannelAddresseeScores.RetireSql).
+            -- Clearing content advances the source revision and retires its Sidechat score in the same statement.
             SELECT count(*)::integer FROM pruned;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);

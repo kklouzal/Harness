@@ -10,6 +10,7 @@
 | `src/Harness.ExecLauncher/` | Native command and PTY supervision/confinement. |
 | `src/Harness.BashParser/` | Native tree-sitter-bash shim for shell deny rules (built by `scripts/build-bash-parser`). |
 | `src/Harness.CloakAdapter/` | SDK messaging and voice bridge with pinned dependencies. |
+| `src/Harness.EsphomeAdapter/` | Encrypted ESPHome voice bridge, audio capture and device playback acknowledgements. |
 | `src/Harness.BrowserRuntime/` | Pinned Playwright distribution. |
 | `src/Harness.StorageHelper/`, `src/Harness.StorageContracts/` | Privileged storage-mount helper for remote project shares and its shared validation/wire contract. |
 | `web/` | React/Vite client and frontend tests. |

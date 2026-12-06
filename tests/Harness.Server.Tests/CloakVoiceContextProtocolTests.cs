@@ -33,6 +33,21 @@ public sealed class CloakVoiceContextProtocolTests
     }
 
     [Fact]
+    public void OnlyAnExactDeliveryAndFencedCaptureCanAttestThatPlaybackHadNotStarted()
+    {
+        var input = Envelope();
+        Assert.Null(CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).UnstartedDeliveryId);
+        var delivery = Guid.NewGuid();
+        input["unstartedDeliveryId"] = delivery;
+        Assert.Equal(delivery, CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).UnstartedDeliveryId);
+        input["unstartedDeliveryId"] = Guid.Empty;
+        Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)));
+        input["unstartedDeliveryId"] = delivery;
+        input.Remove("sessionId");
+        Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)));
+    }
+
+    [Fact]
     public void TheModelRecordIsKeptOnlyWhenItIsABoundedObject()
     {
         var input = Envelope();

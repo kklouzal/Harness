@@ -7,8 +7,8 @@ public sealed class VoiceSidechatPolicyTests
     private static readonly DateTime At = new(2026, 12, 5, 18, 0, 0, DateTimeKind.Utc);
 
     private static ShadowScene Reference(string text = "Could you check that?", ShadowReply? reply = null,
-        IReadOnlyList<ShadowLine>? earlier = null, bool crowded = false) =>
-        new("voice", "Claudia", "speaker", text, At, earlier ?? [], reply,
+        bool crowded = false) =>
+        new("voice", "Claudia", "speaker", text, At, reply,
             Crowd: new(null, 0, crowded), AgentGender: AgentGender.Female);
 
     private static VoiceSidechatPlayback Playback(int ageMilliseconds = 1_000, string? target = "speaker") =>
@@ -54,17 +54,16 @@ public sealed class VoiceSidechatPolicyTests
     [Fact]
     public void TheQuestionShortcutIsIndependentOfModelHistory()
     {
-        var question = new ShadowReply("speaker", At.AddSeconds(-1), At.AddSeconds(-5), AskedQuestion: true);
+        var question = new ShadowReply("speaker", At.AddSeconds(-1), AskedQuestion: true);
         Assert.Equal(VoiceSidechatDecision.Score, VoiceSidechatPolicy.ReferenceDecision(Reference()));
         Assert.Equal(VoiceSidechatDecision.Respond, VoiceSidechatPolicy.ReferenceDecision(Reference(reply: question)));
-        var intervening = new[] { Other() };
-        Assert.Equal(VoiceSidechatDecision.Score, VoiceSidechatPolicy.ReferenceDecision(Reference(reply: question, earlier: intervening)));
+        Assert.Equal(VoiceSidechatDecision.Score, VoiceSidechatPolicy.ReferenceDecision(Reference(reply: question with { OtherSpeakerIntervened = true })));
     }
 
     [Fact]
     public void ExistingCrowdThirdPersonAndPlayingGuardsStillApplyBeforeEitherAdmissionPath()
     {
-        var question = new ShadowReply("speaker", At.AddSeconds(-1), At.AddSeconds(-5), AskedQuestion: true);
+        var question = new ShadowReply("speaker", At.AddSeconds(-1), AskedQuestion: true);
         var playing = question with { EndedAt = At };
         Assert.Equal(VoiceSidechatDecision.Listen,
             VoiceSidechatPolicy.ReferenceDecision(Reference(reply: question, crowded: true)));
@@ -102,7 +101,7 @@ public sealed class VoiceSidechatPolicyTests
     public void FirstContactWordCutoffUsesPythonWhitespace(int words, string separator, bool eligible)
     {
         var text = "\t " + string.Join(separator + separator, Enumerable.Repeat("word", words)) + " \n";
-        var scene = Reference(text) with { RosterSource = AudienceRosterSource.Presence, Crowd = new(0, 0, false) };
+        var scene = Reference(text) with { RosterSource = ChannelReplyRosterSource.Presence, Crowd = new(0, 0, false) };
 
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, 10_000));
     }
@@ -116,10 +115,29 @@ public sealed class VoiceSidechatPolicyTests
     {
         var scene = Reference(string.Join(' ', Enumerable.Repeat("word", 24))) with
         {
-            RosterSource = AudienceRosterSource.Presence,
+            RosterSource = ChannelReplyRosterSource.Presence,
             Crowd = new(0, 0, false),
         };
         Assert.Equal(eligible, VoiceSidechatPolicy.IsFirstContactCandidate(scene, milliseconds));
+    }
+
+    [Theory]
+    [InlineData("Alex", "Can you check, Alex?", 1)]
+    [InlineData("Alex", "Can you check, alex?", 0)]
+    [InlineData("Alex", "Alexandra, can you check?", 0)]
+    [InlineData("Alex", "𐐀Alex", 0)]
+    [InlineData("A+B", "A+B, can you check?", 1)]
+    public void RoomNamesChangeOnlyThePinnedRosterFeatures(string name, string text, int mentioned)
+    {
+        var scene = new VoiceSidechatRequest("Claudia", "h1", text, [], null);
+        var original = VoiceSidechatFeatures.Numbers(scene, 0);
+        var withNames = VoiceSidechatFeatures.Numbers(scene with { OtherPeople = [name] }, 0);
+
+        Assert.Equal(0f, original[18]);
+        Assert.Equal(0f, original[28]);
+        original[18] = 1;
+        original[28] = mentioned;
+        Assert.Equal(original, withNames);
     }
 
     [Theory]

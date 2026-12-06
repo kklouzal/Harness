@@ -80,12 +80,15 @@ def main():
     triton_cache = args.triton_cache.resolve()
     triton_cache.mkdir(parents=True, exist_ok=True)
     inherited_python_path = os.environ.get('PYTHONPATH')
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(checkout), inherited_python_path))),
+    # The pinned runtime reads model, calibration and input policy from KEV_* overrides.
+    # Keep the operator's authentication setting while reproducing the tested model settings.
+    inherited = {key: value for key, value in os.environ.items() if not key.startswith('KEV_') or key == 'KEV_API_KEY'}
+    env = dict(inherited, PYTHONPATH=os.pathsep.join(filter(None, (str(checkout), inherited_python_path))),
                HF_HUB_CACHE=str(cache), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1',
                OMP_NUM_THREADS='2', MKL_NUM_THREADS='2', TOKENIZERS_PARALLELISM='false', TRITON_CACHE_DIR=str(triton_cache),
                KEV_FUSED='1', KEV_CUDA_GRAPHS='0', KEV_PREFIX_CACHE='0')
-    command = [sys.executable, '-u', '-m', 'kev.serve', '--run', str(adapter), '--host', '127.0.0.1',
-               '--port', str(args.port), '--device', 'cuda']
+    command = [sys.executable, '-P', '-u', '-m', 'kev.serve', '--run', str(adapter), '--fallback', str(adapter),
+               '--host', '127.0.0.1', '--port', str(args.port), '--device', 'cuda']
     os.execve(sys.executable, command, env)
 
 

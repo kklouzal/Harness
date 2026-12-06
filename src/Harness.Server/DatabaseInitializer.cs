@@ -3936,12 +3936,26 @@ internal sealed class DatabaseInitializer(
             EsphomeVoiceStore.SchemaSql + ActiveMemoryCalibrationRequestSchema.VoiceDevicesSql
                 + EsphomeVoiceLineage.SchemaSql, connection, transaction))
             await voiceDevices.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 54: existing voice devices stay on wake-word listening until their owner opts in.
-        await using (var voiceListening = new NpgsqlCommand(EsphomeVoiceStore.ListeningModeSql, connection, transaction))
+        // Deployed schema 54 preserves pre-playback evidence. A separate 54 build added listening settings
+        // without that evidence or the private-conversation fence, so detect the completed migration by its column.
+        await using (var voiceEvidence = new NpgsqlCommand($$"""
+            DO $voice_evidence_migration$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_inbound_events'::regclass
+                    AND attname='voice_unstarted_outbox_id' AND NOT attisdropped) THEN
+                    EXECUTE $voice_evidence_ddl$
+            {{ChannelInboxStore.VoiceUnstartedOutboxSchemaSql}}
+            {{EsphomeVoiceStore.FenceIneligibleBindingsSql}}
+                    $voice_evidence_ddl$;
+                END IF;
+            END $voice_evidence_migration$;
+            """, connection, transaction))
+        {
+            await voiceEvidence.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // Schema 55: converge both earlier schemas without changing an existing device's listening mode.
+        await using (var voiceListening = new NpgsqlCommand(EsphomeVoiceStore.ListeningModeSql
+            + EsphomeVoiceStore.EndSilenceSql, connection, transaction))
             await voiceListening.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 55: each voice device can choose how much silence ends an utterance.
-        await using (var voiceSilence = new NpgsqlCommand(EsphomeVoiceStore.EndSilenceSql, connection, transaction))
-            await voiceSilence.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

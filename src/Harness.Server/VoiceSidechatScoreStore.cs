@@ -26,6 +26,7 @@ internal static class VoiceSidechatScoreStore
                 AND e.content IS NOT NULL AND e.disposition IS DISTINCT FROM 'message_deleted'
                 AND e.voice_others_speaking IS NOT DISTINCT FROM @overlap
                 AND e.voice_speech_milliseconds IS NOT DISTINCT FROM @speech_milliseconds
+                AND e.voice_unstarted_outbox_id IS NOT DISTINCT FROM @unstarted
                 AND harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
                 AND e.status IN ('processing', 'admitted', 'ignored')
             FOR SHARE OF e
@@ -44,6 +45,7 @@ internal static class VoiceSidechatScoreStore
         command.Parameters.Add("overlap", NpgsqlDbType.Boolean).Value = (object?)receipt.VoiceOthersSpeaking ?? DBNull.Value;
         command.Parameters.Add("speech_milliseconds", NpgsqlDbType.Integer).Value =
             (object?)receipt.VoiceSpeechMilliseconds ?? DBNull.Value;
+        ChannelReplySceneReader.AddUnstartedPlaybackParameter(command, receipt);
         command.Parameters.AddWithValue("model", result.ModelRevision);
         command.Parameters.AddWithValue("decision", result.Decision);
         command.Parameters.AddWithValue("admits", result.Admits);

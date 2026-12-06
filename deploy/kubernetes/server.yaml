@@ -338,6 +338,10 @@ spec:
             # helper derives its own node's addresses at mount time and is authoritative.
             - name: ProjectStorage__NodeAddresses
               value: 172.16.0.10,172.16.0.11,172.16.0.12,172.16.0.101
+            - name: VoiceDevices__AllowedNetworks
+              value: "192.168.251.183/32"
+            - name: VoiceDevices__PlaybackBaseUrl
+              value: https://harness.ad.kklouzal.com/
             - name: Channels__Sidechat__FirstContactEnabled
               value: "true"
             - name: Channels__Cloak__VoiceTurnDetection

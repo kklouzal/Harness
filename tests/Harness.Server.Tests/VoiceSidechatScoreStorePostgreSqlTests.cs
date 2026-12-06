@@ -31,6 +31,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     ChannelMode = "voice",
                     VoiceOthersSpeaking = false,
                     VoiceSpeechMilliseconds = 10_000,
+                    VoiceUnstartedOutboxId = Guid.NewGuid(),
                 }, token);
                 var receipt = Require(await inbox.ClaimAsync(token));
                 var first = new VoiceSidechatResult(true, "scored", 0.9, 42.5);
@@ -71,6 +72,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.False(await Record(receipt, first));
                 Assert.False(await Record(nextClaim, new(false, "timeout")));
                 Assert.Equal(first, await Read(owner.Id));
+
+                Assert.False(await Record(nextClaim with { VoiceUnstartedOutboxId = null }, first));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET voice_unstarted_outbox_id=NULL WHERE id=@id", receipt.Id);
+                Assert.Null(await Read(owner.Id));
+                Assert.False(await Record(nextClaim, first));
+                Assert.Equal("23514", (await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,
+                    "UPDATE channel_inbound_events SET voice_unstarted_outbox_id=gen_random_uuid() WHERE id=@id", receipt.Id))).SqlState);
+                nextClaim = nextClaim with { VoiceUnstartedOutboxId = null };
+                Assert.True(await Record(nextClaim, first));
 
                 await ExecuteAsync(cs, "UPDATE channel_inbound_events SET voice_speech_milliseconds=NULL WHERE id=@id", receipt.Id);
                 Assert.Null(await Read(owner.Id));

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { Writable } from 'node:stream'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChannelType, Client, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
+import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import {
   classifySendError,
   executeSend,
@@ -3411,6 +3412,138 @@ test('voice receive consumes already-live merged tracks and filters before PCM w
     /Invalid Cloak voice frame consumer/)
 })
 
+test('voice source completion counts only current speaking peers', { timeout: 5_000 }, async t => {
+  for (const [peerState, expectedOverlap] of [
+    ['stays', true], ['leaves', false], ['rejoins', false],
+    ['mutes before target end', false], ['unmutes before target end without new PCM', false],
+    ['mutes after target end', true],
+    ['buffered speaking frame arrives after mute', true],
+    ['buffered speaking frame arrives at mute time', true],
+    ['mute time coincides with target end', true], ['mute time is unknown', true],
+  ]) {
+    await t.test(peerState, async () => {
+      const sampleRate = 16_000
+      const speechMs = 10_000
+      const frameMs = 10
+      const samplesPerChannel = sampleRate * frameMs / 1_000
+      const frameCount = speechMs / frameMs
+      const frame = () => ({
+        data: new Int16Array(samplesPerChannel).fill(1_000), sampleRate, channels: 1, samplesPerChannel,
+      })
+      const session = new EventEmitter()
+      const progress = new EventEmitter()
+      const peerStarted = once(progress, 'peer-started')
+      const peerRelease = once(progress, 'peer-release')
+      const targetFinished = once(progress, 'target-finished')
+      const deliverBufferedFrame = once(progress, 'deliver-buffered-frame')
+      const processedBufferedFrame = once(progress, 'processed-buffered-frame')
+      const hasBufferedFrame = peerState.startsWith('buffered')
+      const speakers = new Set(['target', 'peer'])
+      let clock = 0
+      let muted = false
+      let version = 0
+      let invalidate
+      let observed
+      let targetFrames = 0
+      const receiver = createVoiceFrameReceiver(session, {
+        releaseFrame() {},
+        now: () => clock,
+        async retireSourceHandoffs(source) {
+          if (source.identity !== 'target') return
+          await targetFinished
+          // The roster changes after the last target PCM frame and before source_end.
+          if (peerState === 'leaves' || peerState === 'rejoins') {
+            speakers.delete('peer')
+            version++
+            invalidate()
+            if (peerState === 'rejoins') {
+              speakers.add('peer')
+              version++
+            }
+          }
+          if (peerState === 'mutes before target end' || peerState === 'unmutes before target end without new PCM' || hasBufferedFrame) {
+            clock++
+            mutePeer()
+            if (peerState === 'unmutes before target end without new PCM') {
+              clock++
+              muted = false
+              receiver.refreshMuteState(isSpeakerMuted)
+            }
+            if (hasBufferedFrame) {
+              if (peerState === 'buffered speaking frame arrives after mute') clock++
+              progress.emit('deliver-buffered-frame')
+              await processedBufferedFrame
+            }
+            clock++
+          }
+        },
+      })
+      const isSpeakerMuted = identity => muted && identity === 'peer'
+      const mutePeer = () => {
+        muted = true
+        receiver.refreshMuteState(isSpeakerMuted)
+      }
+      async function* frames() {
+        for await (const item of receiver) {
+          if (item.kind === 'source_end' && item.identity === 'target') {
+            // Deliver the buffered completion after the roster has already observed the mute.
+            if (peerState === 'mutes after target end') { clock++; mutePeer() }
+            if (peerState === 'mute time coincides with target end') mutePeer()
+            if (peerState === 'mute time is unknown') muted = true
+          }
+          yield item
+        }
+      }
+      const work = consumeVoiceFrames(frames(), identity => speakers.has(identity), async (identity, _, { turn }) => {
+        if (identity !== 'target') return
+        observed = turn
+        progress.emit('peer-release')
+        await receiver.close()
+      }, {
+        now: () => clock,
+        isSpeakerMuted,
+        muteObservedAt: sourceId => receiver.muteObservedAt(sourceId),
+        speakerVersion: () => version,
+        registerInvalidation: callback => { invalidate = callback },
+        turnModels: {
+          speaker(identity) {
+            return {
+              decides: true,
+              speaking: false,
+              observe(_, loud) {
+                this.speaking = loud
+                if (identity === 'peer' && loud) {
+                  progress.emit(muted ? 'processed-buffered-frame' : 'peer-started')
+                }
+                if (identity === 'target' && ++targetFrames === frameCount) progress.emit('target-finished')
+              },
+              maybeScore() {},
+              noteDropped() {},
+              reset() { this.speaking = false },
+              forget() {},
+              summarize({ speechSamples }) { return { speechMs: speechSamples * 1_000 / sampleRate } },
+            }
+          },
+        },
+      })
+      session.emit('audio', { identity: 'peer', frames: (async function *() {
+        yield frame()
+        if (hasBufferedFrame) {
+          await deliverBufferedFrame
+          yield frame()
+        }
+        await peerRelease
+      })() })
+      session.emit('audio', { identity: 'target', frames: (async function *() {
+        await peerStarted
+        for (let i = 0; i < frameCount; i++) yield frame()
+      })() })
+      await work
+      assert.deepEqual(observed, { speechMs, othersSpeaking: expectedOverlap })
+    })
+  }
+})
+
 test('voice receive refreshes only already-present allowed speaker tracks', async () => {
   const subscriptions = []
   await refreshAllowedVoiceSubscriptions({
@@ -5664,6 +5797,29 @@ test('the voice stop command needs no room and carries no audio', () => {
   assert.doesNotThrow(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op' }))
   assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', audioPath: '/x.audio' }), /Unexpected/)
   assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', scopeId: 's', conversationId: 'c' }), /Unexpected/)
+})
+
+test('only the first play still waiting in the capture room can attest an unheard delivery', async () => {
+  const interlock = new VoicePlaybackInterlock()
+  const media = {}, connection = { serverId: 'server', channelId: 'channel' }
+  const delivery = '28a5f1ce-81de-441e-92b2-9ce7d3d9108a'
+  const command = { type: 'voice_play', operationId: 'play', scopeId: 'server', conversationId: 'channel',
+    audioPath: '/spool/reply.audio', awaitQuiet: true, firstDeliveryId: delivery }
+  assert.equal(validateVoiceCommand(command), command)
+  assert.throws(() => validateVoiceCommand({ ...command, firstDeliveryId: 'not-a-delivery' }))
+  assert.throws(() => validateVoiceCommand({ ...command, awaitQuiet: false }))
+  const observe = () => interlock.unstartedDelivery(media, connection)
+  assert.equal(observe(), null)
+  await interlock.waitBeforeFirstAudio(command, media, async () => {
+    assert.equal(observe(), delivery)
+    assert.equal(interlock.unstartedDelivery({}, connection), null)
+    assert.equal(interlock.unstartedDelivery(media, { ...connection, channelId: 'other' }), null)
+    assert.equal(interlock.unstartedDelivery(media, { ...connection, serverId: 'other' }), null)
+  })
+  assert.equal(observe(), null)
+  await assert.rejects(interlock.waitBeforeFirstAudio(command, media, async () => { throw new Error('left room') }))
+  assert.equal(observe(), null)
+  await interlock.waitBeforeFirstAudio({ ...command, firstDeliveryId: undefined }, media, async () => assert.equal(observe(), null))
 })
 
 test('a voice play received before a stop is stopped by it, even while it waits in the voice queue', async () => {

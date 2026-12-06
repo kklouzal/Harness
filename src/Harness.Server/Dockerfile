@@ -518,4 +518,6 @@ RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
 USER $APP_UID
 # The base image's ASPNETCORE_HTTP_PORTS=8080 is the server's listener.
 EXPOSE 8080
+# The packaged Linux ONNX Runtime reads its process-lifetime opt-out before native initialization.
+ENV ORT_DISABLE_TELEMETRY=1
 ENTRYPOINT ["dotnet", "Harness.Server.dll"]

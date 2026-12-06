@@ -81,6 +81,10 @@ def score(opener, endpoint, model, questions, case, timeout):
     if len(encoded) > MAX_RESPONSE_BYTES:
         raise ValueError(f'{case_id} exceeded the Harness response limit')
     envelope = json.loads(encoded, object_pairs_hook=unique_object)
+    if not isinstance(envelope, dict) or envelope.get('model') != model:
+        raise ValueError(f'{case_id} did not return the requested native model')
+    if 'truncated' in envelope and envelope['truncated'] is not False:
+        raise ValueError(f'{case_id} did not score the complete state')
     answers = envelope['answers']
     if not isinstance(answers, dict) or set(answers) != AXES:
         raise ValueError(f'{case_id} must return exactly the 13 named answers')

@@ -21,7 +21,7 @@ internal static class MemoryNominationSchema
     // boundary wake, ConversationWakes; Core cannot tell which words are the person's) and unlistedSpeakers (present and
     // true only for a group user message with a sender the list leaves out: an unlabelled one, or more than the bound).
     // The owner's configured Cloak user id: users.cloak_user_id, stored as 32 lowercase hex digits; a native Cloak id compares
-    // in that form (AudienceRoster.NormalizedId). The evidence owner is the binding owner, and only a Cloak account's sender
+    // in that form (ChannelReplyRoster.NormalizedId). The evidence owner is the binding owner, and only a Cloak account's sender
     // can match (another channel type's native ids are a different namespace).
     internal static readonly string ProvenanceFunctionSql = $$"""
         CREATE OR REPLACE FUNCTION harness_memory_evidence_provenance(p_owner uuid, p_messages uuid[])

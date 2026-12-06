@@ -7,8 +7,9 @@ using System.Text.Json;
 /// <c>[CLS] … [SEP]</c>), implemented as the Hugging Face tokenizers library runs it, with exact ids and offsets: added
 /// tokens are split out first (special ones on the original text, the others on the normalized text, leftmost-longest),
 /// the rest is pre-tokenized, encoded byte by byte and merged by rank, and truncation keeps the first tokens so that the
-/// special ones fit. Offsets are UTF-16 ranges of the original text; a character NFC composed is aligned to the first
-/// character it was composed from, as the library aligns it. The native Sidechat replay verifies the model input and output against the reference runtime.
+/// special ones fit. The scorer computes only prefix IDs. The full offset encoder is the comparison oracle in tests.
+/// Offsets are UTF-16 ranges of the original text; a character NFC composed is aligned to the first character it was
+/// composed from, as the library aligns it.
 /// </summary>
 internal sealed class EttinTokenizer
 {
@@ -18,7 +19,9 @@ internal sealed class EttinTokenizer
     private readonly AddedToken[] _normalizedAdded;
     private readonly int _classify;
     private readonly int _separator;
+    private const int LongWordByteLength = 128;
     private static readonly char[] ByteCharacters = BuildByteCharacters();
+    private static readonly string[] ByteSymbols = [.. ByteCharacters.Select(value => value.ToString())];
 
     private sealed record AddedToken(string Content, int Id, bool LeftStrip);
 
@@ -78,20 +81,9 @@ internal sealed class EttinTokenizer
     /// The ids and UTF-16 offsets of <paramref name="text"/> with <c>[CLS]</c> and <c>[SEP]</c>, truncated to
     /// <paramref name="maxLength"/> tokens in all (special tokens have the empty offset (0, 0)).
     /// </summary>
-    internal (long[] Ids, (int Start, int End)[] Offsets) Encode(string text, int maxLength) =>
-        Encode(text, maxLength, preserveSeparator: true);
-
-    /// <summary>Sidechat slices the full encoded sequence, so a truncated prefix does not include a new separator.</summary>
-    internal long[] EncodePrefix(string text, int maxLength)
+    internal (long[] Ids, (int Start, int End)[] Offsets) EncodeWithOffsets(string text, int maxLength)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLength);
-        return Encode(text, maxLength, preserveSeparator: false).Ids;
-    }
-
-    private (long[] Ids, (int Start, int End)[] Offsets) Encode(string text, int maxLength, bool preserveSeparator)
-    {
-        // An unpaired surrogate (never valid UTF-8) reads as U+FFFD, as UTF-8 encoding writes it.
-        text = text.EnumerateRunes().Aggregate(new StringBuilder(text.Length), (builder, rune) => builder.Append(rune.ToString())).ToString();
+        text = ReplaceUnpairedSurrogates(text);
         var ids = new List<long> { _classify };
         var offsets = new List<(int, int)> { (0, 0) };
         foreach (var (start, end, id) in SplitAdded(text, 0, text.Length, _special))
@@ -115,15 +107,53 @@ internal sealed class EttinTokenizer
                     EncodeWord(normalized, wordStart, wordEnd, alignment, ids, offsets);
             }
         }
-        var appendSeparator = preserveSeparator || ids.Count < maxLength;
-        var kept = Math.Min(ids.Count, Math.Max(1, maxLength - (appendSeparator ? 1 : 0)));
-        var resultLength = kept + (appendSeparator ? 1 : 0);
+        var kept = Math.Min(ids.Count, Math.Max(1, maxLength - 1));
+        var resultLength = kept + 1;
         var resultIds = new long[resultLength];
         var resultOffsets = new (int, int)[resultLength];
         for (var index = 0; index < kept; index++) (resultIds[index], resultOffsets[index]) = (ids[index], offsets[index]);
-        if (appendSeparator) (resultIds[^1], resultOffsets[^1]) = (_separator, (0, 0));
+        (resultIds[^1], resultOffsets[^1]) = (_separator, (0, 0));
         return (resultIds, resultOffsets);
     }
+
+    /// <summary>Sidechat keeps the encoded prefix without adding a separator after truncation.</summary>
+    internal long[] EncodePrefix(string text, int maxLength)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLength);
+        text = ReplaceUnpairedSurrogates(text);
+        var ids = new List<long> { _classify };
+        if (maxLength == 1) return [.. ids];
+        foreach (var (start, end, id) in SplitAdded(text, 0, text.Length, _special))
+        {
+            if (id is { } specialId)
+            {
+                ids.Add(specialId);
+                if (ids.Count == maxLength) return [.. ids];
+                continue;
+            }
+            var normalized = NormalizePrefix(text, start, end);
+            foreach (var (pieceStart, pieceEnd, addedId) in SplitAdded(normalized, 0, normalized.Length, _normalizedAdded))
+            {
+                if (addedId is { } normalizedId)
+                {
+                    ids.Add(normalizedId);
+                    if (ids.Count == maxLength) return [.. ids];
+                    continue;
+                }
+                foreach (var (wordStart, wordEnd) in PreTokenize(normalized, pieceStart, pieceEnd))
+                {
+                    EncodePrefixWord(normalized, wordStart, wordEnd, ids, maxLength);
+                    if (ids.Count == maxLength) return [.. ids];
+                }
+            }
+        }
+        ids.Add(_separator);
+        return [.. ids];
+    }
+
+    // An unpaired surrogate reads as U+FFFD, as UTF-8 encoding writes it.
+    private static string ReplaceUnpairedSurrogates(string text) =>
+        text.EnumerateRunes().Aggregate(new StringBuilder(text.Length), (builder, rune) => builder.Append(rune.ToString())).ToString();
 
     // Leftmost-longest matches of the added tokens in text[start..end]; the pieces between them carry no id.
     private static IEnumerable<(int Start, int End, int? Id)> SplitAdded(string source, int start, int end, AddedToken[] tokens)
@@ -196,6 +226,17 @@ internal sealed class EttinTokenizer
             }
         }
         return (builder.ToString(), [.. alignment]);
+    }
+
+    private static string NormalizePrefix(string text, int start, int end)
+    {
+        var segment = text[start..end];
+        if (segment.IsNormalized(NormalizationForm.FormC)) return segment;
+        var builder = new StringBuilder(segment.Length);
+        var elements = StringInfo.GetTextElementEnumerator(segment);
+        while (elements.MoveNext())
+            builder.Append(((string)elements.Current).Normalize(NormalizationForm.FormC));
+        return builder.ToString();
     }
 
     private enum Kind { Letter, Number, Space, Other }
@@ -299,6 +340,86 @@ internal sealed class EttinTokenizer
                 throw new InvalidDataException("A byte-level token is missing from the Ettin vocabulary.");
             ids.Add(id);
             offsets.Add((alignment[source[symbol.First]].Start, alignment[source[symbol.Last]].End));
+        }
+    }
+
+    private void EncodePrefixWord(string text, int start, int end, List<long> ids, int maxLength)
+    {
+        var bytes = Encoding.UTF8.GetBytes(text, start, end - start);
+        // A short piece has bounded scan costs. Use the queue for pieces large enough to make repeated scans expensive.
+        if (bytes.Length >= LongWordByteLength)
+        {
+            EncodeLongWord(bytes, ids, maxLength);
+            return;
+        }
+        var symbols = new List<string>(bytes.Length);
+        foreach (var value in bytes) symbols.Add(ByteSymbols[value]);
+        while (symbols.Count > 1)
+        {
+            var best = -1;
+            var bestRank = int.MaxValue;
+            for (var index = 0; index + 1 < symbols.Count; index++)
+                if (_ranks.TryGetValue((symbols[index], symbols[index + 1]), out var rank) && rank < bestRank)
+                    (best, bestRank) = (index, rank);
+            if (best < 0) break;
+            symbols[best] += symbols[best + 1];
+            symbols.RemoveAt(best + 1);
+        }
+        foreach (var symbol in symbols)
+        {
+            if (!_vocabulary.TryGetValue(symbol, out var id))
+                throw new InvalidDataException("A byte-level token is missing from the Ettin vocabulary.");
+            ids.Add(id);
+            if (ids.Count == maxLength) return;
+        }
+    }
+
+    private void EncodeLongWord(byte[] bytes, List<long> ids, int maxLength)
+    {
+        var symbols = new string[bytes.Length];
+        var previous = new int[bytes.Length];
+        var next = new int[bytes.Length];
+        for (var index = 0; index < bytes.Length; index++)
+        {
+            symbols[index] = ByteSymbols[bytes[index]];
+            previous[index] = index - 1;
+            next[index] = index + 1 < bytes.Length ? index + 1 : -1;
+        }
+
+        // The original scan chooses the lowest rank, breaking ties by the leftmost remaining symbol.
+        // Byte indexes retain that ordering because each merge retains its left node.
+        var queue = new PriorityQueue<(int Left, int Right), (int Rank, int Left)>(bytes.Length);
+        for (var index = 0; index + 1 < bytes.Length; index++) EnqueuePair(index);
+        while (queue.TryDequeue(out var pair, out var priority))
+        {
+            var (left, right) = pair;
+            if (next[left] != right || !_ranks.TryGetValue((symbols[left], symbols[right]), out var rank) || rank != priority.Rank)
+                continue;
+
+            symbols[left] += symbols[right];
+            var following = next[right];
+            next[left] = following;
+            if (following >= 0) previous[following] = left;
+            next[right] = -1;
+
+            // No other adjacent pair changed. Queue entries for affected pairs validate current adjacency and rank on pop.
+            if (previous[left] >= 0) EnqueuePair(previous[left]);
+            EnqueuePair(left);
+        }
+
+        for (var index = 0; index >= 0; index = next[index])
+        {
+            if (!_vocabulary.TryGetValue(symbols[index], out var id))
+                throw new InvalidDataException("A byte-level token is missing from the Ettin vocabulary.");
+            ids.Add(id);
+            if (ids.Count == maxLength) return;
+        }
+
+        void EnqueuePair(int left)
+        {
+            var right = next[left];
+            if (right >= 0 && _ranks.TryGetValue((symbols[left], symbols[right]), out var rank))
+                queue.Enqueue((left, right), (rank, left));
         }
     }
 

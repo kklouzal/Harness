@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -73,6 +74,52 @@ def validate_candidates(predictions, manifest, limits, name):
             raise ValueError(f"{name} {key} has an invalid loopback_ms")
     if 0 < sum("loopback_ms" in row for row in predictions.values()) < len(manifest):
         raise ValueError(f"{name} mixes missing and present latency observations")
+
+
+def sparse_jev2_predictions(rows, limits):
+    """Project score_native.py output into the sparse controls before applying the delivery rubric."""
+    resources = HERE.parents[1] / "src" / "Harness.Server"
+    with (resources / "VoiceExpressionJev2Calibration.json").open(encoding="utf-8") as file:
+        calibration = json.load(file, object_pairs_hook=unique_keys)
+    questions = (resources / "VoiceExpressionJev2Questions.json").read_bytes()
+    if hashlib.sha256(questions).hexdigest() != calibration["questionsSha256"]:
+        raise ValueError("The Jev2 calibration and question manifest differ")
+    order = list(json.loads(questions, object_pairs_hook=unique_keys))
+    for key, row in rows.items():
+        scores, distributions = row.get("native_score"), row.get("raw")
+        if (not isinstance(scores, dict) or set(scores) != set(order)
+                or not isinstance(distributions, dict) or set(distributions) != set(order)):
+            raise ValueError(f"{key} requires native scores and distributions for every named axis")
+        emitted = dict.fromkeys(order, 0.0)
+        candidates = []
+        for axis in order:
+            score, masses = scores[axis], distributions[axis]
+            if (not bounded(score, (0, 4)) or not isinstance(masses, list) or len(masses) != 5
+                    or any(not bounded(mass, (0, 1)) for mass in masses)):
+                raise ValueError(f"{key} {axis} has malformed native evidence")
+            total = sum(masses)
+            if (abs(total - 1) > 0.000250000001
+                    or abs(sum(level * mass for level, mass in enumerate(masses)) - score) > 0.000550000001):
+                raise ValueError(f"{key} {axis} has inconsistent ordinal probabilities")
+            signed = limits[axis][0] < 0
+            normalized = score / 2 - 1 if signed else score / 4
+            bias = calibration["biasMix"] * calibration["neutral"][axis]
+            delta = normalized - bias
+            relative = 0.0
+            if delta > 0:
+                relative = delta / (1 - bias)
+            elif signed and delta < 0:
+                relative = delta / (1 + bias)
+            distance = max(0, abs(relative) - calibration["deadzone"]) / (1 - calibration["deadzone"])
+            strength = math.copysign(min(1, distance * calibration["gain"]), relative)
+            neutral_level = 2 if signed else 0
+            support = sum(mass for level, mass in enumerate(masses) if (level - neutral_level) * strength > 0) / total
+            if abs(strength) > 0.10 and support > 0.5:
+                candidates.append((axis, strength, support))
+        if candidates:
+            axis, strength, _ = max(candidates, key=lambda candidate: (abs(candidate[1]), candidate[2]))
+            emitted[axis] = strength
+        row["axes"] = emitted
 
 
 LEXICAL_RULES = (
@@ -187,6 +234,8 @@ def main():
     parser.add_argument("--labels", type=Path, default=HERE / "dev-labels.jsonl")
     parser.add_argument("--contrasts", type=Path, default=HERE / "dev-contrasts.jsonl")
     parser.add_argument("--prediction", action="append", default=[], metavar="NAME=JSONL")
+    parser.add_argument("--jev2-native", action="append", default=[], metavar="NAME=JSONL",
+                        help="Evaluate sparse expression from score_native.py Jev2 scores and posterior distributions")
     args = parser.parse_args()
     with (HERE / "rubrics.json").open(encoding="utf-8") as file:
         rubric = json.load(file, object_pairs_hook=unique_keys)
@@ -213,11 +262,14 @@ def main():
     report = {}
     for name, predictions in baselines(manifest, limits):
         report[name] = evaluate(predictions, labels, pairs, rubric)
-    for pair in args.prediction:
-        name, equals, location = pair.partition("=")
+    sources = [(spec, False) for spec in args.prediction] + [(spec, True) for spec in args.jev2_native]
+    for spec, project_jev2 in sources:
+        name, equals, location = spec.partition("=")
         if not equals or not name or not location or name in report:
-            raise ValueError("--prediction must provide one unique NAME=JSONL")
+            raise ValueError("Each prediction input must provide one unique NAME=JSONL")
         predictions = by_id(Path(location))
+        if project_jev2:
+            sparse_jev2_predictions(predictions, limits)
         validate_candidates(predictions, manifest, limits, name)
         report[name] = evaluate(predictions, labels, pairs, rubric)
 

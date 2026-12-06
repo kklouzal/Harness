@@ -546,7 +546,8 @@ internal sealed record ChannelInboundEnvelope(
     string? CommandName = null,
     string? NativeUserName = null,
     bool? VoiceOthersSpeaking = null,
-    int? VoiceSpeechMilliseconds = null);
+    int? VoiceSpeechMilliseconds = null,
+    Guid? VoiceUnstartedOutboxId = null);
 
 /// <summary>
 /// What an adapter refused before it could deliver it (an over-long command argument, more files than a message may
@@ -611,6 +612,8 @@ internal static class ChannelInboundContract
         if (input.VoiceSpeechMilliseconds is { } milliseconds
             && (input.ChannelMode != "voice" || milliseconds is < 0 or > MaximumVoiceSpeechMilliseconds))
             throw new ChannelProtocolException("Channel adapter returned invalid detected voice speech length.");
+        if (input.VoiceUnstartedOutboxId is { } unstarted && (input.ChannelMode != "voice" || unstarted == Guid.Empty))
+            throw new ChannelProtocolException("Channel adapter returned invalid first playback evidence.");
         var address = ChannelManagementValidation.ValidateNativeAddress(input.Address);
         var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             input.NativeUserId, "Native user ID");
