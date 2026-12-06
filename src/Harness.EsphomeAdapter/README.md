@@ -37,9 +37,9 @@ adapter. The parent retries on its next three-second reconciliation.
 The bridge implements the native API audio path used by LibreEcho 0.14.6.
 Each admitted turn starts from the Echo's wake request, without requesting
 remote wake or pre-wake audio. It retains at most 60 seconds of signed 16-bit LE
-mono 16 kHz audio. WebRTC VAD detects speech and trailing silence on fixed 20 ms
-frames. The bridge asks LibreEcho to close capture using `STT_VAD_END` and waits
-for the device's end marker before sending the utterance. An unsolicited end
+mono 16 kHz audio. WebRTC VAD checks 20 ms frames and allows two seconds of
+trailing silence after speech. The bridge asks LibreEcho to close capture using
+`STT_VAD_END` and waits for the device's end marker before sending the utterance. An unsolicited end
 while capturing is treated as a mute or privacy interruption, and its audio is
 discarded. If a wake arrives during the encrypted subscription handshake's final
 readiness probe, the bridge buffers that turn and publishes readiness before

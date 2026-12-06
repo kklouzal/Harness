@@ -26,6 +26,7 @@ import webrtcvad
 
 SAMPLE_RATE = 16_000
 FRAME_BYTES = SAMPLE_RATE * 2 // 50
+TRAILING_SILENCE_FRAMES = 100  # 2 seconds at 20 ms per frame.
 MAX_PCM_BYTES = SAMPLE_RATE * 2 * 60
 MAX_COMMAND_BYTES = 4096
 MAX_CHUNK_BYTES = 32_768
@@ -151,7 +152,7 @@ class Turn:
                 self.speech = sum(self.onset) >= 3
             if self.speech:
                 self.quiet_frames = 0 if voiced else self.quiet_frames + 1
-                if self.quiet_frames >= 45:
+                if self.quiet_frames >= TRAILING_SILENCE_FRAMES:
                     return True
             elif frames >= 250:
                 return True
