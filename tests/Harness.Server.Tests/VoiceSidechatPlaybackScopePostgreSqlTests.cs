@@ -63,7 +63,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     JsonSerializer.SerializeToElement(new { }));
                 var room = "channel";
                 var currentConversation = conversation.Id;
-                var epoch = DateTime.UtcNow.AddSeconds(30);
+                // Every simulated capture must follow the new route generation, including the opening
+                // of a question that runs for more than two minutes before the focal utterance.
+                var openingMilliseconds = scope == "long_question" ? -142_000 : -1_000;
+                var epoch = DateTime.UtcNow.AddSeconds(30).AddMilliseconds(-openingMilliseconds);
 
                 async Task<ChannelInboundReceipt> SayAsync(string id, string content, int milliseconds, Guid? unstarted = null)
                 {
@@ -111,7 +114,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
 
                 const string priorHuman = "Runner, let's plan the other meeting";
-                var opening = await SayAsync("opening", priorHuman, scope == "long_question" ? -142_000 : -1_000);
+                var opening = await SayAsync("opening", priorHuman, openingMilliseconds);
                 Assert.Equal("admitted/call", await Status(cs, opening.Id));
                 const string priorQuestion = "Should we start now?";
                 var precedingText = scope == "waiting_after_statement" ? "We can start soon." : priorQuestion;

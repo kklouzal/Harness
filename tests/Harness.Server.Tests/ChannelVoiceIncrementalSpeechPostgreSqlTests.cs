@@ -472,8 +472,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await delivery;
                 Assert.Equal(["speech:" + First], session.Player.Played);
                 Assert.Equal(["Speech provider is down."], session.Player.SpeechReports);
+                var authored = $"{First} {Second} And there is more.";
+                await voice.CompleteAsync(session.Run, authored);
+                session.EndStream();
+                await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+                Assert.Null(await voice.Outbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(authored, await ScalarAsync<string>(voice.Cs,
+                    "SELECT content FROM messages WHERE run_id=@id AND role='assistant'", session.Run));
                 Assert.Equal("played|true|Text-to-speech failed after 1 segment(s) of this reply were played; the rest was not spoken: "
-                    + $"Speech provider is down.|{First} {Second}", await session.RowAsync());
+                    + $"Speech provider is down.|{First}", await session.RowAsync());
             }, failSynthesisOf: Second);
 
         [PostgreSqlFact]
