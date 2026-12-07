@@ -1860,35 +1860,34 @@ internal sealed class RunWorker(
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
                 var parsedCall = acceptedCalls[callIndex];
-                if (parsedCall.ArgumentError is not null)
+                var concurrency = CallConcurrency(parsedCall, claim.DefaultNodeId);
+                if (concurrency != ToolCallConcurrency.Exclusive)
                 {
-                    messages.Add(ToolResultMessage(
-                        parsedCall.Call.ProviderCallId,
-                        replays[callIndex].ResultContent(
-                            MalformedToolResultContent(parsedCall.ArgumentError))).WithSource(parsedCall.ExecutionId));
-                    deltaBroadcaster?.NotifyDurableStateChanged(
-                        claim.OwnerUserId, claim.ConversationId);
-                    continue;
-                }
-
-                if (IsParallelForegroundExec(parsedCall))
-                {
+                    // A wave: consecutive calls of one concurrency class run together. Results join the
+                    // provider context in call order whatever order they finish in.
                     var waveEnd = callIndex + 1;
                     while (waveEnd < acceptedCalls.Length
-                           && IsParallelForegroundExec(acceptedCalls[waveEnd]))
+                           && CallConcurrency(acceptedCalls[waveEnd], claim.DefaultNodeId) == concurrency)
                         waveEnd++;
 
                     var wave = acceptedCalls[callIndex..waveEnd];
-                    var results = await Task.WhenAll(
-                        wave.Select(call => ExecuteAcceptedToolAsync(
-                            toolContext, call, cancellationToken)));
+                    var results = await ExecuteWaveAsync(toolContext, wave,
+                        concurrency == ToolCallConcurrency.ConcurrentRead ? MaxConcurrentReadCalls : wave.Length, cancellationToken);
                     for (var waveIndex = 0; waveIndex < wave.Length; waveIndex++)
                     {
-                        messages.Add(ToolResultMessage(
-                            wave[waveIndex].Call.ProviderCallId,
-                            replays[callIndex + waveIndex].ResultContent(
-                                ModelFacingResult(wave[waveIndex], results[waveIndex].Content)))
-                            .WithSource(wave[waveIndex].ExecutionId));
+                        var waveCall = wave[waveIndex];
+                        var replay = replays[callIndex + waveIndex];
+                        if (waveCall.ArgumentError is not null)
+                        {
+                            messages.Add(ToolResultMessage(waveCall.Call.ProviderCallId,
+                                replay.ResultContent(MalformedToolResultContent(waveCall.ArgumentError))).WithSource(waveCall.ExecutionId));
+                            deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                            continue;
+                        }
+                        var waveResult = results[waveIndex]!;
+                        messages.Add(HarnessMessage.ToolResult(waveCall.Call.ProviderCallId,
+                            replay.ResultContent(ModelFacingResult(waveCall, waveResult.Content)),
+                            waveResult.Image, waveResult.Video, waveResult.Audio).WithSource(waveCall.ExecutionId));
                     }
 
                     callIndex = waveEnd - 1;
@@ -7539,8 +7538,57 @@ internal sealed class RunWorker(
     private static string CompletionLimitPrefix(string message) =>
         message.EndsWith('.') ? message[..^1] : message;
 
-    private static bool IsParallelForegroundExec(ParsedToolCall call) =>
-        call.ArgumentError is null && call.Command is not null && !call.Background && call.Parallel;
+    /// <summary>How one accepted call of a provider turn may run beside its neighbours.</summary>
+    internal enum ToolCallConcurrency
+    {
+        /// <summary>Runs alone, in call order: a serial barrier.</summary>
+        Exclusive,
+        /// <summary>A pure read (or a call with an argument error, which runs nothing); consecutive ones run together.</summary>
+        ConcurrentRead,
+        /// <summary>A foreground exec the model marked parallel; consecutive ones run together.</summary>
+        ParallelExec
+    }
+
+    // Bounds one read wave's database connections and outbound requests; a larger group runs in turns.
+    internal const int MaxConcurrentReadCalls = 8;
+
+    // The real classification of one provider call, for contract tests (like AdmitToolCall).
+    internal static ToolCallConcurrency ConcurrencyOf(HarnessToolCall call, IReadOnlyList<HarnessToolDefinition> advertised,
+        Guid? defaultNodeId = null) => CallConcurrency(ParseProviderToolCall(call, "test", advertised), defaultNodeId);
+
+    private static ToolCallConcurrency CallConcurrency(ParsedToolCall call, Guid? defaultNodeId)
+    {
+        if (call.ArgumentError is not null) return ToolCallConcurrency.ConcurrentRead;
+        if (call.Command is not null && !call.Background && call.Parallel) return ToolCallConcurrency.ParallelExec;
+        // A node-capable call joins a read wave only when it certainly runs on Harness: device calls stay serial.
+        if (call.Node is { } node && (node.Node is not null || node.Shell is not null || node.Cwd is not null
+                || node.Directory is not null || defaultNodeId is not null))
+            return ToolCallConcurrency.Exclusive;
+        // Each of these reads state and writes only its own receipt. Nested-instruction delivery for the
+        // file reads is claimed atomically per directory; web search paces its own network; language
+        // sessions serve concurrent users behind their document gate.
+        return call.ReadFile is not null || call.FileList is not null || call.FileSearch is not null
+            || call.WebFetch is not null || call.WebSearch is not null || call.Ebay is not null
+            || call.Search is not null || call.Get is not null || call.MemoryList is not null || call.CronList is not null
+            || call.ExecStatusJobId is not null || call.ExecHistory is not null
+            || call.Navigate is not null || call.Diagnostics is { Scope: not LanguageTools.ProjectScope }
+            ? ToolCallConcurrency.ConcurrentRead
+            : ToolCallConcurrency.Exclusive;
+    }
+
+    // Runs a wave with at most `limit` calls at once; a call with an argument error runs nothing (null result).
+    private static async Task<ExecutedToolResult?[]> ExecuteWaveAsync(ToolExecutionContext context, ParsedToolCall[] wave,
+        int limit, CancellationToken cancellationToken)
+    {
+        using var slots = new SemaphoreSlim(limit, limit);
+        return await Task.WhenAll(wave.Select(async call =>
+        {
+            if (call.ArgumentError is not null) return null;
+            await slots.WaitAsync(cancellationToken);
+            try { return await ExecuteAcceptedToolAsync(context, call, cancellationToken); }
+            finally { slots.Release(); }
+        }));
+    }
 
     private static string Bound(string value, int length) =>
         TextBounds.BoundDiagnostic(value, length);

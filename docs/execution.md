@@ -20,9 +20,31 @@
 
 The fixed catalogue and each tool’s parser are authoritative for exact fields. Unknown/duplicate fields and invalid combinations are rejected before execution; tools do not gain an arbitrary JSON escape hatch because another tool accepts code.
 
+### Parallel tool calls
+
+When a model sends several tool calls in one response, Harness (llama.cpp, vLLM and TensorFold, whose tool loop Harness runs) splits them into waves.
+- **Read waves.** Consecutive pure reads run together, at most 8 at a time (`RunWorker.MaxConcurrentReadCalls`). Pure reads are:
+  - `file_read`, `file_list` and `file_search`;
+  - `web_fetch`, `web_search` and `ebay_search`;
+  - `memory_search`, `memory_get`, `memory_list` and `cron_list`;
+  - `exec_status` and `exec_history`;
+  - `diagnostics` for a path, and `code_navigate`.
+- **Exec waves.** Consecutive foreground `exec` calls with `parallel: true` run together.
+- **A call that runs nothing** because its arguments were rejected joins a read wave.
+- **Everything else runs alone, in order, and is a barrier between waves.** That includes every write, every other tool, project-scope `diagnostics`, and a file tool that may run on a device: one with `node`, `shell`, `cwd` or `directory`, or any file tool in a conversation with a default node.
+
+So a read after an edit in the same response sees the edit. Results go back to the model in call order, whatever order they finish in. Each call's receipt is saved as soon as it finishes.
+
+A read wave is safe because each of its tools writes only its own receipt:
+- A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once.
+- `web_search` paces its own requests.
+- Language servers serve concurrent requests.
+
+Native Codex and Claude Code run their own loops; Harness answers their calls one at a time ([Providers](providers.md#native-codex)).
+
 ## Commands and persistent workspaces
 
-`exec` invokes `/bin/bash --noprofile --norc -c` in the conversation's persistent execution root (see [Execution roots and sandbox policy](#execution-roots-and-sandbox-policy)): the selected agent’s workspace, or a coding conversation's project worktree. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch; steering on completion applies only to a background job. `timeout_seconds` is a JSON integer, not a quoted string (`60`, not `"60"`): a positive override or `-1` for explicitly unlimited background work only. A rejected argument has not dispatched a command; correct the matching tool submission rather than coercing the value or treating the field as unavailable.
+`exec` invokes `/bin/bash --noprofile --norc -c` in the conversation's persistent execution root (see [Execution roots and sandbox policy](#execution-roots-and-sandbox-policy)): the selected agent’s workspace, or a coding conversation's project worktree. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch ([Parallel tool calls](#parallel-tool-calls)); steering on completion applies only to a background job. `timeout_seconds` is a JSON integer, not a quoted string (`60`, not `"60"`): a positive override or `-1` for explicitly unlimited background work only. A rejected argument has not dispatched a command; correct the matching tool submission rather than coercing the value or treating the field as unavailable.
 
 Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target every owned descendant (the launcher's command session and its adopted children); a successful shell exit alone is not permission to retain untracked daemon work.
 
