@@ -7579,18 +7579,20 @@ internal sealed class RunWorker(
 
     // Runs a wave with at most `limit` calls at once; a call with an argument error runs nothing (null result).
     // Web Search (one network lane) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
-    // each call's own deadline. Run serially, no call of this run queued behind its siblings there, so siblings
-    // beyond those lanes wait here instead, before their deadline starts.
+    // each call's own deadline, and memory_search embeds its query within a 2 s budget. Run serially, no call of
+    // this run queued behind its siblings there, so siblings beyond those lanes wait here instead, before their
+    // deadline starts.
     private static async Task<ExecutedToolResult?[]> ExecuteWaveAsync(ToolExecutionContext context, ParsedToolCall[] wave,
         int limit, CancellationToken cancellationToken)
     {
         using var slots = new SemaphoreSlim(limit, limit);
         using var searchLane = new SemaphoreSlim(1, 1);
+        using var memoryLane = new SemaphoreSlim(1, 1);
         using var fetchLanes = new SemaphoreSlim(WebFetchService.MaximumConcurrent, WebFetchService.MaximumConcurrent);
         return await Task.WhenAll(wave.Select(async call =>
         {
             if (call.ArgumentError is not null) return null;
-            var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : null;
+            var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
             if (lane is not null) await lane.WaitAsync(cancellationToken);
             try
             {

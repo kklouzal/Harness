@@ -37,7 +37,7 @@ So a read after an edit in the same response sees the edit. Results go back to t
 
 A read wave is safe because each of its tools writes only its own receipt:
 - A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once (with the result of whichever claims first).
-- `web_search` paces its own requests. A wave starts one `web_search` at a time and at most four `web_fetch` calls, the services' own lanes, so no call spends its deadline queued behind its siblings.
+- `web_search` paces its own requests. A wave starts one `web_search` at a time, at most four `web_fetch` calls (the services' own lanes) and one `memory_search` at a time (its query embedding has a 2-second budget), so no call spends its deadline queued behind its siblings.
 - Language servers serve concurrent requests.
 
 Native Codex and Claude Code run their own loops; Harness answers their calls one at a time ([Providers](providers.md#native-codex)).
