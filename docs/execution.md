@@ -27,17 +27,17 @@ When a model sends several tool calls in one response, Harness (llama.cpp, vLLM 
   - `file_read`, `file_list` and `file_search`;
   - `web_fetch`, `web_search` and `ebay_search`;
   - `memory_search`, `memory_get`, `memory_list` and `cron_list`;
-  - `exec_status` and `exec_history`;
+  - `exec_status` without `wait_seconds`, and `exec_history`;
   - `diagnostics` for a path, and `code_navigate`.
 - **Exec waves.** Consecutive foreground `exec` calls with `parallel: true` run together.
 - **A call that runs nothing** because its arguments were rejected joins a read wave.
-- **Everything else runs alone, in order, and is a barrier between waves.** That includes every write, every other tool, project-scope `diagnostics`, and a file tool that may run on a device: one with `node`, `shell`, `cwd` or `directory`, or any file tool in a conversation with a default node.
+- **Everything else runs alone, in order, and is a barrier between waves.** That includes every write, every other tool, an `exec_status` that waits, project-scope `diagnostics`, and a file tool that may run on a device: one with `node`, `shell`, `cwd` or `directory`, or any file tool in a conversation with a default node.
 
 So a read after an edit in the same response sees the edit. Results go back to the model in call order, whatever order they finish in. Each call's receipt is saved as soon as it finishes.
 
 A read wave is safe because each of its tools writes only its own receipt:
-- A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once.
-- `web_search` paces its own requests.
+- A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once (with the result of whichever claims first).
+- `web_search` paces its own requests. A wave starts one `web_search` at a time and at most four `web_fetch` calls, the services' own lanes, so no call spends its deadline queued behind its siblings.
 - Language servers serve concurrent requests.
 
 Native Codex and Claude Code run their own loops; Harness answers their calls one at a time ([Providers](providers.md#native-codex)).

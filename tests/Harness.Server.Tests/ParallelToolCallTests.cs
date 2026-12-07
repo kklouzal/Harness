@@ -49,6 +49,8 @@ public sealed class ToolCallConcurrencyTests
             (MemoryTools.EditName, new { action = "remember", content = "x" }),
             (ContextTools.StatusName, new { }),
             (LanguageTools.DiagnosticsName, new { scope = LanguageTools.ProjectScope }),
+            // Waiting for a job is a synchronization point: later reads see what it left behind.
+            (ExecStatusTool.Name, new { job_id = Guid.NewGuid(), wait_seconds = 5 }),
             (FileTools.ReadName, new { path = "a.txt", node = "workstation" })
         })
             Assert.True(Of(name, arguments) == RunWorker.ToolCallConcurrency.Exclusive, name);

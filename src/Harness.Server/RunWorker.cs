@@ -7566,27 +7566,39 @@ internal sealed class RunWorker(
             return ToolCallConcurrency.Exclusive;
         // Each of these reads state and writes only its own receipt. Nested-instruction delivery for the
         // file reads is claimed atomically per directory; web search paces its own network; language
-        // sessions serve concurrent users behind their document gate.
+        // sessions serve concurrent users behind their document gate. An exec_status that waits is a
+        // synchronization point: the calls after it read what the job left behind, so it stays serial.
         return call.ReadFile is not null || call.FileList is not null || call.FileSearch is not null
             || call.WebFetch is not null || call.WebSearch is not null || call.Ebay is not null
             || call.Search is not null || call.Get is not null || call.MemoryList is not null || call.CronList is not null
-            || call.ExecStatusJobId is not null || call.ExecHistory is not null
+            || call.ExecStatusJobId is not null && call.ExecStatusWaitSeconds == 0 || call.ExecHistory is not null
             || call.Navigate is not null || call.Diagnostics is { Scope: not LanguageTools.ProjectScope }
             ? ToolCallConcurrency.ConcurrentRead
             : ToolCallConcurrency.Exclusive;
     }
 
     // Runs a wave with at most `limit` calls at once; a call with an argument error runs nothing (null result).
+    // Web Search (one network lane) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
+    // each call's own deadline. Run serially, no call of this run queued behind its siblings there, so siblings
+    // beyond those lanes wait here instead, before their deadline starts.
     private static async Task<ExecutedToolResult?[]> ExecuteWaveAsync(ToolExecutionContext context, ParsedToolCall[] wave,
         int limit, CancellationToken cancellationToken)
     {
         using var slots = new SemaphoreSlim(limit, limit);
+        using var searchLane = new SemaphoreSlim(1, 1);
+        using var fetchLanes = new SemaphoreSlim(WebFetchService.MaximumConcurrent, WebFetchService.MaximumConcurrent);
         return await Task.WhenAll(wave.Select(async call =>
         {
             if (call.ArgumentError is not null) return null;
-            await slots.WaitAsync(cancellationToken);
-            try { return await ExecuteAcceptedToolAsync(context, call, cancellationToken); }
-            finally { slots.Release(); }
+            var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : null;
+            if (lane is not null) await lane.WaitAsync(cancellationToken);
+            try
+            {
+                await slots.WaitAsync(cancellationToken);
+                try { return await ExecuteAcceptedToolAsync(context, call, cancellationToken); }
+                finally { slots.Release(); }
+            }
+            finally { lane?.Release(); }
         }));
     }
 
