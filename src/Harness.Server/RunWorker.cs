@@ -4608,9 +4608,14 @@ internal sealed class RunWorker(
             {
                 var session = context.ContextTools
                     ?? throw new InvalidOperationException("Project instructions require this run's context session.");
-                content = await ProjectInstructions.AppendNestedAsync(context.ConnectionString, context.Claim,
-                    session.Context.ScopeId, session.Context.DurableTools, call.ExecutionId, context.Workspace,
-                    target.Path, target.Directory, content, cancellationToken, hiddenPath);
+                if (context.InstructionOrder is { } order) await order.WaitTurnAsync(call.ExecutionId, cancellationToken);
+                try
+                {
+                    content = await ProjectInstructions.AppendNestedAsync(context.ConnectionString, context.Claim,
+                        session.Context.ScopeId, session.Context.DurableTools, call.ExecutionId, context.Workspace,
+                        target.Path, target.Directory, content, cancellationToken, hiddenPath);
+                }
+                finally { context.InstructionOrder?.Done(call.ExecutionId); }
             }
             EnsureProviderToolResultBound(content);
             await PersistStructuredToolCompletedAsync(
@@ -7581,7 +7586,9 @@ internal sealed class RunWorker(
     // Web Search (one network lane) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
     // each call's own deadline, and memory_search embeds its query within a 2 s budget. Run serially, no call of
     // this run queued behind its siblings there, so siblings beyond those lanes wait here instead, before their
-    // deadline starts.
+    // deadline starts. Calls are admitted in call order: a running call waits only on earlier calls (its lane, or
+    // its turn to deliver instructions), which already hold their slots, so the wave always progresses. A
+    // cancelled wave admits nothing further; unadmitted calls stay pending, as in serial execution.
     private static async Task<ExecutedToolResult?[]> ExecuteWaveAsync(ToolExecutionContext context, ParsedToolCall[] wave,
         int limit, CancellationToken cancellationToken)
     {
@@ -7589,19 +7596,70 @@ internal sealed class RunWorker(
         using var searchLane = new SemaphoreSlim(1, 1);
         using var memoryLane = new SemaphoreSlim(1, 1);
         using var fetchLanes = new SemaphoreSlim(WebFetchService.MaximumConcurrent, WebFetchService.MaximumConcurrent);
-        return await Task.WhenAll(wave.Select(async call =>
+        var order = new InstructionDeliveryOrder(wave.Where(call => call.ArgumentError is null
+            && (call.ReadFile is not null || call.FileList is not null)).Select(call => call.ExecutionId));
+        var waveContext = order.IsEmpty ? context : context with { InstructionOrder = order };
+        var results = new ExecutedToolResult?[wave.Length];
+        var running = new List<Task>(wave.Length);
+        for (var index = 0; index < wave.Length && !cancellationToken.IsCancellationRequested; index++)
         {
-            if (call.ArgumentError is not null) return null;
+            var call = wave[index];
+            if (call.ArgumentError is not null) continue;
             var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
-            if (lane is not null) await lane.WaitAsync(cancellationToken);
-            try
+            // Not cancellable: a cancelled run's running calls end promptly and free what is awaited here.
+            if (lane is not null) await lane.WaitAsync(CancellationToken.None);
+            await slots.WaitAsync(CancellationToken.None);
+            if (cancellationToken.IsCancellationRequested)
             {
-                await slots.WaitAsync(cancellationToken);
-                try { return await ExecuteAcceptedToolAsync(context, call, cancellationToken); }
-                finally { slots.Release(); }
+                slots.Release();
+                lane?.Release();
+                break;
             }
-            finally { lane?.Release(); }
-        }));
+            var slot = index;
+            running.Add(RunAsync(call, lane, slot));
+        }
+        await Task.WhenAll(running);
+        cancellationToken.ThrowIfCancellationRequested();
+        return results;
+
+        async Task RunAsync(ParsedToolCall call, SemaphoreSlim? lane, int slot)
+        {
+            try { results[slot] = await ExecuteAcceptedToolAsync(waveContext, call, cancellationToken); }
+            finally
+            {
+                order.Done(call.ExecutionId);
+                slots.Release();
+                lane?.Release();
+            }
+        }
+    }
+
+    // Which file read of a wave delivers a nested AGENTS.md (claimed per directory) follows call order, as it did
+    // serially: each such call claims only after the previous one has claimed or finished.
+    private sealed class InstructionDeliveryOrder
+    {
+        private readonly Dictionary<Guid, (Task Previous, TaskCompletionSource Own)> _turns = [];
+
+        internal InstructionDeliveryOrder(IEnumerable<Guid> executionIds)
+        {
+            var previous = Task.CompletedTask;
+            foreach (var id in executionIds)
+            {
+                var own = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _turns[id] = (previous, own);
+                previous = own.Task;
+            }
+        }
+
+        internal bool IsEmpty => _turns.Count == 0;
+
+        internal Task WaitTurnAsync(Guid executionId, CancellationToken cancellationToken) =>
+            _turns.TryGetValue(executionId, out var turn) ? turn.Previous.WaitAsync(cancellationToken) : Task.CompletedTask;
+
+        internal void Done(Guid executionId)
+        {
+            if (_turns.TryGetValue(executionId, out var turn)) turn.Own.TrySetResult();
+        }
     }
 
     private static string Bound(string value, int length) =>
@@ -7883,7 +7941,9 @@ internal sealed class RunWorker(
         IReadOnlyList<string>? ReasoningEfforts = null,
         // Every tool waits for the owner's startup recovery (ExecuteAcceptedToolAsync).
         IOwnerRuntimes? OwnerRuntimes = null,
-        EbayService? Ebay = null)
+        EbayService? Ebay = null,
+        // In a read wave: decides, in call order, which call delivers a nested instruction file.
+        InstructionDeliveryOrder? InstructionOrder = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

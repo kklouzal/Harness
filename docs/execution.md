@@ -36,7 +36,7 @@ When a model sends several tool calls in one response, Harness (llama.cpp, vLLM 
 So a read after an edit in the same response sees the edit. Results go back to the model in call order, whatever order they finish in. Each call's receipt is saved as soon as it finishes.
 
 A read wave is safe because each of its tools writes only its own receipt:
-- A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once (with the result of whichever claims first).
+- A nested `AGENTS.md` delivery is claimed per directory atomically, so two reads deliver it once; the claims are taken in call order, so the earlier read carries it, as it did when calls ran one at a time.
 - `web_search` paces its own requests. A wave starts one `web_search` at a time, at most four `web_fetch` calls (the services' own lanes) and one `memory_search` at a time (its query embedding has a 2-second budget), so no call spends its deadline queued behind its siblings.
 - Language servers serve concurrent requests.
 
