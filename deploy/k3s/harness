@@ -741,8 +741,8 @@ cmd_upgrade() {
   site_set RELEASE "$release"
   install -m 0755 "$RELEASES/$release/k3s/harness" /usr/local/bin/harness
   # Oldest first by when they were fetched; never the live one.
-  find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9a-f]\{12\}' -printf '%T@ %p\n' | sort -n | cut -d' ' -f2- \
-    | grep -vx "$RELEASES/$release" | head -n "-$((KEEP_RELEASES - 1))" | xargs -r rm -rf
+  find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[0-9a-f]{12}' -printf '%T@ %p\n' \
+    | sort -n | cut -d' ' -f2- | { grep -vxF "$RELEASES/$release" || true; } | head -n "-$((KEEP_RELEASES - 1))" | xargs -r rm -rf
   ok "upgraded to $release (to go back: sudo harness restore $LAST_BACKUP)"
 }
 
