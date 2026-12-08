@@ -4,7 +4,7 @@ Harness is an MCP (Model Context Protocol) **client** for remote servers. An Adm
 
 Server definitions, credentials, approved tool definitions, trust and enablement belong to the instance and only Administrators manage them. A consuming owner's connection and everything it carries (responses, progress, resource listings and contents, elicitations, failures) are private to that owner; see [Who owns what](#who-owns-what).
 
-This guide is the contract home. Routes are listed in the [API](api.md#mcp-servers); design rationale and the phase plan are in [`review/mcp-20261026/`](../review/mcp-20261026/MCP-DESIGN.md). Tools (M1), [OAuth sign-in](#oauth), [elicitation](#elicitation) and progress (M2), and [prompts](#prompts) and [resources](#resources) (M3) are implemented.
+This guide is the contract home. Routes are listed in the [API](api.md#mcp-servers). Tools (M1), [OAuth sign-in](#oauth), [elicitation](#elicitation) and progress (M2), and [prompts](#prompts) and [resources](#resources) (M3) are implemented.
 
 ## Who owns what
 

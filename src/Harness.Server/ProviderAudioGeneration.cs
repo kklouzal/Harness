@@ -52,7 +52,7 @@ internal static class ProviderAudioGenerationContract
     // The time a source WAV may differ from what is needed and still count as covering it (one encoder frame and change).
     internal const double SourceToleranceSeconds = 0.1;
     // A stored clip fits one Cloak file attachment, so the same bytes reach the web, a Cloak text channel and a voice
-    // channel. Ogg Opus at 128 kb/s keeps a 380 s clip near 6 MB (review/whole-audit-20261106/audiogen.md).
+    // channel. Ogg Opus at 128 kb/s keeps a 380 s clip near 6 MB.
     internal const int MaxClipBytes = (int)CloakOutboundAttachmentLimits.MaxFileBytes;
 
     internal static double MaxDuration(AudioGenerationKind kind) =>

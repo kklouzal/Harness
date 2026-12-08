@@ -66,7 +66,7 @@ internal static partial class SkillProcedure
     internal const int MaximumErrorTerms = 16;
     internal const int MaximumIdentifiers = 256;
 
-    // Thresholds measured on the production replay (review/feature-audit-20261111/skills-delivery-r14.md): a match of
+    // Thresholds measured on the production replay: a match of
     // at least Candidate found 17 of 22 labelled cross-conversation recurrences (all four skills) at 31% precision; at
     // least Confirmed with a signature of MinimumConfirmedTerms steps and keywords, 3 of 3 were true. Below Confirmed a
     // match is a candidate the model must confirm before it promotes, counts as a miss or adds aliases.
@@ -77,7 +77,7 @@ internal static partial class SkillProcedure
     internal static bool ConfirmedMatch(SkillSignature signature, SkillProcedureMatch match) =>
         match.Score >= Confirmed && signature.Steps.Length + signature.Keywords.Length >= MinimumConfirmedTerms;
 
-    // Delivery floors measured on the labelled production replay (review/feature-audit-20261111/skills-precision-r14.md):
+    // Delivery floors measured on the labelled production replay:
     // a skill is delivered when the run's latest calls perform its procedure to at least DeliveryFloor, or to at least
     // NominatedFloor when the task's words also selected it. Task words alone, without the calls, were relevant in
     // about one delivery in twenty-five.
@@ -400,8 +400,8 @@ internal static partial class SkillProcedure
     /// Just-in-time trigger: the latest calls have begun this procedure. Its first two steps were performed in order
     /// among the last calls, the procedure is not yet complete there, and, when it has keywords, a call performing one
     /// of its steps names one of them (the tool with its arguments, not the tool alone). A signature of fewer than three
-    /// steps has no such prefix; <see cref="Recent"/> delivers it. Measured on the replay
-    /// (review/feature-audit-20261111/skills-precision-r14.md): one step, or a keyword on any call, fired more often
+    /// steps has no such prefix; <see cref="Recent"/> delivers it. Measured on the replay:
+    /// one step, or a keyword on any call, fired more often
     /// for runs it did not help.
     /// </summary>
     internal static bool PrefixStarted(SkillSignature signature, IReadOnlyList<SkillToolStep> calls)

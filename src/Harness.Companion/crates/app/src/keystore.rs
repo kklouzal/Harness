@@ -1,8 +1,7 @@
 //! Device key storage behind one interface (spec 2.3, 11.1). A key signs; it is never transmitted.
 //!
 //! Windows uses a CNG persisted per-user key. Linux has no usable secret store on the advertised
-//! Plasma sessions (org.freedesktop.secrets is neither owned nor activatable on Dev-01, evidence in
-//! review/companion-20261102/core-notes.md), so it uses the documented lesser fallback, an owner-only
+//! Plasma sessions (org.freedesktop.secrets is neither owned nor activatable on Dev-01), so it uses the documented lesser fallback, an owner-only
 //! file, and reports that through `backend()`. Neither protects against code running as this user.
 use crate::failure::{Failure, codes};
 use crate::paths::Paths;

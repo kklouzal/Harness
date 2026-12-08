@@ -3,7 +3,7 @@
 // procedure matcher the maintenance pass uses (SkillProcedure) delivers it once the latest calls perform enough of its
 // procedure (SkillProcedure.NominatedFloor), and delivers any other active skill whose procedure the calls have begun
 // (just in time) or perform to SkillProcedure.DeliveryFloor. A skill without a signature yet is delivered on the task's
-// words as before (Selection). Measured on the labelled replay: review/feature-audit-20261111/skills-precision-r14.md.
+// words as before (Selection). Measured on the labelled replay.
 // Active skills only, never a revision already present (the retained-context checks in PrepareAsync).
 internal sealed partial class SkillContextSession
 {

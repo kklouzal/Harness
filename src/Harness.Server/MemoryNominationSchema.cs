@@ -1,4 +1,4 @@
-// Schema 42 (round 34, review/feature-audit-20261111/stage1-r34-design.md): Dream stage 1 nominates, the curator decides.
+// Schema 42 (round 34): Dream stage 1 nominates, the curator decides.
 // A Dream row is a `nominate` request with Core-computed evidence provenance and an authority class; historical curated
 // Dream rows keep their stored action. Pages are created in the schema-4 shape (DatabaseInitializer) and converted here,
 // so a fresh database and an upgraded one reach the same catalog.

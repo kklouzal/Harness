@@ -20,7 +20,7 @@ internal static class MemoryWikiHistory
     // change is normally noticed within days. 100 rows per page keep more than three writes a day for the whole month (the
     // curator and consolidation write a page a few times a day at most) and bound a runaway writer to 100 bodies of a page.
     internal const int RetentionDays = 30;
-    // Owner decision 2026-11-15 (review/feature-audit-20261111/stage1-r34-design.md "Owner decisions"): a version still
+    // Owner decision 2026-11-15: a version still
     // holding withdrawn knowledge stays restorable for a week after the withdrawal, then goes.
     internal const int WithdrawnRetentionDays = 7;
     internal const int MaxVersionsPerPage = 100;

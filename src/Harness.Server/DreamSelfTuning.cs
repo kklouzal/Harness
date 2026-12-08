@@ -1,5 +1,4 @@
-// Dreaming's self-tuning start budget (round 45, review/feature-audit-20261111/dream-chunk-r41.md "Self-tuning start
-// budget"). Production cannot measure extraction quality, only whether a chunk drew a valid decision; so this tunes for one
+// Dreaming's self-tuning start budget (round 45). Production cannot measure extraction quality, only whether a chunk drew a valid decision; so this tunes for one
 // thing: fewer full-size generations wasted on a first attempt that is then rejected. It never shrinks a chunk for
 // quality, never below FloorTokens, and never above the provider limit (DreamSizing.PromptTokenCap stays the ceiling).
 //
@@ -24,8 +23,8 @@
 //   same chunks as its memory review and keeps their shared prefix cache; any rejection above the budget stops it.
 internal static class DreamSelfTuning
 {
-    // Below this many source tokens the budget never goes: production reads the common 38-42k-token pages routinely
-    // (dream-chunk-r41.md), so a smaller chunk would be a quality decision this rule may not make.
+    // Below this many source tokens the budget never goes: production reads the common 38-42k-token pages routinely,
+    // so a smaller chunk would be a quality decision this rule may not make.
     internal const int FloorTokens = 32_768;
     internal const int MinRejections = 2;
     internal static readonly TimeSpan Window = TimeSpan.FromDays(7);

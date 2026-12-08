@@ -52,7 +52,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ChannelOutboxLockOrderPostgreSqlCases
     {
-        // The outbox lock order (review/whole-audit-20261106/last.md): the claim's expiry and route settlement each lock every
+        // The outbox lock order: the claim's expiry and route settlement each lock every
         // outbox row they change in id order before changing any, so neither can hold a row while waiting for one the other
         // holds. Three rows a < b < c are written in the order c, b, a, oldest first, as a scan would meet them. With b held
         // elsewhere, each statement waits on b holding a only: c, after b in id order, is still free.
@@ -105,8 +105,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         // Deleting a conversation, or an agent with its conversations, deletes its runs' outbox rows by cascade. The deletion
-        // locks them in id order first (ChannelOutboxStore.LockConversationDeliveryAsync, review/whole-audit-20261106/residual.md,
-        // CH-27). Before, the cascade deleted them run by run: with c's run written first, it held c while waiting on b.
+        // locks them in id order first (ChannelOutboxStore.LockConversationDeliveryAsync).
+        // Before, the cascade deleted them run by run: with c's run written first, it held c while waiting on b.
         [PostgreSqlFact]
         public async Task ConversationAndAgentDeletionLockTheirOutboxRowsInIdOrder()
         {
@@ -155,7 +155,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
 
         // The same order in the voice outbox: the voice claim's recovery of playbacks whose lease ran out, and route
-        // settlement's voice updates, lock the rows they change in id order (review/whole-audit-20261106/D13-last.md). Before,
+        // settlement's voice updates, lock the rows they change in id order. Before,
         // the claim's recovery and settlement each changed the owner's expired playbacks in their own scan order.
         [PostgreSqlFact]
         public async Task VoiceOutboxRecoveryAndRouteSettlementLockTheirRowsInIdOrder()

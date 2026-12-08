@@ -126,7 +126,7 @@ internal static class OwnerDb
     /// A <see cref="ScopeAsync"/> for one statement that a worker's idle pass reads for each owner and whose planning costs
     /// several times its execution. The caller prepares it, and this scope runs it on its generic plan, so a pooled
     /// connection plans it once for every owner: PostgreSQL's own choice (plan_cache_mode auto) keeps planning it again
-    /// for an owner with few rows (review/whole-audit-20261106/last.md). The setting covers every statement in the scope,
+    /// for an owner with few rows. The setting covers every statement in the scope,
     /// so it holds that one statement only.
     /// </summary>
     internal static Task<OwnerTransaction> GenericPlanScopeAsync(string connectionString, Guid ownerUserId, CancellationToken cancellationToken) =>

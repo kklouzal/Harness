@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 13 (subagent teams releases 2 and 3, review/subagents/implementation-r23.md): message kinds and board numbers,
+/// Schema 13 (subagent teams releases 2 and 3): message kinds and board numbers,
 /// board read positions, the delegates flag, implicit waits on children, the nesting and budget settings, the activation
 /// chain and team-turn functions and the wait-for-children trigger. RestoreSchemaTwelveSql is also the release's down-SQL:
 /// it deletes nested members (depth above 1, with their conversations), board posts and their reply deliveries, implicit

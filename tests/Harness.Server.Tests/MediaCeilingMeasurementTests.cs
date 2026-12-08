@@ -10,7 +10,7 @@ namespace Harness.Server.Tests;
 // The milestone E gate (specification 16.3, A68): what one file at the deployment ceiling costs through
 // upload, bytea, a viewed read and a provider request, against the server's 4 GiB memory limit. Explicit
 // opt-in: it allocates gigabytes and writes 256 MiB to the test database. Results go to the file named by
-// HARNESS_MEDIA_CEILING_REPORT, and review/companion-20261102/media-ceiling.md holds the recorded run.
+// HARNESS_MEDIA_CEILING_REPORT.
 public sealed class MediaCeilingMeasurementTests
 {
     private static long ReadStatus(string key)

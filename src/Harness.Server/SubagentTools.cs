@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 
 /// <summary>
-/// The two delegation tools (review/subagents/plan.md section 4, docs/execution.md#subagents): <c>subagent</c> creates
+/// The two delegation tools (docs/execution.md#subagents): <c>subagent</c> creates
 /// and manages members, <c>team</c> messages them and waits for them. Their definitions are sent on every provider
 /// call, so both are kept short and fixed per role (no per-team or per-provider variation, which keeps the cached
 /// prefix valid); together they cost no more per call than the four <c>subagent_*</c> tools they replaced
@@ -34,7 +34,7 @@ internal static partial class SubagentTools
         team (send and board posts need message): ask your parent (to: parent) instead of guessing, then wait; reach siblings by handle; post team-wide findings on the board. No user access or ask_user.
         """;
 
-    // Live runs and the owner's report contents (review/subagents/member-prompt-cost.md, sections 10 and 11): members re-read
+    // Live runs and the owner's report contents: members re-read
     // files after editing them; the report leads with the result and is self-contained, so the parent need not re-read files.
     private const string SystemPromptEnd = """
 
@@ -51,9 +51,9 @@ internal static partial class SubagentTools
     internal static string MemberSystemPrompt(bool delegates) => delegates ? DelegatingSystemPrompt : SystemPrompt;
 
     // No self-evident property descriptions: every token here is paid on every provider call of every agent
-    // (implementation-r1.md, catalogue measurement). Length bounds stay advertised (the chat template drops them).
+    // (catalogue measurement). Length bounds stay advertised (the chat template drops them).
     // A root (or delegating member) manages and messages its members with this one tool: tool-tuning group 7 measured gemma4
-    // routing status, cancel and messages to the wrong tool of a subagent/team pair (review/tool-tuning-20261117/ledger.md).
+    // routing status, cancel and messages to the wrong tool of a subagent/team pair.
     // send, board and wait take the same arguments as team's, with handles for team's to.
     private static readonly JsonElement SubagentInput = JsonSerializer.SerializeToElement(new
     {
@@ -105,7 +105,7 @@ internal static partial class SubagentTools
     // discard_unmerged (docs/design/subagents.md#isolated-worktree-members); chat agents keep the schema above, token for
     // token. The sentence names the one value that matters (shared is the default). How to review and merge an isolated
     // member's branch is in its report, its reminders and the retire refusal, so it is not repeated on every call
-    // (review/subagents/plan-audit-fixes.md, catalogue measurement).
+    // (catalogue measurement).
     internal static readonly HarnessToolDefinition CodingSubagentDefinition = new(SubagentName,
         SubagentDefinition.Description + " isolation worktree: its own branch, for parallel edits.",
         SubagentDefinition.WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" })).InputSchema,

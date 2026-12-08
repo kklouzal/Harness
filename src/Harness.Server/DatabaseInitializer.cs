@@ -2919,7 +2919,7 @@ internal sealed class DatabaseInitializer(
             WHERE status IN ('indeterminate', 'rejected', 'failed');
         -- The referencing side of four foreign keys into runs and messages, for their per-row actions: without them a
         -- deleted run or message scans the whole outbox or wake table (all owners), about 9 ms per run of a conversation
-        -- deletion at 24,000 outbox rows (review/whole-audit-20261106/D13-ch28.md finding 2). source_run_id's other two
+        -- deletion at 24,000 outbox rows. source_run_id's other two
         -- indexes are partial on source_run_sequence, which the key's query does not imply.
         CREATE INDEX IF NOT EXISTS channel_outbox_source_run_idx
             ON channel_outbox (source_run_id) WHERE source_run_id IS NOT NULL;
@@ -3576,8 +3576,8 @@ internal sealed class DatabaseInitializer(
         return 0;
     }
 
-    // The oldest schema this migration converts. Schema 4 removed the code for older shapes (review/whole-audit-20261106/
-    // schema-r2.md S-SCAF), and schema 5's steps assume schema 4's (schema-v5.md), so an older database would be stamped
+    // The oldest schema this migration converts. Schema 4 removed the code for older shapes,
+    // and schema 5's steps assume schema 4's, so an older database would be stamped
     // current while still holding them.
     internal const int OldestMigratableSchemaVersion = 4;
 

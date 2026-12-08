@@ -5,8 +5,8 @@ using System.Text.RegularExpressions;
 internal sealed record SkillWindowSignal(string Kind, string? Name, string? Status, string Text);
 
 // Deterministic skill signals, shared by skill learning and the post-run pass (round 14 design, "Detection"): an error
-// then a fix in a window triggers its evaluation (measured on production windows and the eval set in
-// review/feature-audit-20261111/skills-quality-r14.md); a user message that instructs a method marks a use as corrected.
+// then a fix in a window triggers its evaluation (measured on production windows and the eval
+// set); a user message that instructs a method marks a use as corrected.
 internal static class SkillSignals
 {
     // One window in AuditSampleRate that no detector flags is evaluated anyway, chosen by its job id, so the detectors'

@@ -49,9 +49,9 @@ internal static class MemoryAuthority
     // Whether speaker and observed nominations may change knowledge under the per-block provenance gates
     // (MemoryWikiProvenance.ChangeViolation, round 38). Off: they are add-only, like reported, as round 34 shipped them after
     // GB10 showed an observed report changing a person's preference and profession and every tuned change-review wording
-    // approving a speaker's older claim about another person (review/feature-audit-20261111/stage1-r34-tuning.md). The gates
+    // approving a speaker's older claim about another person. The gates
     // now refuse both in Core; this switches on only after the GB10 re-measurement passes round 34's destructive bars on the
-    // trap fixtures (review/feature-audit-20261111/curator-r38.md). The one switch of that behaviour.
+    // trap fixtures. The one switch of that behaviour.
     internal static readonly bool ProvenanceGatedChange = false;
 
     // May return needs_change in the additive pass, and so reach a change review.

@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// the root answers; then the root resumes a finished member with a follow-up. Opt-in (model calls cost provider time):
 /// the provider is chosen by environment (<see cref="LiveProvider"/>: TensorFold, or a vLLM provider as production configures
 /// Wizards vLLM); exec runs only harmless commands (<see cref="ScenarioRuntime"/>). Prints activations, tool calls and tokens
-/// per conversation for the record (review/subagents/implementation-r1.md). The private schema keeps the workers'
+/// per conversation for the record. The private schema keeps the workers'
 /// every-owner passes (interrupted-run recovery among them) away from other tests.
 /// </summary>
 public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)

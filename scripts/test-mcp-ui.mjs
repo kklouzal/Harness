@@ -2,7 +2,7 @@
 // credentials, prompts and resource counts), the conversation header's MCP panel, and phase M3 in the chat
 // (MCP prompts as slash commands with argument completion, the "Attach MCP resource" picker and Attach on
 // receipts' resource links), in the real App (vite dev server, StrictMode) against a
-// stateful localhost-only fixture of the MCP API (review/mcp-20261026/MCP-DESIGN.md, "Server API"). Never contacts
+// stateful localhost-only fixture of the MCP API. Never contacts
 // a live service or MCP server; every external request fails the run.
 // M2 adds OAuth sign-in (Settings and the header), elicitation cards in the transcript and tool progress in the live tail;
 // window.open is recorded, never followed, and no authorization or elicitation URL is ever requested.

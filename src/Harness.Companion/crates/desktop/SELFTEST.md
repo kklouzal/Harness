@@ -35,7 +35,7 @@ To check by hand, because no program can arrange them:
 ### Results in a VM, to compare with
 
 Measured, not on real hardware: Windows 11 Enterprise Evaluation 26H2, build 26300.9457, under KVM, one 1280x800 output on
-the Microsoft Basic Display Adapter. Logs: `review/companion-20261102/windows-vm/logs/`. Paste and typing in full:
+the Microsoft Basic Display Adapter. Paste and typing in full:
 `INPUT-RATES.md`.
 
 | Check | Result in the VM | What to compare on a real machine |
@@ -95,7 +95,7 @@ output scale has **not** been exercised, nor has a rotated output.
 ## PipeWire without a session manager
 
 Dev-01 has no `wireplumber`, and it was not installed. **Frames arrive without it.** The cause and the fix, from
-evidence (`review/companion-20261102/wayland-no-frames-before-link-fix.log`):
+the recorded evidence:
 
 - With no session manager nothing links the portal's stream: `pw-dump` showed both nodes suspended and no link.
 - The stream cannot link itself on the portal's connection, which hides everything but its own nodes. The attempt

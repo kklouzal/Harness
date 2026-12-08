@@ -3,7 +3,7 @@ import { ApiError } from './appApi.ts'
 import { decodeUploadInventory, MAX_UPLOAD_FILES } from './attachmentUploads.ts'
 import { isOneOf, isRecord } from './jsonValues.ts'
 
-// MCP client (review/mcp-20261026/MCP-DESIGN.md, "Server API"): what the chat needs at first paint —
+// MCP client: what the chat needs at first paint —
 // each conversation's server and tool selection, phase M3's prompts (slash commands), resources
 // (attachments) and completions, elicitation requests and tool progress — plus the decoding rules the
 // lazily loaded MCP modules share: mcpRegistry.ts (Settings → MCP servers, OAuth sign-in, the selection
@@ -12,7 +12,7 @@ import { isOneOf, isRecord } from './jsonValues.ts'
 // contract mismatch is diagnosable and never rendered as partial data.
 
 export const MCP_SERVER_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
-/** `sanitize(server) + "__" + sanitize(tool)`, at most 50 characters (MCP-DESIGN.md Naming). */
+/** `sanitize(server) + "__" + sanitize(tool)`, at most 50 characters. */
 export const HARNESS_NAME_PATTERN = /^[A-Za-z0-9_-]{1,50}$/
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 /** A prompt argument name (server-validated); it is also the `key` of `key=value` in a prompt command. */
@@ -27,7 +27,7 @@ export type McpToolKind = typeof mcpToolKinds[number]
 /** The fixed tool names of Harness's resource tools. */
 const resourceToolNames: Record<Exclude<McpToolKind, 'tool'>, string> = { resource_read: 'harness:read_resource', resource_list: 'harness:list_resources' }
 
-// Contract bounds (MCP-DESIGN.md Storage).
+// Contract bounds.
 export const MCP_MAX_TOOL_DESCRIPTION = 10_000
 // Display and input bounds of this page; the server validates its own limits and reports `field`.
 export const MAX_TOOL_NAME = 256

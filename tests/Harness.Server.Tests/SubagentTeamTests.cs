@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Release 1 of subagent teams (review/subagents/plan.md section 11): activations, resume, messages, waits and retirement.
+// Release 1 of subagent teams: activations, resume, messages, waits and retirement.
 public sealed partial class SubagentStoreTests
 {
     [PostgreSqlFact]
@@ -270,7 +270,7 @@ public sealed partial class SubagentStoreTests
 
     // A retired member never runs again: its conversation's browser sessions are closed when it retires (by the parent's
     // retire, or by the inactivity sweep), through the runtime's ownership catalogue, and no other conversation's are
-    // touched (implementation-r1 O2). With no runtime running, nothing is started to find out.
+    // touched. With no runtime running, nothing is started to find out.
     [PostgreSqlFact]
     public async Task RetiringAMemberClosesItsBrowserSessions()
     {

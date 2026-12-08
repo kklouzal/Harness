@@ -130,8 +130,8 @@ public sealed class DeviceConfirmationTests
         Assert.True(DeviceActionPolicy.TooLongTerminalLine is { RequiresConfirmation: true, OnceOnly: true });
     }
 
-    // A Bash or zsh line that history expansion replaces with text from the shell's history cannot be read before it runs
-    // (review/whole-audit-20261106/residual.md); text Bash leaves alone runs as the policy reads it.
+    // A Bash or zsh line that history expansion replaces with text from the shell's history cannot be read before it runs;
+    // text Bash leaves alone runs as the policy reads it.
     [Theory]
     [InlineData("!!", true)]
     [InlineData("sudo !!", true)]

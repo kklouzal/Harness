@@ -1,6 +1,6 @@
 // The Usage view: provider calls made for an account, their tokens, speed, failures and estimated cost over time, split
 // into the account's own work and the background work Harness does for it (System). Administrators also see every
-// account's totals and the whole Harness. Contract: review/usage-stats-20261207/api.md.
+// account's totals and the whole Harness.
 import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import {

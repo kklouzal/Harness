@@ -1,11 +1,8 @@
 # Subagent teams: as-built design
 
-Status: releases 1-4 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
-schema 11 (release 1), 13 (releases 2 and 3; implementation record
-[`review/subagents/implementation-r23.md`](../../review/subagents/implementation-r23.md)) and 14 (release 4,
-[`review/subagents/implementation-r4.md`](../../review/subagents/implementation-r4.md)), and 15 (plan-conformance audit fixes,
-[`review/subagents/plan-audit-fixes.md`](../../review/subagents/plan-audit-fixes.md)). User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
-implementation record, deviations and measurements: [`review/subagents/implementation-r1.md`](../../review/subagents/implementation-r1.md).
+Status: releases 1-4 of the owner-approved plan (revision 4), schema 11 (release 1), 13 (releases 2 and 3), 14 (release 4)
+and 15 (plan-conformance audit fixes). User-facing behavior: [Subagents](../execution.md#subagents); API:
+[api.md](../api.md#subagent-list).
 
 ## Objective
 
@@ -124,7 +121,7 @@ children's reports is admitted like a message. The team's root lists the whole t
 
 ## Isolated worktree members (release 4, schema 14)
 
-Plan section 6; implementation record [`implementation-r4.md`](../../review/subagents/implementation-r4.md). Source:
+Plan section 6. Source:
 [`SubagentWorktrees.cs`](../../src/Harness.Server/SubagentWorktrees.cs) (schema, team side: retirement disposition, reminders,
 notices, report line) and [`CodingSubagentBranches.cs`](../../src/Harness.Server/CodingSubagentBranches.cs) (git side).
 

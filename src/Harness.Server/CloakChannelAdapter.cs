@@ -63,7 +63,7 @@ internal sealed class CloakAuthenticationRejectedException(string message)
 /// <summary>
 /// What one Cloak attachment download costs the server's memory. SDK 0.7.1 (vendor code, not patched) reads the whole
 /// encrypted body, copies it and decrypts it into a third buffer, so the bridge's peak above idle is at most 32 MiB plus
-/// 6.2 times the file (measured at 1, 25, 64, 128 and 256 MiB: review/whole-audit-20261106/cloak-r6.md). A Cloak
+/// 6.2 times the file (measured at 1, 25, 64, 128 and 256 MiB). A Cloak
 /// reference states no size, so any download may be a file at the ceiling: about 1.58 GiB. Core's copy and the spool
 /// follow that peak, once the bridge has collected its buffers, and cost less.
 /// </summary>

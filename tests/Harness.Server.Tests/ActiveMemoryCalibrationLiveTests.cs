@@ -10,7 +10,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// The calibration harness behind the built-in thresholds (review/active-memory/implementation.md, "Calibration"), opt-in:
+/// The calibration harness behind the built-in thresholds, opt-in:
 /// it seeds a realistic Wiki (tests/fixtures/active-memory-calibration.json plus filler pages to a realistic size) on the test
 /// database, embeds and reranks with the real servers, scores every labelled message, fits each gate to its precision target,
 /// estimates precision by two-fold cross-validation, and measures the no-model latency active memory adds and the passage

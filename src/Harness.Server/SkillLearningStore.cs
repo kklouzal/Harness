@@ -71,7 +71,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             WHERE completed_at IS NOT NULL;
         CREATE INDEX IF NOT EXISTS skill_learning_source_refs ON skill_learning_jobs USING gin((state->'Sources'));
         CREATE INDEX IF NOT EXISTS skill_learning_open_source_refs ON skill_learning_scopes USING gin(open_sources);
-        -- Measured (review/whole-audit-20261028/data.md, C-IDX): the job FK cascade of the terminal purge,
+        -- Measured: the job FK cascade of the terminal purge,
         -- the purge and changed-packet scans of every selection pass, and the scope rotation.
         CREATE INDEX IF NOT EXISTS skill_learning_calls_job_idx ON skill_learning_calls(job_id);
         CREATE INDEX IF NOT EXISTS skill_learning_jobs_terminal_idx ON skill_learning_jobs(updated_at,id)

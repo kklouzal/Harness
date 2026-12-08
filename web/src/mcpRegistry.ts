@@ -12,7 +12,7 @@ import {
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
 
-// The instance's MCP server registry (Settings → MCP servers; MCP-DESIGN.md "Server API"), OAuth sign-in, and the
+// The instance's MCP server registry (Settings → MCP servers), OAuth sign-in, and the
 // conversation selection panel's editing. Loaded with those views, not at first paint; the decoding rules are
 // mcp.ts's.
 
@@ -32,7 +32,7 @@ export type McpTransport = typeof mcpTransports[number]
 const mcpAuthKinds = ['none', 'headers', 'bearer', 'oauth'] as const
 export type McpAuthKind = typeof mcpAuthKinds[number]
 
-// Contract bounds (MCP-DESIGN.md Storage).
+// Contract bounds.
 const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
 const MCP_DEFAULT_CALL_TIMEOUT_SECONDS = 120
 export const MCP_MAX_CALL_TIMEOUT_SECONDS = 900

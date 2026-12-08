@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 11 (subagent teams, review/subagents/implementation-r1.md): team members, messages, waits and the subagent
+/// Schema 11 (subagent teams): team members, messages, waits and the subagent
 /// settings. A schema-10 database migrates in place, its children becoming members that retire once ended, and ends with
 /// the catalog a fresh schema-11 database has. RestoreSchemaTenSql is also the release's down-SQL; it keeps each member's
 /// first run as its schema-10 child task (a member that never started is deleted with its conversation), deletes later

@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Lock-order checks (review/whole-audit-20261106/last.md, CH-25 to CH-28): a statement that may wait on several rows locks
+// Lock-order checks: a statement that may wait on several rows locks
 // them in its table's lock order, so while it waits on a row held elsewhere it holds only rows before that one.
 internal static class LockOrderAssertions
 {

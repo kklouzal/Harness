@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 
 // Model-sized media (specification 16.3): the limit calculation per adapter, the attempts and their
 // floors, and admission through real ffmpeg. The sandbox is not here: tests/Harness.ExecLauncher.Tests
-// covers the launcher root, and review/companion-20261102 records the real sidecar run.
+// covers the launcher root.
 public sealed class MediaLimitsTests
 {
     private const long MiB = 1024 * 1024;

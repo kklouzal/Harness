@@ -1,8 +1,7 @@
 using System.Text.RegularExpressions;
 
 // Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): the contract the view
-// consumes from the packs workstream's project checks (review/project-diagnostics-20261028/ledger.md
-// §A2/§A3), validated at this boundary before anything is cached.
+// consumes from the packs workstream's project checks, validated at this boundary before anything is cached.
 
 /// <summary>
 /// The pack project checks of one execution root (ledger §A3; <see cref="LanguagePackProjectChecks"/>).

@@ -1,5 +1,5 @@
 /// <summary>
-/// The global bound on media held in server memory at once (review/companion-20261102/media-ceiling.md).
+/// The global bound on media held in server memory at once.
 /// One file at the ceiling costs about 770 MiB to upload and 1.5 GiB to view, and an upload also spools
 /// into the 1 GiB memory-backed <c>/tmp</c>, all against a 4 GiB container limit. Without this, four large
 /// files at once could get the server killed with every run on it. A request names its file's size, waits

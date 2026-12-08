@@ -68,8 +68,8 @@ internal static class SystemProjections
             WHERE account.state='active' AND account.id IN (SELECT owner_user_id FROM conversation_wakes WHERE delivered_at IS NULL)
             ORDER BY account.id
             $fn$;
-        -- The same for the background workers that used to open an owner transaction per account on every idle pass
-        -- (review/whole-audit-20261106/schema-v5.md). Each returns a superset of the accounts its worker's pass can find
+        -- The same for the background workers that used to open an owner transaction per account on every idle pass.
+        -- Each returns a superset of the accounts its worker's pass can find
         -- work for, in the account states the worker visits: the goal and index workers start work only for active
         -- accounts; subagent reconciliation and device-job following also settle what a disabled account left.
         CREATE OR REPLACE FUNCTION harness_owners_with_goal_evidence() RETURNS SETOF uuid

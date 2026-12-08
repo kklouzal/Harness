@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Usage statistics read models (docs/usage.md, review/usage-stats-20261207/api.md). Every report reads the hourly
+/// Usage statistics read models (docs/usage.md). Every report reads the hourly
 /// summaries for its totals and charts and the per-call rows only for its recent calls. A person reads their own
 /// usage in their own transaction; an Administrator reads another account's or the whole Harness through the
 /// usage tables' Administrator read policy, in the Administrator's own transaction. The reports hold counts, timings,

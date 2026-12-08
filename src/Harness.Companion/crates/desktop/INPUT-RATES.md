@@ -66,7 +66,7 @@ type` is correctly refused by prevalidation and needs `paste`.
 
 Windows 11 Enterprise Evaluation 26H2, build 26300.9457, under KVM with 8 vCPUs and the Microsoft Basic Display
 Adapter at 1280x800. Host load was 2 to 5 of 16 threads. A VM has no real GPU, so the owner's workstation should
-confirm these. Logs: `review/companion-20261102/windows-vm/logs/`.
+confirm these.
 
 ### Typing
 

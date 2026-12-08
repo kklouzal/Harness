@@ -6,7 +6,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// The relay's cost (ledger review/ssh-20261106, P3): a direct SSH.NET connection against the same local sshd, and
+/// The relay's cost: a direct SSH.NET connection against the same local sshd, and
 /// the production path through the loopback SOCKS5 relay and the sidecar's Unix-socket relay route. Opt-in, because
 /// it measures rather than asserts: HARNESS_SSH_BENCH=1. Results go to the test output.
 /// </summary>

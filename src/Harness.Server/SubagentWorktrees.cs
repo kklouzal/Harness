@@ -5,7 +5,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Schema 14: isolated worktree members (review/subagents/plan.md section 6, release 4; docs/design/subagents.md#isolated-worktree-members).
+/// Schema 14: isolated worktree members (docs/design/subagents.md#isolated-worktree-members).
 /// An isolated member is a coding conversation of its own: its <c>project_branches</c> row names the coding conversation it
 /// was forked from (<c>source_conversation_id</c>), whose branch is its base, its sync source and its merge target. A merge
 /// into the source is a squash (<c>coding_conversations.sync_operation = 'squash'</c>) whose three-way base is the member's

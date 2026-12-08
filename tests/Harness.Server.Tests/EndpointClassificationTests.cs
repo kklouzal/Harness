@@ -10,7 +10,7 @@ namespace Harness.Server.Tests;
 
 // Spec 7.1 and 18: every route on the web host has a deliberate authority, so a new one cannot silently miss its gate.
 // Adding a route fails here until it is listed below. The execution runtime's internal routes are a separate host behind
-// its control token. The lists came from review/multi-user-20261105/inventory/routes-tools.md.
+// its control token.
 public sealed class EndpointClassificationTests
 {
     // Minimal deployment health; no private runtime inventory.

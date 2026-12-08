@@ -1,7 +1,6 @@
 namespace Harness.Server.Tests;
 
 // Restores the schema-55 catalog from schema 56 (usage statistics), the first step of every older restore chain.
-// review/usage-stats-20261207/rollback.sql is the same statement for the operator.
 public static class ProviderCallSchemaRollback
 {
     internal const string RestoreSchemaFiftyFiveSql = HeardPlaybackSchemaRollback.RestoreSchemaFiftySixSql + """

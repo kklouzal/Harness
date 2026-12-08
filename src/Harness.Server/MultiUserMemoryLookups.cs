@@ -1,5 +1,5 @@
 /// <summary>
-/// Memory lookups in multi-user channels (owner decision 2026-11-10, review/whole-audit-20261106/mumemory.md). A multi-user
+/// Memory lookups in multi-user channels (owner decision 2026-11-10). A multi-user
 /// conversation (a multi-user binding's conversation or sub-conversation, and every subagent child of its runs) cannot
 /// retrieve the agent's memory, so the owner's saved facts, Wiki and past conversations cannot reach the other people in
 /// the channel. It still creates memory: memory_edit stays, its messages are indexed and are Dreaming evidence, and the

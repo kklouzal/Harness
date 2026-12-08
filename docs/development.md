@@ -18,7 +18,6 @@
 | `scripts/` | Checked-in native/UI/test-database helpers. |
 | `deploy/` | Compose initialization and site-specific Kubernetes resources/runbook. |
 | `docs/` | Maintained guides and route/configuration references. |
-| `review/` | Historical audits and evidence; not application build input. |
 
 Keep the modular monolith. Consolidate concrete identical policies, not merely similar-looking code with different scope, locks, lifetime, credential or failure semantics. Do not edit third-party packages or delete sparse-reference native/ABI members without verifying their external contract. Runtime providers receive compact component instructions and source data, not the documentation corpus.
 
@@ -54,7 +53,7 @@ The memory curator's operation schema uses `anyOf` for the upsert/delete alterna
 
 `ToolCallNormalizer` admits every foreground call before the tool's own parser, driven only by the advertised schema. It makes unambiguous corrections: an exact JSON literal sent as a string (`"60"`, `"true"`) for a parameter whose schema admits no string; an enum value differing only by case or surrounding whitespace from exactly one advertised value; a declared argument alias (`ToolArgumentAliases`, registered from a tool's `ArgumentAliases` member; alias plus canonical is an error); a near-miss tool name (case, `-`/`_`, plural/singular) of exactly one tool in the caller's role catalog, run only if that tool's parser then accepts the arguments; and `desktop_act` action spellings with one meaning (`DesktopActionAliases`: op `type` with text is `text`, `double_click` is `click` with count 2, `press` of one key is `key_chord`, and a key op's single `key` is `keys`; an action carrying a field the mapped op would ignore, such as `modifiers` on a pressed key or a position to type at, is not mapped), while a spelling with more than one reading is refused, naming the op to use, before any input. Free strings (paths, URLs, commands, content) are never rewritten, and tool parsers stay authoritative for everything else. Each correction adds one `harness_note` (or a trailing line for non-object results) to the model-facing result. `tool_executions.provider_tool_name`/`provider_arguments_json` hold the executed form, which every projection re-parses (for example `ask_user` questions); `provider_received_tool_name`/`provider_received_arguments_json` keep the provider's originals, which replay, compaction and provider translation present, and `provider_correction_note` keeps the note.
 
-`ToolAdvertisingTests` covers every tool's selection example, real parser entry points, HTTP generation/counting equivalence, native adapter definitions, child restrictions and private-stage isolation. These are transport/contract regressions, not proof of live-model preference. For a deployment, compare representative tasks requiring the missing tool with tasks whose answer is already present, using the actual selected model/template. Check correct selection, arguments and outcomes, not indiscriminately higher usage. See the [review index](../review/README.md) for the source-specific audit and execution limits.
+`ToolAdvertisingTests` covers every tool's selection example, real parser entry points, HTTP generation/counting equivalence, native adapter definitions, child restrictions and private-stage isolation. These are transport/contract regressions, not proof of live-model preference. For a deployment, compare representative tasks requiring the missing tool with tasks whose answer is already present, using the actual selected model/template. Check correct selection, arguments and outcomes, not indiscriminately higher usage.
 
 ## Model-facing tool failures
 
@@ -322,9 +321,9 @@ Do not claim a model/provider is current from an archived log, a path is safe fr
 
 The root README contains orientation, quick start and links—not every tool argument, API row, incident and provider investigation. `docs/README.md` is the active index. Keep one home for each contract; link to source for implementation detail. When behavior changes, update the affected guide and API/configuration entry rather than appending another competing work-note document.
 
-Put dated investigations, proposed plans, rollout evidence and raw logs in a separate indexed historical bundle under `review/`. Label baseline, status, whether checks actually ran, and sensitive-data handling. Historical documents are not automatically promotion-ready instructions. Avoid archiving secrets, and do not publish the preserved diagnostic archive without review: existing records may contain private conversation or environment information.
+Keep dated investigations, proposed plans, rollout evidence and raw logs out of the tracked documentation. Historical documents are not promotion-ready instructions. Never commit secrets, and do not publish diagnostic records without review: they may contain private conversation or environment information.
 
-Before publishing documentation changes, verify relative file/heading links, match API rows to their registrations, and check examples against the current source contracts. Keep versioned review results in the [review index](../review/README.md), not as claims about what the current tree has passed. Documentation checks do not replace compilation, database tests, or provider validation.
+Before publishing documentation changes, verify relative file/heading links, match API rows to their registrations, and check examples against the current source contracts. Do not state past review results as claims about what the current tree has passed. Documentation checks do not replace compilation, database tests, or provider validation.
 
 ## Implementation reference
 

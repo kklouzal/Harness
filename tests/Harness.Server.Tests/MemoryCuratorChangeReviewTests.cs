@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// The change review's Core rules (stage1-r34-design.md 7.2, curator-r38.md): block edits, the provenance gates, the
+// The change review's Core rules: block edits, the provenance gates, the
 // derived outcome and the outcome statuses each mode permits.
 public sealed class MemoryCuratorChangeReviewTests
 {

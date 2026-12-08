@@ -65,4 +65,4 @@ active Administrator also reads everyone's ([architecture](architecture.md#priva
 
 `GET /api/usage`, `GET /api/admin/usage[?user=<id>]` and `GET /api/admin/usage/users` take `from` and `to` (ISO
 instants, at most 400 days apart); the first two also take `bucket` (`hour` for at most 7 days, `day`, `week`) and `tz`
-(an IANA zone). The response shape is in [review/usage-stats-20261207/api.md](../review/usage-stats-20261207/api.md).
+(an IANA zone).

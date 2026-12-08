@@ -5,13 +5,13 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 7 (review/whole-audit-20261106/pause.md): runs paused for a provider outage and the outage schedule. A schema-6
+/// Schema 7: runs paused for a provider outage and the outage schedule. A schema-6
 /// database migrates in place and ends with the catalog a fresh schema-7 database has; the pause columns only exist on a
 /// running run, and leaving 'running' ends the pause on every path. RestoreSchemaSixSql is also the release's down-SQL.
 /// </summary>
 public sealed class SchemaVersionSevenPostgreSqlTests
 {
-    // Everything schema 7 added, taken away again: the rollback down-SQL (docs: review/whole-audit-20261106/pause.md).
+    // Everything schema 7 added, taken away again: the rollback down-SQL.
     internal const string RestoreSchemaSixSql = SchemaVersionEightPostgreSqlTests.RestoreSchemaSevenSql + """
         UPDATE harness_schema_version SET version = 6;
         DROP TRIGGER IF EXISTS runs_end_provider_wait ON runs;

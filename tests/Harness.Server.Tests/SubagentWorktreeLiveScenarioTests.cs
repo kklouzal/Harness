@@ -14,8 +14,7 @@ namespace Harness.Server.Tests;
 /// and the other brings the root's branch into its own (<c>git_sync start source: parent</c>), resolves the conflict and is
 /// merged after. Opt-in like <see cref="SubagentLiveScenarioTests"/> (provider chosen by environment:
 /// <see cref="LiveProvider"/>). The requests avoid "in one turn": gemma4 in coding mode emits one call per response and
-/// then re-created the first member to "do it in one turn" (release verification run 4). Prints activations, tokens and every tool call that failed, for the record
-/// (review/subagents/implementation-r4.md, "Release verification").
+/// then re-created the first member to "do it in one turn" (release verification run 4). Prints activations, tokens and every tool call that failed, for the record.
 /// </summary>
 public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
 {

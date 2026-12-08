@@ -1858,7 +1858,7 @@ internal sealed partial class CodingService(
     }
 
     /// <summary>
-    /// The source-branch rule for an isolated member (implementation-r4 O4): its parent's branch moved since the last check
+    /// The source-branch rule for an isolated member: its parent's branch moved since the last check
     /// to a commit of the member's own history (not back to an earlier tip of its own, a restore or rewind), while the parent
     /// conversation did not work at all in that interval (no run, no open terminal), and not by Harness (its reflog entry:
     /// every server move of a branch goes through GitEngine.MoveRefAsync, a user's redo of a rewind among them). Only the

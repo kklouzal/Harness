@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// What a tool result costs the conversation that keeps it (review/feature-audit-20261111/tools.md): a result carries
+// What a tool result costs the conversation that keeps it: a result carries
 // what the call produced, not fields that are null or the same for every call.
 public sealed class ToolResultShapeTests : IDisposable
 {

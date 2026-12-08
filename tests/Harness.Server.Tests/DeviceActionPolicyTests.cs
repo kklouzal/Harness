@@ -1007,7 +1007,7 @@ public sealed class DeviceActionPolicyTests
     // The Windows app-data variables follow the temp variables' rule: not trusted in a command that may set them or with no
     // known working directory (a terminal's later lines), so a delete with them asks. A write with them is also read with
     // their usual values, which they may still hold, and asks when that is a protected file
-    // (review/whole-audit-20261106/residual.md; before, such a write was not placed and ran freely).
+    // (before, such a write was not placed and ran freely).
     [InlineData("pwsh", @"$env:LOCALAPPDATA = 'D:\x'; Remove-Item $env:LOCALAPPDATA\Temp\y", "", "delete")]
     [InlineData("cmd", @"set LOCALAPPDATA=D:\x&& del %LOCALAPPDATA%\Temp\y", "", "delete")]
     [InlineData("pwsh", @"Remove-Item $env:LOCALAPPDATA\Temp\y", null, "delete")]
@@ -1030,8 +1030,8 @@ public sealed class DeviceActionPolicyTests
         Expect(expected, Exec("linux", "bash", command, cwd), command);
 
     [Theory]
-    // An alias runs its text wherever its name is used later, where it is not seen: it is read where it is defined
-    // (review/whole-audit-20261106/residual.md). Its text is analysed, and any text that mentions a recognised command asks,
+    // An alias runs its text wherever its name is used later, where it is not seen: it is read where it is defined.
+    // Its text is analysed, and any text that mentions a recognised command asks,
     // since a later use's words could complete it (alias x=rm).
     [InlineData("linux", "bash", "alias x='rm -rf ~'", "delete+catastrophic")]
     [InlineData("linux", "bash", "alias x=rm", "delete")]
@@ -1044,7 +1044,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", "New-Alias -Name x -Value Stop-Computer -Scope Global", "catastrophic")]
     [InlineData("windows", "pwsh", "Set-Alias x $command", "catastrophic")]
     [InlineData("windows", "pwsh", "Set-Alias x Get-ChildItem", "")]
-    // The Alias: drive defines aliases too (review/whole-audit-20261106/D13-residual.md; before, these ran freely).
+    // The Alias: drive defines aliases too (before, these ran freely).
     [InlineData("windows", "pwsh", "New-Item alias:x -Value Remove-Item", "delete")]
     [InlineData("windows", "pwsh", @"Set-Item -Path Alias:\x -Value rd", "delete")]
     [InlineData("windows", "pwsh", "ni -Path 'alias:off' -Value Stop-Computer", "catastrophic")]
@@ -1052,7 +1052,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", "Set-Item alias:ll Get-ChildItem", "")]
     [InlineData("windows", "cmd", @"doskey x=rmdir /s /q C:\Users\ann\Documents", "delete")]
     [InlineData("windows", "cmd", "doskey ls=dir $*", "")]
-    // BASH_ALIASES assignments define aliases; a change of it that can't be read asks (review/whole-audit-20261106/aliasrun.md).
+    // BASH_ALIASES assignments define aliases; a change of it that can't be read asks.
     [InlineData("linux", "bash", "BASH_ALIASES[x]=rm", "delete")]
     [InlineData("linux", "bash", "BASH_ALIASES[x]='rm -rf ~/Documents'", "delete")]
     [InlineData("linux", "bash", "BASH_ALIASES=([x]=ls)", "catastrophic")]
@@ -1073,7 +1073,7 @@ public sealed class DeviceActionPolicyTests
     [Theory]
     // A use of an alias runs its text: it is read with the text in its place, so an alias of a command runner, a wrapper or a
     // write command asks where its use deletes, writes a protected file or runs a catastrophic command
-    // (review/whole-audit-20261106/aliasrun.md; before, these ran freely).
+    // (before, these ran freely).
     [InlineData("linux", "bash", "alias x='bash -c'; x 'rm -rf ~/Documents'", "delete")]
     [InlineData("linux", "zsh", "alias x='sh -c'\nx reboot", "catastrophic")]
     [InlineData("linux", "bash", "alias x=xargs\necho ~/Documents | x rm -rf", "delete")]

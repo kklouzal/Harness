@@ -1,4 +1,4 @@
-// Dreaming's size policy (round 41, review/feature-audit-20261111/dream-chunk-r41.md). Admission sizes every chunk upfront
+// Dreaming's size policy (round 41). Admission sizes every chunk upfront
 // from exact provider token counts against one limit: the provider's context less the completion allowance and margin,
 // PromptTokenCap, and, after a rejected decision, the stage's narrowed budget. A rejected chunk narrows by its measured
 // size, not its message count: the retry budget is half its source tokens, so every retry is at most half as large; a

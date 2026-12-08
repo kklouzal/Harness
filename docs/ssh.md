@@ -99,7 +99,7 @@ SSH.NET accepts no custom transport, only a proxy, so the server presents the re
 
 A run's tool calls use the run's retained execution lease, as `exec` does. Test takes its own lease. Deployments without owner Pods (Compose) report SSH unavailable.
 
-**Measured cost** (`review/ssh-20261106/relay-benchmark.txt`, loopback sshd, Release build):
+**Measured cost** (loopback sshd, Release build):
 
 - The relay adds about 1.2 ms per connection at p50 (2 ms at p90) to a connect, `true` and close cycle of about 26 ms.
 - Bulk stdout drops from about 337 to about 286 MiB/s.

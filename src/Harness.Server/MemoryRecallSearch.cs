@@ -39,7 +39,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
 
     // current_passages is read three times, so PostgreSQL materializes it: it carries each passage's cosine distance, match
     // and rank (computed once, as before) rather than its vector and tsvector, which at 10,000 passages spilled about 16 MB
-    // to disk and was read back twice (review/whole-audit-20261106/delta-memory-web.md, F7). The literal configuration's
+    // to disk and was read back twice. The literal configuration's
     // vector is computed once per passage (OFFSET 0 keeps it from being inlined into each use).
     internal static string WikiSql(bool literal) => $"""
         WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery({Configuration(literal)}, @tsquery) END AS query),
@@ -142,8 +142,8 @@ internal sealed class MemoryRecallSearch(string connectionString)
                     AND suppression.memory_id IN (am.memory_id, am.source_message_id))
         ), nearest AS MATERIALIZED (
             -- Every current-profile vector of the agent, a long message by its best window, nearest first. Only the vectors
-            -- are read here; the eligibility joins run below for the nearest rows alone (review/active-memory/implementation.md,
-            -- "Recall latency"): exact, and 145 ms instead of 370 ms at 20,000 messages. The excluded conversations (multi-user
+            -- are read here; the eligibility joins run below for the nearest rows alone:
+            -- exact, and 145 ms instead of 370 ms at 20,000 messages. The excluded conversations (multi-user
             -- bindings, subagent children) are left out here already, as the old full scan did, so an agent whose history is
             -- mostly there neither scores those vectors nor checks those rows one by one.
             SELECT memory_id, max(cosine) AS cosine

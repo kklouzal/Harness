@@ -5,7 +5,7 @@ namespace Harness.Server.Tests;
 
 public sealed class SubagentToolsTests
 {
-    // The member block byte for byte (it is in every member's cached prefix; review/subagents/member-prompt-cost.md, section 10):
+    // The member block byte for byte (it is in every member's cached prefix):
     // the environment facts the live runs showed members need, one text per depth class.
     [Fact]
     public void TheMemberBlocksArePinned()
@@ -63,8 +63,8 @@ public sealed class SubagentToolsTests
         Assert.DoesNotContain(SubagentTools.TeamName, ChannelToolSwitches.Names);
     }
 
-    // The schema-10 catalogue's four delegation tools, frozen: the per-call budget the team tools must not exceed
-    // (review/subagents/plan.md section 4). Measured on the serialized chat request, which is what a provider tokenizes.
+    // The schema-10 catalogue's four delegation tools, frozen: the per-call budget the team tools must not exceed.
+    // Measured on the serialized chat request, which is what a provider tokenizes.
     // The schema-10 child's ask_user description (its schema was the parent's).
     internal const string ScheduleTenChildAskUserDescription =
         "Report a blocking choice or missing authorization to the parent as one structured question (2..12 " +
@@ -182,8 +182,8 @@ public sealed class SubagentToolsTests
         // member's tool.
         var after = ToolBytes([SubagentTools.SubagentDefinition]);
         Assert.True(after <= before, $"subagent serializes to {after} bytes; the four subagent_* tools took {before}.");
-        // The board and nesting added nothing for an agent that never delegates (measured in tokens on GB10:
-        // implementation-r23.md section 4).
+        // The board and nesting added nothing for an agent that never delegates (measured in tokens on
+        // GB10).
         var releaseOne = ToolBytes(ReleaseOneDelegationTools);
         Assert.True(after <= releaseOne, $"subagent serializes to {after} bytes; release 1's took {releaseOne}.");
         // The whole root catalogue therefore does not grow either; a child's has team and no longer ask_user.

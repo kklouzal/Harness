@@ -846,7 +846,7 @@ async fn a77_a_stop_the_disk_refused_is_said_plainly_and_saved_when_it_can_be() 
 }
 
 /// A connection clears the errors that came before it, but not one another operation records while it is being made:
-/// that one is still the latest (D13-sweep residual 3).
+/// that one is still the latest.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a77_a_stop_the_disk_refused_during_a_handshake_stays_the_last_error() {
@@ -1226,7 +1226,7 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert!(refused.retryable, "the model can wait this out");
 
     app.config.update(|c| c.companion_url_moved_at -= 2 * 3600).unwrap();
-    // Seen once under load and not explained (review/whole-audit-20261106/D13-sweep.md residual 1): say what the device was doing.
+    // Seen once under load and not explained: say what the device was doing.
     let Some(mut through_new) = harness.session_within(Duration::from_secs(30)).await else {
         panic!("no session through the moved address within 30 seconds; the device's diagnostics:\n{}", app.diagnostics_text());
     };

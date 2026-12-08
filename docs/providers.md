@@ -94,7 +94,7 @@ A terminal turn whose whole content is tool-call markup naming an advertised too
 
 ### Tool advertisements
 
-Every tool Harness defines stays within 640 tokens of tool advertisement: its name, description and parameter schema as the model receives them. That list is rendered once, at the start of the prompt, so it sits in the cached prefix. A tool that needs more is doing several jobs and is split, as the Playwright tools were. Tests enforce the budget as 2,560 serialized bytes per tool: 640 tokens at 4 bytes each, which stays under 640 tokens at the densest ratio measured with TensorFold's tokenizer (4.05 bytes per token). MCP tools are not Harness's to rewrite and are outside this budget. Descriptions are measured, not guessed: `review/tool-calling-20261030/RESULTS.md` records the benchmark behind them.
+Every tool Harness defines stays within 640 tokens of tool advertisement: its name, description and parameter schema as the model receives them. That list is rendered once, at the start of the prompt, so it sits in the cached prefix. A tool that needs more is doing several jobs and is split, as the Playwright tools were. Tests enforce the budget as 2,560 serialized bytes per tool: 640 tokens at 4 bytes each, which stays under 640 tokens at the densest ratio measured with TensorFold's tokenizer (4.05 bytes per token). MCP tools are not Harness's to rewrite and are outside this budget. Descriptions are measured, not guessed.
 
 ### Leaked reasoning and control-token markup
 
@@ -622,7 +622,7 @@ Goal observation terminates through `submit_goal_delta`. While supported current
 
 Some engines treat named function choice or strictness as advisory. Harness still validates the returned arguments; a declared request capability does not guarantee model quality or grammar enforcement. The goal observer permits at most two corrective continuations shared by eligible submission/proposal errors. Its at-most-two nonterminal summary requests per evidence batch are separate, but use the same observation deadline. Skill learning likewise returns recoverable submission/validation failures as paired tool errors, within its remaining three-call stage allowance for the current evidence snapshot and one provider deadline per correction sequence. Every correction is recounted and admitted against foreground activity. Capacity declines, source races, incomplete output, and transport failures do not trigger semantic correction. Missing calls cannot receive a fabricated tool result.
 
-Current operational diagnostics exclude arbitrary model/provider bodies. For parser incompatibility, inspect the pinned adapter contract and effective server configuration. Historic Qwen/Gemma whitespace, thinking, schema and parser investigations are available in the [archive](../review/documentation-history/README.md), not active instructions to change a live engine blindly.
+Current operational diagnostics exclude arbitrary model/provider bodies. For parser incompatibility, inspect the pinned adapter contract and effective server configuration.
 
 ## Removing a provider
 
@@ -744,5 +744,3 @@ It has its own dynamic app registration, account/workspace grant, stable host ID
 protected token ownership and refresh lifecycle. This release retains the existing
 native Codex sign-in contract. It does not reuse native credentials as a direct
 Responses bearer provider or claim Kubernetes hosting eligibility from the VM guide.
-See the [dated primary-source investigation](../review/subscription-provider-auth-20261011/openai-subscription-research.md)
-for preview limits and unresolved deployment qualification.

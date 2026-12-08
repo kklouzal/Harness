@@ -8,9 +8,8 @@ namespace Harness.Server.Tests;
 // Opt-in diagnostic: replays an exported transcript history (runs, user messages, tool calls, skills, deliveries; JSON
 // lines in HARNESS_TEST_SKILL_REPLAY_DIR, exported read-only and never committed) through the procedure matcher and
 // relevance selection, and writes the candidate pool to label and, when labels.jsonl exists there, the measured
-// recurrence recall and delivery precision/recall (review/feature-audit-20261111/skills-delivery-r14.md), the per-pair
-// candidate features and the current delivery policy's firings and boundary cost
-// (review/feature-audit-20261111/skills-precision-r14.md).
+// recurrence recall and delivery precision/recall, the per-pair
+// candidate features and the current delivery policy's firings and boundary cost.
 public sealed class SkillReplayTests(ITestOutputHelper output)
 {
     private sealed record Run(Guid Id, Guid Conversation, DateTimeOffset Created, string Task, List<SkillToolStep> Steps,
@@ -187,7 +186,7 @@ public sealed class SkillReplayTests(ITestOutputHelper output)
         if (File.Exists(labelsPath)) Report(directory, pairs, policy, Lines(labelsPath).ToArray());
     }
 
-    // Candidate-evaluation features per (skill, run) pair (review/feature-audit-20261111/skills-precision-r14.md): where
+    // Candidate-evaluation features per (skill, run) pair: where
     // the full run's match ends, how the match of the calls so far grows boundary by boundary, where the just-in-time
     // prefix holds and with what evidence, and how each failed call matches the skill's error terms.
     private static JsonObject Features(Skill skill, Run run, SkillProcedureMatch full)

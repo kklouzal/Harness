@@ -8,12 +8,12 @@ namespace Harness.Server.Tests;
 /// The per-call prompt tokens of the real foreground catalogue with the two team tools against the same catalogue with the
 /// four schema-10 tools, counted by a live TensorFold tokenizer (its exact /v1/tokenize over the chat request Harness sends).
 /// Opt-in: set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL. Prints the counts (and appends them to
-/// HARNESS_TEST_SUBAGENT_RECORD when set) for the record
-/// (review/subagents/implementation-r1.md); the offline byte guard is SubagentToolsTests.DelegationToolsCostNoMoreThanTheFourTheyReplaced.
+/// HARNESS_TEST_SUBAGENT_RECORD when set) for the record;
+/// the offline byte guard is SubagentToolsTests.DelegationToolsCostNoMoreThanTheFourTheyReplaced.
 /// </summary>
 public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
 {
-    // gemma4-26b-a4b on TensorFold (review/subagents/plan-audit-fixes.md).
+    // gemma4-26b-a4b on TensorFold.
     private const int CodingRootRecordedDelta = 16;
 
     [Fact]
@@ -42,7 +42,7 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         Assert.True(rootAfter <= rootReleaseOne, $"The root catalogue grew from {rootReleaseOne} (release 1) to {rootAfter} tokens.");
     }
 
-    // Release 4 (implementation-r4.md): isolated worktrees change only coding catalogues. Agents without a coding worktree keep
+    // Release 4: isolated worktrees change only coding catalogues. Agents without a coding worktree keep
     // their lists (SubagentWorktreeToolTests asserts identity); this counts what the coding variants cost per call.
     [Fact]
     public async Task IsolatedWorktreesChangeOnlyCodingCatalogues()
@@ -62,7 +62,7 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         Assert.Equal(await Count(HarnessToolCatalog.All), chat);
     }
 
-    // The plan-conformance audit (review/subagents/plan-audit-fixes.md): every catalogue variant against its schema-10
+    // The plan-conformance audit: every catalogue variant against its schema-10
     // counterpart (the four subagent_* tools, the schema-10 child ask_user text, the plain git tools). Plan section 4: an
     // agent that never delegates pays no more per call than at schema 10, coding roots included.
     [Fact]
@@ -89,12 +89,12 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         var chat = counts.Single(item => item.Name == "chat root");
         Assert.True(chat.Count <= chat.Ten, $"The chat root catalogue costs {chat.Count} tokens per call; schema 10's cost {chat.Ten}.");
         // A coding root pays for the four isolated-worktree properties (subagent isolation and discard_unmerged, git_inspect
-        // ref, git_sync source) and one sentence: the recorded remaining delta (plan-audit-fixes.md), which must not grow.
+        // ref, git_sync source) and one sentence: the recorded remaining delta, which must not grow.
         var coding = counts.Single(item => item.Name == "coding root");
         Assert.True(coding.Count - coding.Ten <= CodingRootRecordedDelta,
             $"The coding root catalogue costs {coding.Count} tokens per call, {coding.Count - coding.Ten} more than schema 10's {coding.Ten}.");
     }
-    // The fixed parts of a coding agent's first provider call besides the transcript (review/subagents/member-prompt-cost.md):
+    // The fixed parts of a coding agent's first provider call besides the transcript:
     // each system block alone, and each catalogue with the optional tool groups an owner's installation can add.
     [Fact]
     public async Task CodingFirstCallParts()

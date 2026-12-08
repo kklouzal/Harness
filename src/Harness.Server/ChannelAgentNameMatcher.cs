@@ -21,7 +21,7 @@ internal static class ChannelAgentNameMatcher
     /// </summary>
     /// <param name="speech">The text is a speech-to-text transcript. A word the transcript misheard for a one-word
     /// name (<see cref="IsSpeechVariant"/>: "Gladia", "Laudia" or "Baudia" for "Claudia") also calls the agent when it is
-    /// used as a call; it never counts as a mention. Round 35 (review/feature-audit-20261111/audience-r35.md) measured it on
+    /// used as a call; it never counts as a mention. Round 35 measured it on
     /// the voice corpus: every such word found in about 39,000 lines was the agent's name.</param>
     internal static ChannelNameUse Classify(string transcript, string agentName, bool speech = false)
     {

@@ -388,8 +388,8 @@ public sealed class SkillStorePostgreSqlTests
     }
 
     // A privacy withdrawal cancels the active runs of every scope the skill reached in the order every multi-run cancellation
-    // locks runs (created_at, id: route settlement, account cancellation; review/whole-audit-20261106/D13-ch28.md residual
-    // R1), so two of them over common runs wait instead of deadlocking. The runs' ids are in the reverse of their creation
+    // locks runs (created_at, id: route settlement, account cancellation),
+    // so two of them over common runs wait instead of deadlocking. The runs' ids are in the reverse of their creation
     // order, so an id-order withdrawal holds the newest run while it waits for the middle one.
     [PostgreSqlFact]
     public async Task PrivacyWithdrawalCancelsRunsInTheirCreationOrder()

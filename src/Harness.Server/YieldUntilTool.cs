@@ -15,7 +15,7 @@ internal static class YieldUntilTool
 
     // An explicit RFC 3339 numeric offset names exactly one instant. A time without Z or an offset is read on the
     // instance's clock (InstanceTimeZone.TryParseWallClock): gemma4 writes the digits its status snapshot shows, and
-    // wrote them with a Z while the parameter asked for UTC (tools.md, Round 3).
+    // wrote them with a Z while the parameter asked for UTC.
     private static readonly string[] OffsetTimestampFormats =
     [
         "yyyy-MM-dd'T'HH:mm:sszzz",

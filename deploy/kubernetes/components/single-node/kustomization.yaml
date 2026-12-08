@@ -10,8 +10,8 @@ patches:
   - path: proxies.yaml
   - path: server.yaml
   # The proxies' front door is this node's address (hostPorts), which Cilium sees as the host entity, not a CIDR:
-  # the server may not reach them there either (base/network-policy.yaml; measured on the VM with exactly this rule,
-  # review/k3s-installer-20261208/design.md). The API server on 6443 stays reachable.
+  # the server may not reach them there either (base/network-policy.yaml; measured on the VM with exactly this rule).
+  # The API server on 6443 stays reachable.
   - target:
       kind: CiliumNetworkPolicy
       name: harness-server-egress

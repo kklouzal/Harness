@@ -732,8 +732,8 @@ internal static class ManagedAttachmentRetirements
     // intent may be released for a later attempt: no rename was issued, or the rename failed definitely
     // (WorkspaceFileSystem.IsDefiniteRenameFailure) and, after asking a share's server for fresh attributes, the quarantine
     // holds nothing and the original's path still names the entry it named just before, unchanged (EntryIdentity: an
-    // agent's replacement is another inode). Both are needed, because neither sees a move on every share (measured in
-    // review/whole-audit-20261106/D13-r12.md): an NFSv4.2 client may keep answering the quarantine lookup from its own
+    // agent's replacement is another inode). Both are needed, because neither sees a move on every share, as
+    // measured: an NFSv4.2 client may keep answering the quarantine lookup from its own
     // cache, but reports the moved inode's new change time; an SMB client asks the server for both names, but Samba reports
     // the modification time as the change time, which a rename leaves alone. Anything else throws and the intent stays:
     // capture_unconfirmed until an operator reconciles, because the move may have happened.

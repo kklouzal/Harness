@@ -1,5 +1,5 @@
 {
- "description": "Active memory calibration set: a fictional owner's Memory Wiki and labelled messages. A message is relevant to the listed page paths; an empty list means no saved memory should be injected. Written for review/active-memory/implementation.md.",
+ "description": "Active memory calibration set: a fictional owner's Memory Wiki and labelled messages. A message is relevant to the listed page paths; an empty list means no saved memory should be injected.",
  "pages": [
   {
    "path": "people/sam",

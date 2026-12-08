@@ -23,7 +23,7 @@ internal sealed partial class ActiveMemoryService(
     internal const string BlockOpen = "[Harness active memory]";
     internal const string BlockClose = "[/Harness active memory]";
     // The reranker scores only the top few fused candidates: on the deployed GPU each 300-600-character passage costs about
-    // 30 ms, and the no-model path must add under 200 ms at p95 (review/active-memory/implementation.md, "Latency").
+    // 30 ms, and the no-model path must add under 200 ms at p95.
     internal const int RerankDepth = 4;
     internal const int SummarizerCompletionTokens = 120;
     private const int SummarizerResponseBytes = 16_384;

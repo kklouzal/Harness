@@ -164,6 +164,6 @@ Companion routes answer the contract's error body, `{ "code", "message", "retrya
 
 ## Verification
 
-See [Development](development.md#verification). The admission and rotator proofs against a real cluster are in [`review/companion-20261102`](../review/companion-20261102/ledger.md).
+See [Development](development.md#verification).
 
 [Documentation index](README.md)

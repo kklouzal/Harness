@@ -787,8 +787,7 @@ internal sealed class RunWorker(
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, deletingAgents ?? []);
         command.Parameters.AddWithValue("deleting_roots",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, deletingConversationRoots ?? []);
-        // Prepared: PostgreSQL then keeps its generic plan instead of planning the claim (2 ms) at every attempt
-        // (review/whole-audit-20261106/last.md).
+        // Prepared: PostgreSQL then keeps its generic plan instead of planning the claim (2 ms) at every attempt.
         await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)

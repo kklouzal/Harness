@@ -1021,8 +1021,8 @@ internal sealed class ChannelVoiceOutboxWorker(
     // the previous segment's audio, and never more than the maximum.
     internal const int MaximumSegmentCharacters = 600;
     internal const double SegmentSynthesisShare = 0.6;
-    // Until a reply has measured its own: the 95th percentile of this deployment's history
-    // (review/feature-audit-20261111/evidence/voice-pause-replay), and a short audio length per character.
+    // Until a reply has measured its own: the 95th percentile of this deployment's history,
+    // and a short audio length per character.
     internal const double AssumedSynthesisMsPerCharacter = 34;
     internal const double AssumedAudioMsPerCharacter = 54;
     /// <summary>Silence between two parts of one reply, measured by the bridge, above which the pause counts as audible.</summary>

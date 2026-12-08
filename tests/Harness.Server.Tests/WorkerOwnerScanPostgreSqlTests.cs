@@ -112,7 +112,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         Assert.InRange(waiting.Delay, TimeSpan.FromSeconds(3) - TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(3));
     }
 
-    // Schema 5's listers (review/whole-audit-20261106/schema-v5.md): the goal-pending, memory-index, subagent and device-job
+    // Schema 5's listers: the goal-pending, memory-index, subagent and device-job
     // passes visit only the owners these name. Each names every owner its pass can find work for, in the account states
     // that pass serves, and no idle owner.
     [PostgreSqlFact]
@@ -170,7 +170,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
     }
 
     // The cron and wake schedule reads, which every idle pass runs for each owner, plan once per pooled connection and run on
-    // that generic plan for every owner (review/whole-audit-20261106/last.md): PostgreSQL's own choice kept planning them
+    // that generic plan for every owner: PostgreSQL's own choice kept planning them
     // again for each owner with few rows, and planning cost more than running them.
     [PostgreSqlFact]
     public async Task IdleScheduleReadsRunOnOneGenericPlanForEveryOwner()
@@ -213,7 +213,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         await connection.CloseAsync();
 
         // The generic plans end with the scope's transaction, failed or not: the pool's one connection then plans as
-        // before, with no owner (review/whole-audit-20261106/D13-last.md).
+        // before, with no owner.
         await using (var failing = await OwnerDb.GenericPlanScopeAsync(configuration.GetConnectionString("Postgres")!, owners[0], token))
         {
             await using var failure = new NpgsqlCommand("SELECT 1 / 0", failing.Connection);

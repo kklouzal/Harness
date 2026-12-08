@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Releases 2 and 3 of subagent teams (review/subagents/plan.md section 11, review/subagents/implementation-r23.md): siblings,
+// Releases 2 and 3 of subagent teams: siblings,
 // the board and its digests, budgets, nesting, recursive cancellation, the team cap, the root's Stop and the token budget.
 public sealed partial class SubagentStoreTests
 {
@@ -139,7 +139,7 @@ public sealed partial class SubagentStoreTests
                 new(page.Items[2].CreatedAt, page.Items[2].Id), f.Token))!;
             Assert.Equal(["task", "message"], older.Items.Select(item => item.Kind));
             // Messages created at the same instant are ordered by id: a page before one of them still reads the others
-            // before it, and never the ones after it (implementation-r23 O10).
+            // before it, and never the ones after it.
             await f.Execute("UPDATE team_messages SET created_at=(SELECT created_at FROM team_messages WHERE id=@first) WHERE team_conversation_id=@conversation",
                 ("first", page.Items[0].Id));
             var tied = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, null, f.Token))!.Items;

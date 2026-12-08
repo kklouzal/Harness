@@ -39,10 +39,4 @@ The implementation specifications behind the larger features, with their decisio
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) retains its deployment-specific paths and examples. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
 
-## Historical material
-
-The [documentation archive](../review/documentation-history/README.md) contains the original README, all former `docs/` files, raw evidence, and the previous Kubernetes README. Its catalogue records original paths and hashes. It includes superseded plans and intermediate failures as well as successful records; none is a current deployment instruction merely because it exists.
-
-Keep future incident logs and work ledgers out of this active guide tree. Update the relevant guide when behavior changes, record operational evidence separately, and link the two only where the historical record explains a current limitation.
-
 [Project README](../README.md)

@@ -516,7 +516,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
     [PostgreSqlFact]
     public async Task AttachFileHoldsTheFileUnderTheMediaMemoryBudget()
     {
-        // review/whole-audit-20261106 C-AT-2: attach_file held files of up to 256 MiB in memory outside the budget
+        // attach_file held files of up to 256 MiB in memory outside the budget
         // that bounds uploads and views together.
         await using var fixture = await Fixture.CreateAsync("tool");
         var gate = new MediaMemoryGate(budgetBytes: 1024 * 1024, maximumWaiters: 0);
@@ -541,7 +541,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
     [PostgreSqlFact]
     public async Task AttachFileRefusesALargeNonMediaFileBeforeReadingIt()
     {
-        // review/whole-audit-20261106 C-AT-2: a file over 25 MiB whose head is not media was read whole (up to
+        // A file over 25 MiB whose head is not media was read whole (up to
         // 256 MiB) before the content-decided limit refused it; the upload endpoint checks the head first.
         await using var fixture = await Fixture.CreateAsync("tool");
         var gate = new MediaMemoryGate();

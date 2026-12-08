@@ -5,7 +5,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 6 (review/whole-audit-20261106/audiogen.md): the music and sound-effect generation defaults. A schema-5 database
+/// Schema 6: the music and sound-effect generation defaults. A schema-5 database
 /// migrates in place, keeps its defaults, and ends with the catalog a fresh schema-6 database has; the new defaults name
 /// shared providers only and never appear on a private row.
 /// </summary>

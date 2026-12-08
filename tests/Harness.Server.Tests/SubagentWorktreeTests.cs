@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Release 4 of subagent teams (review/subagents/plan.md section 6; docs/design/subagents.md#isolated-worktree-members):
+// Release 4 of subagent teams (docs/design/subagents.md#isolated-worktree-members):
 // isolated worktree members against the test database and real git through the managed sandbox path.
 public sealed partial class SubagentStoreTests
 {
@@ -199,7 +199,7 @@ public sealed partial class SubagentStoreTests
 
     // Shared members at any depth work in the nearest worktree owner up their parent chain: the root for shared members of
     // shared members (depths 1-3), an isolated member for its own shared child. Their coding block (overlay) and coding
-    // catalogue name the same owner ExecutionRootResolver resolves (review/subagents/member-prompt-cost.md).
+    // catalogue name the same owner ExecutionRootResolver resolves.
     [PostgreSqlFact]
     public async Task SharedMembersCodeInTheNearestWorktreeOwnersWorktreeAtAnyDepth()
     {
@@ -774,7 +774,7 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    // The source-branch guard rule (implementation-r4 O4): a member's raw git that moves its parent's branch to one of its
+    // The source-branch guard rule: a member's raw git that moves its parent's branch to one of its
     // own commits is reported, while the parent was not working, until the branch is put back. The parent's own commits, a
     // move back (a restore), and any move while the parent works are not the member's.
     [PostgreSqlFact]

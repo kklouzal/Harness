@@ -181,7 +181,7 @@ public sealed class CodingContractTests
     }
 
     // Every variant of the coding block byte for byte: it is part of every coding agent's cached prefix and token count on every
-    // call (review/subagents/member-prompt-cost.md), so any change to it is deliberate and re-measured.
+    // call, so any change to it is deliberate and re-measured.
     [Fact]
     public void TheCodingBlockTextsArePinned()
     {

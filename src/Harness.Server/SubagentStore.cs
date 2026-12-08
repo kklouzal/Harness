@@ -4,7 +4,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Subagent teams (review/subagents/plan.md; docs/design/subagents.md, docs/execution.md#subagents). A member (team_members) is one
+/// Subagent teams (docs/design/subagents.md, docs/execution.md#subagents). A member (team_members) is one
 /// child agent, at a depth below the team's root (a member below the nesting limit creates members of its own); each of
 /// its runs is an activation (subagent_tasks, keyed by the child run's id), which owns that run's delegation authority,
 /// report and cleanup settlement as one delegation always did. Members are started, resumed and asked through agent

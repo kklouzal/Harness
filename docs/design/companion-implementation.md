@@ -2,7 +2,7 @@
 
 **Purpose:** Implement native Windows and Linux companions that connect outbound to their parent Harness, run tools on the user's computer as selectable **nodes**, and keep their identity, trust and own software current with minimal user intervention. macOS is deferred; see [Appendix A](#appendix-a-macos-deferred) for what keeps it easy to add.
 
-**Status:** Reconciled on 2026-11-02 against Harness source `6810b900` and the live deployment, using the owner's decisions recorded in section 1.1. Audit record: `review/companion-20261102/spec-audit.md`. Section 24 lists what still needs the owner and what has not been verified. Each milestone 0 gate in section 20 must pass before work depends on it.
+**Status:** Reconciled on 2026-11-02 against Harness source `6810b900` and the live deployment, using the owner's decisions recorded in section 1.1. Section 24 lists what still needs the owner and what has not been verified. Each milestone 0 gate in section 20 must pass before work depends on it.
 
 **Normative language:** MUST identifies a required behavior. SHOULD identifies a default that may change only for a documented technical reason. Numbers in the defaults table are chosen product defaults, not requirements imposed by TLS or model providers.
 
@@ -1596,7 +1596,7 @@ Complete dependency-ordered milestones; retain one canonical implementation.
 
 ### Milestone 0 — Proofs before dependence
 
-Each is a real demonstration, recorded under `review/`. Those that touch the cluster use a temporary namespace or host, need the owner's authorization, and are cleaned up afterwards.
+Each is a real, recorded demonstration. Those that touch the cluster use a temporary namespace or host, need the owner's authorization, and are cleaned up afterwards.
 
 - cert-manager v1.20.2 signs a P-256 CSR with a URI SAN through a CA Issuer. The leaf has the requested usages, and `AlreadyExists` on a repeated name behaves as section 5.2 assumes.
 - The admission policy refuses every out-of-profile request from the ServiceAccount.
@@ -1839,7 +1839,7 @@ Defaults the owner may override at any time: 7-day retention for Harness copies 
 
 ### 24.2 Not yet verified
 
-- Every item in milestone 0, including cert-manager's behavior with a URI SAN and as a cross-signer, NGINX's verification and reload behavior, Wayland, and the helper. Their design comes from documentation and source reading, not a run. Results go in `review/companion-20261102/ledger.md`.
+- Every item in milestone 0, including cert-manager's behavior with a URI SAN and as a cross-signer, NGINX's verification and reload behavior, Wayland, and the helper. Their design comes from documentation and source reading, not a run.
 - R1–R19 and the platform API claims in sections 11 and 14. Nothing has run on Windows or a Linux desktop for this feature.
 - Whether ingress-nginx v1.15.1 is the last upstream release. Sources say there have been no releases since March 2026, but none names the tag.
 - Per-provider media limits. Most are expected to start at the 25 MiB default until a real limit is known or set.

@@ -103,7 +103,7 @@ public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
                     && relation.GetString() == "agent_memory_embedding_chunks").ToArray();
             Assert.NotEmpty(chunkScans);
             // Each chunk is compared at most once per search, whether the plan reads the agent's chunks in one pass or looks
-            // them up by source (review/active-memory/implementation.md, "Recall latency"), and nothing spills to disk.
+            // them up by source, and nothing spills to disk.
             Assert.InRange(chunkScans.Sum(node => node.GetProperty("Actual Rows").GetDouble() * node.GetProperty("Actual Loops").GetDouble()),
                 0, sources + HarnessProviderLimits.MaxEmbeddingChunks - 2);
             Assert.All(Walk(plan.RootElement[0].GetProperty("Plan")), node =>

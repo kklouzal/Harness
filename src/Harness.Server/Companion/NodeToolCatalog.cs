@@ -117,7 +117,7 @@ internal static class NodeTools
         return true;
     }
 
-    // gemma4 omitted from_node/to_node and listed before copying (review/tool-tuning-20261117/ledger.md, group 8):
+    // gemma4 omitted from_node/to_node and listed before copying (tool tuning group 8):
     // advertising all four as required and naming the directions moved it; the parser still defaults an omitted node.
     private static HarnessToolDefinition CopyDefinition() => new(CopyName,
         "Copy one file from one node to another: from your Harness workspace to a user's device, from a device into the " +

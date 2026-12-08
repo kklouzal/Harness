@@ -209,14 +209,14 @@ public sealed class ChannelMultiUserTests
         Assert.Equal("Agent prompt.\n\n" + VoiceChannel.PromptBlock,
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null, voiceChannel: true));
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
-        // Byte-pinned: the wording was benchmarked on gemma4 as complete turns (review/feature-audit-20261111/tools.md,
-        // "Round 2, continued"); any other wording needs that measurement again.
+        // Byte-pinned: the wording was benchmarked on gemma4 as complete turns;
+        // any other wording needs that measurement again.
         Assert.Equal("[Harness voice channel]\nThis is a voice channel: everything you write is read aloud by text-to-speech. Write " +
             "the way a person talks, in plain sentences. Never write asterisks, bullets, numbered lists, headings, tables, code " +
             "blocks, emoji or links: they are read out as noise. Say steps and items in sentences (first, then, after that), and " +
             "say code or commands in words. Keep answers short, and offer to go on if there is more.\n[/Harness voice channel]",
             VoiceChannel.PromptBlock);
-        // Byte-pinned too: measured as the voice block's last sentence (review/prefix-echo-20261117/ledger.md, round 2).
+        // Byte-pinned too: measured as the voice block's last sentence.
         Assert.Equal("[Harness voice channel]\nThis is a voice channel: everything you write is read aloud by text-to-speech. Write " +
             "the way a person talks, in plain sentences. Never write asterisks, bullets, numbered lists, headings, tables, code " +
             "blocks, emoji or links: they are read out as noise. Say steps and items in sentences (first, then, after that), and " +

@@ -486,7 +486,7 @@ internal sealed class SkillLearningWorker(
 
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
-        // Measured on gemma4-26b-a4b with production windows (review/feature-audit-20261111/skills-quality-r14.md).
+        // Measured on gemma4-26b-a4b with production windows.
         instruction = "Discover up to four routines worth a skill: a reusable method of at least two concrete actions, shown by tool or job results in the evidence together with its outcome, that a capable agent reading the tool descriptions would not already follow: a failure diagnosed and fixed, a tool limit or constraint worked around, or a non-obvious technique. A method that failed and was then corrected, or that the user corrected, is the strongest signal. Name each routine as a class of task that applies on other projects and classify it with kind honestly. " + NotSkillsFor(state.Flag) + " When the evidence holds none, return routines:[] and unresolved:[]. Carry up to four concise unresolved needs only for a promising procedure whose essential steps or outcome evidence are still missing, never for the meaning or intent of a chat message; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them." + FlagNote(state.Flag, state.Note),
         sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
         unresolved = state.Unresolved.Select(references.Project).ToArray(),
@@ -911,7 +911,7 @@ internal sealed class SkillLearningWorker(
     // Rewording, not a change: the item's words are largely the same (Jaccard similarity of its word sets at least
     // RewordingSimilarity) and it brings no new literal, that is no new token carrying a digit or a code character such as
     // `-`, `_`, `.`, `/`, `=`, `(` or a backtick (a command, flag, path, number or identifier). Measured on production
-    // refinement pairs (review/feature-audit-20261111/skills-quality-r14.md).
+    // refinement pairs.
     internal const double RewordingSimilarity = 0.6;
 
     internal static bool IsRewording(string before, string after)

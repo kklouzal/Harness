@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 15 (the subagents plan-conformance audit, review/subagents/plan-audit-fixes.md): a member's background job notifies
+/// Schema 15 (the subagents plan-conformance audit): a member's background job notifies
 /// the member (it wakes it) instead of its parent, and harness_team_turn_start reads the newest turn with a limit. The
 /// migration moves the job notices schema 14 had routed to a parent (undelivered, unreserved) back to a live member and
 /// deletes a retired member's. RestoreSchemaFourteenSql is the release's down-SQL: the functions it changed get their

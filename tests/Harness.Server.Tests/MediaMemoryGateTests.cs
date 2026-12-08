@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// The global bound on media in memory (review/companion-20261102/media-ceiling.md): what fits runs,
+// The global bound on media in memory: what fits runs,
 // what does not waits in order for a bounded time, and a refusal is clear and costs nothing.
 public sealed class MediaMemoryGateTests
 {

@@ -8,7 +8,7 @@ public sealed class HarnessTranscriptTests
 {
     // The per-tool advertisement budget: 640 tokens. Tests cannot run a tokenizer, so they hold the
     // serialized definition to 2,560 bytes, 640 tokens at 4 bytes each; the densest catalog tool
-    // measured 4.05 bytes per token (gemma4 on TensorFold, review/tool-calling-20261030), so this stays
+    // measured 4.05 bytes per token (gemma4 on TensorFold), so this stays
     // under 640 tokens. A tool that needs more is doing several jobs and is split, as the Playwright tools
     // were. MCP tools are outside this budget: Harness does not author them.
     private const int MaxToolDefinitionBytes = 2_560;

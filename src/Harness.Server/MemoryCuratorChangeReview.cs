@@ -37,7 +37,7 @@ internal static partial class MemoryCuratorChangeReview
         request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget
         || request is { Action: MemoryEditAction.Nominate, ChangeStage: true } && MemoryAuthority.MayWithdraw(request.Authority);
 
-    // The additive pass's block for nominations (design 7.1), tuned on GB10 gemma4 (round 34, stage1-r34-tuning.md): with the
+    // The additive pass's block for nominations (design 7.1), tuned on GB10 gemma4 (round 34): with the
     // design wording the model appended direct corrections as "changed from" notes or update sections and treated
     // withdrawals as not_retained (correct-change recall 2/12), so the change check comes first and names those shortcuts.
     // Round 38: existingMemories are supplied for nominations too, so a withdrawal or correction of a fact only a recall

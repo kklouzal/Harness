@@ -2,7 +2,7 @@
 
 **Purpose:** Let each account register the SSH hosts its agents may reach (Devices → SSH), with keys Harness holds, and give agents one `ssh` tool that lists those hosts and runs a command on one or many of them. Separately, give Administrators a per-binding **Tools** section to switch individual tools off for a Cloak channel binding.
 
-**Status:** Owner decisions of 2026-11-06 (section 1.1). Ledger: `review/ssh-20261106/ledger.md`.
+**Status:** Owner decisions of 2026-11-06 (section 1.1).
 
 **Normative language:** MUST is required; SHOULD is a default that changes only for a recorded reason.
 

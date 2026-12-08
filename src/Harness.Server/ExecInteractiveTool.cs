@@ -17,8 +17,8 @@ internal static class ExecInteractiveTool
     internal const int MaxSessionOutputBytes = 1024 * 1024;
     internal const int MaxTotalSessions = 32;
     // Named keys (the bytes an xterm sends). gemma4 (thinking off) wrote "^C", "Ctrl-C" or a literal "\x03" into input
-    // for every key press and never used input_hex; with a key-name parameter it named the keys (tool tuning group 2,
-    // review/tool-tuning-20261117/ledger.md: key requests 7/13 against 0/13).
+    // for every key press and never used input_hex; with a key-name parameter it named the keys (tool tuning group 2:
+    // key requests 7/13 against 0/13).
     internal static readonly string[] KeyNames = ["ctrl-c", "ctrl-d", "enter", "tab", "escape", "up", "down", "left", "right"];
     internal static readonly IReadOnlyDictionary<string, byte[]> KeyBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal)
     {

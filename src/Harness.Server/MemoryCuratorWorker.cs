@@ -870,9 +870,9 @@ internal sealed class MemoryCuratorWorker(
         // Without thinking gemma4 restated supplied pages instead of adding only new material: on replayed production
         // requests it re-appended 7 of 7 already-curated facts, looped one restated page to the 16,384-token reserve and
         // asked to load a supplied page beside its decision. With a 4,096-token reasoning cap it reported 3 of those 7
-        // as already represented and resolved all three failures (review/feature-audit-20261111/curator-r19.md). Other
+        // as already represented and resolved all three failures. Other
         // providers and revise/forget batches (rare, none replayed) keep the unmeasured no-thinking path. The change review
-        // thinks with the same cap: the revision path's no-thinking choice was never measured (stage1-r34-design.md 7.2).
+        // thinks with the same cap: the revision path's no-thinking choice was never measured.
         int? thinkingBudget = provider.Type == ProviderTypes.TensorFold && mode != CuratorMode.Revision
             ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,

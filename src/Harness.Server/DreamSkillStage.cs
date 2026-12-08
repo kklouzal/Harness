@@ -3,8 +3,8 @@ using System.Text.Json;
 // Dreaming's stage 2 (owner design 2026-11-13): after the memory review (stage 1), a page whose conversation holds a window
 // the skill evidence gate skipped (tool work without an error then a fix, or prose) is read once more, only to flag procedures
 // that may deserve a skill, in tool work or in prose (role-play, writing, research, planning). Stage 1 stays memory-only:
-// round 14 measured that asking the memory stage for skill signals cut its memory edits (18 to 13 on six production chunks;
-// review/feature-audit-20261111/skills-wire-r14.md). Stage 2 writes no memory. Each signal marks the skipped skill-learning
+// round 14 measured that asking the memory stage for skill signals cut its memory edits (18 to 13 on six production chunks).
+// Stage 2 writes no memory. Each signal marks the skipped skill-learning
 // windows holding its evidence (SkillLearningStore.FlagWindowsAsync) for the evaluation, which reads the original records
 // and decides; a new learned skill still starts Learning. A false flag costs one evaluation.
 internal static class DreamSkillStage

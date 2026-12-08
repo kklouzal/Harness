@@ -19,7 +19,7 @@ const TURN_DONE_PROBABILITY = 0.5
 // point leaves a score time to land before the minimum, so it does not delay a finished turn.
 const TURN_SCORE_SILENCE_MS = Object.freeze([300, 650, 1_500, 3_000])
 // A "finished" call waits for this much silence, chosen by the owner. Production pause lengths put
-// false finishes near 1% here (review/voice-turn-detection-20261102); not yet measured directly.
+// false finishes near 1% here; not yet measured directly.
 export const TURN_MINIMUM_SILENCE_MS = 800
 // The longest a silent speaker is waited for; longer pauses split the speech. That estimate found
 // almost no mid-thought pause beyond 4 seconds.

@@ -49,7 +49,7 @@ internal static class MemoryTools
             : "This conversation cannot read memory back to check; do not retry the edit, and report the uncertainty.");
     internal const int MaxProviderResponseBytes = 1_048_576;
     // memory_search waits this long for its query embedding: a hung embedding server then costs the call this much, not the
-    // provider timeout, and the Wiki is searched lexically with a coverage note (review/active-memory/implementation.md, R9).
+    // provider timeout, and the Wiki is searched lexically with a coverage note.
     internal static readonly TimeSpan SearchEmbeddingBudget = TimeSpan.FromSeconds(2);
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
@@ -544,8 +544,8 @@ internal sealed partial class MemoryStore
             LIMIT 32
         ),
         -- Every current-profile vector of the agent (a long message by its best window), nearest first, from the vectors
-        -- alone; the transcript joins then run for the nearest rows only, in this order, until the candidates are found
-        -- (review/active-memory/implementation.md, "Recall latency"). Exact: the index writer copies the message's
+        -- alone; the transcript joins then run for the nearest rows only, in this order, until the candidates are found.
+        -- Exact: the index writer copies the message's
         -- created_at into agent_memories, so the order equals the joined one.
         nearest AS MATERIALIZED (
             SELECT scored_window.memory_id, scored_window.source_message_id, scored_window.conversation_id,

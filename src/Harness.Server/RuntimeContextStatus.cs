@@ -213,7 +213,7 @@ internal sealed class RuntimeContextStatusService(
         return names is not { } value ? null : daylight && value.Daylight is { } summer ? summer : value.Standard;
     }
 
-    // Measured against a long, tool-free voice history with thinking off (review/tool-calling-20261030):
+    // Measured against a long, tool-free voice history with thinking off:
     // models there answer in character and describe tool results they never got. This line, at the
     // turn's input, is what made them call the tool; naming the tool areas the conversation actually
     // has mattered, and so did "the next message".
@@ -228,7 +228,7 @@ internal sealed class RuntimeContextStatusService(
     ];
 
     // gemma4 writes options into its reply text instead of calling ask_user; this sentence in the turn's frame moved it
-    // where no ask_user description did (review/tool-tuning-20261117/ledger.md, group 6).
+    // where no ask_user description did (tool tuning group 6).
     internal const string ChoiceRule = "When the user is to pick from options, call ask_user instead of listing them in text.";
 
     // A multi-user run's line ends with MultiUserChannel.FrameRule, the turn-level half of the prompt block's last rule; on

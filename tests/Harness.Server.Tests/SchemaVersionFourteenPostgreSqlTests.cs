@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 14 (isolated worktree members, review/subagents/implementation-r4.md): member branches (source conversation,
+/// Schema 14 (isolated worktree members): member branches (source conversation,
 /// squash base, unmerged work, reminder and discard marks, the parked status, the sub-branch names), squash merges in
 /// coding_conversations, and team_notices with their wake kind. RestoreSchemaThirteenSql is the release's down-SQL: Harness
 /// notices and their wakes go, a squash merge in progress is forgotten (its files stay as they are in the worktree), and

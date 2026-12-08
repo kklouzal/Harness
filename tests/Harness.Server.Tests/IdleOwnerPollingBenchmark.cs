@@ -5,8 +5,8 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// What an idle pass of each 2-second claim poll costs as the number of active accounts grows (review/whole-audit-20261106
-/// schema-r2): the run workers' claim, the background job claim and the wake schedule read, with nothing queued and a
+/// What an idle pass of each 2-second claim poll costs as the number of active accounts grows:
+/// the run workers' claim, the background job claim and the wake schedule read, with nothing queued and a
 /// history of finished work behind every account. Opt-in, because it measures rather than asserts: HARNESS_POLL_BENCH=1.
 /// Results go to the test output, and to HARNESS_POLL_BENCH_OUT when set.
 /// </summary>

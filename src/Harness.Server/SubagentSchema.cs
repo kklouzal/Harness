@@ -1,5 +1,5 @@
 /// <summary>
-/// Schema 11: subagent teams (review/subagents/plan.md, release 1; docs/execution.md#subagents). A team is a root
+/// Schema 11: subagent teams (docs/execution.md#subagents). A team is a root
 /// conversation and its members. A member (<c>team_members</c>) is one child agent with a handle unique for the team's
 /// lifetime; its conversation holds its history. Each run of a member is an activation (<c>subagent_tasks</c>, one row
 /// per child run, which keeps the per-run settlement, report and authority rules the table always had). Messages
@@ -188,8 +188,8 @@ internal static class SubagentSchema
         """;
 
     /// <summary>
-    /// Schema 13: siblings, the board, budgets and nesting (review/subagents/plan.md releases 2 and 3,
-    /// review/subagents/implementation-r23.md). Messages get a kind (a member's task, a direct message, a board post) and
+    /// Schema 13: siblings, the board, budgets and nesting.
+    /// Messages get a kind (a member's task, a direct message, a board post) and
     /// board posts a number per team, assigned under the team lock so numbers are committed in order and each agent's
     /// read position (team_board_reads) is exact. A member records at creation whether it may delegate (its catalogue,
     /// fixed for its life). A wait can be implicit (no tool call: a member's run ended while its own children were still
@@ -307,8 +307,8 @@ internal static class SubagentSchema
         """;
 
     /// <summary>
-    /// Schema 15 (review/subagents/plan-audit-fixes.md): a member's background job notifies the member, which it wakes (plan
-    /// section 8), instead of being moved to its parent once the member's run had ended. Notices schema 14 moved to a parent
+    /// Schema 15: a member's background job notifies the member, which it wakes,
+    /// instead of being moved to its parent once the member's run had ended. Notices schema 14 moved to a parent
     /// and that are still undelivered and unreserved go back to a live member (under its own execution scope); a retired
     /// member's are deleted (it never runs again; its parent had its report). team_members.retire_deferred_at marks an
     /// inactivity retirement waiting for cancelled jobs. The release's function changes (the wake

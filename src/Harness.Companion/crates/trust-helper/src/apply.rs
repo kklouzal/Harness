@@ -455,7 +455,7 @@ mod platform {
     const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
     /// Writable paths are what update-ca-certificates needs on Ubuntu 26.04, plus the ledger and
-    /// browser policy, from an strace run (review/companion-20261102/core-notes.md). /var/lib/dpkg
+    /// browser policy, from an strace run. /var/lib/dpkg
     /// stays read-only on purpose: the Java hook's `dpkg --triggers-only` could run any package's
     /// maintainer scripts, which do not belong in this sandbox. That hook then fails harmlessly after
     /// recording its pending list, which the next package trigger applies.

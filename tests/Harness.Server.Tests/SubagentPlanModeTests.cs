@@ -3,7 +3,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // Plan section 6: members of a Plan-mode parent are Plan mode. An isolated member has a coding row (and mode) of its own;
-// its execution root takes the effective mode from its parent chain whenever it is resolved (plan-audit-fixes.md, finding 6).
+// its execution root takes the effective mode from its parent chain whenever it is resolved.
 public sealed partial class SubagentStoreTests
 {
     [PostgreSqlFact]

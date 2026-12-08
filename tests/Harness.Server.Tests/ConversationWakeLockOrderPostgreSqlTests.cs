@@ -65,7 +65,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ConversationWakeLockOrderPostgreSqlCases
     {
-        // The wake lock order (ConversationWakeStore.LockConversationRunsAndWakesAsync, review/whole-audit-20261106/ch28.md): delivery
+        // The wake lock order (ConversationWakeStore.LockConversationRunsAndWakesAsync): delivery
         // order, which turn admission and boundary delivery claim in. Route settlement locks the fenced wakes it retires in it
         // before removing any. Before, it removed them in its plan's order: with c written first, it held c while waiting on b.
         [PostgreSqlFact]

@@ -1,8 +1,7 @@
 # Feedback (design)
 
 Status: **implemented** on branches `audit2/feedback` (sections 1 to 6) and `audit2/fbcurate` (section 7, curation), together
-schema version 10, not yet released. The as-built record, evidence and deviations are in `review/feedback/implementation.md`; the
-owner-approved curation plan is `review/feedback/curation-plan.md`; the user contract is [`docs/feedback.md`](../feedback.md) and the
+schema version 10, not yet released. The user contract is [`docs/feedback.md`](../feedback.md) and the
 routes are in [`docs/api.md#feedback`](../api.md#feedback). Owner decisions are marked **(owner)**.
 
 ## 1. What it does
@@ -119,7 +118,7 @@ the review actions against the revision read and what the submitter sees, the ra
 
 ## 7. Curation
 
-The owner-approved plan (`review/feedback/curation-plan.md`, 2026-11-09) **(owner)**: model calls do the upfront curation, vetting and
+The owner-approved plan (2026-11-09) **(owner)**: model calls do the upfront curation, vetting and
 research (the web and Harness's own source), so Administrators get one high-level overview of everything users submitted and can
 pick what to build. Four stages: triage on submission, a review conversation, placement in the overview on Mark ready, and the
 overview itself. No automatic status changes, ever **(owner)**; no provider, no curation **(owner)**; web research allowed **(owner)**;

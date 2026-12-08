@@ -4,11 +4,11 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 5 (review/whole-audit-20261106/schema-v5.md): a schema-4 database with data migrates in place, keeps its rows, and
+/// Schema 5: a schema-4 database with data migrates in place, keeps its rows, and
 /// ends with exactly the catalog a fresh schema-5 database has. Schema 4 is rebuilt here from a migrated schema by putting
-/// back what schema 5 removed and taking away what it added; the review's catalog comparison against a database the
+/// back what schema 5 removed and taking away what it added; a catalog comparison against a database the
 /// schema-4 release itself migrated checks that this delta is the whole difference. The rows schema 4's own test seeded
-/// stay: a migration must not renumber, rename or rewrite them (schema-r2.md S-BUG-1 to 3).
+/// stay: a migration must not renumber, rename or rewrite them.
 /// </summary>
 public sealed class SchemaVersionFivePostgreSqlTests
 {
@@ -223,7 +223,7 @@ public sealed class SchemaVersionFivePostgreSqlTests
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass(format('%I.harness_schema_version', current_schema())) IS NOT NULL"));
     }
 
-    // Every start re-resolves wakes without a scope (review/whole-audit-20261106/last.md item 2). It gives a scope to a wake
+    // Every start re-resolves wakes without a scope. It gives a scope to a wake
     // whose source run appeared since and leaves one it still cannot resolve unwritten, so a start with nothing to resolve
     // rewrites no row: an unchanged xmin is a row the start did not write.
     [PostgreSqlFact]

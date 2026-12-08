@@ -490,7 +490,7 @@ public sealed class ActiveMemoryPostgreSqlTests
     [PostgreSqlFact]
     public async Task WikiRecallReturnsExactlyWhatTheVectorCarryingQueryReturned()
     {
-        // F7 (review/whole-audit-20261106/delta-memory-web.md): WikiSql no longer carries vectors through its materialized
+        // WikiSql no longer carries vectors through its materialized
         // CTE. Its rows must equal the former query's, kept here as the oracle, field for field (scores bit for bit).
         await using var scene = await Scene.CreateAsync();
         string[] vocabulary = ["neo", "beagle", "birthday", "mochi", "cat", "salmon", "garden", "roses", "water", "will", "may",

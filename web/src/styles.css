@@ -223,7 +223,7 @@
 
 /* The light theme: the same hierarchy, accent and states on light surfaces. Surfaces get lighter as they rise (canvas,
    rail, content, cards); the accent darkens so it reads as text and carries white on fills; status colours become their
-   deep shades. Measured with scripts/test-styles.mjs and recorded in review/feature-audit-20261111/ui.md (round 8). */
+   deep shades. Measured with scripts/test-styles.mjs (round 8). */
 :root[data-theme="light"] {
   color-scheme: light;
   --color-inset: #f3f6f5;

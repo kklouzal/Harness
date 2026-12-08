@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Opt-in request-template dump for the tool-advertisement tuning campaign (review/tool-tuning-20261117). For each surface it
+// Opt-in request-template dump for the tool-advertisement tuning campaign. For each surface it
 // assembles what a fresh conversation's run sends: the agent prompt through CodingOverlay.EffectiveSystemPrompt (member,
 // voice, multi-user and coding blocks), HarnessTranscript.CreateConversation (compaction awareness), the run's catalogue
 // from HarnessToolCatalog.ForConversation, the context status frame from RuntimeContextStatusService.Create (with the
@@ -14,7 +14,7 @@ namespace Harness.Server.Tests;
 // exchange through OpenAiChatTransport with production's TensorFold configuration. A handler captures the
 // /v1/chat/completions body (it is never forwarded); model-profile discovery reaches the real server, so the thinking
 // control is the one the server's profile selects for effort "off" (the Claudia voice binding's; the campaign runs thinking
-// off). The Python runner (review/tool-tuning-20261117/tools/tt.py) builds case requests from these templates and checks it
+// off). The campaign's Python runner builds case requests from these templates and checks it
 // reproduces each captured reference body byte for byte.
 // Env: HARNESS_TEST_TT_OUTPUT (directory), HARNESS_TEST_TENSORFOLD_BASE_URL, HARNESS_TEST_TENSORFOLD_MODEL and optionally
 // HARNESS_TEST_TT_PERSONAS (directory of <persona>.txt agent prompts;

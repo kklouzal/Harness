@@ -6,7 +6,7 @@ Status: design, approved by the owner on 2026-11-07, to be implemented in the wh
 
 When an agent acts on an enrolled device, it should not be able to brick the system or delete things that shouldn't be deleted without the user's confirmation. It must also keep its normal capability. A small, deterministic set of checks decides; anything the checks cannot read with confidence asks rather than runs.
 
-Research basis (`review/whole-audit-20261106/device-protections-research.md`):
+Research basis:
 - Claude Code and Codex both rely on a write boundary plus prompts for leaving it.
 - Both protect a small set of paths that run code later.
 - Both keep a tiny, deterministic catastrophic list that fails closed when unsure, and refuse when no human can answer.

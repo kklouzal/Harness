@@ -1,4 +1,4 @@
-// The Usage view's pure logic: the report contract (review/usage-stats-20261207/api.md), the range and bucket a query asks
+// The Usage view's pure logic: the report contract, the range and bucket a query asks
 // for, folding the sparse series by the provider and kind filters, chart scales, and how tokens, money and rates read.
 // `null` in the contract means "unknown", never zero; the helpers here keep that distinction.
 

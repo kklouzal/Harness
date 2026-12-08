@@ -72,7 +72,7 @@ mod linux {
     const CA_DIR: &str = "/usr/local/share/ca-certificates";
     const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
     const UPDATE_TOOL: &str = "/usr/sbin/update-ca-certificates";
-    /// Selected on Dev-01 with Chrome 156 (review/companion-20261102/core-notes.md): a machine-wide
+    /// Selected on Dev-01 with Chrome 156: a machine-wide
     /// `CACertificates` policy makes Chrome trust the root with no manual step.
     const CHROME_POLICY_DIR: &str = "/etc/opt/chrome/policies/managed";
     const POLICY_FILE: &str = "harness-companion.json";

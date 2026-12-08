@@ -2,8 +2,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 /// <summary>
-/// desktop_act action spellings gemma4 keeps sending instead of the advertised ops (review/tool-tuning-20261117/ledger.md,
-/// group 8), mapped to the op they can only mean before the call runs. Each is a spelling of one action, never a broader
+/// desktop_act action spellings gemma4 keeps sending instead of the advertised ops (tool
+/// tuning group 8), mapped to the op they can only mean before the call runs. Each is a spelling of one action, never a broader
 /// effect: typed text stays the same text, a double-click stays two clicks at the same point, one pressed key stays that
 /// key. A form with more than one reading is refused, naming the op to use, before any input reaches the device.
 /// Applied by ToolCallNormalizer to the foreground desktop_act schema; each mapping is reported in the tool result.

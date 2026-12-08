@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Two-pass curation of Dream nominations (stage1-r34-design.md 7): the additive pass, needs_change, the change review with
+// Two-pass curation of Dream nominations: the additive pass, needs_change, the change review with
 // its gates, the extended semantic review, tombstones, claim order and the live authority recheck, through the real worker
 // against a fake TensorFold.
 public sealed partial class MemoryWikiEnhancementPostgreSqlTests

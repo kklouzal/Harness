@@ -95,7 +95,7 @@ internal static class GitTools
     // An agent that delegates (docs/design/subagents.md#isolated-worktree-members): diff ref names an isolated subagent
     // (its work not yet merged here). Fixed per conversation, like the plain definition. Named by the subagent tool's
     // description and its reports (an isolated subagent's handle): no property description, every token here is paid on
-    // every call of every coding agent that can delegate (implementation-r4.md).
+    // every call of every coding agent that can delegate.
     internal static readonly HarnessToolDefinition DelegatorInspectDefinition = InspectDefinition.WithProperties(("ref", new { type = "string" }));
 
     internal static readonly HarnessToolDefinition CheckpointDefinition = new(

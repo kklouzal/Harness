@@ -617,7 +617,7 @@ fn the_linux_store_removes_only_the_file_it_wrote_for_that_certificate() {
     let earlier = dir.join("ca").join(format!("harness-companion-{}.crt", &r1.fingerprint()[..32]));
     assert_eq!(store.remove(&r1.der(), &earlier.display().to_string()).unwrap(), Removal::Removed, "an earlier release's entry was refused");
     // A pending entry whose name was never recorded removes only this certificate's own file, or finds it
-    // absent: never refused, so an expired half-finished root cannot fail every hourly run (D13-id17 R4).
+    // absent: never refused, so an expired half-finished root cannot fail every hourly run.
     assert_eq!(store.remove(&r1.der(), "").unwrap(), Removal::Absent, "an unrecorded entry was refused");
     store.add(&r1.der(), &r1.fingerprint()).unwrap();
     assert_eq!(store.remove(&r1.der(), "").unwrap(), Removal::Removed, "an unrecorded entry did not remove its own file");

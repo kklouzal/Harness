@@ -1756,7 +1756,7 @@ internal sealed class ChannelOutboxStore(
 
     // The idle pass runs these and the claim each second for every channel owner, and planning each (1.5-6 ms) costs more
     // than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled connection PostgreSQL keeps
-    // their generic plan (review/whole-audit-20261106/last.md).
+    // their generic plan.
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
@@ -2384,8 +2384,8 @@ internal sealed class ChannelOutboxStore(
     // uncertain. Outbox lock order: a statement that may wait on several channel_outbox rows first locks every row it
     // changes in id order (locked), as route settlement (ChannelRouteLifecycle.SettleDeliverySql) and an account's
     // release do; a statement that locks one row, or skips locked rows (the claim's candidate), waits on no second
-    // row. So two of them cannot each hold a row the other waits for (review/whole-audit-20261106/last.md). The voice
-    // outbox follows the same order (ChannelVoiceOutboxStore.RecoverSql, review/whole-audit-20261106/D13-last.md).
+    // row. So two of them cannot each hold a row the other waits for. The voice
+    // outbox follows the same order (ChannelVoiceOutboxStore.RecoverSql).
     internal const string ExpireSql = """
         WITH locked AS MATERIALIZED (
             SELECT id FROM channel_outbox
@@ -2421,7 +2421,7 @@ internal sealed class ChannelOutboxStore(
     // Deleting conversations deletes their runs' text and voice outbox rows (source_run_id ON DELETE CASCADE; a row's
     // source message is one of its run's) in the cascade's own order, run by run. A deletion locks those rows first, in id
     // order and text before voice as route settlement does, so it keeps the outbox lock order (ExpireSql) and cannot hold
-    // one row while it waits for another that the expiry or settlement holds (review/whole-audit-20261106/residual.md).
+    // one row while it waits for another that the expiry or settlement holds.
     // The cascade then deletes rows it already holds. Account purge needs none of this: no claim runs for an account that
     // is not active, and settlement serializes with it on the account row.
     private const string LockConversationDeliverySql = """

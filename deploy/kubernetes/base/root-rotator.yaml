@@ -411,7 +411,7 @@ spec:
 # informerFactory.Start(instanceContext.Done())), so removing the last one stops that informer for good
 # and later policies see a frozen cache until the API server restarts. A custom resource has a dynamic
 # informer per use and does not have this. Proved on this cluster, on all three API servers, with the
-# ConfigMap informer frozen: review/companion-20261102/ledger.md.
+# ConfigMap informer frozen.
 #
 # Ready for this spec generation, so a patched issuerRef counts only once the certificate has really
 # been issued from that root. The reconciler records its cutover moments later and puts the issuerRef

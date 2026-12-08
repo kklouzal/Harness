@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 /// the schema (absent values have an explicit "none" or an empty list). The submit tools opt out of decoder enforcement
 /// (RequiresStrictArguments: false), like the web tools: on GB10 (TensorFold, gemma4-26b-a4b) the schema-constrained submit
 /// call ran into the 10-minute request timeout in three live triages (research steps took seconds), and without the constraint
-/// the triage completed (review/feedback/implementation.md section 7.5). The server validates every field anyway. Identifiers are accepted only when the curator was given or looked up
+/// the triage completed. The server validates every field anyway. Identifiers are accepted only when the curator was given or looked up
 /// that submission or topic in this call, so a result cannot point at something it never saw.
 /// </summary>
 internal static class FeedbackCurationOutput

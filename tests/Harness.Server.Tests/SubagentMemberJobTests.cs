@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// A member's background jobs (plan section 8, review/subagents/plan-audit-fixes.md findings 1, 3 and 7): their completion
+// A member's background jobs: their completion
 // notifies the member, running or idle (it wakes it under the slot rules), never its parent; retirement cancels them and
 // retires once they have settled; a retired member's undelivered wakes go with it.
 public sealed partial class SubagentStoreTests

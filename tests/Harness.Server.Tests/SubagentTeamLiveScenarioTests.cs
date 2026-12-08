@@ -3,10 +3,9 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Releases 2 and 3 (and schema 15's member job notices) against a live model (implementation-r23 O5), opt-in like
+/// Releases 2 and 3 (and schema 15's member job notices) against a live model, opt-in like
 /// <see cref="SubagentLiveScenarioTests"/>: siblings that work through the team board, and a member that delegates one
-/// level further (maximum depth 2). Each records activations, tokens and failed calls per conversation for
-/// review/subagents/followups.md.
+/// level further (maximum depth 2). Each records activations, tokens and failed calls per conversation.
 /// </summary>
 public sealed class SubagentTeamLiveScenarioTests(ITestOutputHelper output)
 {
@@ -26,7 +25,7 @@ public sealed class SubagentTeamLiveScenarioTests(ITestOutputHelper output)
         2. When its report arrives, reply with one line: the number it reported.
         """;
 
-    // Schema 15 (plan-audit-fixes.md, finding 1): a member's background job's completion wakes the member, not its parent.
+    // Schema 15: a member's background job's completion wakes the member, not its parent.
     private const string BackgroundJobRequest = """
         Use a subagent for this, exactly as follows, and do not do the work yourself.
         1. Create one subagent with the subagent tool, title "Waiter", prompt: "Start this command as a background job with the exec tool (background: true): sleep 20 && echo job-finished. Then end your turn with one short sentence; do not wait for it, poll it or run anything else. When its completion notice arrives, report the job's output only."

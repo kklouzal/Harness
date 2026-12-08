@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 // curator worker, its routing and validators on the test database, against a real TensorFold provider. Inputs and
 // the captured provider exchange stay in the caller's private directory.
 //
-// Round 34 (stage1-r34-design.md 13): a request may be a Dream `nominate` with `evidence` messages (role, content, createdAt,
+// Round 34: a request may be a Dream `nominate` with `evidence` messages (role, content, createdAt,
 // group, speaker {label, nativeId, owner}, voice, toolsSucceeded), from which the real SQL computes provenance and authority;
 // `sources` are earlier curated requests that established the pages (page sources and later withdrawals). The worker sweeps
 // until no request is pending (both passes), at most HARNESS_TEST_CURATOR_REPLAY_ATTEMPTS sweeps (default 6). With
@@ -19,7 +19,7 @@ namespace Harness.Server.Tests;
 // recall records: transcript messages offered to the curator as existingMemories (E35); result.json lists suppressions.
 // HARNESS_TEST_CURATOR_PROMPT_SUBSTITUTIONS rewrites prompt text in the outgoing requests (tuning/null-rewording probes).
 //
-// Round 38 (review/feature-audit-20261111/curator-r38.md "Replay"): the change review edits blocks, so a scripted R-review
+// Round 38: the change review edits blocks, so a scripted R-review
 // proposal written with round 34's exact find text is mapped to the block edits that make the same text change (every
 // block the find overlaps). The GB10 loop is faster: HARNESS_TEST_CURATOR_REPLAY_INPUT may name a directory (every *.json
 // below it) or a .list file (one scenario path per line) to run many cases in one process (each on its own account),

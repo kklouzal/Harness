@@ -519,7 +519,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const commandNotice = selectedConversationId && Object.hasOwn(commandNotices, selectedConversationId)
     ? commandNotices[selectedConversationId]! : null
   const cancelCommand = (conversationId: string) => commandSubmissionsRef.current.get(conversationId)?.controller.abort()
-  // Bumped by every /mcp result: the header's MCP control then re-reads the selection (MCP-DESIGN.md: the
+  // Bumped by every /mcp result: the header's MCP control then re-reads the selection (the
   // conversation stream does not carry it).
   const [mcpRefreshKey, setMcpRefreshKey] = useState(0)
   // The selection the header control last read or saved: the composer's "Attach MCP resource" and the

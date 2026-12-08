@@ -229,7 +229,7 @@ internal static class MultiUserChannel
     /// Appended to a multi-user run's status-frame tool line (RuntimeContextStatusService.ToolUseNudge), the system text
     /// nearest the reply. In a fresh conversation gemma4 (thinking off) sometimes opens its reply by repeating the message
     /// it answers, prefix included; the prompt block's own rule alone did not stop it. Measured on all 287 fresh
-    /// multi-user requests of the tool-tuning bank (review/prefix-echo-20261117/ledger.md): echoes fell from 27 to 11
+    /// multi-user requests of the tool-tuning bank: echoes fell from 27 to 11
     /// (voice 21 to 9, text 6 to 2) and tool cases passed 230 against 218. Wordings without the example, placed in the
     /// block, on a line of their own or with another prefix format did less; do not change it without measuring again.
     /// A multi-user voice channel's block repeats it (VoiceChannel.MultiUserPromptBlock).
@@ -280,7 +280,7 @@ internal static class MultiUserChannel
 /// The system-prompt block of a conversation bound to a Cloak voice channel: the reply is synthesized, which nothing
 /// else told the model (only removeAsterisks edits the text before synthesis, so headings, list numbers, backticks,
 /// tables and emoji were read out). Wording measured on gemma4 with thinking off over 24 voice prompts run as complete
-/// turns, tool calls answered (review/feature-audit-20261111/tools.md, "Round 2, continued"): replies with markup the
+/// turns, tool calls answered: replies with markup the
 /// listener hears fell from 17 of 24 to 1, reply length from 298 to 121 words, the time to a complete reply from 8.6 to
 /// 4.4 seconds, and 5 turns called a tool against 3 without the block. Earlier wordings that also said the input is
 /// transcribed speech, or set a sentence count, sent 9 to 11 turns to a tool; do not add either without measuring.
@@ -306,7 +306,7 @@ internal static class VoiceChannel
     /// run's status frame carries as well. With the frame rule alone gemma4 (thinking off) still opened about one fresh
     /// voice reply in nine by repeating the spoken turn, prefix included, and text-to-speech read it out. Measured on the
     /// tool-tuning bank's 235 fresh voice requests at three context-utilization figures (705 requests,
-    /// review/prefix-echo-20261117/ledger.md, round 2): echoes 79 to 26, tool cases 516 to 513 (no gain: the echoes that
+    /// round 2): echoes 79 to 26, tool cases 516 to 513 (no gain: the echoes that
     /// had replaced a call mostly fail another way). The rule only in this block, at the end of the multi-user block, on
     /// the frame's last line, other wordings and another prefix format did less; do not change it without measuring again.
     /// </summary>
