@@ -434,6 +434,18 @@ RUN cd /snapshot \
     && printf 'commit=%s\nfiles=%s\n' "$commit" "$(find . -type f | wc -l)" > .harness-source-snapshot \
     && chmod -R a=rX /snapshot
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS deploy-bundle
+# What a single-machine install applies (deploy/k3s/harness): the generic manifests and the installer, never a site's own
+# overlay. RELEASE is the image's release, the first 12 characters of the commit git archive writes into source-commit;
+# a build from a working tree carries none, so the installer refuses it.
+COPY deploy/kubernetes/base/ /bundle/kubernetes/base/
+COPY deploy/kubernetes/components/ /bundle/kubernetes/components/
+COPY deploy/k3s/ /bundle/k3s/
+COPY src/Harness.Server/Feedback/source-commit /tmp/source-commit
+RUN commit="$(tr -d '[:space:]' < /tmp/source-commit)" \
+    && case "$commit" in ([0-9a-f]*) [ "${#commit}" -eq 40 ] && printf '%s\n' "${commit%"${commit#????????????}"}" > /bundle/RELEASE ;; esac \
+    && chmod -R a=rX /bundle && chmod a+x /bundle/k3s/*
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS esphome-adapter
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY src/Harness.EsphomeAdapter/requirements.txt /tmp/esphome-requirements.txt
@@ -510,6 +522,7 @@ COPY --from=esphome-adapter /usr/share/harness/package-audit /usr/share/harness/
 COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
 COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion
 COPY --from=source-snapshot /snapshot /usr/share/harness/source
+COPY --from=deploy-bundle /bundle /app/deploy
 RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
     && mkdir -p /var/lib/harness/workspaces /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \

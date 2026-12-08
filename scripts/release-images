@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Builds a commit's five Harness images from `git archive` and pushes them to the registry that single-machine
+# installs pull from (deploy/k3s/harness). --stable also moves the `stable` tag, which `harness install` and
+# `harness upgrade` follow; without it the release is pushed but nobody receives it until named with --to.
+#
+#   scripts/release-images [--stable] [<commit>]       (default HEAD; needs `gh` with write:packages)
+#   scripts/release-images --promote <release>         only move `stable` to an already-pushed release
+set -Eeuo pipefail
+
+readonly REGISTRY=${HARNESS_REGISTRY:-ghcr.io/kklouzal}
+readonly ROLES=(server exec-runtime native-worker storage-helper web)
+stable=0 promote=''
+while (( $# )); do
+  case $1 in
+    --stable) stable=1; shift ;;
+    --promote) promote=$2; shift 2 ;;
+    -*) echo "unknown option $1" >&2; exit 64 ;;
+    *) break ;;
+  esac
+done
+
+login() {
+  gh auth status --show-token 2>/dev/null | grep -q "write:packages" \
+    || { echo "gh needs write:packages: gh auth refresh -h github.com -s write:packages,read:packages" >&2; exit 69; }
+  gh auth token | docker login "${REGISTRY%%/*}" -u "$(gh api user -q .login)" --password-stdin >/dev/null
+}
+
+move_stable() { # release
+  local role
+  for role in "${ROLES[@]}"; do
+    docker buildx imagetools create -t "$REGISTRY/harness-$role:stable" "$REGISTRY/harness-$role:$1" >/dev/null
+  done
+  echo "stable -> $1"
+}
+
+login
+if [[ -n $promote ]]; then
+  [[ $promote =~ ^[0-9a-f]{12}$ ]] || { echo "a release is 12 hexadecimal characters" >&2; exit 64; }
+  move_stable "$promote"; exit
+fi
+
+repository=$(git rev-parse --show-toplevel)
+commit=$(git -C "$repository" rev-parse --verify "${1:-HEAD}^{commit}")
+release=${commit:0:12}
+build=$(mktemp -d); trap 'rm -rf "$build"' EXIT
+git -C "$repository" archive --format=tar "$commit" | tar -x -C "$build"
+grep -qx "$commit" "$build/src/Harness.Server/Feedback/source-commit" || { echo "the archive lacks its source commit" >&2; exit 70; }
+
+for role in "${ROLES[@]}"; do
+  case $role in
+    server) args=(-f src/Harness.Server/Dockerfile --target final) ;;
+    exec-runtime|native-worker) args=(-f src/Harness.Server/Dockerfile --target "$role") ;;
+    storage-helper) args=(-f src/Harness.StorageHelper/Dockerfile) ;;
+    web) args=(-f web/Dockerfile) ;;
+  esac
+  echo "building harness-$role:$release"
+  (cd "$build" && docker buildx build --builder default --platform linux/amd64 --push --progress plain \
+    --label "org.opencontainers.image.revision=$commit" --label "org.opencontainers.image.source=https://github.com/kklouzal/Harness" \
+    "${args[@]}" -t "$REGISTRY/harness-$role:$release" .) >"$build/build-$role.log" 2>&1 \
+    || { tail -n 40 "$build/build-$role.log" >&2; echo "harness-$role failed" >&2; exit 1; }
+done
+docker buildx imagetools inspect "$REGISTRY/harness-server:$release" >/dev/null
+echo "pushed $release"
+(( stable )) && move_stable "$release"
+exit 0
