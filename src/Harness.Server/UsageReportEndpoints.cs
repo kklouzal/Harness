@@ -218,17 +218,17 @@ internal static partial class UsageReportEndpoints
                     providerName = reader.GetString(4),
                     model = reader.GetString(5),
                     outcome = reader.GetString(6),
-                    inputTokens = Nullable<long>(reader, 7),
-                    cachedInputTokens = Nullable<long>(reader, 8),
-                    cacheWriteInputTokens = Nullable<long>(reader, 9),
-                    outputTokens = Nullable<long>(reader, 10),
-                    queueMs = Nullable<double>(reader, 11),
-                    ttftMs = Nullable<double>(reader, 12),
-                    prefillMs = Nullable<double>(reader, 13),
-                    decodeMs = Nullable<double>(reader, 14),
-                    prefillTps = Nullable<double>(reader, 15),
-                    decodeTps = Nullable<double>(reader, 16),
-                    costUsd = Nullable<double>(reader, 17)
+                    inputTokens = NullableField<long>(reader, 7),
+                    cachedInputTokens = NullableField<long>(reader, 8),
+                    cacheWriteInputTokens = NullableField<long>(reader, 9),
+                    outputTokens = NullableField<long>(reader, 10),
+                    queueMs = NullableField<double>(reader, 11),
+                    ttftMs = NullableField<double>(reader, 12),
+                    prefillMs = NullableField<double>(reader, 13),
+                    decodeMs = NullableField<double>(reader, 14),
+                    prefillTps = NullableField<double>(reader, 15),
+                    decodeTps = NullableField<double>(reader, 16),
+                    costUsd = NullableField<double>(reader, 17)
                 });
             }
 
@@ -364,6 +364,6 @@ internal static partial class UsageReportEndpoints
         return new { min = reader.GetDouble(first + 2), max = reader.GetDouble(first + 3), mean = reader.GetDouble(first + 1) / count, count };
     }
 
-    private static T? Nullable<T>(NpgsqlDataReader reader, int ordinal) where T : struct =>
+    private static T? NullableField<T>(NpgsqlDataReader reader, int ordinal) where T : struct =>
         reader.IsDBNull(ordinal) ? null : reader.GetFieldValue<T>(ordinal);
 }

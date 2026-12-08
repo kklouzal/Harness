@@ -38,7 +38,9 @@ Per-call rows are kept **90 days** and feed the Recent calls table. Each call is
 account, purpose and provider, kept for as long as the account exists, so totals and charts cover any range. Summaries
 keep each hour's lowest, highest and mean rate, so a long range shows the per-period range of rates, not percentiles.
 Deleting an account deletes its usage. Hour charts are in UTC hours; day and week charts start at local midnight in the
-browser's time zone (weeks on Monday).
+browser's time zone (weeks on Monday). Days and weeks are built from the UTC hour summaries, so in a zone whose offset
+is not a whole number of hours (India, for example) the hour that straddles local midnight counts toward the day it
+starts in.
 
 ## Prices and costs
 
@@ -61,6 +63,6 @@ active Administrator also reads everyone's ([architecture](architecture.md#priva
 
 ## API
 
-`GET /api/usage`, `GET /api/admin/usage[?user=<id>]` and `GET /api/admin/usage/users` take `from`, `to` (ISO
-instants, at most 400 days apart), `bucket` (`hour` for at most 7 days, `day`, `week`) and `tz` (an IANA zone). The
-response shape is in [review/usage-stats-20261207/api.md](../review/usage-stats-20261207/api.md).
+`GET /api/usage`, `GET /api/admin/usage[?user=<id>]` and `GET /api/admin/usage/users` take `from` and `to` (ISO
+instants, at most 400 days apart); the first two also take `bucket` (`hour` for at most 7 days, `day`, `week`) and `tz`
+(an IANA zone). The response shape is in [review/usage-stats-20261207/api.md](../review/usage-stats-20261207/api.md).

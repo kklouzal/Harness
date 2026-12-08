@@ -152,6 +152,14 @@ public sealed class ProviderCallLedgerPostgreSqlTests
         var series = own.GetProperty("series").EnumerateArray().ToArray();
         Assert.Equal(2, series.Length);
         Assert.All(series, row => Assert.Equal(hour.UtcDateTime, row.GetProperty("bucketStart").GetDateTime().ToUniversalTime()));
+        // Day buckets start at local midnight in the requested zone.
+        var chicago = TimeZoneInfo.FindSystemTimeZoneById("America/Chicago");
+        var localMidnight = TimeZoneInfo.ConvertTimeToUtc(TimeZoneInfo.ConvertTime(hour, chicago).Date, chicago);
+        var daily = await aliceClient.GetFromJsonAsync<JsonElement>(
+            $"/api/usage?{Range(hour.AddHours(-1), hour.AddHours(2), "day")[..^6]}tz=America%2FChicago", token);
+        Assert.NotEmpty(daily.GetProperty("series").EnumerateArray());
+        Assert.All(daily.GetProperty("series").EnumerateArray(),
+            row => Assert.Equal(localMidnight, row.GetProperty("bucketStart").GetDateTime().ToUniversalTime()));
         var byProvider = Assert.Single(own.GetProperty("byProvider").EnumerateArray());
         Assert.Equal(20d, byProvider.GetProperty("decodeTps").GetProperty("min").GetDouble());
         Assert.Equal(4, own.GetProperty("recentCalls").GetArrayLength());
@@ -205,7 +213,15 @@ public sealed class ProviderCallLedgerPostgreSqlTests
         await schema.InitializeAsync();
         var (cs, alice, _, _, providerId) = await AccountsAsync(schema);
         var fail = false;
-        var factory = new StubFactory(_ => Task.FromResult(fail
+        CancellationTokenSource? cancel = null;
+        var factory = new StubFactory(_ =>
+        {
+            if (cancel is not null)
+            {
+                cancel.Cancel();
+                throw new OperationCanceledException(cancel.Token);
+            }
+            return Task.FromResult(fail
             ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
             : new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -214,7 +230,8 @@ public sealed class ProviderCallLedgerPostgreSqlTests
                     + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":4}},\"metrics\":{\"time_to_first_token_ms\":85,\"generation_time_ms\":20,\"tokens_per_second\":10.5}}\n\n"
                     + "data: [DONE]\n\n",
                     Encoding.UTF8, "text/event-stream")
-            }));
+            });
+        });
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = cs
@@ -233,6 +250,14 @@ public sealed class ProviderCallLedgerPostgreSqlTests
         Assert.Equal("answer", turn.AssistantContent);
         fail = true;
         await Assert.ThrowsAnyAsync<Exception>(() => adapter.CompleteChatAsync(provider, Request(), token));
+        // A call its caller cancels is counted as cancelled, not failed.
+        fail = false;
+        using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            cancel = cancellation;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.CompleteChatAsync(provider, Request(), cancellation.Token));
+            cancel = null;
+        }
         // Without an attribution the call still runs, uncounted.
         fail = false;
         await adapter.CompleteChatAsync(provider, Request() with { Attribution = null }, token);
@@ -250,6 +275,8 @@ public sealed class ProviderCallLedgerPostgreSqlTests
             // Two tokens over the 20 ms generation phase: the decode rate, not vLLM's overall rate (10.5).
             Assert.True(await reader.ReadAsync());
             Assert.Equal(("subagent", "failed", true), (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2)));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(("subagent", "cancelled", true), (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2)));
             Assert.False(await reader.ReadAsync());
             return 0;
         });

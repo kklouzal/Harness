@@ -2624,13 +2624,14 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .subagent-link ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .subagent-link [role="alert"] { color: var(--color-error-text); }
 
-/* Eleven primary views: the brand's tagline and the view icons give way first, so every section keeps its name in the
-   bar as long as the names alone fit. */
-@media (max-width: 1999px) {
+/* Eleven primary views (an Administrator's): the brand's tagline and then the view icons give way, so every section
+   keeps its name in the bar as long as the names alone fit. Measured in Chromium: icons and names need about 1,070 px
+   (fits from about 1,475 px wide), with the tagline at full padding about 1,145 px (from about 1,675 px). */
+@media (max-width: 1759px) {
   .brand span { display: none; }
   .primary-navigation button { padding-inline: 0.5rem; }
 }
-@media (min-width: 1280px) and (max-width: 1999px) {
+@media (min-width: 1280px) and (max-width: 1499px) {
   .primary-navigation button .icon { display: none; }
 }
 
