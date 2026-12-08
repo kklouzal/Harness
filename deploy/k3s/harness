@@ -319,10 +319,10 @@ fetch_release() { # tag-or-stable
   local reference="$REGISTRY/harness-server:$1" mount release
   pull "$reference"
   mount=$(mktemp -d)
-  k3s ctr -n k8s.io images mount "$reference" "$mount" >/dev/null
+  k3s ctr -n k8s.io images mount "$reference" "$mount" >/dev/null 2>&1
   release=$(cat "$mount/app/deploy/RELEASE" 2>/dev/null || true)
   if [[ ! $release =~ ^[0-9a-f]{12}$ ]]; then
-    k3s ctr -n k8s.io images unmount "$mount" >/dev/null; rmdir "$mount"
+    k3s ctr -n k8s.io images unmount "$mount" >/dev/null 2>&1; rmdir "$mount"
     die "$reference carries no release files"
   fi
   if [[ ! -d $RELEASES/$release ]]; then
@@ -331,7 +331,7 @@ fetch_release() { # tag-or-stable
     cp -a "$mount/app/deploy" "$RELEASES/.$release"
     mv "$RELEASES/.$release" "$RELEASES/$release"
   fi
-  k3s ctr -n k8s.io images unmount "$mount" >/dev/null; rmdir "$mount"
+  k3s ctr -n k8s.io images unmount "$mount" >/dev/null 2>&1; rmdir "$mount"
   printf '%s' "$release"
 }
 
@@ -351,7 +351,7 @@ render() { # release
   local release=$1 root=$RELEASES/$1/kubernetes overlay
   overlay=$root/sites/this-machine
   rm -rf "$overlay"; install -d -m 0755 "$overlay"
-  "$RELEASES/$release/k3s/site-overlay" "$SITE" "$release" "$REGISTRY" "$overlay"
+  "$RELEASES/$release/k3s/site-overlay" "$SITE" "$RELEASES/$release" "$REGISTRY" "$overlay"
   kc kustomize "$overlay" >"$RELEASES/$release/rendered.yaml.tmp"
   mv -f "$RELEASES/$release/rendered.yaml.tmp" "$RELEASES/$release/rendered.yaml"
 }
