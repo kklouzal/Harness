@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  VisibleNameCache, cleanName, createNamedLane, createOrderedEmitter, createVisibleNameResolver,
+  MAX_SWEEP_SEARCHES, VisibleNameCache, cleanName, createNamedLane, createOrderedEmitter, createVisibleNameResolver,
   envelopeWithVisibleNames, visibleName, withVisibleNames,
 } from './visible-names.mjs'
 import {
@@ -30,10 +30,6 @@ function fakeClient({ members = [], search = null } = {}) {
         if (search) return search(scopeId, query, options)
         return Promise.resolve(members.filter(member => [member.username, member.displayName, member.nickname]
           .some(name => name.toLowerCase().startsWith(query.toLowerCase()))))
-      },
-      fetchMembers: (scopeId) => {
-        calls.push(['members', scopeId])
-        return Promise.resolve(members.map(member => ({ userId: member.userId, username: member.username })))
       },
     },
   }
@@ -219,19 +215,52 @@ test('lookups are rate-limited and bounded in flight', async () => {
   assert.equal(cache.entry('server', 'c').fresh, true)
 })
 
-test('a bare user ID learns its username from the rate-limited member list, then searches', async () => {
+test('a bare user ID is found by a rate-limited prefix sweep of member search', async () => {
   const time = clock()
   const cache = new VisibleNameCache({ now: time.now })
-  const fake = fakeClient({ members: [hit('u-1', 'ann', 'Ann B', 'Annie'), hit('u-2', 'bob')] })
+  const fake = fakeClient({ members: [hit('u-1', 'cam', 'Cam B', 'Cammy'), hit('u-2', 'bob')] })
   const resolver = resolverFor(fake, cache, { now: time.now, enumerationIntervalMs: 60_000, failureBackoffMs: 1 })
-  assert.equal(await resolver.resolve('server', 'u-1'), 'Annie')
-  assert.deepEqual(fake.calls, [['members', 'server'], ['search', 'server', 'ann', 25]])
-  // Only the wanted user (and users already held) are recorded from the list.
+  assert.equal(await resolver.resolve('server', 'u-1'), 'Cammy')
+  // The sweep stops at the prefix that found the user; its complete profile needs no further search.
+  assert.deepEqual(fake.calls, [['search', 'server', 'a', 25], ['search', 'server', 'b', 25], ['search', 'server', 'c', 25]])
+  // Only the wanted user (and users already held) are recorded from the sweep.
   assert.equal(cache.has('server', 'u-2'), false)
-  // Another bare ID in the same server waits for the next enumeration interval.
+  // Another bare ID in the same server waits for the next sweep interval.
   time.advance(10)
   assert.equal(resolver.resolve('server', 'u-3'), null)
-  assert.equal(fake.calls.length, 2)
+  assert.equal(fake.calls.length, 3)
+})
+
+test('bare IDs looked up while a sweep runs join it, and it runs until it found them all', async () => {
+  const cache = new VisibleNameCache()
+  const fake = fakeClient({ members: [hit('u-1', 'ann'), hit('u-2', 'dan'), hit('u-3', 'zed')] })
+  const resolver = resolverFor(fake, cache, { waitMs: 10_000 })
+  // A voice room's participants, prefetched together.
+  const names = await Promise.all([resolver.resolve('server', 'u-1'), resolver.resolve('server', 'u-2')])
+  assert.deepEqual(names, ['ann', 'dan'])
+  assert.deepEqual(fake.calls.map(call => call[2]), ['a', 'b', 'c', 'd'])
+  // The user nobody asked for is not recorded.
+  assert.equal(cache.has('server', 'u-3'), false)
+})
+
+test('a full prefix is narrowed, and the sweep is bounded', async () => {
+  const cache = new VisibleNameCache()
+  const crowd = Array.from({ length: 30 }, (_, index) => hit(`a-${index}`, `a${String.fromCharCode(97 + (index % 26))}${index}`))
+  const fake = fakeClient({ members: [...crowd, hit('u-1', 'azz', 'Zed')],
+    search: (scopeId, query) => Promise.resolve([...crowd, hit('u-1', 'azz', 'Zed')]
+      .filter(member => member.username.startsWith(query)).slice(0, 25)) })
+  const resolver = resolverFor(fake, cache, { waitMs: 10_000 })
+  assert.equal(await resolver.resolve('server', 'u-1'), 'Zed')
+  const queries = fake.calls.map(call => call[2])
+  // 'a' filled its 25 hits without the user, so its two-character prefixes follow the one-character ones.
+  assert.deepEqual(queries.slice(0, 2), ['a', 'b'])
+  assert.equal(queries.at(-1), 'az')
+  assert.ok(queries.length <= MAX_SWEEP_SEARCHES)
+
+  const missing = fakeClient({ search: () => Promise.resolve(Array.from({ length: 25 }, (_, index) => hit(`x-${index}`, 'x'))) })
+  const bounded = resolverFor(missing, new VisibleNameCache(), { waitMs: 10_000 })
+  assert.equal(await bounded.resolve('server', 'nobody'), null)
+  assert.equal(missing.calls.length, MAX_SWEEP_SEARCHES)
 })
 
 test('a DM never looks names up: it answers from what interactions and messages showed', () => {
@@ -362,9 +391,8 @@ test('close() ends lookups in flight at once and starts no further SDK call', as
   const members = deferred()
   const calls = []
   const client = {
-    // Like SDK 0.7.1's fetchMembers: no abort signal.
-    fetchMembers: (scopeId) => { calls.push(['members', scopeId]); return members.promise },
-    searchMembers: (scopeId, query) => { calls.push(['search', scopeId, query]); return Promise.resolve([]) },
+    // A search that ignores its abort signal.
+    searchMembers: (scopeId, query) => { calls.push(['search', scopeId, query]); return members.promise },
   }
   const resolver = createVisibleNameResolver({ client: () => client, cache, onFailure: () => {},
     waitMs: 10_000, lookupTimeoutMs: 10_000 })
@@ -375,10 +403,10 @@ test('close() ends lookups in flight at once and starts no further SDK call', as
   resolver.close()
   assert.equal(await waiting, null)
   assert.ok(performance.now() - started < 1_000, 'the wait ends at close(), not at its bound')
-  // The member list answering after close() starts no search.
-  members.resolve([{ userId: 'u-1', username: 'ann' }])
+  // The sweep's search answering after close() starts no further search.
+  members.resolve([])
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(calls, [['members', 'server']])
+  assert.deepEqual(calls, [['search', 'server', 'a']])
   assert.equal(resolver.pending, 0)
   assert.equal(resolver.resolve('server', 'u-2', 'bob'), null, 'after close() only the cache answers')
 })

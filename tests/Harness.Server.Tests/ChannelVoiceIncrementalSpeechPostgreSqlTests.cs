@@ -565,8 +565,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             });
 
         [PostgreSqlFact]
-        public Task EachReplyRecordsItsPartsAndTheSilenceBetweenThemAsTheBridgeTimedIt() =>
-            WithLiveVoiceAsync("pauses", async (voice, session) =>
+        public Task EachReplyRecordsItsPartsAndTheSilenceBetweenThemAsTheBridgeTimedIt()
+        {
+            string? heardWhileThirdPlayed = null;
+            return WithLiveVoiceAsync("pauses", async (voice, session) =>
             {
                 // Three parts; the bridge reports 0.1 s, then 0.45 s, of silence before the second and the third.
                 var start = new DateTime(2026, 11, 11, 12, 0, 0, DateTimeKind.Utc);
@@ -575,11 +577,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 session.Write($"{First} {Second} And");
                 var (_, delivery) = await session.DeliverAsync();
                 await UntilAsync(() => session.Player.Played.Count == 2, "the first two sentences");
+                // The run is still writing: the row says what the room heard and when its audio stopped (the bridge's time).
+                using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                    while (await HeardAsync(voice, session) != $"12:00:06|{First} {Second}")
+                        await Task.Delay(10, deadline.Token);
                 session.Write(" there is much more to tell you about it.");
                 await voice.CompleteAsync(session.Run, $"{First} {Second} And there is much more to tell you about it.");
                 session.EndStream();
                 await delivery;
                 Assert.Equal(3, session.Player.Played.Count);
+                // The third part's audio cleared the stop before it started (onPlay), and its end replaced it.
+                Assert.Equal($"|{First} {Second}", heardWhileThirdPlayed);
+                Assert.Equal($"12:00:08|{First} {Second} And there is much more to tell you about it.", await HeardAsync(voice, session));
                 using var detail = JsonDocument.Parse(await session.SpeechDetailAsync());
                 var root = detail.RootElement;
                 Assert.Equal("played", root.GetProperty("outcome").GetString());
@@ -588,7 +597,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(450, root.GetProperty("pauseMaxMs").GetInt64());
                 Assert.Equal(550, root.GetProperty("pauseTotalMs").GetInt64());
                 Assert.Equal(1, root.GetProperty("audiblePauses").GetInt32());
+            }, onPlay: async (session, played) =>
+            {
+                if (session.Player.Played.Count == 3) heardWhileThirdPlayed = await HeardAsync(session.Voice, session);
             });
+        }
+
+        private static Task<string> HeardAsync(VoiceFixture voice, LiveVoice session) => ScalarAsync<string>(voice.Cs, """
+            SELECT COALESCE(to_char(audio_ended_at AT TIME ZONE 'UTC', 'HH24:MI:SS'), '') || '|' || COALESCE(heard_content, '')
+            FROM channel_voice_outbox WHERE source_run_id=@id
+            """, session.Run);
 
         [PostgreSqlFact]
         public Task ARunPausedForItsProviderGivesItsUnheardReplyBackAndDoesNotHoldTheAccount() =>

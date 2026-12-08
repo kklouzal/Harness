@@ -2809,7 +2809,8 @@ internal sealed partial class CloakBridgeProcess(
         return true;
     }
 
-    // Diagnostics only: a malformed or absent timing is dropped, never a failed playback.
+    // A malformed or absent timing is dropped, never a failed playback: the reply's heard end (Sidechat) then falls back to
+    // its completion.
     internal static VoicePlaybackTiming? ReadPlaybackTiming(JsonElement value)
     {
         if (!value.TryGetProperty("playback", out var playback) || playback.ValueKind != JsonValueKind.Object

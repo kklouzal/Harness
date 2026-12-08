@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import * as ffi from '@livekit/rtc-ffi-bindings'
-import { KeyProvider } from '@livekit/rtc-node'
+import { KeyProvider, TrackKind, TrackSource } from '@livekit/rtc-node'
 import { VoicePlayer } from '@cloak-software/bot-sdk'
 import { bindVoiceTransportEvents, createHarnessVoiceEngine, createVoiceInputOwner, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { PcmBufferBudget } from './bridge.mjs'
@@ -15,6 +15,7 @@ import { PcmBufferBudget } from './bridge.mjs'
 // Offline rooms never connect, so they never touch the process FFI client.
 const execute = promisify(execFile)
 const ffiEvents = { client: () => assert.fail('an unconnected room touched the FFI client'), event: 'ffi_event' }
+const tracks = { TrackKind, TrackSource }
 
 function fixture({ handle = 42n, failDisconnect = false, failConnect = false, response } = {}) {
   const calls = []
@@ -41,7 +42,7 @@ function fixture({ handle = 42n, failDisconnect = false, failConnect = false, re
     off(...args) { calls.push(['off', ...args]) }
   }
   const client = new EventEmitter()
-  const engine = createHarnessVoiceEngine({ Room, marker: true }, { ...ffi,
+  const engine = createHarnessVoiceEngine({ ...tracks, Room, marker: true }, { ...ffi,
     livekitFfiRequest(bytes) {
       calls.push(['request', ffi.FfiRequest.fromBinary(bytes)])
       return (response ?? new ffi.FfiResponse({ message: { case: 'e2ee',
@@ -74,9 +75,9 @@ test('voice adapter encodes exact participant key and room without vendor mutati
   assert.equal(room.localParticipant.identity, 'bot')
   assert.ok(room.remoteParticipants instanceof Map)
   const listener = () => {}
-  room.on('trackSubscribed', listener)
-  room.off('trackSubscribed', listener)
-  assert.deepEqual(calls.slice(-2), [['on', 'trackSubscribed', listener], ['off', 'trackSubscribed', listener]])
+  room.on('disconnected', listener)
+  room.off('disconnected', listener)
+  assert.deepEqual(calls.slice(-2), [['on', 'disconnected', listener], ['off', 'disconnected', listener]])
   const provider = room.e2eeManager.keyProvider
   await room.disconnect()
   assert.equal(room.e2eeManager, undefined)
@@ -101,7 +102,7 @@ test('room disposal releases only its own FFI listener, once, after the room set
   assert.equal(failing.client.listenerCount('ffi_event'), 1, 'an unsettled room stays registered for retry')
 
   class Unlisted { async disconnect() {} }
-  assert.throws(() => new (createHarnessVoiceEngine({ Room: Unlisted }, ffi, { ffiEvents }).Room)(), /room-event layout changed/)
+  assert.throws(() => new (createHarnessVoiceEngine({ ...tracks, Room: Unlisted }, ffi, { ffiEvents }).Room)(), /room-event layout changed/)
   assert.throws(() => createHarnessVoiceEngine({ Room: Unlisted }, ffi), /Unsupported Cloak voice engine/)
 })
 
@@ -176,7 +177,7 @@ test('voice adapter validates frame-key input and native response', async () => 
   for (const args of [['', new Uint8Array(32), 0], ['bot', new Uint8Array(31), 0],
     ['bot', new Uint8Array(32), 1], ['bot', [], 0]])
     assert.throws(() => set(...args), /Invalid/)
-  assert.equal(calls.length, 1)
+  assert.deepEqual(calls.filter(call => call[0] !== 'on').length, 1)
   const invalid = fixture({ response: new ffi.FfiResponse() })
   await invalid.room.connect()
   assert.throws(() => invalid.room.e2eeManager.keyProvider.setKey('bot', new Uint8Array(32), 0), /unexpected/)
@@ -232,12 +233,13 @@ test('native owners retain and retry source/room failures despite an SDK detache
     e2eeManager = { keyProvider: { roomHandle: 42n } }
     async connect() {}
     async disconnect() { roomCalls++; if (fail) throw new Error('room cleanup failed') }
+    on() {}
   }
   class AudioSource {
     constructor(rate, channels) { assert.equal(rate, 48_000); assert.equal(channels, 1) }
     async close() { sourceCalls++; if (fail) throw new Error('source cleanup failed') }
   }
-  const engine = createHarnessVoiceEngine({ Room, AudioSource }, ffi, { ownResource: owner.ownResource, ffiEvents })
+  const engine = createHarnessVoiceEngine({ ...tracks, Room, AudioSource }, ffi, { ownResource: owner.ownResource, ffiEvents })
   const room = new engine.Room()
   const source = new engine.AudioSource(48_000, 1)
   // Reproduce the pinned SDK's one-shot detach, including suppressed source error.
@@ -474,8 +476,9 @@ test('owned playout fails when the public native connection state changes while 
     onFfiEvent = () => {}
     constructor() { nativeRoom = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
     async disconnect() {}
+    on() {}
   }
-  const injected = createHarnessVoiceEngine({ Room }, ffi, { ownResource: owner.ownResource, ffiEvents })
+  const injected = createHarnessVoiceEngine({ ...tracks, Room }, ffi, { ownResource: owner.ownResource, ffiEvents })
   const room = new injected.Room()
   assert.equal(room.mediaConnected, true)
   owner.ownResource({ waitForPlayout: async () => { started(); await drained }, close: async () => {} }, 'source')
@@ -507,7 +510,7 @@ test('native event and public connection-state recovery work in either FFI event
       onFfiEvent = () => {}
       constructor() { super(); native = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
     }
-    const injected = createHarnessVoiceEngine({ Room }, ffi, { ffiEvents })
+    const injected = createHarnessVoiceEngine({ ...tracks, Room }, ffi, { ffiEvents })
     const room = new injected.Room()
     let ready = true, generations = 0
     bindVoiceTransportEvents(room, () => { ready = false }, () => { if (!ready) generations++; ready = true })
@@ -554,4 +557,49 @@ test('mixed audio playout waits out exactly the queue at that moment, on a conne
   await owner.waitForQueuedAudio(async (ms) => { waits.push(ms) })
   assert.deepEqual(waits, [820])
   await assert.rejects(owner.waitForQueuedAudio(async () => { room.mediaConnected = false }), /changed before playout/)
+})
+
+test('speech listeners see microphone audio only; streams and cameras are subscribed only while a capture holds them', () => {
+  let native
+  class Room extends EventEmitter {
+    onFfiEvent = () => {}
+    remoteParticipants = new Map()
+    constructor() { super(); native = this }
+  }
+  const room = new (createHarnessVoiceEngine({ ...tracks, Room }, ffi, { ffiEvents }).Room)()
+  const publication = (kind, source) => ({ kind, source, subscribed: true,
+    setSubscribed(value) { this.subscribed = value; this.requests = [...(this.requests ?? []), value] } })
+  const microphone = publication(TrackKind.KIND_AUDIO, TrackSource.SOURCE_MICROPHONE)
+  const unlabelled = publication(TrackKind.KIND_AUDIO, TrackSource.SOURCE_UNKNOWN)
+  const streamAudio = publication(TrackKind.KIND_AUDIO, TrackSource.SOURCE_SCREENSHARE_AUDIO)
+  const streamVideo = publication(TrackKind.KIND_VIDEO, TrackSource.SOURCE_SCREENSHARE)
+  const camera = publication(TrackKind.KIND_VIDEO, TrackSource.SOURCE_CAMERA)
+  const speech = [], media = []
+  const sdk = (track, item) => speech.push(item)
+  room.on('trackSubscribed', sdk)
+  room.on('trackSubscribed', sdk)
+  room.media.on('trackSubscribed', (track, item) => media.push(item))
+  for (const item of [microphone, unlabelled, streamAudio, streamVideo, camera]) native.emit('trackSubscribed', {}, item, {})
+  assert.deepEqual(speech, [microphone, unlabelled])
+  assert.deepEqual(media, [microphone, unlabelled, streamAudio, streamVideo, camera])
+  assert.deepEqual([microphone, unlabelled, streamAudio, streamVideo, camera].map(item => item.subscribed),
+    [true, true, false, false, false])
+
+  // A capture holds the stream: it subscribes, still never reaches speech, and is released only by its last holder.
+  const first = room.media.hold(streamAudio), second = room.media.hold(streamAudio)
+  assert.equal(streamAudio.subscribed, true)
+  native.emit('trackSubscribed', {}, streamAudio, {})
+  assert.equal(streamAudio.subscribed, true)
+  assert.equal(speech.length, 2)
+  first(); first()
+  assert.equal(streamAudio.subscribed, true)
+  second()
+  assert.equal(streamAudio.subscribed, false)
+  // Releasing speech never unsubscribes it.
+  room.media.hold(microphone)()
+  assert.equal(microphone.subscribed, true)
+
+  room.off('trackSubscribed', sdk)
+  native.emit('trackSubscribed', {}, microphone, {})
+  assert.equal(speech.length, 2)
 })

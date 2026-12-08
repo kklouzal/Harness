@@ -17,9 +17,15 @@ export const NAME_LOOKUP_BURST = 10
 export const NAME_LOOKUP_REFILL_MS = 3_000
 // A user whose lookup failed or found nothing is not looked up again for a minute.
 export const NAME_FAILURE_BACKOFF_MS = 60_000
-// fetchMembers (the only way from a bare user ID to a username) is tried at most this
-// often per server. SDK 0.7.1 documents it as unanswered by current backends.
+// A bare user ID (a voice participant who has not written) is found by a member sweep at
+// most this often per server: the SDK has no profile-by-ID lookup, and its member list
+// (fetchMembers) is unanswered by current backends.
 export const MEMBER_ENUMERATION_INTERVAL_MS = 15 * 60_000
+// The sweep searches these one-character prefixes in order (member search matches a prefix
+// of the username, display name or nickname, case-insensitively), then the two-character
+// prefixes of any that filled their 25 hits, at most MAX_SWEEP_SEARCHES searches in all.
+export const SWEEP_PREFIXES = Object.freeze([...'abcdefghijklmnopqrstuvwxyz0123456789'])
+export const MAX_SWEEP_SEARCHES = 64
 export const MAX_ENUMERATED_SCOPES = 256
 // The named lane stops starting lookups for new events while this many wait.
 export const MAX_NAME_LANE_PENDING = 1_000
@@ -105,7 +111,7 @@ export class VisibleNameCache {
         fetchedAt: this.#now(), failedAt: null })
   }
 
-  // A source that carries only the username (server messages, fetchMembers).
+  // A source that carries only the username (server messages).
   username(scopeId, userId, username) {
     const name = cleanName(username)
     if (!name) return
@@ -144,7 +150,7 @@ export class VisibleNameCache {
 }
 
 // The lookup settles at its timeout or when it is aborted (close()), whichever comes first,
-// even if the SDK call ignores the signal (fetchMembers takes none).
+// even if the SDK call ignores the signal.
 function bounded(work, timeoutMs, timers) {
   const controller = new AbortController()
   let timer
@@ -229,30 +235,43 @@ export function createVisibleNameResolver({
     onFailure(reason)
   }
 
-  const mayEnumerate = scopeId => !enumerations.has(sameId(scopeId))
-    && !(now() - (enumeratedAt.get(sameId(scopeId)) ?? -Infinity) < enumerationIntervalMs)
+  // A bare ID may start a sweep once per interval, or join the one running in its server.
+  const mayEnumerate = scopeId => enumerations.has(sameId(scopeId))
+    || !(now() - (enumeratedAt.get(sameId(scopeId)) ?? -Infinity) < enumerationIntervalMs)
 
-  // Learns usernames only for the wanted user and users already held, so one large
-  // server cannot evict the useful entries.
+  // Sweeps member search until every wanted user turns up (see SWEEP_PREFIXES); each search is
+  // bounded on its own. Resolves to every hit, by user.
+  const sweep = async (scopeId, wanted) => {
+    const hits = new Map(), queue = [...SWEEP_PREFIXES]
+    for (let searches = 0; queue.length > 0 && searches < MAX_SWEEP_SEARCHES; searches++) {
+      const prefix = queue.shift()
+      const found = await run(signal => client().searchMembers(scopeId, prefix, { limit: MEMBER_SEARCH_LIMIT, signal }))
+      if (!Array.isArray(found) || found.length > MEMBER_SEARCH_LIMIT)
+        throw new Error('Cloak member search returned an invalid result.')
+      for (const hit of found) if (typeof hit?.userId === 'string' && hit.userId) hits.set(sameId(hit.userId), hit)
+      if ([...wanted].every(id => hits.has(id))) break
+      if (found.length === MEMBER_SEARCH_LIMIT) queue.push(...SWEEP_PREFIXES.map(next => prefix + next))
+    }
+    return hits
+  }
+
+  // Records profiles only for the wanted user and users already held, so one large server
+  // cannot evict the useful entries. Lookups of other bare IDs while it runs join it.
   const enumerate = (scopeId, userId) => {
     const scope = sameId(scopeId)
-    let task = enumerations.get(scope)
-    if (!task) {
+    let sweeping = enumerations.get(scope)
+    if (!sweeping) {
       enumeratedAt.delete(scope)
       enumeratedAt.set(scope, now())
       while (enumeratedAt.size > MAX_ENUMERATED_SCOPES) enumeratedAt.delete(enumeratedAt.keys().next().value)
-      task = run(() => client().fetchMembers(scopeId)).then((members) => {
-        if (!Array.isArray(members)) throw new Error('Cloak member list is invalid.')
-        return members
-      }).finally(() => enumerations.delete(scope))
-      enumerations.set(scope, task)
+      sweeping = { wanted: new Set([sameId(userId)]) }
+      sweeping.task = sweep(scopeId, sweeping.wanted).finally(() => enumerations.delete(scope))
+      enumerations.set(scope, sweeping)
     }
-    return task.then((members) => {
-      for (const member of members) {
-        if (typeof member?.userId !== 'string' || !member.userId) continue
-        if (sameId(member.userId) === sameId(userId) || cache.has(scopeId, member.userId))
-          cache.username(scopeId, member.userId, member.username)
-      }
+    else sweeping.wanted.add(sameId(userId))
+    return sweeping.task.then((hits) => {
+      for (const [id, hit] of hits)
+        if (id === sameId(userId) || cache.has(scopeId, hit.userId)) cache.profile(scopeId, hit.userId, hit)
     })
   }
 
@@ -264,7 +283,7 @@ export function createVisibleNameResolver({
     const entry = cache.entry(scopeId, userId)
     if (entry?.fresh || entry?.failedAt != null && now() - entry.failedAt < failureBackoffMs) return null
     // Member search is a prefix match over username, display name and nickname, so
-    // any known name finds the user; only a bare ID needs the member list first.
+    // any known name finds the user; only a bare ID needs the sweep first.
     const query = entry?.username ?? cleanName(hint) ?? entry?.visibleName ?? null
     if (query === null && !mayEnumerate(scopeId)) return null
     if (lookups.size >= maxInFlight || !takeToken()) return null
@@ -274,7 +293,7 @@ export function createVisibleNameResolver({
         await enumerate(scopeId, userId)
         name = cache.entry(scopeId, userId)?.username ?? null
       }
-      if (name !== null) await search(scopeId, name)
+      if (name !== null && !cache.entry(scopeId, userId)?.fresh) await search(scopeId, name)
       if (!cache.entry(scopeId, userId)?.fresh) cache.failed(scopeId, userId)
     })().catch((reason) => {
       cache.failed(scopeId, userId)

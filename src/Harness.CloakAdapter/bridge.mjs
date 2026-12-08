@@ -224,8 +224,10 @@ const VOICE_SILENT_STREAM_MS = 15_000
 const VOICE_UNDECRYPTED_SPEECH_MS = 8_000
 const VOICE_REPAIR_FIRST_BACKOFF_MS = 30_000
 const VOICE_REPAIR_MAX_BACKOFF_MS = 300_000
-// livekit.proto TrackKind.KIND_AUDIO.
+// livekit.proto TrackKind.KIND_AUDIO and TrackSource.SOURCE_SCREENSHARE_AUDIO (a stream's audio, never speech:
+// HarnessVoiceRoom keeps it from the speech tap).
 const LIVEKIT_TRACK_KIND_AUDIO = 1
+const LIVEKIT_TRACK_SOURCE_SCREENSHARE_AUDIO = 4
 const voiceLastFrameAt = new Map()
 const voiceLastLoudAt = new Map()
 // Who is speaking in the bot's room right now (the SFU's active speakers, from the unencrypted audio
@@ -297,8 +299,10 @@ function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
       const identity = participant?.identity
       if (!validString(identity) || identity === session.identity || !speakerAllowed(identity)
           || voiceRuntime?.speakerMuted(identity) === true) continue
+      // Speech only: a stream's audio sends no speech frames, and cycling its owner would end a capture holding it.
       const publishing = [...(participant.trackPublications?.values?.() ?? [])]
-        .some(publication => publication?.kind === LIVEKIT_TRACK_KIND_AUDIO && publication.muted !== true)
+        .some(publication => publication?.kind === LIVEKIT_TRACK_KIND_AUDIO && publication.muted !== true
+          && publication.source !== LIVEKIT_TRACK_SOURCE_SCREENSHARE_AUDIO)
       if (!publishing) continue
       const reason = voiceReceiveNeedsRepair({ now, startedAt, subscribedAt: voiceSubscribedAt.get(identity),
         lastFrameAt: voiceLastFrameAt.get(identity), lastLoudAt: voiceLastLoudAt.get(identity),
@@ -2164,7 +2168,7 @@ function currentCaptureSession() {
       || client.can('voice_listen', connection.serverId) !== true
       || voiceRuntime?.mediaTargetAllowed(connection) !== true) return null
   return {
-    room: voiceCaptureRoom,
+    room: voiceCaptureRoom.media,
     generation: voiceCaptureGeneration,
     scopeId: connection.serverId,
     conversationId: connection.channelId,

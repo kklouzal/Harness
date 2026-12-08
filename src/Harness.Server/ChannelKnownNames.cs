@@ -4,9 +4,8 @@ using NpgsqlTypes;
 /// <summary>
 /// The latest display name and username Harness has stored for a channel user, for an inbound event
 /// that arrives without them. Cloak voice utterances carry only the bridge's cached names, and the
-/// bridge's cache starts empty after a restart (the member list it could fill it from is not served
-/// by the current Cloak backend), so without this a multi-user voice binding labels everyone
-/// "unknown user" until each person sends a text message. Names from the same server are preferred.
+/// bridge's cache starts empty after a restart and a speaker its member search does not find stays
+/// nameless, so without this a multi-user voice binding can label them "unknown user". Names from the same server are preferred.
 /// Answers are cached briefly; a miss is cached too, so an unknown user costs one query per window. The
 /// names are read from the room owner's private rows, so the cache is the owner's too (spec 11.2): another
 /// owner's room on the same connection and server never reuses them.

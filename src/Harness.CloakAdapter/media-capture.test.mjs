@@ -196,6 +196,14 @@ function sessionFixture() {
   ]) }
   const bob = { identity: 'bob', trackPublications: new Map([['camera', publication('camera', 2, 1)]]) }
   room.remoteParticipants = new Map([['alice', alice], ['bob', bob]])
+  // As the voice room's media view: a hold subscribes until its release.
+  room.held = []
+  room.released = []
+  room.hold = item => {
+    room.held.push(item)
+    if (!item.subscribed) item.setSubscribed(true)
+    return () => room.released.push(item)
+  }
   const session = { room, generation: {}, scopeId: 'server', conversationId: 'channel', scope: 'room', canListen: true }
   return { session, alice, bob, room }
 }
@@ -638,34 +646,35 @@ test('canceling an unmatched operation never cancels or joins another capture', 
   assert.equal((await capture).video.outputFrames, 30)
 })
 
-test('capture awaits automatic audio subscription without mutating it or another microphone', async t => {
+test('capture holds a stream publication until it is subscribed, leaves the microphone alone and releases it after', async t => {
   const { runtime, alice, room, readers } = await runtimeFixture(t)
   const publication = alice.trackPublications.get('screenAudio'), track = publication.track
   const microphone = alice.trackPublications.get('mic'), microphoneTrack = microphone.track
   publication.subscribed = false; publication.track = undefined
-  publication.setSubscribed = () => { throw new Error('capture must not change subscription policy') }
   const capture = runtime.capture(command('audio', { publicationId: 'screenAudio', durationSeconds: 1 }))
+  await new Promise(setImmediate)
+  assert.deepEqual(room.held, [publication])
+  assert.equal(publication.subscribed, true)
   assert.deepEqual(readers.opened, [])
-  publication.subscribed = true; publication.track = track
+  publication.track = track
   room.emit('trackSubscribed', track, publication, alice)
   const result = await capture
   assert.equal(result.files.length, 1)
-  assert.equal(publication.track, track)
-  assert.equal(publication.subscribed, true)
+  assert.deepEqual(room.released, [publication])
   assert.equal(microphone.track, microphoneTrack)
   assert.equal(microphone.subscribed, true)
   assert.equal(room.eventNames().length, 0)
 })
 
-test('unavailable automatic subscription times out without opening readers or changing policy', async t => {
+test('a held publication that never subscribes times out without opening readers and is released', async t => {
   const { runtime, alice, readers, mediaRoot, room } = await runtimeFixture(t)
   const publication = alice.trackPublications.get('screen')
   publication.subscribed = false; publication.track = undefined
-  publication.setSubscribed = () => { throw new Error('capture must not change subscription policy') }
   await assert.rejects(runtime.capture(command('image')), /no track within five seconds/)
   assert.deepEqual(readers.opened, [])
   assert.deepEqual(await readdir(mediaRoot), [])
-  assert.equal(publication.subscribed, false)
+  assert.deepEqual(room.held, [publication])
+  assert.deepEqual(room.released, [publication])
   assert.equal(room.eventNames().length, 0)
 })
 
@@ -785,7 +794,7 @@ test('cancelling every capture keeps the bridge\'s reason, whether an Error or a
       track: { ffi_handle: { handle: 1n } } }
     const participant = { identity: 'alice', trackPublications: new Map([['screen', publication]]) }
     const session = { scope: 'room', canListen: true, scopeId: 'server', conversationId: 'channel', generation: 1,
-      room: { remoteParticipants: new Map([['alice', participant]]), on() {}, off() {} } }
+      room: { remoteParticipants: new Map([['alice', participant]]), on() {}, off() {}, hold: () => () => {} } }
     const reader = { take: () => null, close: async () => {},
       next: signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) }
     for (const [cause, expected] of [['Cloak media is reconnecting.', 'Cloak media is reconnecting.'],

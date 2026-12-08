@@ -16,14 +16,27 @@ const FFI_VERSION = '0.13.1'
 // room's registered function. A no-op when rtc-node already removed it.
 export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null, onRoom = () => {}, ffiEvents } = {}) {
   if (typeof rtc?.Room !== 'function'
+      || typeof rtc.TrackKind?.KIND_AUDIO !== 'number' || typeof rtc.TrackSource?.SOURCE_SCREENSHARE_AUDIO !== 'number'
       || !['FfiRequest', 'FfiResponse', 'E2eeRequest', 'SetKeyRequest']
         .every(name => typeof ffi?.[name] === 'function')
       || typeof ffi.livekitFfiRequest !== 'function'
       || typeof ffiEvents?.client !== 'function' || typeof ffiEvents.event !== 'string')
     throw new Error('Unsupported Cloak voice engine compatibility contract.')
 
+  // Speech is a participant's microphone (or unlabelled) audio. Their stream (screen share and its audio) and camera
+  // are media the bot receives only while a capture holds them: room-scope autoSubscribe would otherwise receive and
+  // decrypt every video, and the SDK's one speech tap per participant would replace a streamer's microphone with
+  // their stream's audio, transcribing the stream as their speech.
+  const speech = publication => publication?.kind === rtc.TrackKind.KIND_AUDIO
+    && publication.source !== rtc.TrackSource.SOURCE_SCREENSHARE_AUDIO
+  const speechEvents = new Set(['trackSubscribed', 'trackUnsubscribed'])
+
   class HarnessVoiceRoom {
     #room = new rtc.Room()
+    // Media publications a capture holds subscribed, with their hold counts.
+    #holds = new Map()
+    // The SDK's speech listeners, by event, see speech tracks only.
+    #speechListeners = new Map()
     #ffiListener = this.#room.onFfiEvent
     #ffiListening = false
     #provider = null
@@ -34,6 +47,33 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
       if (typeof this.#ffiListener !== 'function')
         throw new Error('Cloak voice engine room-event layout changed; refusing unreleasable native rooms.')
       ownResource(this, 'room')
+      this.#room.on('trackSubscribed', (track, publication) => {
+        if (!speech(publication) && !this.#holds.has(publication)) publication.setSubscribed(false)
+      })
+      const room = this
+      // The capture tool's view: every track's events, and holds on media publications.
+      this.media = Object.freeze({
+        get remoteParticipants() { return room.#room.remoteParticipants },
+        on: (...args) => { this.#room.on(...args) },
+        off: (...args) => { this.#room.off(...args) },
+        // Subscribes a publication until the returned release, which unsubscribes it again unless it is speech or
+        // another capture still holds it.
+        hold: publication => {
+          const first = !this.#holds.has(publication)
+          this.#holds.set(publication, (this.#holds.get(publication) ?? 0) + 1)
+          // Always on the first hold: the room's own unsubscribe may still be in flight while subscribed reads true.
+          if (first && !speech(publication)) publication.setSubscribed(true)
+          let released = false
+          return () => {
+            if (released) return
+            released = true
+            const count = this.#holds.get(publication) - 1
+            if (count > 0) { this.#holds.set(publication, count); return }
+            this.#holds.delete(publication)
+            if (!speech(publication) && publication.subscribed) publication.setSubscribed(false)
+          }
+        },
+      })
       onRoom(this)
     }
     get localParticipant() { return this.#room.localParticipant }
@@ -47,8 +87,22 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
     get e2eeManager() {
       return this.#provider ? { keyProvider: this.#provider } : undefined
     }
-    on(...args) { this.#room.on(...args) }
-    off(...args) { this.#room.off(...args) }
+    on(name, listener) {
+      if (!speechEvents.has(name)) { this.#room.on(name, listener); return }
+      const listeners = this.#speechListeners.get(name) ?? new Map()
+      this.#speechListeners.set(name, listeners)
+      if (listeners.has(listener)) return
+      const filtered = (track, publication, participant) => {
+        if (speech(publication)) listener(track, publication, participant)
+      }
+      listeners.set(listener, filtered)
+      this.#room.on(name, filtered)
+    }
+    off(name, listener) {
+      const filtered = this.#speechListeners.get(name)?.get(listener)
+      if (filtered) { this.#speechListeners.get(name).delete(listener); this.#room.off(name, filtered) }
+      else this.#room.off(name, listener)
+    }
     async connect(...args) {
       if (this.#disconnecting) throw new Error('Cloak voice room cleanup is still in progress.')
       this.#disconnected = false

@@ -880,15 +880,6 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         return await command.ExecuteScalarAsync(cancellationToken) as byte[];
     }
 
-    /// <summary>
-    /// The first-audio marker: set by compare-and-set immediately before the claimed delivery hands its
-    /// first audio to the bridge (where it may still wait for the room to fall quiet). Restart recovery
-    /// reads it: a delivery interrupted before it was set was never heard and is skipped, one after it is
-    /// indeterminate. False when the delivery no longer holds the row unmarked (recovery or an
-    /// administrative change settled it meanwhile), or when its lineage was fenced since the claim (a
-    /// demotion or a closed binding during synthesis, spec 10.3): then the row is skipped here, in the
-    /// same statement, and nothing may be played.
-    /// </summary>
     // The transcript heard so far and when its audio stopped (NULL: a segment may be playing). See
     // ChannelReplySceneReader.HeardEndSql.
     internal async Task RecordHeardAsync(ChannelVoiceOutboxItem item, DateTime? audioEndedAt, string heard,
@@ -922,6 +913,15 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// The first-audio marker: set by compare-and-set immediately before the claimed delivery hands its
+    /// first audio to the bridge (where it may still wait for the room to fall quiet). Restart recovery
+    /// reads it: a delivery interrupted before it was set was never heard and is skipped, one after it is
+    /// indeterminate. False when the delivery no longer holds the row unmarked (recovery or an
+    /// administrative change settled it meanwhile), or when its lineage was fenced since the claim (a
+    /// demotion or a closed binding during synthesis, spec 10.3): then the row is skipped here, in the
+    /// same statement, and nothing may be played.
+    /// </summary>
     internal async Task<bool> MarkFirstAudioAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1544,8 +1544,8 @@ internal sealed class ChannelVoiceOutboxWorker(
                             // What the room has heard, and when it stopped, unless the next segment follows at once (then
                             // the row keeps saying a segment may be playing, with no write between the two).
                             speaking = prepared.Reader.TryPeek(out var queued) && queued.Kind == PreparedKind.Segment;
-                            await store.RecordHeardAsync(item, speaking ? null : played.Timing?.EndedAt, reply.Transcript.ToString(),
-                                cancellationToken);
+                            if (!speaking)
+                                await store.RecordHeardAsync(item, played.Timing?.EndedAt, reply.Transcript.ToString(), cancellationToken);
                         }))
                     {
                         reply.Outcome = "skipped_settled_elsewhere";

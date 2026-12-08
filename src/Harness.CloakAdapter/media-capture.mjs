@@ -60,7 +60,8 @@ function sessionFor(getSession, command) {
   if (!session || session.scope !== 'room' || session.canListen !== true
       || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId
       || session.generation == null || !(session.room?.remoteParticipants instanceof Map)
-      || typeof session.room.on !== 'function' || typeof session.room.off !== 'function')
+      || typeof session.room.on !== 'function' || typeof session.room.off !== 'function'
+      || typeof session.room.hold !== 'function')
     throw new Error('Cloak media requires the current bound room with listening permission.')
   return { ...session }
 }
@@ -157,7 +158,7 @@ export function createMediaCaptureRuntime({ mediaRoot, getSession, readers, spaw
   return api
 
   async function run(command, controller) {
-    const signal = controller.signal, files = [], native = [], listeners = []
+    const signal = controller.signal, files = [], native = [], listeners = [], holds = []
     const startedAt = new Date().toISOString()
     let result = null, failure = null, session = null, targets = []
     // Includes frame wait and encoder finalization, rather than only media time.
@@ -183,14 +184,14 @@ export function createMediaCaptureRuntime({ mediaRoot, getSession, readers, spaw
       watch('trackMuted', publication => { if (targets.some(item => item.publication === publication)) fail() })
       for (const item of targets) {
         assertCurrent()
-        if (!item.publication.subscribed || !item.publication.track) {
-          // Room-scope sessions already use autoSubscribe. Waiting for that
-          // policy avoids replacing the SDK's per-user automatic-speech tap
-          // or unsubscribing a publication whose automatic request is pending.
-          const ready = waitForSubscription(session.room, item, signal)
-          try { await ready.promise }
-          finally { ready.dispose() }
+        // The room subscribes a stream or camera publication only while it is held (speech always is); a held
+        // stream's audio never reaches the speech tap. Listening first cannot miss the subscription.
+        const ready = waitForSubscription(session.room, item, signal)
+        try {
+          holds.push(session.room.hold(item.publication))
+          if (!item.publication.subscribed || !item.publication.track) await ready.promise
         }
+        finally { ready.dispose() }
         item.track = item.publication.track
         if (!item.track) throw new Error('Cloak media subscription returned no track.')
       }
@@ -267,6 +268,8 @@ export function createMediaCaptureRuntime({ mediaRoot, getSession, readers, spaw
       for (const reader of native.reverse()) {
         try { await reader.close() } catch (error) { cleanupErrors.push(error); held.add(reader) }
       }
+      // After the readers: a released publication stops delivering frames.
+      for (const release of holds.reverse()) { try { release() } catch (error) { cleanupErrors.push(error) } }
       if (cleanupErrors.length) {
         cleanupFailure = unconfirmedCleanup(new AggregateError(cleanupErrors, 'Cloak media resource cleanup failed.'))
         failure = failure ? new AggregateError([failure, cleanupFailure], 'Cloak capture and cleanup failed.') : cleanupFailure
