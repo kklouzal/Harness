@@ -233,10 +233,15 @@ install_avahi() {
   # Only on the LAN interface: avahi would otherwise also announce the name at Cilium's pod-network addresses.
   local interface; interface=$(ip -o -4 addr show | awk -v address="$(site_get ADDRESS)" '{ split($4, part, "/"); if (part[1] == address) print $2 }' | head -n 1)
   [[ -n $interface ]] || die "$(site_get ADDRESS) is not an address of this machine"
-  if ! grep -qx "allow-interfaces=$interface" /etc/avahi/avahi-daemon.conf; then
-    sed -i -e '/^#\?allow-interfaces=/d' -e "/^\[server\]/a allow-interfaces=$interface" /etc/avahi/avahi-daemon.conf
-    systemctl restart avahi-daemon
-  fi
+  # IPv4 only: Harness serves on the machine's IPv4 address alone, and an announced IPv6 address that refuses every
+  # connection costs each client a failed attempt first.
+  local conf=/etc/avahi/avahi-daemon.conf setting changed=0
+  for setting in "server allow-interfaces=$interface" "server use-ipv6=no" "publish publish-aaaa-on-ipv4=no"; do
+    local section=${setting%% *} line=${setting#* }
+    grep -qx "$line" "$conf" && continue
+    sed -i -e "/^#\?${line%%=*}=/d" -e "/^\[$section\]/a $line" "$conf"; changed=1
+  done
+  if (( changed )); then systemctl restart avahi-daemon; fi
   # avahi announces the machine's own name; the browser name (if it differs) and the companion's are announced here.
   local names=("companion.$hostname") unit=/etc/systemd/system/harness-mdns@.service name
   [[ $hostname == "$(machine_name).local" ]] || names+=("$hostname")
@@ -469,8 +474,10 @@ server_exec() { kc -n harness exec deploy/harness-server -c server -- dotnet /ap
 configure_https() {
   local hostname; hostname=$(site_get HOSTNAME)
   step "Setting up HTTPS for $hostname"
-  server_exec --configure-https --hostname "$hostname" --companion-hostname "companion.$hostname" \
-    || die "HTTPS could not be set up; run: sudo harness doctor"
+  # Its output is for an operator running it alone ("restart the server"); the restart follows here.
+  local output
+  output=$(server_exec --configure-https --hostname "$hostname" --companion-hostname "companion.$hostname" 2>&1) \
+    || { printf '%s\n' "$output" >&2; die "HTTPS could not be set up; run: sudo harness doctor"; }
   kc -n harness rollout restart deploy/harness-server >/dev/null
   kc -n harness rollout status deploy/harness-server --timeout=10m >/dev/null || die "the server did not restart: sudo harness logs server"
   for _ in $(seq 60); do
@@ -701,6 +708,10 @@ cmd_doctor() {
     if (( fix )); then install_avahi; else info "fix: sudo harness doctor --fix"; fi
   fi
   echo
+  if (( failures && fix )); then
+    printf '%s%d problem(s) found; repairs were made where possible.%s Check again with: sudo harness doctor\n' "$yellow" "$failures" "$plain"
+    return 1
+  fi
   if (( failures )); then printf '%s%d problem(s) found.%s\n' "$red" "$failures" "$plain"; return 1; fi
   printf '%sEverything looks healthy.%s\n' "$green" "$plain"
 }
