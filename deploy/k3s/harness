@@ -471,12 +471,20 @@ configure_https() {
   kc -n harness rollout restart deploy/harness-server >/dev/null
   kc -n harness rollout status deploy/harness-server --timeout=10m >/dev/null || die "the server did not restart: sudo harness logs server"
   for _ in $(seq 60); do
-    if [[ $(kc -n harness get certificate harness-tls -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then
-      ok "certificate issued for $hostname"; return
+    [[ $(kc -n harness get certificate harness-tls -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]] && break
+    sleep 5
+  done
+  # The web proxy reads the issued certificate within about two minutes (kubelet's Secret refresh, then its own check).
+  local address ca; address=$(site_get ADDRESS); ca=$(mktemp)
+  kc -n harness get secret harness-local-ca -o jsonpath='{.data.ca\.crt}' 2>/dev/null | base64 -d >"$ca" || true
+  for _ in $(seq 60); do
+    if curl -fsS -o /dev/null --max-time 5 --cacert "$ca" --resolve "$hostname:443:$address" "https://$hostname/api/health/ready"; then
+      rm -f "$ca"; ok "https://$hostname/ is serving its certificate"; return
     fi
     sleep 5
   done
-  warn "the certificate for $hostname is not issued yet; see: sudo harness doctor"
+  rm -f "$ca"
+  warn "https://$hostname/ is not serving its certificate yet; see: sudo harness doctor"
 }
 
 # --- backups --------------------------------------------------------------------------------------------------------
