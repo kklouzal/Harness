@@ -1,0 +1,63 @@
+# Installing Harness on one machine
+
+One Linux computer runs all of Harness: its own small Kubernetes (k3s), its database, and the web app every device on your network opens. The `harness` command installs, checks, upgrades, backs up and repairs it. (The multi-node deployment is [deploy/kubernetes/README.md](../deploy/kubernetes/README.md).)
+
+## What you need
+
+- A 64-bit x86 (amd64) computer running Ubuntu 22.04 or later, or Debian 12 or 13, that stays on: 8 GiB of memory or more (16 GiB is comfortable), and 40 GiB free under `/srv`. Harness keeps everything in `/srv/harness`; put a big disk there if you have one.
+- Nothing else using ports 80, 443, 6443 or 8443, and no other Kubernetes on it.
+- From whoever gave you Harness: the `harness` file and a **registry token** (it lets this machine download Harness).
+- A fixed address on your network for the machine is best: set a DHCP reservation in your router.
+
+## Install
+
+```bash
+sudo bash harness install
+```
+
+It asks for the machine's address, the name to open Harness at (default `<machine>.local`, which other devices find on their own), the registry token, an optional local model server, and a username for your Administrator account. Then it installs everything; the first install takes 15 to 30 minutes, most of it downloading. At the end it prints:
+
+1. the address of the Harness certificate authority (see [Trust](#trust));
+2. the address to open, `https://<name>/`;
+3. a one-time sign-in link for your Administrator account. Open it on a device that already trusts the certificate authority and choose a password.
+
+`harness` is installed as `/usr/local/bin/harness`; from then on just run `sudo harness <command>`.
+
+## Trust
+
+Harness serves HTTPS with a certificate from its own certificate authority, created on your machine. Each device that opens Harness must trust it once. Download it from `http://<name>/api/https/ca-certificate` (plain `http`, on purpose), then:
+
+- **Windows**: open the file → *Install Certificate* → *Local Machine* → *Place all certificates in the following store* → *Trusted Root Certification Authorities*. Restart the browser.
+- **macOS**: open the file (Keychain Access adds it to *login*), double-click it → *Trust* → *When using this certificate: Always Trust*.
+- **iPhone / iPad**: open the link in Safari → *Allow*; *Settings → General → VPN & Device Management* → install the profile; then *Settings → General → About → Certificate Trust Settings* → turn it on.
+- **Android**: *Settings → Security → More security settings → Encryption & credentials → Install a certificate → CA certificate*, and pick the file. (Menu names vary by maker.)
+- **Linux**: `sudo cp harness-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`. Firefox keeps its own list: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
+
+Computers with the [Harness companion](companion.md) keep this trust up to date by themselves. The companion reaches Harness at `https://companion.<name>:8443`.
+
+`<name>.local` needs mDNS, which Windows 10+, macOS, iOS and most Linux have; some Android versions do not. If a device cannot find `<name>.local`, give Harness a name in your router's DNS instead, pointing at the machine's address, and install again with `--hostname` that name.
+
+## Everyday commands
+
+| Command | What it does |
+|---|---|
+| `sudo harness status` | the running release, where to open it, what is running, the latest backup |
+| `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, the disk, backups. `--fix` repairs what is safe to repair |
+| `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. `--to <release>` picks one |
+| `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
+| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first) |
+| `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
+| `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
+| `sudo harness login` | replaces the registry token |
+| `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
+| `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge` |
+
+A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords.
+
+## When something is wrong
+
+Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it.
+
+## Models
+
+Harness talks to AI models through providers you add in *Settings → Providers* (a hosted API key, or a model server on your network). If you named a llama.cpp server at install, it is already there as the default.

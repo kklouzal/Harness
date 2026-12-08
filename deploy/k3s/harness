@@ -205,13 +205,44 @@ install_cert_manager() {
 
 # The machine's .local name answers through mDNS on the LAN (Windows 10+, macOS, iOS, most Linux, recent Android).
 install_avahi() {
-  [[ $(site_get HOSTNAME) == *.local ]] || return 0
-  if ! systemctl is-active -q avahi-daemon; then
-    step "Installing avahi (so other devices find $(site_get HOSTNAME))"
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq avahi-daemon libnss-mdns >/dev/null
+  local hostname; hostname=$(site_get HOSTNAME)
+  [[ $hostname == *.local ]] || return 0
+  if ! systemctl is-active -q avahi-daemon || ! command -v avahi-publish >/dev/null; then
+    step "Installing avahi (so other devices find $hostname)"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq avahi-daemon avahi-utils libnss-mdns >/dev/null
     systemctl enable --now avahi-daemon >/dev/null
   fi
-  ok "avahi is announcing $(hostname).local"
+  # Only on the LAN interface: avahi would otherwise also announce the name at Cilium's pod-network addresses.
+  local interface; interface=$(ip -o -4 addr show | awk -v address="$(site_get ADDRESS)" '{ split($4, part, "/"); if (part[1] == address) print $2 }' | head -n 1)
+  [[ -n $interface ]] || die "$(site_get ADDRESS) is not an address of this machine"
+  if ! grep -qx "allow-interfaces=$interface" /etc/avahi/avahi-daemon.conf; then
+    sed -i -e '/^#\?allow-interfaces=/d' -e "/^\[server\]/a allow-interfaces=$interface" /etc/avahi/avahi-daemon.conf
+    systemctl restart avahi-daemon
+  fi
+  # avahi announces the machine's own name; the browser name (if it differs) and the companion's are announced here.
+  local names=("companion.$hostname") unit=/etc/systemd/system/harness-mdns@.service name
+  [[ $hostname == "$(hostname).local" ]] || names+=("$hostname")
+  cat >"$unit.tmp" <<'UNIT'
+[Unit]
+Description=Announce %I for Harness on the local network (mDNS)
+After=avahi-daemon.service
+Requires=avahi-daemon.service
+
+[Service]
+EnvironmentFile=/etc/harness/site.env
+ExecStart=/usr/bin/avahi-publish --address --no-reverse %I ${ADDRESS}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! cmp -s "$unit.tmp" "$unit"; then mv -f "$unit.tmp" "$unit"; systemctl daemon-reload; else rm -f "$unit.tmp"; fi
+  for name in "${names[@]}"; do
+    name=$(systemd-escape "$name")
+    systemctl enable -q "harness-mdns@$name.service"; systemctl restart "harness-mdns@$name.service"
+  done
+  ok "announcing $hostname and companion.$hostname on the local network"
 }
 
 # --- images and releases --------------------------------------------------------------------------------------------
@@ -460,7 +491,7 @@ cmd_install() {
   check_registry_login "$user" "$token" || die "that token cannot download Harness; check it with whoever gave it to you"
   [[ -n $admin ]] || admin=$(ask "Username for your Administrator account" "$(site_get ADMIN || echo admin)")
   local model_url model
-  model_url=$(ask "A local OpenAI-compatible model server, if you run one (blank: add providers later in Settings)" "$(site_get MODEL_URL || true)")
+  model_url=$(ask "URL of a llama.cpp server on your network, if you run one (blank: add providers later in Settings)" "$(site_get MODEL_URL || true)")
   if [[ -n $model_url ]]; then
     [[ $model_url =~ ^https?://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$ ]] || die "not an http(s) URL: $model_url"
     model=$(ask "Its model name" "$(site_get MODEL || true)")
@@ -563,9 +594,10 @@ cmd_doctor() {
   local latest; latest=$(list_backups | tail -n 1)
   if [[ -n $latest ]] && (( $(date +%s) - $(stat -c %Y "$latest") < 8 * 86400 )); then ok "latest backup: $(basename "$latest")"
   else warn "no backup in the last week: sudo harness backup"; fi
-  if [[ $(site_get HOSTNAME) == *.local ]] && ! systemctl is-active -q avahi-daemon; then
-    bad "avahi is not running, so $(site_get HOSTNAME) does not resolve on the LAN"; failures=$((failures+1))
-    if (( fix )); then systemctl restart avahi-daemon; else info "fix: sudo systemctl restart avahi-daemon"; fi
+  if [[ $(site_get HOSTNAME) == *.local ]] && ! { systemctl is-active -q avahi-daemon \
+      && systemctl is-active -q "harness-mdns@$(systemd-escape "companion.$(site_get HOSTNAME)").service"; }; then
+    bad "mDNS announcements are not running, so $(site_get HOSTNAME) may not resolve on the LAN"; failures=$((failures+1))
+    if (( fix )); then install_avahi; else info "fix: sudo harness doctor --fix"; fi
   fi
   echo
   if (( failures )); then printf '%s%d problem(s) found.%s\n' "$red" "$failures" "$plain"; return 1; fi
@@ -676,6 +708,8 @@ cmd_uninstall() {
   [[ -n $(current_release) ]] && systemctl is-active -q k3s && backup "before-uninstall" || true
   [[ -x /usr/local/bin/k3s-uninstall.sh ]] && /usr/local/bin/k3s-uninstall.sh >/dev/null 2>&1 || true
   rm -rf "$RELEASES" /usr/local/bin/cilium
+  systemctl disable -q --now 'harness-mdns@*.service' 2>/dev/null || true
+  rm -f /etc/systemd/system/harness-mdns@.service; systemctl daemon-reload
   if (( purge )); then rm -rf "$DATA" "$LIB" "$ETC"; ok "removed Harness, k3s and all data"
   else ok "removed Harness and k3s; data kept in $DATA, backups in $BACKUPS"; fi
   rm -f /usr/local/bin/harness
