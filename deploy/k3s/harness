@@ -118,7 +118,7 @@ preflight() {
   for tool in curl openssl python3 flock ss sha256sum tar; do command -v "$tool" >/dev/null || missing+=("$tool"); done
   if (( ${#missing[@]} )); then
     step "Installing ${missing[*]}"
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl openssl python3 util-linux iproute2 tar >/dev/null
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq curl openssl python3 util-linux iproute2 tar >/dev/null
   fi
 }
 
@@ -187,7 +187,7 @@ install_avahi() {
   [[ $(site_get HOSTNAME) == *.local ]] || return 0
   if ! systemctl is-active -q avahi-daemon; then
     step "Installing avahi (so other devices find $(site_get HOSTNAME))"
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq avahi-daemon libnss-mdns >/dev/null
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq avahi-daemon libnss-mdns >/dev/null
     systemctl enable --now avahi-daemon >/dev/null
   fi
   ok "avahi is announcing $(hostname).local"
@@ -272,7 +272,7 @@ render() { # release
 
 prepare_host_paths() {
   local path
-  for path in workspaces workspaces/users channels web-search tools native storage-credentials postgres; do
+  for path in workspaces channels web-search tools native storage-credentials postgres; do
     install -d -m 0700 -o 1654 -g 1654 "$DATA/$path"
   done
   chmod 0755 "$DATA/tools" "$DATA/workspaces"
@@ -404,6 +404,12 @@ ask() { # prompt default -> answer
   printf '%s' "${answer:-$2}"
 }
 
+# The private network the address is on: voice satellites may be anywhere on it.
+lan_of() {
+  ip -o -4 addr show | awk -v address="$1" '{ split($4, part, "/"); if (part[1] == address) print $4 }' | head -n 1 \
+    | python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.stdin.read().strip()).network)'
+}
+
 default_address() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }'; }
 
 cmd_install() {
@@ -432,7 +438,15 @@ cmd_install() {
   fi
   check_registry_login "$user" "$token" || die "that token cannot download Harness; check it with whoever gave it to you"
   [[ -n $admin ]] || admin=$(ask "Username for your Administrator account" "$(site_get ADMIN || echo admin)")
-  site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(hostname)"
+  local model_url model
+  model_url=$(ask "A local OpenAI-compatible model server, if you run one (blank: add providers later in Settings)" "$(site_get MODEL_URL || true)")
+  if [[ -n $model_url ]]; then
+    [[ $model_url =~ ^https?://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$ ]] || die "not an http(s) URL: $model_url"
+    model=$(ask "Its model name" "$(site_get MODEL || true)")
+  fi
+  local lan; lan=$(lan_of "$address") || die "$address is not an address of this machine"
+  site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(hostname)"; site_set LAN "$lan"
+  site_set MODEL_URL "$model_url"; site_set MODEL "${model:-}"
   site_set TIME_ZONE "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
   site_set ADMIN "$admin"
   configure_registry "$user" "$token"
@@ -657,4 +671,5 @@ main() {
   esac
 }
 
-main "$@"
+# Sourcing (tests) defines the functions without running a command.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

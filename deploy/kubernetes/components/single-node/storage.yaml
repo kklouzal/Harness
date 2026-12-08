@@ -1,0 +1,205 @@
+# The server's volumes on this machine, under /srv/harness (the harness CLI creates the directories).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-workspaces
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 10Gi
+  claimRef:
+    name: harness-workspaces
+    namespace: harness
+  hostPath:
+    path: SITE-VALUE-REQUIRED
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - SITE-VALUE-REQUIRED
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-workspaces
+  namespace: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: harness-workspaces
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-channel-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  claimRef:
+    name: harness-channel-state
+    namespace: harness
+  hostPath:
+    path: /srv/harness/channels
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - SITE-VALUE-REQUIRED
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-channel-state
+  namespace: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: harness-channel-state
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-web-search-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  claimRef:
+    name: harness-web-search-state
+    namespace: harness
+  hostPath:
+    path: /srv/harness/web-search
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - SITE-VALUE-REQUIRED
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-web-search-state
+  namespace: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: harness-web-search-state
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-tools
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 10Gi
+  claimRef:
+    name: harness-tools
+    namespace: harness
+  hostPath:
+    path: SITE-VALUE-REQUIRED
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - SITE-VALUE-REQUIRED
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-tools
+  namespace: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: harness-tools
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-storage-credentials
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 64Mi
+  claimRef:
+    name: harness-storage-credentials
+    namespace: harness
+  hostPath:
+    path: /srv/harness/storage-credentials
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - SITE-VALUE-REQUIRED
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-storage-credentials
+  namespace: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 64Mi
+  storageClassName: ''
+  volumeMode: Filesystem
+  volumeName: harness-storage-credentials
