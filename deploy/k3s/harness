@@ -481,7 +481,7 @@ configure_https() {
   local address ca; address=$(site_get ADDRESS); ca=$(mktemp)
   kc -n harness get secret harness-local-ca -o jsonpath='{.data.ca\.crt}' 2>/dev/null | base64 -d >"$ca" || true
   for _ in $(seq 60); do
-    if curl -fsS -o /dev/null --max-time 5 --cacert "$ca" --resolve "$hostname:443:$address" "https://$hostname/api/health/ready"; then
+    if curl -fsS -o /dev/null --max-time 5 --cacert "$ca" --resolve "$hostname:443:$address" "https://$hostname/api/health/ready" 2>/dev/null; then
       rm -f "$ca"; ok "https://$hostname/ is serving its certificate"; return
     fi
     sleep 5
