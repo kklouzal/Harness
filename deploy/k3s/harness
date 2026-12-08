@@ -50,10 +50,29 @@ kc() { KUBECONFIG=$KUBECONFIG_PATH k3s kubectl "$@"; }
 require_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo harness $*"; }
 
 # One harness command at a time: two upgrades at once would interleave applies and backups.
+# A handoff (below) keeps file descriptor 9, and with it the lock, across exec.
 lock() {
+  [[ -n ${HARNESS_LOCKED:-} ]] && return
   install -d -m 0755 /run/harness
   exec 9>/run/harness/lock
   flock -n 9 || die "another harness command is running"
+  export HARNESS_LOCKED=1
+}
+
+# The release's own copy of this script finishes what this one started: the platform versions it pins and the way
+# it applies its manifests are that release's. The copy a friend was handed may be older than the release it installs.
+handoff() { # release command [arguments]
+  local next=$RELEASES/$1/k3s/harness
+  [[ ${HARNESS_HANDOFF:-} == "$1" ]] && return
+  cmp -s "$next" "$(readlink -f "${BASH_SOURCE[0]}")" && return
+  HARNESS_HANDOFF=$1 exec "$next" "${@:2}"
+}
+
+converge_platform() {
+  install_k3s
+  install_cilium
+  install_cert_manager
+  install_avahi
 }
 
 # --- site settings --------------------------------------------------------------------------------------------------
@@ -154,18 +173,20 @@ install_cilium() {
     tar -xzf "$work/cilium.tgz" -C /usr/local/bin cilium
     rm -rf "$work"
   fi
-  if KUBECONFIG=$KUBECONFIG_PATH cilium status >/dev/null 2>&1 \
-      && [[ $(kc -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null) == *"v$CILIUM_VERSION"* ]]; then
+  local running; running=$(kc -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  if [[ $running == *"v$CILIUM_VERSION"* ]] && KUBECONFIG=$KUBECONFIG_PATH cilium status >/dev/null 2>&1; then
     ok "Cilium $CILIUM_VERSION is running"; return
   fi
-  step "Installing Cilium $CILIUM_VERSION"
-  local address; address=$(site_get ADDRESS)
-  KUBECONFIG=$KUBECONFIG_PATH cilium install --version "$CILIUM_VERSION" \
-    --set kubeProxyReplacement=true --set k8sServiceHost="$address" --set k8sServicePort=6443 \
+  # The agent runs in the host's network, where k3s's API server also listens on loopback: the cluster keeps working
+  # when the machine's LAN address changes.
+  local verb=install; [[ -n $running ]] && verb=upgrade
+  step "${verb^}ing Cilium $CILIUM_VERSION"
+  KUBECONFIG=$KUBECONFIG_PATH cilium "$verb" --version "$CILIUM_VERSION" \
+    --set kubeProxyReplacement=true --set k8sServiceHost=127.0.0.1 --set k8sServicePort=6443 \
     --set ipam.operator.clusterPoolIPv4PodCIDRList="$POD_CIDR" >/dev/null
   KUBECONFIG=$KUBECONFIG_PATH cilium status --wait --wait-duration 10m >/dev/null || die "Cilium did not become ready; run: cilium status"
   kc wait --for=condition=Ready node --all --timeout=5m >/dev/null
-  ok "Cilium installed"
+  ok "Cilium $CILIUM_VERSION ${verb}ed"
 }
 
 install_cert_manager() {
@@ -451,12 +472,18 @@ cmd_install() {
   site_set ADMIN "$admin"
   configure_registry "$user" "$token"
 
-  install_k3s
-  install_cilium
-  install_cert_manager
-  install_avahi
+  converge_platform
   step "Downloading Harness ($version)"
   local release; release=$(fetch_release "$version")
+  handoff "$release" install-release "$release"
+  install_release "$release"
+}
+
+# The rest of an install, run by the release's own script.
+install_release() { # release
+  local release=$1 hostname admin
+  hostname=$(site_get HOSTNAME); admin=$(site_get ADMIN)
+  converge_platform
   pull_images "$release"
   install -m 0755 "$RELEASES/$release/k3s/harness" /usr/local/bin/harness
   prepare_host_paths
@@ -475,7 +502,7 @@ cmd_install() {
   info "     http://$hostname/api/https/ca-certificate   (how: docs/install.md#trust)"
   info "2. Then open https://$hostname/"
   if [[ -n $link ]]; then
-    info "3. Sign in as $admin with this one-time link (valid for an hour):"
+    info "3. Sign in as $admin with this one-time link:"
     info "     $link"
   else
     info "3. An Administrator already exists. For a new sign-in link: sudo harness recover <account ID>"
@@ -567,7 +594,9 @@ cmd_upgrade() {
   step "Checking for $target"
   local release; release=$(fetch_release "$target")
   if [[ $release == "$from" ]]; then ok "already on $release"; return; fi
+  handoff "$release" upgrade --to "$release"
   step "Upgrading $from -> $release"
+  converge_platform
   pull_images "$release"
   render "$release"
   kc -n harness scale deploy/harness-server --replicas=0 >/dev/null
@@ -656,6 +685,7 @@ main() {
   local command=${1:-help}; (( $# )) && shift
   case $command in
     install) cmd_install "$@" ;;
+    install-release) require_root install; lock; install_release "$@" ;;
     status) cmd_status ;;
     doctor) cmd_doctor "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
