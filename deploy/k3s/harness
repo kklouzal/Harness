@@ -530,7 +530,9 @@ default_address() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i <
 
 cmd_install() {
   require_root install; lock
-  local version=stable hostname='' address='' token=${HARNESS_REGISTRY_TOKEN:-} user=${HARNESS_REGISTRY_USER:-harness} admin=''
+  # Run again on an installed machine (a new address or name), it keeps the running release: moving is `upgrade`'s job.
+  local version; version=$(current_release); version=${version:-stable}
+  local hostname='' address='' token=${HARNESS_REGISTRY_TOKEN:-} user=${HARNESS_REGISTRY_USER:-harness} admin=''
   while (( $# )); do
     case $1 in
       --version) version=${2:?--version needs a value}; shift 2 ;;
@@ -661,6 +663,11 @@ cmd_doctor() {
     if (( fix )); then apply_release "$release" && info "reapplied release $release"; else info "fix: sudo harness doctor --fix"; fi; fi
 
   step "Machine"
+  # The API server URL, the proxies' addresses and the mDNS records all carry the install-time address.
+  local address; address=$(site_get ADDRESS || true)
+  if ip -o -4 addr show | awk '{ split($4, part, "/"); print part[1] }' | grep -qxF "$address"; then ok "address $address"
+  else bad "this machine no longer has the address $address (it is now $(default_address))"; failures=$((failures+1))
+    info "fix: reserve an address for it in your router, then: sudo harness install --address <that address>"; fi
   local disk; disk=$(df -BG --output=avail "$DATA" | tail -n 1 | tr -dc 0-9)
   if (( disk >= 10 )); then ok "free disk under $DATA: $disk GiB"; else bad "only $disk GiB free under $DATA"; failures=$((failures+1)); fi
   local latest; latest=$(list_backups | tail -n 1)
