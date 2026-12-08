@@ -296,10 +296,10 @@ check_registry_login() { # user token -> fails when the token cannot read the se
   local host=${REGISTRY%%/*} scope="repository:${REGISTRY#*/}/harness-server:pull" token
   token=$(curl -fsS --netrc-file <(printf 'machine %s login %s password %s\n' "$host" "$1" "$2") \
       "https://$host/token?scope=$scope&service=$host" 2>/dev/null \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))') || return 1
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null) || return 1
+  # The tag list, not a tag: whether the token can read Harness, whichever release is asked for later.
   [[ -n $token ]] && curl -fsS -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$token") \
-    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-    "https://$host/v2/${REGISTRY#*/}/harness-server/manifests/stable"
+    "https://$host/v2/${REGISTRY#*/}/harness-server/tags/list"
 }
 
 # Through the CRI, which signs in with registries.yaml (configure_registry): no credential on the command line.
