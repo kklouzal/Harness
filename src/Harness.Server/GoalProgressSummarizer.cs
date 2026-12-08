@@ -17,7 +17,7 @@ internal sealed class GoalProgressSummarizer(
     // conversation-summary truncation, fragment trees, or generation retries here.
     internal async Task<GoalSummaryGeneration> CompleteAsync(ProviderConfig provider,
         GoalSummarySelection selection, TimeSpan availableTime, CancellationToken token,
-        RuntimeSettings? runtimeSnapshot = null)
+        RuntimeSettings? runtimeSnapshot = null, ProviderCallAttribution? attribution = null)
     {
         token.ThrowIfCancellationRequested();
         HarnessTextUsage? usage = null;
@@ -59,7 +59,7 @@ internal sealed class GoalProgressSummarizer(
                 runtime is null
                     ? HarnessPromptCaching.NoReuse
                     : RuntimePromptCaching.For(runtime, HarnessBackgroundPromptWorkload.Compaction),
-                options, deadline.Token);
+                options with { Attribution = attribution }, deadline.Token);
             // Rejected content can still carry a valid provider usage receipt.
             // Capture only internally consistent counts before envelope validation
             // so discarded output does not silently erase an observed model bill.

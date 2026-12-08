@@ -547,7 +547,9 @@ internal sealed class FeedbackCurator(
                         ReasoningEffort: thinking,
                         ThinkingTokenBudget: thinking is null ? -1 : FeedbackCuratorBudget.ThinkingTokensPerCall,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
-                        RequestLane: HarnessProviderRequestLane.BackgroundMaintenance), deadline.Token);
+                        RequestLane: HarnessProviderRequestLane.BackgroundMaintenance,
+                        // The Administrator whose curation provider runs it: their system usage, not the submitter's.
+                        Attribution: ProviderCallAttribution.For(call.Administrator, ProviderCallPurpose.FeedbackCuration)), deadline.Token);
                     RunWorker.ValidateProviderTurnResult(result, call.Provider.Name, allowDeferredToolCalls: true, allowNativeIds: false, allowOrderedOutput: false);
                 }
                 catch (Exception exception) when (exception is IHarnessCompletionLimitFailure limit && !cancellationToken.IsCancellationRequested)

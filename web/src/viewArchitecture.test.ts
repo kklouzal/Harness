@@ -10,7 +10,7 @@ import {
 } from './viewArchitecture.ts'
 
 test('every current view follows the canonical rail-content workspace frame', () => {
-  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'account', 'help'])
+  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'usage', 'account', 'help'])
   for (const viewId of workspaceViewIds) {
     assert.equal(workspaceViews[viewId].frame, 'rail-content')
     assert.ok(workspaceViews[viewId].label)
@@ -54,5 +54,5 @@ test('the canonical view renderer is exhaustive and evaluates only the active wo
 })
 
 test('a User is pointed to every section of their own, and to no administrative one', () => {
-  assert.equal(userWorkViewsText(), 'Chat, Cron, Agents, Devices, Memory Wiki, Skill Library and Account')
+  assert.equal(userWorkViewsText(), 'Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account')
 })

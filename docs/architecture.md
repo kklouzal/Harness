@@ -31,6 +31,8 @@ Private tables carry an owner, directly or through a parent, and every reach int
 
 Providers, provider defaults, deny rules and deny-rule seed markers hold both shared rows (no owner) and an owner's own. Every owner reads the shared rows and may lock them (a selection holds the provider it names), but only the instance context, a transaction with no owner, writes one: `SystemDb`, or an owner transaction that has called `UseInstanceContextAsync` because an Administrator's change must be atomic with that owner's rows (a deny rule moving between the global and an agent's rules). So an owner transaction, a User's or an Administrator's, cannot change shared configuration, whatever the role checks above it do. The serving role also cannot write the schema version, the one-time migration markers, the provider import flags or the route tables, and of the instance record only adopts its UUID; the rollback fences there are the operator's. Each migration brings every protected table's policies to exactly their definitions (a comment records the clauses each was created with, so a changed predicate replaces the policy on an upgraded schema too) and turns row-level security off on tables that are not protected.
 
+Two kinds of private data are also read by an active Administrator: feedback (the reviewers' queue) and usage statistics (`provider_calls` and `provider_usage_hourly`, [Usage](usage.md)), which hold counts, timings, prices and provider names, never content. Their policies read the Administrator's role and state from the account row, so the database, not only the route, decides who reads everyone's; writes stay the owner's own.
+
 ## Components
 
 | Component | Responsibility |

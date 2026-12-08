@@ -1360,7 +1360,13 @@ internal sealed class MemoryMaintenanceCoordinator(
                     options.EnableThinking == true ? HarnessProviderLimits.MaxProviderResponseBytes : MaxResponseBytes,
                     runtimeSettings is null
                         ? HarnessPromptCaching.NoReuse
-                        : RuntimePromptCaching.For(await runtimeSettings.GetAsync(cancellationToken), HarnessBackgroundPromptWorkload.Memory), options,
+                        : RuntimePromptCaching.For(await runtimeSettings.GetAsync(cancellationToken), HarnessBackgroundPromptWorkload.Memory),
+                    options with
+                    {
+                        Attribution = ProviderCallAttribution.For(run.OwnerUserId,
+                            run.Kind == MemoryMaintenanceStore.MaintenanceKind.Dream
+                                ? ProviderCallPurpose.Dreaming : ProviderCallPurpose.MemoryConsolidation)
+                    },
                     cancellationToken),
                 MaxResponseBytes);
             return new VerifiedCompletion(registeredRun, MemoryCuratorWorker.ReadCompletionContent(completion));

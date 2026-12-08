@@ -7,7 +7,7 @@ namespace Harness.Server.Tests;
 // Test fixtures for restoring historical catalogs. These do not settle live voice work.
 public sealed class EsphomeVoiceSchemaRollback
 {
-    internal const string RestoreSchemaFiftyFourSql = """
+    internal const string RestoreSchemaFiftyFourSql = ProviderCallSchemaRollback.RestoreSchemaFiftyFiveSql + """
         DO $restore54$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 55 THEN RETURN; END IF;
 

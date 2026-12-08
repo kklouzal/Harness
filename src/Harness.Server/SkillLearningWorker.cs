@@ -762,7 +762,8 @@ internal sealed class SkillLearningWorker(
     {
         var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
-        var options = new HarnessTextCompletionOptions(EnableThinking: false, Function: function);
+        var options = new HarnessTextCompletionOptions(EnableThinking: false, Function: function,
+            Attribution: ProviderCallAttribution.For(job.Owner, ProviderCallPurpose.SkillLearning));
         var callId = await store.BeginCallAsync(job, provider.Id, token)
             ?? throw new SkillLearningStaleException();
         HarnessTextUsage? usage = new(0, 0, 0);

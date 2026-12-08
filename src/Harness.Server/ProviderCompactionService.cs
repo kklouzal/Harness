@@ -182,7 +182,8 @@ internal sealed class ProviderCompactionService
     internal async Task<ConversationSummaryResult> SummarizePreparedConversationAsync(
         ProviderConfig provider,
         PreparedConversationSummary prepared,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProviderCallAttribution? attribution = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(prepared);
@@ -193,7 +194,7 @@ internal sealed class ProviderCompactionService
             foreach (var chunk in chunks)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var result = await SummarizePreparedConversationAsync(provider, chunk, cancellationToken);
+                var result = await SummarizePreparedConversationAsync(provider, chunk, cancellationToken, attribution);
                 summaries.Add(result.Content);
                 completionTokens = checked(completionTokens + result.CompletionTokens);
             }
@@ -220,7 +221,7 @@ internal sealed class ProviderCompactionService
                     await ResolveTextCompletion(provider).CompleteNonStreamingAsync(
                         provider, prepared.Messages, prepared.RequestedCompletionTokens, null,
                         MaxProviderResponseBytes, await GetPromptCachingAsync(cancellationToken),
-                        prepared.Options ?? new(EnableThinking: false), cancellationToken),
+                        (prepared.Options ?? new(EnableThinking: false)) with { Attribution = attribution }, cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseConversationCompletion(
                     response, prepared.PromptTokens, prepared.RequestedCompletionTokens,
@@ -306,7 +307,8 @@ internal sealed class ProviderCompactionService
                     await completionAdapter.CompleteNonStreamingAsync(
                         provider, messages, requestedCompletionTokens, null,
                         MaxProviderResponseBytes, await GetPromptCachingAsync(cancellationToken),
-                        options, cancellationToken),
+                        options with { Attribution = ProviderCallAttribution.For(ownerUserId, ProviderCallPurpose.ToolCompaction) },
+                        cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseToolPairCompletion(
                     response, promptTokens, requestedCompletionTokens, source.ResultContent);

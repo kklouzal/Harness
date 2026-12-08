@@ -509,7 +509,8 @@ internal sealed class MemoryCuratorWorker(
             var content = await CompleteAsync(providerAdapters, provider, source, token, history,
                 allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
                 mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
-                blockIds: view?.Ids(context));
+                blockIds: view?.Ids(context),
+                attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
             if (input is not null) attempt.Input = input;
             try
             {
@@ -599,7 +600,8 @@ internal sealed class MemoryCuratorWorker(
                         providerAdapters, provider, reviewSource, reviewed,
                         runtimeSettings is null ? HarnessPromptCaching.NoReuse
                             : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory), token,
-                        change: changeReview);
+                        change: changeReview,
+                        attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
                     if (logger.IsEnabled(LogLevel.Information))
                         logger.LogInformation("Memory curator semantic review for lease {LeaseId}: approved={Approved}, operations={OperationCount}, issues={IssueCount}",
                             first.LeaseId, assessment.Approved, reviewed, assessment.Issues.Count);
@@ -832,7 +834,8 @@ internal sealed class MemoryCuratorWorker(
         int completionTokens = MaxCompletionTokens,
         HarnessPromptCaching promptCaching = HarnessPromptCaching.NoReuse,
         CuratorMode mode = CuratorMode.Revision, IReadOnlyList<Guid>? requestIds = null,
-        IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null)
+        IReadOnlyList<Guid>? needsChangeIds = null, IReadOnlyList<string>? blockIds = null,
+        ProviderCallAttribution? attribution = null)
     {
         if (completionTokens is < 4096 or > MaxCompletionTokens) throw new ArgumentOutOfRangeException(nameof(completionTokens));
         HarnessMessage[] messages = [HarnessMessage.Instruction(mode == CuratorMode.Change ? MemoryCuratorChangeReview.Prompt : SystemPrompt),
@@ -874,7 +877,8 @@ internal sealed class MemoryCuratorWorker(
             ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryCuration, contextMaximum) : null;
         var options = new HarnessTextCompletionOptions(EnableThinking: thinkingBudget is not null,
             JsonSchema: MemoryCompletionSchemas.CuratorForRequests(mode, requestIds, needsChangeIds, blockIds),
-            ThinkingTokenBudget: thinkingBudget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance);
+            ThinkingTokenBudget: thinkingBudget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance,
+            Attribution: attribution);
         var allowance = ReasoningBudgetPolicy.CompletionAllowance(completionTokens, thinkingBudget);
         try
         {

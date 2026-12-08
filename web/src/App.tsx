@@ -115,6 +115,7 @@ const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({
 const AccountView = lazy(() => import('./AccountView.tsx').then((module) => ({ default: module.AccountView })))
 const HelpView = lazy(() => import('./HelpView.tsx').then((module) => ({ default: module.HelpView })))
 const DevicesView = lazy(() => import('./DevicesView.tsx').then((module) => ({ default: module.DevicesView })))
+const UsageView = lazy(() => import('./UsageView.tsx').then((module) => ({ default: module.UsageView })))
 const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((module) => ({ default: module.SkillLibraryView })))
 // Off the first load; fetched once the shell is idle so that the first Ctrl+K opens at once.
 const loadCommandPalette = () => import('./CommandPalette.tsx').then((module) => ({ default: module.CommandPalette }))
@@ -1279,6 +1280,7 @@ export function App({ session }: { session: AccountSession }) {
           </LazyView>
         ),
         help: () => <LazyView label="Help"><HelpView /></LazyView>,
+        usage: () => <LazyView label="Usage"><UsageView administrator={administrator} /></LazyView>,
         devices: () => <LazyView label="Devices"><DevicesView openConversation={stableOpenDeviceConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,

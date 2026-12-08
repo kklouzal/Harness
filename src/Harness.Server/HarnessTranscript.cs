@@ -365,7 +365,9 @@ internal sealed record HarnessTurnRequest(
     // The last message is the assistant reply a provider outage interrupted: the provider continues it (vLLM
     // continue_final_message) instead of starting a new turn. Only for executors that declare
     // SupportsAssistantContinuation.
-    bool ContinueFinalMessage = false);
+    bool ContinueFinalMessage = false,
+    // Whose usage statistics this call counts toward and why (docs/usage.md).
+    ProviderCallAttribution? Attribution = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -378,7 +380,9 @@ internal sealed record HarnessTurnUsage(
 internal sealed record HarnessTextUsage(
     int PromptTokens,
     int CompletionTokens,
-    int TotalTokens);
+    int TotalTokens,
+    // Within PromptTokens, when the provider reported its cache hits (usage details or native timings).
+    long? CachedPromptTokens = null);
 
 internal sealed record HarnessTextCompletion(
     string Content,
@@ -386,7 +390,9 @@ internal sealed record HarnessTextCompletion(
     HarnessTextUsage? Usage,
     // Preserve the selected private function and its call ID for same-observation
     // tool feedback. It is not a foreground tool execution or a ledger mutation.
-    HarnessToolCall? FunctionCall = null);
+    HarnessToolCall? FunctionCall = null,
+    // The reply's native timings, read like a stream's (OpenAiChatStreamParser.ReadCompletionTelemetry).
+    HarnessProviderMetrics? ProviderMetrics = null);
 
 internal sealed record HarnessTurnResult(
     string? ContinuationId,

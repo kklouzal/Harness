@@ -509,6 +509,41 @@ internal static class OpenAiChatStreamParser
         return progress;
     }
 
+    /// <summary>
+    /// A non-streaming reply's cache counts and native timings: the same usage details and per-dialect blocks a stream's
+    /// final frame carries (TensorFold's <c>tensorfold</c>, llama.cpp's <c>timings</c>, vLLM's <c>metrics</c>), read by the
+    /// same parsers and refused on the same terms. Prompt and completion counts stay with the reply's own envelope reader.
+    /// </summary>
+    internal static (long? CachedPromptTokens, long? CacheWritePromptTokens, HarnessProviderMetrics? Metrics) ReadCompletionTelemetry(
+        JsonElement root, OpenAiChatTelemetryDialect telemetryDialect, string providerLabel)
+    {
+        try
+        {
+            var state = new ParserState();
+            var metrics = ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
+            if (TryGetUniqueProperty(root, "usage", providerLabel, out var usage) && usage.ValueKind != JsonValueKind.Null)
+                state.Usage = ParseUsage(usage, telemetryDialect, providerLabel);
+            if (telemetryDialect == OpenAiChatTelemetryDialect.TensorFold)
+            {
+                state.TensorFoldUsageMetrics = metrics;
+                EnrichTensorFoldMetrics(state, providerLabel);
+            }
+            if (telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp
+                && state.Usage is { CachedPromptTokens: null } reported
+                && state.ProviderMetrics?.CachedInputTokens is long cachedPromptTokens)
+            {
+                if (cachedPromptTokens > reported.PromptTokens)
+                    throw Protocol(providerLabel, "returned invalid cached token usage.");
+                state.Usage = reported with { CachedPromptTokens = cachedPromptTokens };
+            }
+            return (state.Usage?.CachedPromptTokens, state.Usage?.CacheWritePromptTokens, state.ProviderMetrics);
+        }
+        catch (ProviderProtocolViolationException exception)
+        {
+            throw new ProviderProtocolException(exception.Message, exception);
+        }
+    }
+
     private static HarnessProviderMetrics? ParseProviderMetrics(
         JsonElement root,
         ParserState state,

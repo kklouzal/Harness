@@ -171,13 +171,17 @@ builder.Services.AddHttpClient(VoiceExpressionSelector.HttpClientName, client =>
 builder.Services.AddSingleton<Automatic1111Transport>();
 builder.Services.AddSingleton<GradioAudioTransport>();
 builder.Services.AddSingleton<LlamaCppRerankTransport>();
+// Usage statistics (docs/usage.md): every model call the provider adapters send is counted here.
+builder.Services.AddSingleton<ProviderCallRecorder>();
 // Native providers run only in each owner's Pod. These reach them through its typed bridge.
 builder.Services.AddSingleton<INativeProviderMetadata, NativeProviderMetadataStore>();
 builder.Services.AddSingleton<NativeLoginRegistry>();
 builder.Services.AddSingleton(sp => new CodexWorkerProviderAdapter(sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<INativeProviderMetadata>(),
-    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage));
+    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage,
+    sp.GetRequiredService<ProviderCallRecorder>()));
 builder.Services.AddSingleton(sp => new ClaudeCodeWorkerProviderAdapter(sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<INativeProviderMetadata>(),
-    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage));
+    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage,
+    sp.GetRequiredService<ProviderCallRecorder>()));
 builder.Services.AddSingleton<IProviderPlugin, LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, TensorFoldProviderAdapter>();
@@ -798,6 +802,7 @@ app.MapActiveMemory();
 app.MapContextInjections();
 app.MapChannelChatter();
 app.MapStorageGovernance();
+app.MapUsageReports();
 app.MapCoding();
 app.MapRemoteRoots();
 app.MapProviderAuthentication();

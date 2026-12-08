@@ -117,6 +117,7 @@ internal static class RowLevelSecurity
             new("harness_delete", 'd', ContextPredicate, null),
         })),
         .. FeedbackTables,
+        .. UsageTables,
     ];
 
     // An active Administrator's own transaction: the role and state are read from the account row (users carries no row
@@ -147,6 +148,19 @@ internal static class RowLevelSecurity
         // Administrator's alone, for every command. The submitter never reads them; the worker acts as an Administrator.
         .. new[] { "feedback_review_messages", "feedback_curation_jobs", "feedback_topics", "feedback_topic_versions", "feedback_topic_members", "feedback_embeddings" }
             .Select(table => (table, new PolicyDefinition[] { new("harness_administrator", '*', AdministratorPredicate, AdministratorPredicate) })),
+    ];
+
+    /// <summary>
+    /// Usage statistics (docs/usage.md): an owner writes and reads their own calls and summaries; an active Administrator
+    /// also reads everyone's, which carry counts, timings and provider names, never content.
+    /// </summary>
+    internal static readonly (string Table, PolicyDefinition[] Policies)[] UsageTables =
+    [
+        .. new[] { "provider_calls", "provider_usage_hourly" }.Select(table => (table, new PolicyDefinition[]
+        {
+            new("harness_owner", '*', OwnerPredicate, OwnerPredicate),
+            new("harness_administrator_read", 'r', AdministratorPredicate, null),
+        })),
     ];
 
     private static PolicyDefinition[] Owned(string predicate) => [new("harness_owner", '*', predicate, predicate)];

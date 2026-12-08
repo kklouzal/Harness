@@ -95,7 +95,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport? embeddingTransport = null) : IProviderPlugin,
+    OpenAiEmbeddingTransport? embeddingTransport = null,
+    ProviderCallRecorder? callRecorder = null) : IProviderPlugin,
     IProviderChatCapability,
     IProviderHealthCapability, IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability,
@@ -368,24 +369,17 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
     }
 
-    public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+    // No attribution: usage statistics report this call as uncounted (every production caller uses the options overload).
+    public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         double? temperature,
         int maxResponseBytes,
         HarnessPromptCaching promptCaching,
-        CancellationToken cancellationToken)
-    {
-        var requestOptions = await RequestOptionsForAsync(
-            provider, promptCaching, HarnessProviderRequestLane.BackgroundMaintenance,
-            cancellationToken);
-        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => chatTransport.CompleteNonStreamingAsync(
-                provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-                maxResponseBytes, cancellationToken, requestOptions),
-            $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
-    }
+        CancellationToken cancellationToken) =>
+        CompleteNonStreamingAsync(provider, messages, maxCompletionTokens, temperature, maxResponseBytes, promptCaching,
+            new HarnessTextCompletionOptions(EnableThinking: null), cancellationToken);
 
     public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
@@ -400,16 +394,23 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderCompletionOptionsContract.ValidateMeasurement(options);
         var requestOptions = await RequestOptionsForAsync(
             provider, promptCaching, options.RequestLane, cancellationToken);
-        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => chatTransport.CompleteNonStreamingAsync(
-            provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-            maxResponseBytes, cancellationToken, requestOptions,
-            enableThinking: options.EnableThinking,
-            jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction,
-            thinkingTokenBudget: options.ThinkingTokenBudget,
-            thinkingTokenBudgetFieldName: ThinkingTokenBudgetFieldName),
-            $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
+        return await RecordedAsync(provider, options.Attribution, "completion",
+            () => OpenAiCompatibleFailureBoundary.InvokeAsync(
+                () => chatTransport.CompleteNonStreamingAsync(
+                provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
+                maxResponseBytes, cancellationToken, requestOptions,
+                enableThinking: options.EnableThinking,
+                jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction,
+                thinkingTokenBudget: options.ThinkingTokenBudget,
+                thinkingTokenBudgetFieldName: ThinkingTokenBudgetFieldName,
+                telemetryDialect: TelemetryDialect),
+                $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken),
+            completion => (ProviderCallTokens.From(completion.Usage), completion.ProviderMetrics), cancellationToken);
     }
+
+    private Task<T> RecordedAsync<T>(ProviderConfig provider, ProviderCallAttribution? attribution, string operation,
+        Func<Task<T>> call, Func<T, (ProviderCallTokens?, HarnessProviderMetrics?)> read, CancellationToken cancellationToken) =>
+        callRecorder is null ? call() : callRecorder.ObserveAsync(provider, attribution, operation, call, read, cancellationToken);
 
     public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
@@ -433,7 +434,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         }
         try
         {
-            return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            return await RecordedAsync(provider, request.Attribution, "chat", () => OpenAiCompatibleFailureBoundary.InvokeAsync(
                 () => chatTransport.CompleteStreamingWithToolsAsync(
                     provider,
                     Descriptor.DisplayName,
@@ -453,7 +454,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     ThinkingTokenBudgetFieldName,
                     request.ReasoningEffort,
                     request.ContinueFinalMessage),
-                $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
+                $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken),
+                turn => (ProviderCallTokens.From(turn.Usage), turn.ProviderMetrics), cancellationToken);
         }
         finally
         {
@@ -480,8 +482,9 @@ internal sealed class LlamaCppProviderAdapter(
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport,
     LlamaCppRerankTransport rerankTransport,
-    LlamaCppRequestSlotResolver? requestSlotResolver = null) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability,
+    LlamaCppRequestSlotResolver? requestSlotResolver = null,
+    ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
+        contextService, statusProbe, chatTransport, embeddingTransport, callRecorder), IProviderEmbeddingCapability,
     IProviderRerankingCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
@@ -528,8 +531,9 @@ internal sealed class VllmProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport embeddingTransport) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability
+    OpenAiEmbeddingTransport embeddingTransport,
+    ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
+        contextService, statusProbe, chatTransport, embeddingTransport, callRecorder), IProviderEmbeddingCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.Vllm,

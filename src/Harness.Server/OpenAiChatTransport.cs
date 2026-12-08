@@ -148,7 +148,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         HarnessFunctionDefinition? function = null,
         HarnessFunctionDefinition? additionalFunction = null,
         int? thinkingTokenBudget = null,
-        string thinkingTokenBudgetFieldName = "thinking_token_budget")
+        string thinkingTokenBudgetFieldName = "thinking_token_budget",
+        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
@@ -198,7 +199,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
                 document.RootElement, providerLabel, function, additionalFunction,
-                normalizeMarkup: jsonSchema is null && provider.Type != ProviderTypes.TensorFold);
+                normalizeMarkup: jsonSchema is null && provider.Type != ProviderTypes.TensorFold,
+                telemetryDialect: telemetryDialect);
         }
         catch (JsonException exception)
         {
@@ -217,13 +219,20 @@ internal static class OpenAiNonStreamingCompletionParser
     // replies are data, and TensorFold returns clean text, so neither is rewritten.
     internal static HarnessTextCompletion Parse(
         JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null, bool normalizeMarkup = false)
+        HarnessFunctionDefinition? additionalFunction = null, bool normalizeMarkup = false,
+        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
     {
         HarnessTextUsage? usage = null;
+        HarnessProviderMetrics? metrics = null;
         try
         {
             if (root.ValueKind != JsonValueKind.Object) throw Invalid(providerLabel);
             usage = ReadUsage(root, providerLabel);
+            if (usage is not null)
+            {
+                (var cached, _, metrics) = OpenAiChatStreamParser.ReadCompletionTelemetry(root, telemetryDialect, providerLabel);
+                usage = usage with { CachedPromptTokens = cached };
+            }
             if (!TryGetUnique(root, "choices", out var choices)
                 || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() != 1
@@ -253,7 +262,7 @@ internal static class OpenAiNonStreamingCompletionParser
             {
                 var call = ReadFunctionCall(message, function.Name, additionalFunction?.Name,
                     normalizedFinishReason, providerLabel, usage);
-                return new(call?.ArgumentsJson ?? "", normalizedFinishReason, usage, call);
+                return new(call?.ArgumentsJson ?? "", normalizedFinishReason, usage, call, metrics);
             }
 
             if (!TryGetUnique(message, "content", out var content))
@@ -266,7 +275,7 @@ internal static class OpenAiNonStreamingCompletionParser
             var text = content.GetString()!;
             if (normalizeMarkup)
                 text = ReasoningMarkupNormalizer.Normalize(text, HasReasoning(message)).Content;
-            return new(text, normalizedFinishReason, usage);
+            return new(text, normalizedFinishReason, usage, ProviderMetrics: metrics);
         }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {

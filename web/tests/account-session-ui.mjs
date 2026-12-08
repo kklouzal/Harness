@@ -519,7 +519,7 @@ try {
     await first.goto(`${origin}/#/settings`)
     await first.getByRole('heading', { name: 'Settings requires an Administrator' }).waitFor()
     // It points to every section this User has.
-    await first.getByText('your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library and Account.').waitFor()
+    await first.getByText('your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account.').waitFor()
     await first.goto(`${origin}/#/channel-bindings`)
     await first.getByRole('heading', { name: 'Channel Bindings requires an Administrator' }).waitFor()
     assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')

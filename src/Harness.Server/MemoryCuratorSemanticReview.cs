@@ -104,7 +104,7 @@ internal static class MemoryCuratorSemanticReview
     // the caller before this await; empty/no-write decisions use Core's no-op path.
     internal static async Task<Assessment> AssessAsync(ProviderAdapterCatalog adapters, ProviderConfig provider,
         string source, int operationCount, HarnessPromptCaching promptCaching, CancellationToken cancellationToken,
-        bool change = false)
+        bool change = false, ProviderCallAttribution? attribution = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         var schema = Schema(operationCount, change);
@@ -121,7 +121,8 @@ internal static class MemoryCuratorSemanticReview
                 throw new ProviderContextUnavailableException("Memory semantic reviewer context capability was unavailable; no generation was sent.");
             var budget = ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, capacity);
             var options = new HarnessTextCompletionOptions(EnableThinking: true, JsonSchema: schema,
-                ThinkingTokenBudget: budget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance);
+                ThinkingTokenBudget: budget, RequestLane: HarnessProviderRequestLane.BackgroundMaintenance,
+                Attribution: attribution);
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider, messages, options, cancellationToken));
             var allowance = ReasoningBudgetPolicy.CompletionAllowance(AnswerTokens, budget);

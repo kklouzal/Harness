@@ -70,7 +70,8 @@ internal sealed class GoalSummarySession(
                         Audit("running", null), append: true, provider.Id, token);
                     started = true;
                     var generated = await summarizer.CompleteAsync(provider, prepared.Selection,
-                        availableTime - elapsed.Elapsed, token, runtimeSnapshot);
+                        availableTime - elapsed.Elapsed, token, runtimeSnapshot,
+                        ProviderCallAttribution.For(owner, ProviderCallPurpose.GoalSummary));
                     result = generated.Result;
                     summaryUsage = generated.Usage;
                 }

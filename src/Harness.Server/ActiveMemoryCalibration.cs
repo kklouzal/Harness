@@ -340,7 +340,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
                     if (await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken)) break;
                     await Task.Delay(BackgroundProviderLoadGate.RecheckDelay, clock, cancellationToken);
                 }
-                if (await JudgeAsync(judge, completion, query, candidate, cancellationToken) is not { } relevant) continue;
+                if (await JudgeAsync(owner, judge, completion, query, candidate, cancellationToken) is not { } relevant) continue;
                 labels[candidate.Key] = relevant;
                 judged++;
                 if (relevant) positives++;
@@ -354,7 +354,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
         [HarnessMessage.Instruction(JudgeInstructions),
          HarnessMessage.User("Message:\n" + query + "\n\nPassage:\n" + ActiveMemoryService.RerankText(candidate))];
 
-    private async Task<bool?> JudgeAsync(ProviderConfig judge, IProviderTextCompletionCapability completion, string query,
+    private async Task<bool?> JudgeAsync(Guid owner, ProviderConfig judge, IProviderTextCompletionCapability completion, string query,
         ActiveMemoryCandidate candidate, CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -362,7 +362,8 @@ internal sealed class ActiveMemoryCalibrationWorker(
         try
         {
             var response = await completion.CompleteNonStreamingAsync(judge, JudgePrompt(query, candidate), JudgeTokens, 0, 4096,
-                HarnessPromptCaching.PreferReuse, new HarnessTextCompletionOptions(EnableThinking: false), deadline.Token);
+                HarnessPromptCaching.PreferReuse, new HarnessTextCompletionOptions(EnableThinking: false,
+                    Attribution: ProviderCallAttribution.For(owner, ProviderCallPurpose.ActiveMemoryCalibration)), deadline.Token);
             return ParseVerdict(response.Content);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)

@@ -45,6 +45,7 @@ const guideTopics = [
   { id: 'help-cron', title: 'Cron', summary: 'Scheduled prompts' },
   { id: 'help-devices', title: 'Devices and SSH', summary: 'Your computers and hosts' },
   { id: 'help-channels', title: 'Channels', summary: 'Cloak text and voice' },
+  { id: 'help-usage', title: 'Usage', summary: 'Tokens, speed and cost' },
   { id: 'help-account', title: 'Account', summary: 'Sign-in, providers, notifications' },
   { id: 'help-admin', title: 'Administration', summary: 'Accounts, providers and limits' },
   { id: 'help-keyboard', title: 'Keyboard and times', summary: 'Shortcuts and how times are shown' },
@@ -88,6 +89,7 @@ const viewPurposes: Record<WorkspaceViewId, string> = {
   'skill-library': 'Procedures learned from past work or written by you, shared by all your agents.',
   'channel-bindings': 'Which Cloak channels reach which agent, who may talk and the voice options.',
   settings: 'Providers, accounts, limits, rules and the other configuration shared by everyone.',
+  usage: 'Tokens, speed, failures and estimated cost of the provider calls made for you, including the System work Harness does in the background; Administrators also see every account and the whole Harness.',
   account: 'Your profile, password, sessions, own providers and tool-server sign-ins, rules, notifications, storage use and feedback.',
   help: 'This guide.',
 }
@@ -189,6 +191,12 @@ export function HelpView() {
             <p><strong>Sidechat reply decisions</strong> is off by default. On a <strong>Multi-user channel</strong> with <strong>Require the agent to be addressed</strong> enabled, it lets Sidechat decide which other messages warrant a reply. Direct name calls, text mentions and replies still work.</p>
             <p>In a bound channel the slash commands above work as messages. <strong>Open chat</strong> on a binding (<strong>Open voice transcript</strong> on a voice binding) shows the same conversation here, and <strong>Start fresh</strong>, on a binding with one conversation, gives the channel a new one while keeping the old.</p>
             <p>In a conversation of a Cloak channel with several people, <strong>Show channel chatter</strong> below the message box shows the messages that did not reach the agent as gray bubbles at their time. Harness remembers this setting in your browser, and it starts on. A message carried into an addressed turn is marked. The <strong>Live</strong> line shows whether Harness responded or ignored the message and why, including below messages sent to the agent. Open the line when Sidechat details are available to see its outcome, model revision and any recorded probability or inference time. New messages appear as they arrive, and messages removed by retention show that their text is no longer kept.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-usage">
+            <WorkspaceSurfaceHeader title="Usage" description="What the provider calls made for you used: tokens, speed, failures and estimated cost." />
+            <p>Choose a range (the last 24 hours to a year, or your own dates) and narrow it to one provider or one kind of work. <strong>You</strong> is your own work: chats, subagents, cron jobs and side questions. <strong>System</strong> is what Harness does for you in the background, such as compaction, memory upkeep and Dreaming. The charts show tokens by type (input read from or written to a prompt cache, the rest of the input, and output), prefill and decode speed with each period’s slowest and fastest call, calls by outcome and estimated cost; each has a table view.</p>
+            <p>Estimated cost comes from the prices under <strong>Pricing</strong>, in USD per million tokens, which you set for your own providers and an Administrator for shared ones. A call’s cost is fixed when it is recorded, so a price change applies only to later calls. Each call is kept for 90 days and its totals for good, so <strong>Recent calls</strong> covers only the last 90 days while the totals and charts cover any range. Administrators also see every account’s totals, can open any account’s report, and can see the whole Harness. This is not Account → Usage, which shows what you store.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-account">

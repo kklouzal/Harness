@@ -1411,6 +1411,7 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         },
                         MaxCompletionTokens: outboundCompletionTokens,
+                        Attribution: claim.UsageAttribution,
                         ReasoningEffort: claim.ProviderReasoningEffort,
                         ThinkingTokenBudget: -1,
                         ToolChoice: toolChoice,
@@ -2640,6 +2641,7 @@ internal sealed class RunWorker(
                             MaxCompletionTokens: maxCompletionTokens,
                             ThinkingTokenBudget: -1,
                             RunId: claim.Id,
+                            Attribution: claim.UsageAttribution,
                             ToolCallStartedCallback: call =>
                             {
                                 ProviderResultContract.ValidateToolCallStart(call);
@@ -7705,6 +7707,9 @@ internal sealed class RunWorker(
         DateTime? CronDeadline = null, int? CronMaxRunSeconds = null)
     {
         internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
+        // The run's provider calls in usage statistics: a subagent member's, a cron job's or ordinary chat.
+        internal ProviderCallAttribution UsageAttribution => ProviderCallAttribution.For(OwnerUserId,
+            IsSubagent ? ProviderCallPurpose.Subagent : CronConversation ? ProviderCallPurpose.Cron : ProviderCallPurpose.Chat);
         internal RunResumeState? Resume => ResumeStateJson is null ? null : RunResumeState.Parse(ResumeStateJson);
         internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).

@@ -680,6 +680,25 @@ internal sealed class StorageGovernanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>Per-call usage rows past their retention (docs/usage.md); the hourly summaries they were folded into stay.</summary>
+    internal Task<int> RemoveExpiredProviderCallsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync((owner, token) => RepeatBatchesAsync(batchToken => RemoveExpiredProviderCallsBatchAsync(owner, batchToken), token),
+            cancellationToken);
+
+    private async Task<int> RemoveExpiredProviderCallsBatchAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM provider_calls WHERE id IN (
+                SELECT id FROM provider_calls WHERE owner_user_id=@owner AND completed_at < @cutoff
+                ORDER BY completed_at, id LIMIT @limit)
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("cutoff", _timeProvider.GetUtcNow().UtcDateTime.AddDays(-ProviderCallContract.RawRetentionDays));
+        command.Parameters.AddWithValue("limit", CleanupBatchSize);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private DateTime Cutoff() =>
         _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MinimumAgeDays);
 
@@ -751,12 +770,14 @@ internal sealed class StorageGovernanceWorker(
                 var maintenanceRuns = await RunClassAsync(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 var wikiHistory = await RunClassAsync("wiki-history", store.RemoveExpiredWikiHistoryAsync);
-                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory;
+                var providerCalls = await RunClassAsync("provider-calls", store.RemoveExpiredProviderCallsAsync);
+                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
+                    + providerCalls;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0)
+                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || providerCalls > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, and removed {RemovedWikiHistory} expired Wiki page versions",
-                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, and removed {RemovedProviderCalls} expired usage call records",
+                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, providerCalls);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

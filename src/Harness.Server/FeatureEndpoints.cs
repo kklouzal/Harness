@@ -63,6 +63,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/admin/providers", ListSharedProvidersAsync).RequireAdministrator();
         app.MapPost("/api/providers", CreateProviderAsync);
         app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync).AddEndpointFilter(ProbeChangedProviderAsync);
+        app.MapPut("/api/providers/{providerId:guid}/pricing", UpdateProviderPricingAsync);
         app.MapGet("/api/providers/{providerId:guid}/deletion-preview", ProviderDeletion.PreviewAsync);
         app.MapDelete("/api/providers/{providerId:guid}", ProviderDeletion.DeleteAsync).AddEndpointFilter(ProbeChangedProviderAsync);
         app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
@@ -490,6 +491,46 @@ internal static class FeatureEndpoints
             // A changed embedding profile starts a backfill sweep (MemoryStore.EnqueueBackfillAsync).
             indexWakeSignal.Signal();
         }
+        return Results.NoContent();
+    }
+
+    internal sealed record ProviderPricing(double? InputPerMillion, double? CachedInputPerMillion,
+        double? CacheWriteInputPerMillion, double? OutputPerMillion);
+    internal sealed record ProviderPricingRequest(ProviderPricing? Pricing);
+
+    // Usage statistics prices (docs/usage.md), with the provider's own management authority: an Administrator prices a
+    // shared provider, a person their own. Changing them changes no call already recorded, and probes nothing.
+    private static async Task<IResult> UpdateProviderPricingAsync(Guid providerId, ProviderPricingRequest? request, IConfiguration configuration,
+        CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        if (request is null) return Invalid("A pricing body is required.");
+        double[]? prices = null;
+        if (request.Pricing is { } pricing)
+        {
+            prices = [pricing.InputPerMillion ?? double.NaN, pricing.CachedInputPerMillion ?? double.NaN,
+                pricing.CacheWriteInputPerMillion ?? double.NaN, pricing.OutputPerMillion ?? double.NaN];
+            if (prices.Any(price => !double.IsFinite(price) || price < 0 || price > ProviderCallContract.MaximumPricePerMillion))
+                return Invalid($"Each price must be a number from 0 to {ProviderCallContract.MaximumPricePerMillion} (USD per million tokens).");
+        }
+        var connectionString = configuration.GetConnectionString("Postgres")!;
+        var (refusal, owner) = await AuthorizeProviderManagementAsync(providerId, connectionString, currentIdentity, cancellationToken);
+        if (refusal is not null) return refusal;
+        await using var scope = await ProviderWriteScope.OpenAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE providers SET price_input_per_million=@input, price_cached_input_per_million=@cached,
+                price_cache_write_input_per_million=@cache_write, price_output_per_million=@output
+            WHERE id=@id AND owner_user_id IS NOT DISTINCT FROM @owner
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("id", providerId);
+        command.Parameters.Add(scope.OwnerParameter());
+        string[] names = ["input", "cached", "cache_write", "output"];
+        for (var index = 0; index < names.Length; index++)
+            command.Parameters.Add(new NpgsqlParameter(names[index], NpgsqlTypes.NpgsqlDbType.Numeric)
+            {
+                Value = prices is null ? DBNull.Value : (decimal)prices[index]
+            });
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return ApiErrors.ProviderNotFound();
+        await scope.CommitAsync(cancellationToken);
         return Results.NoContent();
     }
 

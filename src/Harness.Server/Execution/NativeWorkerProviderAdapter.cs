@@ -309,7 +309,8 @@ internal abstract class NativeWorkerProviderAdapter(
     INativeProviderMetadata metadata,
     NativeLoginRegistry logins,
     TimeProvider timeProvider,
-    string? nativeImage) :
+    string? nativeImage,
+    ProviderCallRecorder? callRecorder = null) :
     IProviderPlugin, IProviderChatCapability, IProviderTurnExecutor, IProviderStreamingChatCapability, IProviderInlineToolExecutionCapability,
     IProviderNativeContinuationCapability, IProviderReasoningEffortSelectionCapability, IProviderModelCatalogCapability, IProviderHealthCapability,
     IProviderAuthenticationCapability, IProviderInteractiveAuthenticationCapability, IProviderLiveRefreshCapability
@@ -526,7 +527,22 @@ internal abstract class NativeWorkerProviderAdapter(
         // Never another account or provider: the outcome of a sign-in is unknown, so only a new sign-in can resolve it.
         if (scope.Unresolved)
             throw new ProviderUnavailableException($"The {descriptor.DisplayName} account's last sign-in did not finish cleanly. Sign in again to continue.");
-        return await lease.Native.ExecuteTurnAsync(Call(provider, snapshot, request.RunId, scope.Generation), provider, request, cancellationToken);
+        var call = Call(provider, snapshot, request.RunId, scope.Generation);
+        if (callRecorder is null) return await lease.Native.ExecuteTurnAsync(call, provider, request, cancellationToken);
+        // A native turn's usage is the turn's total, reported as it grows: a failed turn counts what was last reported.
+        HarnessTurnUsage? reported = null;
+        var observed = request with
+        {
+            UsageUpdatedCallback = usage =>
+            {
+                reported = usage;
+                request.UsageUpdatedCallback?.Invoke(usage);
+            }
+        };
+        return await callRecorder.ObserveAsync(provider, request.Attribution, "native turn",
+            () => lease.Native.ExecuteTurnAsync(call, provider, observed, cancellationToken),
+            turn => (ProviderCallTokens.From(turn.Usage), turn.ProviderMetrics), cancellationToken,
+            () => ProviderCallTokens.From(reported));
     }
 
     // ---- Sign-in. Owner, kind and session are the server's own; a login id alone authorizes nothing.
@@ -655,16 +671,20 @@ internal abstract class NativeWorkerProviderAdapter(
 }
 
 internal sealed class CodexWorkerProviderAdapter(
-    IOwnerRuntimes runtimes, INativeProviderMetadata metadata, NativeLoginRegistry logins, TimeProvider timeProvider, string? nativeImage)
-    : NativeWorkerProviderAdapter(ProviderTypes.Codex, CodexProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage),
+    IOwnerRuntimes runtimes, INativeProviderMetadata metadata, NativeLoginRegistry logins, TimeProvider timeProvider, string? nativeImage,
+    ProviderCallRecorder? callRecorder = null)
+    : NativeWorkerProviderAdapter(ProviderTypes.Codex, CodexProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage,
+        callRecorder),
     IProviderPromptCachingCapability, IProviderRunSteeringCapability
 {
     public override bool SupportsGoalGuidance => true;
 }
 
 internal sealed class ClaudeCodeWorkerProviderAdapter(
-    IOwnerRuntimes runtimes, INativeProviderMetadata metadata, NativeLoginRegistry logins, TimeProvider timeProvider, string? nativeImage)
-    : NativeWorkerProviderAdapter(ProviderTypes.ClaudeCode, ClaudeCodeProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage)
+    IOwnerRuntimes runtimes, INativeProviderMetadata metadata, NativeLoginRegistry logins, TimeProvider timeProvider, string? nativeImage,
+    ProviderCallRecorder? callRecorder = null)
+    : NativeWorkerProviderAdapter(ProviderTypes.ClaudeCode, ClaudeCodeProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage,
+        callRecorder)
 {
     private protected override bool UsesSignInPod => true;
 }

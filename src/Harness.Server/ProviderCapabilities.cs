@@ -705,7 +705,9 @@ internal sealed record HarnessTextCompletionOptions(
     // it does not override independently configured server limits.
     // non-negative values are hard reasoning-token budgets for bounded work.
     int? ThinkingTokenBudget = null,
-    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.BackgroundMaintenance);
+    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.BackgroundMaintenance,
+    // Whose usage statistics this call counts toward and why (docs/usage.md); it changes nothing sent.
+    ProviderCallAttribution? Attribution = null);
 
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 

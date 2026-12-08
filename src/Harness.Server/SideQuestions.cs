@@ -144,7 +144,8 @@ internal sealed class SideQuestionService(
                     ThinkingTokenBudget: -1,
                     ToolChoice: HarnessToolChoice.Auto,
                     PromptCaching: HarnessPromptCaching.PreferReuse,
-                    RequestLane: HarnessProviderRequestLane.ForegroundConversation), deadline.Token);
+                    RequestLane: HarnessProviderRequestLane.ForegroundConversation,
+                    Attribution: ProviderCallAttribution.For(ownerUserId, ProviderCallPurpose.SideQuestion)), deadline.Token);
             }
             catch (Exception exception) when (exception is IHarnessCompletionLimitFailure limit)
             {

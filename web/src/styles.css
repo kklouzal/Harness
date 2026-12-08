@@ -2624,13 +2624,13 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .subagent-link ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .subagent-link [role="alert"] { color: var(--color-error-text); }
 
-@media (max-width: 1679px) {
+/* Eleven primary views: the brand's tagline and the view icons give way first, so every section keeps its name in the
+   bar as long as the names alone fit. */
+@media (max-width: 1999px) {
   .brand span { display: none; }
   .primary-navigation button { padding-inline: 0.5rem; }
 }
-
-/* Every section keeps its name in the bar as long as the names alone fit. */
-@media (min-width: 1280px) and (max-width: 1407px) {
+@media (min-width: 1280px) and (max-width: 1999px) {
   .primary-navigation button .icon { display: none; }
 }
 
@@ -2882,7 +2882,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .brand span { display: none; }
 }
 @media (max-width: 1399px) {
-  .primary-navigation button { gap: 0.35rem; padding-inline: 0.5rem; }
+  .primary-navigation button { gap: 0.35rem; padding-inline: 0.4rem; }
 }
 
 /* Devices, companion HTTPS status and the root transition notice. */
@@ -3232,3 +3232,74 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
     white-space: nowrap;
   }
 }
+
+/* Usage (UsageView.tsx, UsageCharts.tsx). The four series colours are the dataviz reference categorical slots 1-4
+   (blue, orange, aqua, yellow) in fixed order, stepped per theme and validated against each theme's card surface
+   (--color-surface-raised) with the dataviz palette validator: every adjacent pair clears CVD ΔE 8 and normal-vision
+   ΔE 15 in both themes. In the light theme orange, aqua and yellow sit below 3:1 on white, so every chart has a legend
+   and a table view. */
+.usage-body { --usage-series-1: #338ced; --usage-series-2: #e76624; --usage-series-3: #00a888; --usage-series-4: #d28e05;
+  display: flex; flex-direction: column; gap: var(--space-3); }
+:root[data-theme="light"] .usage-body { --usage-series-1: #257de0; --usage-series-2: #f47230; --usage-series-3: #00b894; --usage-series-4: #f2a600; }
+.usage-rail-group { margin: var(--space-3) 0 var(--space-1); padding-inline: var(--space-3); font-size: var(--text-2xs); line-height: 1.4; }
+.usage-rail-group:first-child { margin-top: var(--space-1); }
+.usage-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+.usage-custom-range, .usage-filter-select { display: flex; align-items: center; gap: var(--space-2); color: var(--color-label); font-size: var(--text-xs); }
+.usage-custom-range input, .usage-filter-select select { width: auto; margin-top: 0; }
+.usage-content { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; transition: opacity var(--duration) ease; }
+.usage-content.usage-refreshing { opacity: 0.6; }
+.usage-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: var(--space-3); margin: 0; }
+.usage-tile { min-width: 0; }
+.usage-tile dt { color: var(--color-label); font-size: var(--text-xs); }
+.usage-tile dd { margin: 0.125rem 0 0; }
+.usage-tile strong { display: block; color: var(--color-text); font-size: 1.5rem; font-weight: 600; line-height: 1.25; }
+.usage-tile small { display: block; color: var(--color-muted); font-size: var(--text-2xs); }
+.usage-chart { min-width: 0; }
+.usage-chart-title { margin: var(--space-3) 0 var(--space-1); color: var(--color-heading); font-size: var(--text-sm); font-weight: 600; }
+.usage-chart-title:first-of-type { margin-top: 0; }
+.usage-chart-box { position: relative; min-width: 0; overflow: hidden; }
+.usage-chart-svg { display: block; max-width: 100%; touch-action: pan-y; }
+.usage-chart-svg:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.usage-chart-tick { fill: var(--color-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.usage-chart-grid { stroke: var(--color-divider); stroke-width: 1; }
+.usage-chart-baseline { stroke: var(--color-border-strong); stroke-width: 1; }
+.usage-chart-crosshair { stroke: var(--color-muted); stroke-width: 1; pointer-events: none; }
+.usage-chart-dim { opacity: 0.6; }
+.usage-band { opacity: 0.2; }
+.usage-mean { stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.usage-dot { stroke: var(--color-surface-raised); stroke-width: 2; }
+.usage-chart-tooltip { position: absolute; top: 0; z-index: var(--z-popover); min-width: 10rem; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); pointer-events: none; }
+.usage-chart-tooltip p { margin: 0 0 var(--space-1); color: var(--color-label); }
+.usage-chart-tooltip div { display: grid; align-items: center; grid-template-columns: 0.75rem auto 1fr; gap: var(--space-2); }
+.usage-chart-tooltip strong { color: var(--color-text); font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+.usage-chart-tooltip span { color: var(--color-muted-strong); }
+.usage-line-key { width: 0.75rem; height: 2px; border-radius: 1px; }
+.usage-line-key.empty { background: transparent; }
+.usage-legend, .usage-chart-key { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0 0 var(--space-2); padding: 0; color: var(--color-text-soft); font-size: var(--text-xs); list-style: none; }
+.usage-legend li { display: flex; align-items: center; gap: 0.4rem; }
+.usage-legend-rect, .usage-legend-line, .usage-legend-band { display: inline-block; flex: none; }
+.usage-legend-rect { width: 0.625rem; height: 0.625rem; border-radius: 2px; }
+.usage-legend-line { width: 0.875rem; height: 2px; margin-right: 0.4rem; border-radius: 1px; }
+.usage-legend-band { width: 0.875rem; height: 0.625rem; margin: 0 0.4rem 0 var(--space-2); border-radius: 2px; opacity: 0.3; }
+.usage-table-view > summary { margin-top: var(--space-2); color: var(--color-muted-strong); font-size: var(--text-xs); cursor: pointer; }
+.usage-table-scroll { min-width: 0; overflow-x: auto; }
+.usage-table th, .usage-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-table thead th small { display: block; font-weight: 450; }
+.usage-table tbody th { color: var(--color-text-item); font-weight: 550; text-align: left; }
+.usage-stat-cell > * + *::before { content: " · "; color: var(--color-muted); font-weight: 400; }
+.usage-sort { min-height: 0; padding: 0; border: 0; color: inherit; background: transparent; box-shadow: none; font: inherit; }
+.usage-sort:where(:hover:not(:disabled)) { border: 0; color: var(--color-text); background: transparent; }
+.usage-outcome-failed { border-color: var(--color-failure-border); color: var(--color-error-text); }
+.usage-outcome-cancelled { border-color: var(--color-warning-soft-border); color: var(--color-warning); }
+.usage-pricing-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.usage-pricing-row { display: grid; gap: var(--space-2); padding: var(--space-3) 0; border-bottom: 1px solid var(--color-divider); }
+.usage-pricing-row:last-child { border-bottom: 0; }
+.usage-pricing-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2) var(--space-4); }
+.usage-pricing-head > span:first-child { min-width: 10rem; flex: 1 1 10rem; }
+.usage-pricing-head strong, .usage-pricing-head small { display: block; }
+.usage-pricing-head small { color: var(--color-muted); font-size: var(--text-xs); }
+.usage-prices { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); margin: 0; }
+.usage-prices dt { color: var(--color-label); font-size: var(--text-2xs); }
+.usage-prices dd { margin: 0; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.usage-pricing-form fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: var(--space-2) var(--space-3); margin: 0 0 var(--space-3); padding: 0; border: 0; }
+.usage-pricing-form label span { color: var(--color-label); font-size: var(--text-xs); }

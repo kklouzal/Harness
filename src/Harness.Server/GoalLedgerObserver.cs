@@ -283,7 +283,8 @@ internal sealed class GoalLedgerObserver(
                             result = await completion.CompleteNonStreamingAsync(
                                 provider, input, allowance, 0,
                                 GoalLedgerSettings.MaxProviderResponseBytes, promptCaching,
-                                options, timeout.Token);
+                                options with { Attribution = ProviderCallAttribution.For(ownerUserId, ProviderCallPurpose.GoalLedger) },
+                                timeout.Token);
                         }
                         catch (ProviderFunctionSubmissionException exception)
                         {

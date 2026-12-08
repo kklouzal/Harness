@@ -405,12 +405,13 @@ internal sealed class ConversationCompactionMaintenance(
 
             phase = "summarization";
             diagnosticProvider = compactionProvider;
+            var usageAttribution = ProviderCallAttribution.For(ownerUserId, ProviderCallPurpose.Compaction);
             var recentResult = await compactionService.SummarizePreparedConversationAsync(
-                compactionProvider, preparedPrefix.Summary, cancellationToken);
+                compactionProvider, preparedPrefix.Summary, cancellationToken, usageAttribution);
             var archiveResult = preparedArchive is null
                 ? new ConversationSummaryResult(preservedArchive, 0)
                 : await compactionService.SummarizePreparedConversationAsync(
-                    compactionProvider, preparedArchive, cancellationToken);
+                    compactionProvider, preparedArchive, cancellationToken, usageAttribution);
 
             // A committed compaction retains lookup receipts, not procedural bodies,
             // including lookups in its protected suffix. Measure that actual projection.

@@ -346,7 +346,8 @@ internal sealed partial class ActiveMemoryService(
         {
             var response = await completion!.CompleteNonStreamingAsync(provider, SummaryPrompt(query, passages),
                 SummarizerCompletionTokens, 0, SummarizerResponseBytes, HarnessPromptCaching.PreferReuse,
-                new HarnessTextCompletionOptions(EnableThinking: false), stage.Token);
+                new HarnessTextCompletionOptions(EnableThinking: false,
+                    Attribution: ProviderCallAttribution.For(owner, ProviderCallPurpose.ActiveMemory)), stage.Token);
             if (response.FinishReason != HarnessFinishReason.Completed || response.FunctionCall is not null)
                 return new(SummaryOutcome.Rejected, null);
             return Validate(response.Content, passages);

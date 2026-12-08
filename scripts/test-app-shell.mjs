@@ -3300,7 +3300,7 @@ try {
       assert.equal(await search.evaluate((input) => input === document.activeElement), true, 'the search field takes focus')
       // Every view this role has is offered before anything is typed.
       assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
-        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Account', 'Help'])
+        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help'])
       await search.fill('cron')
       assert.equal(await selected(), 'Cron')
       assert.equal(await search.getAttribute('aria-activedescendant'), await palette.locator('[aria-selected="true"]').getAttribute('id'))

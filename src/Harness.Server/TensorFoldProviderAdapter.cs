@@ -1,8 +1,9 @@
 internal sealed class TensorFoldProviderAdapter(
     TensorFoldContextService contextService,
     ProviderStatusProbe statusProbe,
-    OpenAiChatTransport chatTransport) : OpenAiCompatibleProviderAdapter(
-        contextService.Shared, statusProbe, chatTransport)
+    OpenAiChatTransport chatTransport,
+    ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
+        contextService.Shared, statusProbe, chatTransport, callRecorder: callRecorder)
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.TensorFold, "TensorFold",
