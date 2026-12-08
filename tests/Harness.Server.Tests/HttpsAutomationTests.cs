@@ -676,6 +676,24 @@ public sealed class HttpsAutomationTests
     }
 
     [Fact]
+    public void CompanionUrlsCarryAPortOnlyWhenItIsNot443()
+    {
+        var instance = new MemoryHttpsAutomationState().Instance with { CompanionHostname = "companion.example" };
+        Assert.Equal("https://companion.example", instance.CompanionUrl);
+        Assert.Equal("wss://companion.example/api/companion/connect", instance.ControlUrl);
+        var shared = instance with { CompanionPort = 8443 };
+        Assert.Equal("https://companion.example:8443", shared.CompanionUrl);
+        Assert.Equal("wss://companion.example:8443/api/companion/connect", shared.ControlUrl);
+
+        static IConfiguration Port(string value) => new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["HttpsAutomation:CompanionPort"] = value }).Build();
+        Assert.Equal(443, HttpsAutomationSettings.CompanionPortFrom(new ConfigurationBuilder().Build()));
+        Assert.Equal(8443, HttpsAutomationSettings.CompanionPortFrom(Port("8443")));
+        foreach (var invalid in new[] { "0", "65536", "-1", "+8443", " 8443", "port" })
+            Assert.Throws<InvalidOperationException>(() => HttpsAutomationSettings.FromConfiguration(Port(invalid)));
+    }
+
+    [Fact]
     public async Task OperatorCommandConfiguresHttpsBeforeAnyoneCanSignIn()
     {
         static IConfiguration Origin(string? origin) => new ConfigurationBuilder().AddInMemoryCollection(

@@ -34,6 +34,11 @@ internal sealed record HttpsAutomationSettings(
     // How long a changed companion hostname keeps the old name on the leaf (section 8.2).
     internal static readonly TimeSpan CompanionHostnameOverlap = TimeSpan.FromDays(30);
 
+    internal static int CompanionPortFrom(IConfiguration configuration) =>
+        configuration["HttpsAutomation:CompanionPort"] is not { } text ? 443
+        : int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var port) && port is > 0 and <= 65535 ? port
+        : throw new InvalidOperationException("Configuration 'HttpsAutomation:CompanionPort' must be a TCP port.");
+
     internal static HttpsAutomationSettings FromConfiguration(IConfiguration configuration)
     {
         var enabled = configuration.GetValue("HttpsAutomation:Enabled", false);
@@ -71,6 +76,7 @@ internal sealed record HttpsAutomationSettings(
         var companionExternalAddress = configuration["HttpsAutomation:CompanionExternalAddress"] ?? string.Empty;
         if (companionExternalAddress.Length > 253 || companionExternalAddress.Any(char.IsControl))
             throw new InvalidOperationException("Configuration 'HttpsAutomation:CompanionExternalAddress' is invalid.");
+        _ = CompanionPortFrom(configuration);
         var publicDeviceCaCertificatePath = configuration["HttpsAutomation:PublicDeviceCaCertificatePath"]
             ?? "/var/run/harness-device-ca/ca.crt";
         if (!Path.IsPathFullyQualified(publicDeviceCaCertificatePath))

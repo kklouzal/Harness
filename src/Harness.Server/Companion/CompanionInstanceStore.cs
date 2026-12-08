@@ -18,8 +18,12 @@ internal sealed record CompanionInstance(
     DateTimeOffset? CutoverRetryAt,
     string? TrustDocument)
 {
-    internal string? CompanionUrl => CompanionHostname is null ? null : "https://" + CompanionHostname;
-    internal string? ControlUrl => CompanionHostname is null ? null : $"wss://{CompanionHostname}/api/companion/connect";
+    // Where the companion proxy listens: 443 behind its own address, another port where it shares the machine's (single-node k3s).
+    internal int CompanionPort { get; init; } = 443;
+    private string? CompanionAuthority => CompanionHostname is null ? null
+        : CompanionPort == 443 ? CompanionHostname : $"{CompanionHostname}:{CompanionPort}";
+    internal string? CompanionUrl => CompanionAuthority is { } authority ? "https://" + authority : null;
+    internal string? ControlUrl => CompanionAuthority is { } authority ? $"wss://{authority}/api/companion/connect" : null;
     internal string? HarnessUrl => ManagedHostname is null ? null : "https://" + ManagedHostname;
 }
 
@@ -40,6 +44,7 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
     : IHttpsAutomationState, IManagedHostnameSource
 {
     private readonly string? _connectionString = configuration.GetConnectionString("Postgres");
+    private readonly int _companionPort = HttpsAutomationSettings.CompanionPortFrom(configuration);
     private readonly SemaphoreSlim _hostnameLoad = new(1, 1);
     private volatile StrongBox<string?>? _managedHostname;
 
@@ -106,7 +111,7 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
             reader.IsDBNull(12) ? null : reader.GetInt64(12),
             reader.IsDBNull(13) ? null : reader.GetInt64(13),
             NullableTime(reader, 14),
-            NullableString(reader, 15));
+            NullableString(reader, 15)) { CompanionPort = _companionPort };
     }
 
     public async Task SetManagedHostnameAsync(string? hostname, CancellationToken cancellationToken)
