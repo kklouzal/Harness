@@ -43,13 +43,6 @@ jobs:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
 
-      # The runner image's preinstalled SDKs fill most of the disk; the builds need about 25 GB.
-      - name: Make room
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          docker system prune -af >/dev/null
-          df -h /
-
       - name: Build and push the five images
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
