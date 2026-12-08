@@ -819,6 +819,13 @@ internal sealed class KubernetesHttpsAutomation(
 
 internal static class HttpsAutomationEndpoints
 {
+    // Sessions and account links live on the configured origin, which a certificate for another name would strand (spec 6.2).
+    internal static string? PublicOriginMismatch(IConfiguration configuration, string hostname) =>
+        OwnerOriginGate.ReadPublicOrigin(configuration) is { Scheme: "https" } origin
+            && !string.Equals(origin.Host, hostname, StringComparison.OrdinalIgnoreCase)
+            ? $"Accounts:PublicOrigin names {origin.Host}. Change it to https://{hostname} first, then set this hostname."
+            : null;
+
     internal static void MapHttpsAutomation(this WebApplication app)
     {
         app.MapGet("/api/https", GetStatusAsync).RequireAdministrator();
@@ -868,11 +875,8 @@ internal static class HttpsAutomationEndpoints
             return Results.BadRequest(new { error = exception.Message });
         }
 
-        // Sessions and account links live on the configured origin, which a certificate for another name would strand (spec 6.2).
-        if (OwnerOriginGate.ReadPublicOrigin(configuration) is { Scheme: "https" } origin
-            && !string.Equals(origin.Host, hostname, StringComparison.OrdinalIgnoreCase))
-            return Results.Json(new { error = $"Accounts:PublicOrigin names {origin.Host}. Change it to https://{hostname} first, then set this hostname.", code = "public_origin_mismatch" },
-                statusCode: StatusCodes.Status409Conflict);
+        if (PublicOriginMismatch(configuration, hostname) is { } mismatch)
+            return Results.Json(new { error = mismatch, code = "public_origin_mismatch" }, statusCode: StatusCodes.Status409Conflict);
 
         try
         {

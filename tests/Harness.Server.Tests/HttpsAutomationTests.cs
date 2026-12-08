@@ -675,6 +675,30 @@ public sealed class HttpsAutomationTests
         }
     }
 
+    [Fact]
+    public async Task OperatorCommandConfiguresHttpsBeforeAnyoneCanSignIn()
+    {
+        static IConfiguration Origin(string? origin) => new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Accounts:PublicOrigin"] = origin }).Build();
+        var automation = new FakeHttpsAutomation();
+
+        Assert.Equal(64, await HttpsOperatorCommand.RunAsync(["--configure-https"], Origin(null), automation));
+        Assert.Equal(64, await HttpsOperatorCommand.RunAsync(["--configure-https", "--hostname"], Origin(null), automation));
+        Assert.Equal(64, await HttpsOperatorCommand.RunAsync(["--configure-https", "--host", "a.example"], Origin(null), automation));
+        Assert.Equal(64, await HttpsOperatorCommand.RunAsync(["--configure-https", "--hostname", "not a name"], Origin(null), automation));
+        Assert.Equal(64, await HttpsOperatorCommand.RunAsync(
+            ["--configure-https", "--hostname", "a.example", "--companion-hostname", "A.example"], Origin(null), automation));
+        // As PUT /api/https: a certificate for another name than the configured origin would strand every session.
+        Assert.Equal(78, await HttpsOperatorCommand.RunAsync(
+            ["--configure-https", "--hostname", "b.example"], Origin("https://a.example"), automation));
+        Assert.Equal(0, automation.ConfigureCalls);
+
+        Assert.Equal(0, await HttpsOperatorCommand.RunAsync(
+            ["--configure-https", "--hostname", "Harness.Example"], Origin("https://harness.example"), automation));
+        Assert.Equal(1, automation.ConfigureCalls);
+        Assert.Equal("harness.example", automation.ConfiguredHostname);
+    }
+
     private sealed class FakeHttpsAutomation : IHttpsAutomation
     {
         internal static readonly byte[] Certificate =

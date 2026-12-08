@@ -22,6 +22,11 @@ if (AccountOperatorCommand.Handles(args))
     Environment.ExitCode = await AccountOperatorCommand.RunAsync(args);
     return;
 }
+if (HttpsOperatorCommand.Handles(args))
+{
+    Environment.ExitCode = await HttpsOperatorCommand.RunAsync(args);
+    return;
+}
 if (args.Length > 0 && args[0] == DatabaseInitializer.MigrateArgument)
 {
     Environment.ExitCode = await DatabaseInitializer.RunMigrationAsync();
