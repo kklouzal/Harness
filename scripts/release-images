@@ -20,7 +20,8 @@ while (( $# )); do
 done
 
 login() {
-  gh auth status --show-token 2>/dev/null | grep -q "write:packages" \
+  # The scopes line names it; the token itself need not be printed.
+  [[ $(gh auth status 2>&1) == *write:packages* ]] \
     || { echo "gh needs write:packages: gh auth refresh -h github.com -s write:packages,read:packages" >&2; exit 69; }
   gh auth token | docker login "${REGISTRY%%/*}" -u "$(gh api user -q .login)" --password-stdin >/dev/null
 }
