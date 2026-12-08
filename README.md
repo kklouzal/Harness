@@ -43,7 +43,7 @@ docker compose run --rm server --bootstrap-admin --username admin
 
 Open the printed link, sign in at **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. Compose has no owner Pods, so shell, git and language tools report `execution_unsupported` ([deployment boundary](docs/setup.md#deployment-boundary)). `HARNESS_PORT` changes the published port; it is published on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` says otherwise ([deployment boundary](docs/setup.md#deployment-boundary)). A ready database does not prove that a model can accept tools, count its prompt, or complete work.
 
-The [setup guide](docs/setup.md) covers provider reachability, the initial `vector` extension, persistent volumes, upgrades, and shutdown. [Configuration](docs/configuration.md) distinguishes deployment values from one-time provider imports and settings already saved in PostgreSQL. The checked-in [Kubernetes runbook](deploy/kubernetes/README.md) is site-specific, not an assertion about the currently deployed release.
+To run all of Harness, owner Pods included, on one Linux computer, see [Installing on one machine](docs/install.md). The [setup guide](docs/setup.md) covers provider reachability, the initial `vector` extension, persistent volumes, upgrades, and shutdown. [Configuration](docs/configuration.md) distinguishes deployment values from one-time provider imports and settings already saved in PostgreSQL. The checked-in [Kubernetes runbook](deploy/kubernetes/README.md) is site-specific, not an assertion about the currently deployed release.
 
 ## Documentation
 
