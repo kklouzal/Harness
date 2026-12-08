@@ -1,0 +1,10 @@
+# One machine (deploy/k3s): Harness's own PostgreSQL, and the web and companion proxies on the
+# machine's address through hostPorts. No LoadBalancer: k3s ServiceLB publishes the node's own
+# address, which Cilium's kube-proxy replacement then answers for on every port (it cut off SSH).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - postgres.yaml
+patches:
+  - path: proxies.yaml
+  - path: server.yaml

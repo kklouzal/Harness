@@ -1,0 +1,14 @@
+# The companion proxy shares the machine's address, on 8443 (proxies.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness-server
+  namespace: harness
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          env:
+            - name: HttpsAutomation__CompanionPort
+              value: "8443"

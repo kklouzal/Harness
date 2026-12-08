@@ -1,0 +1,193 @@
+# Harness's own PostgreSQL with pgvector. Its first start creates the two logins the server uses
+# (README: harness-postgres-migration owns the schema; harness-postgres-runtime is the row-level
+# security subject, owning nothing). The harness CLI creates the Secrets before the first start.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: harness-postgres-init
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: postgres
+    app.kubernetes.io/part-of: harness
+data:
+  10-harness.sh: |
+    #!/bin/sh
+    # Runs once, on an empty data directory (the image's docker-entrypoint-initdb.d contract).
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
+      -v owner="$MIGRATION_USERNAME" -v owner_password="$MIGRATION_PASSWORD" \
+      -v runtime="$RUNTIME_USERNAME" -v runtime_password="$RUNTIME_PASSWORD" <<'SQL'
+    CREATE ROLE :"owner" LOGIN PASSWORD :'owner_password';
+    CREATE ROLE :"runtime" LOGIN NOBYPASSRLS PASSWORD :'runtime_password';
+    CREATE DATABASE harness OWNER :"owner";
+    REVOKE ALL ON DATABASE harness FROM PUBLIC;
+    GRANT CONNECT, TEMPORARY ON DATABASE harness TO :"runtime";
+    \connect harness
+    CREATE EXTENSION vector WITH SCHEMA public;
+    SQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness-postgres
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: postgres
+    app.kubernetes.io/part-of: harness
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: harness-postgres
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: postgres
+    app.kubernetes.io/part-of: harness
+spec:
+  serviceName: harness-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: harness
+        app.kubernetes.io/component: postgres
+        app.kubernetes.io/part-of: harness
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          # pgvector/pgvector:pg17, the image the reference deployment runs.
+          image: docker.io/pgvector/pgvector@sha256:feb68f4f15446397d8cac7f4fe48fe4586de83160d1fc48b46283312d1a33966
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-superuser
+                  key: password
+            - name: MIGRATION_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: username
+            - name: MIGRATION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: password
+            - name: RUNTIME_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-runtime
+                  key: username
+            - name: RUNTIME_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-runtime
+                  key: password
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "--username", "postgres", "--dbname", "harness"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "--username", "postgres"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        # The harness CLI creates it 0700, owned 999:999.
+        - name: data
+          hostPath:
+            path: /srv/harness/postgres
+            type: Directory
+        - name: init
+          configMap:
+            name: harness-postgres-init
+            defaultMode: 0555
+        - name: run
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
+---
+# Only the server's Pod (its schema-migration init container and the server) may connect.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: harness-postgres-ingress
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: postgres
+    app.kubernetes.io/part-of: harness
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: postgres
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: harness
+            app.kubernetes.io/component: server
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
