@@ -1,0 +1,71 @@
+# Single-machine Harness on k3s: design
+
+The `harness` command (`deploy/k3s/harness`) installs, checks, upgrades and repairs Harness on one Linux computer. The
+user guide is [Installing on one machine](../install.md); this page records the design and the platform facts it rests
+on.
+
+Goal: installing, updating, upgrading and repairing are never the hard part of running Harness. There is one deployment
+model, Kubernetes, at every size. A single machine runs k3s, not a separate Docker execution backend, so owner Pods,
+network policy and admission policy behave the same as on a cluster.
+
+## Platform facts (measured on Ubuntu 24.04, 4 vCPU, 8 GiB)
+
+- k3s v1.36.7+k3s1 with `--flannel-backend=none --disable-network-policy --disable-kube-proxy --disable=traefik
+  --disable=servicelb`, then cilium-cli 0.20.3 installing Cilium 1.19.4 (kube-proxy replacement, cluster pool
+  10.42.0.0/16, `k8sServiceHost=127.0.0.1`). The node is Ready with CoreDNS running in about two minutes.
+- **k3s ServiceLB must be disabled.** It writes the node's own address into a LoadBalancer Service's status. Cilium's
+  kube-proxy replacement then treats the node address as a load-balancer address and drops every packet to a port
+  without a service backend, which took SSH and the host's DNS replies down about 90 seconds after boot.
+- **hostPort works** with Cilium. The web proxy publishes 80 and 443, and the companion proxy publishes 8443. A
+  Deployment with a hostPort uses `strategy: Recreate`, because a rolling update's new Pod cannot bind a port the old
+  one holds.
+- **The server-egress deny holds:** a Pod with the server's labels is refused when it tries the web proxy through its
+  Service, its Pod address or the node's hostPorts. The API server on 6443 and the Internet stay reachable.
+
+## Release unit
+
+Each release tag is the source commit's first 12 characters.
+
+- Five images: `ghcr.io/kklouzal/harness-{server,web,exec-runtime,native-worker,storage-helper}:<tag>`. Each also has a
+  moving tag, `stable`, that names the latest release (`scripts/release-images`).
+- The server image carries `/app/deploy/`: the Kustomize base and components, the k3s scripts, `COMMIT` and `RELEASE`.
+  A release's manifests travel with its images.
+- **Handoff:** the copy of `harness` someone downloaded may be older than the release it installs. After the platform
+  steps it `exec`s the release's own copy, which then applies that release's manifests its own way. The command lock
+  (file descriptor 9) is inherited across the `exec`.
+
+## Host command
+
+| Command | What it does |
+|---|---|
+| `install` | Preflight (Ubuntu or Debian amd64, systemd, memory, disk, free ports, no other Kubernetes), then k3s, Cilium and cert-manager at pinned, checksummed versions. Registry credentials go in `/etc/rancher/k3s/registries.yaml`, node-wide, because owner Pods carry no pull secrets. Then: fetch the release bundle, write `/etc/harness/site.env`, generate the Secrets, deploy PostgreSQL and Harness, configure HTTPS, and print the first Administrator's one-time link. Run again, it keeps the running release. |
+| `doctor [--fix]` | Checks platform health, rollouts, certificate expiry, that network policy is enforced (the server must not reach the web proxy), drift from the release (`kubectl diff`), the workspace-store markers, the machine's address, free disk, backup age and the mDNS announcements. `--fix` makes only safe repairs: restart, reapply, re-announce. Anything that touches data or certificates is reported with the command to run. |
+| `upgrade [--to <tag>]` | Resolves `stable` or the given tag, pulls the images, backs up, hands off to the new release's script, applies, waits for readiness. |
+| `backup`, `restore` | The database dump plus the Secrets a restored database needs (credential key, CA keys, database logins), so devices that trust this Harness keep trusting it. |
+| `status`, `logs`, `admin`, `recover`, `login`, `uninstall` | Day-to-day operation. `uninstall` keeps the data unless told otherwise. |
+
+## Manifests: one set, many sites
+
+- `deploy/kubernetes/base/`: every manifest, with each site value written as the placeholder `SITE-VALUE-REQUIRED`.
+- `deploy/kubernetes/components/site-values/`: Kustomize `replacements` fed from a `harness-site` ConfigMap, which is
+  generated from `site.env` and never applied. Admission-policy CEL reads site values through policy `variables`,
+  whose expressions are replaced whole.
+- `deploy/kubernetes/components/single-node/`: hostPort proxies, in-cluster PostgreSQL (pgvector) with the migration
+  and runtime roles, hostPath storage under `/srv/harness`, and the API server at the node's address.
+- `deploy/kubernetes/sites/home/`: the original multi-node site. A change to the base is accepted only when this site's
+  render matches its live cluster.
+- `harness install` generates the single-machine overlay (`deploy/k3s/site-overlay`). `scripts/check-deploy-render`
+  renders every site, including a generated single-machine one, and fails if a value from another site leaks into it.
+
+## HTTPS before the first sign-in
+
+Managed HTTPS needs an `https` public origin, and it is normally enabled from Settings by a signed-in Administrator.
+On a fresh machine nobody can sign in yet, so the server has an operator mode,
+`--configure-https --hostname <name> [--companion-hostname <name>]`. It saves the hostname through the same code path
+as `PUT /api/https`. The installer runs it in a one-off Pod and restarts the server. The default name is the machine's
+`<hostname>.local`, announced over mDNS on the LAN interface only and over IPv4 only, because Harness serves only
+there. The companion is published on port 8443, and its URLs carry the port (`HttpsAutomation:CompanionPort`).
+
+## Out of scope
+
+Access from outside the LAN, arm64, and more than one node.

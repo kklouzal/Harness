@@ -31,9 +31,9 @@ __pycache__/
 /artifacts/
 
 # Raw private diagnostics are not source/release artifacts; safe review summaries remain tracked.
-/review/tensorfold-20261005/*.log
-/review/tensorfold-20261005/*-test-results/
-/review/tensorfold-20261005/live-stream-raw.txt
 
 # Companion Rust build output
 /src/Harness.Companion/target/
+
+# Work ledgers, test evidence and logs: kept on the machine, never published.
+/review/
