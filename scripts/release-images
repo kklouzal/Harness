@@ -4,6 +4,9 @@
 # `harness upgrade` follow; without it the release is pushed but nobody receives it until named with --to.
 #
 #   scripts/release-images [--stable] [<commit>]       (default HEAD; needs `gh` with write:packages)
+#
+# .github/workflows/release-images.yml runs it for every push to master, and with --stable for a published GitHub
+# Release; run it by hand only when Actions cannot.
 #   scripts/release-images --promote <release>         only move `stable` to an already-pushed release
 set -Eeuo pipefail
 
@@ -20,6 +23,12 @@ while (( $# )); do
 done
 
 login() {
+  # In GitHub Actions the job's own token publishes (packages: write in .github/workflows/release-images.yml); each
+  # package must grant this repository write access under its settings' Manage Actions access.
+  if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+    printf '%s' "${GITHUB_TOKEN:?}" | docker login "${REGISTRY%%/*}" -u "${GITHUB_ACTOR:?}" --password-stdin >/dev/null
+    return
+  fi
   # The scopes line names it; the token itself need not be printed.
   [[ $(gh auth status 2>&1) == *write:packages* ]] \
     || { echo "gh needs write:packages: gh auth refresh -h github.com -s write:packages,read:packages" >&2; exit 69; }

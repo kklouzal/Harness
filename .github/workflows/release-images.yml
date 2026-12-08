@@ -1,0 +1,58 @@
+name: Release images
+
+# Every push to master publishes that commit's five images under its release tag (the commit's first 12 characters),
+# so `sudo harness upgrade --to <release>` can install it. Nobody receives it until `stable` moves: publishing a
+# GitHub Release (not a pre-release) builds the release's commit and moves `stable`, which `harness install` and
+# `harness upgrade` follow. Run it by hand from the Actions tab for any commit, optionally moving `stable`.
+on:
+  push:
+    branches: [master]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE', 'NOTICE', '.github/ISSUE_TEMPLATE/**']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to build (default the selected branch's head)
+        required: false
+      stable:
+        description: Move `stable` to it (every install and upgrade then receives it)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One release at a time, none cancelled: a later push waits rather than abandoning a half-pushed release.
+concurrency:
+  group: release-images
+  cancel-in-progress: false
+
+jobs:
+  images:
+    if: github.repository == 'kklouzal/Harness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+
+      # The runner image's preinstalled SDKs fill most of the disk; the builds need about 25 GB.
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Build and push the five images
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STABLE: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || inputs.stable == true }}
+        run: |
+          if [[ $STABLE == true ]]; then scripts/release-images --stable HEAD; else scripts/release-images HEAD; fi

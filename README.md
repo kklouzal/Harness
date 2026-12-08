@@ -3,8 +3,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/kklouzal/Harness/actions/workflows/release-images.yml"><img alt="Release images" src="https://img.shields.io/github/actions/workflow/status/kklouzal/Harness/release-images.yml?branch=master&style=flat-square&label=images"></a>
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-5dd7c1?style=flat-square"></a>
-  <a href="https://github.com/kklouzal/Harness/pkgs/container/harness-server"><img alt="Container images on GHCR" src="https://img.shields.io/badge/images-ghcr.io-5dd7c1?style=flat-square&logo=github"></a>
+  <a href="https://github.com/kklouzal/Harness/pkgs/container/harness-server"><img alt="Container images on GHCR" src="https://img.shields.io/badge/registry-ghcr.io-5dd7c1?style=flat-square&logo=github"></a>
   <img alt="Linux amd64" src="https://img.shields.io/badge/platform-linux%20amd64-5dd7c1?style=flat-square&logo=linux&logoColor=white">
   <img alt=".NET 10" src="https://img.shields.io/badge/.NET-10%20LTS-5dd7c1?style=flat-square&logo=dotnet&logoColor=white">
   <img alt="Kubernetes" src="https://img.shields.io/badge/runs%20on-k3s%20%7C%20Kubernetes-5dd7c1?style=flat-square&logo=kubernetes&logoColor=white">
@@ -158,7 +159,7 @@ dotnet test --solution Harness.slnx            # database tests need an isolated
 node scripts/gates.mjs --db local              # the full verification gate used for every release
 ```
 
-Container images are built from a clean `git archive` by [`scripts/release-images`](scripts/release-images). [Development](docs/development.md) covers the repository layout, test isolation and the complete verification procedure.
+Container images are built from a clean `git archive` by [`scripts/release-images`](scripts/release-images), which the [Release images](.github/workflows/release-images.yml) workflow runs for every push to master; publishing a GitHub Release moves `stable` to it. [Development](docs/development.md) covers the repository layout, test isolation and the complete verification procedure.
 
 ## Contributing
 
