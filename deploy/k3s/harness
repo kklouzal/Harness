@@ -303,8 +303,15 @@ check_registry_login() { # user token -> fails when the token cannot read the se
 }
 
 # Through the CRI, which signs in with registries.yaml (configure_registry): no credential on the command line.
+# Three tries: right after Cilium or avahi restarts the network, name lookups fail for a few seconds.
 pull() { # image reference
-  k3s crictl pull "$1" >/dev/null || die "could not download $1 (check the registry token: sudo harness login)"
+  local attempt errors; errors=$(mktemp)
+  for attempt in 1 2 3; do
+    k3s crictl pull "$1" >/dev/null 2>"$errors" && { rm -f "$errors"; return 0; }
+    (( attempt < 3 )) && sleep $((attempt * 10))
+  done
+  tail -n 3 "$errors" >&2; rm -f "$errors"
+  die "could not download $1 (check the network, and the registry token: sudo harness login)"
 }
 
 # Extracts the deploy files a server image carries into releases/<its release>; prints the release.
