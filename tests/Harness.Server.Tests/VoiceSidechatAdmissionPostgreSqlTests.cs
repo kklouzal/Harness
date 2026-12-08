@@ -465,11 +465,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     await inbox.ReceiveAsync(new ChannelAccountContext(account, owner.Id, CloakChannelAdapter.Type,
                         JsonSerializer.SerializeToElement(new { })), Envelope(id, "allowed", text) with
-                    {
-                        ChannelMode = "voice",
-                        OccurredAt = epoch.AddMilliseconds(milliseconds),
-                        VoiceOthersSpeaking = false,
-                    }, token);
+                        {
+                            ChannelMode = "voice",
+                            OccurredAt = epoch.AddMilliseconds(milliseconds),
+                            VoiceOthersSpeaking = false,
+                        }, token);
                     var receipt = Require(await inbox.ClaimAsync(token));
                     await worker.ProcessAsync(receipt, token);
                     return receipt;
