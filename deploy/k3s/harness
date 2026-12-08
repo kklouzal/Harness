@@ -24,7 +24,7 @@ readonly SERVICE_CIDR=10.43.0.0/16
 readonly REGISTRY=${HARNESS_REGISTRY:-ghcr.io/kklouzal}
 readonly ETC=${HARNESS_ETC:-/etc/harness}
 readonly LIB=${HARNESS_LIB:-/var/lib/harness}
-readonly DATA=${HARNESS_DATA:-/srv/harness}
+readonly DATA=/srv/harness # the manifests' host paths
 readonly SITE=$ETC/site.env
 readonly RELEASES=$LIB/releases
 readonly BACKUPS=$LIB/backups
@@ -87,8 +87,8 @@ preflight() {
   step "Checking this machine"
   [[ $(uname -m) == x86_64 ]] || die "Harness needs a 64-bit x86 (amd64) machine; this is $(uname -m)"
   [[ -r /etc/os-release ]] || die "cannot identify the operating system (/etc/os-release missing)"
-  # shellcheck source=/dev/null
-  local id version; id=$(. /etc/os-release; echo "${ID:-}"); version=$(. /etc/os-release; echo "${VERSION_ID:-}")
+  local id version
+  id=$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"'); version=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"')
   case "$id:$version" in
     ubuntu:22.04|ubuntu:24.04|ubuntu:2[5-9].*|debian:12|debian:13) ok "operating system: $id $version" ;;
     *) die "supported systems are Ubuntu 22.04 or later and Debian 12 or 13; this is $id $version" ;;
@@ -433,7 +433,7 @@ cmd_install() {
   check_registry_login "$user" "$token" || die "that token cannot download Harness; check it with whoever gave it to you"
   [[ -n $admin ]] || admin=$(ask "Username for your Administrator account" "$(site_get ADMIN || echo admin)")
   site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(hostname)"
-  site_set DATA "$DATA"; site_set TIME_ZONE "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
+  site_set TIME_ZONE "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
   site_set ADMIN "$admin"
   configure_registry "$user" "$token"
 
@@ -458,7 +458,7 @@ cmd_install() {
   echo
   step "Harness is installed"
   info "1. On each device, download and trust the Harness certificate authority:"
-  info "     http://$address/api/https/ca   (instructions: docs/install.md#trust)"
+  info "     http://$hostname/api/https/ca-certificate   (how: docs/install.md#trust)"
   info "2. Then open https://$hostname/"
   if [[ -n $link ]]; then
     info "3. Sign in as $admin with this one-time link (valid for an hour):"
@@ -503,13 +503,14 @@ cmd_doctor() {
       if (( fix )); then kc -n harness rollout restart "$name" >/dev/null && info "restarted $name"; else info "see: sudo harness logs ${name##*/harness-}"; fi
     fi
   done
-  if [[ $(kc -n harness exec deploy/harness-web -c web -- wget -qO- http://server:8080/api/health/ready 2>/dev/null) == *ready* ]]; then ok "server answers ready"
-  else bad "server does not answer ready"; failures=$((failures+1)); fi
   local expires; expires=$(kc -n harness get certificate harness-tls -o jsonpath='{.status.notAfter}' 2>/dev/null || true)
   if [[ -n $expires ]] && (( $(date -d "$expires" +%s) - $(date +%s) > 30 * 86400 )); then ok "HTTPS certificate valid until ${expires%T*}"
   else bad "HTTPS certificate missing or expiring (${expires:-none})"; failures=$((failures+1)); info "see: kubectl -n harness describe certificate harness-tls"; fi
-  if "$RELEASES/$release/k3s/policy-probe" "$KUBECONFIG_PATH" "$REGISTRY" "$release" >/dev/null 2>&1; then ok "network policies are enforced"
-  else bad "network policies are NOT enforced: the server could reach the web proxy"; failures=$((failures+1)); fi
+  case $(policy_probe) in
+    enforced) ok "network policies are enforced" ;;
+    open) bad "network policies are NOT enforced: the server reached the web proxy"; failures=$((failures+1)); info "see: sudo cilium status" ;;
+    *) bad "could not check network policies (is the server running?)"; failures=$((failures+1)) ;;
+  esac
   local drift; drift=$(kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null | grep -c '^[-+] ' || true)
   if [[ $drift == 0 ]]; then ok "running configuration matches release $release"
   else bad "running configuration differs from release $release ($drift changed lines)"; failures=$((failures+1))
@@ -528,6 +529,20 @@ cmd_doctor() {
   echo
   if (( failures )); then printf '%s%d problem(s) found.%s\n' "$red" "$failures" "$plain"; return 1; fi
   printf '%sEverything looks healthy.%s\n' "$green" "$plain"
+}
+
+# The server must not reach the web proxy (deploy/kubernetes network policy): a connection that goes through means Cilium is
+# not enforcing policy, and with it the owner Pods' isolation is in doubt too.
+policy_probe() {
+  kc -n harness exec deploy/harness-server -c server -- python3 -c '
+import socket
+try:
+    address = socket.getaddrinfo("harness-web.harness.svc.cluster.local", 80, proto=socket.IPPROTO_TCP)[0][4]
+except OSError:
+    print("unknown"); raise SystemExit
+connection = socket.socket()
+connection.settimeout(3)
+print("open" if connection.connect_ex(address) == 0 else "enforced")' 2>/dev/null || echo unknown
 }
 
 cmd_upgrade() {
