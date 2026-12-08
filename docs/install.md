@@ -58,6 +58,8 @@ A backup holds the keys that decrypt saved credentials and sign-ins: keep copies
 
 Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it.
 
+If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise reaches the internet, its DNS server mishandles IPv6 (AAAA) lookups for names that have none, which the downloader treats as a temporary failure. Point the machine at another DNS server (for example `DNS=1.1.1.1` in `/etc/systemd/resolved.conf`, then `sudo systemctl restart systemd-resolved`) and run the command again.
+
 ## Models
 
 Harness talks to AI models through providers you add in *Settings → Providers* (a hosted API key, or a model server on your network). If you named a llama.cpp server at install, it is already there as the default.
