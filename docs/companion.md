@@ -15,7 +15,7 @@ The first release supports the Kubernetes deployment only, because device issuan
 ## Topology
 
 ```text
-Companion ──TLS 1.3, optional client certificate──▶ harness-companion-proxy (NGINX, 172.16.8.19 here)
+Companion ──TLS 1.3, optional client certificate──▶ harness-companion-proxy (NGINX, its own address)
           ──plain HTTP + identity headers + companion key──▶ server:8080 /api/companion/*
 
 Browser ──HTTP or HTTPS──▶ harness-web (NGINX) ──owner key──▶ server:8080 /api/*
@@ -54,7 +54,7 @@ All are in [`CompanionSchema`](../src/Harness.Server/Companion/CompanionSchema.c
 
 ## Enrollment and issuance
 
-`POST /api/devices/enrollments` allocates pending UUIDs; nothing is registered by generating a package. The generic installer, `GET /api/devices/installers/{platform}/{architecture}`, is the same binary with no trailer, over HTTPS, and asks for a registration file when run. `GET .../setup` streams the prebuilt binary followed by the trailer of the contract, stored nowhere. Because only a hash is stored, each download generates a fresh secret and replaces the hash, in the transaction that records the SHA-256 of exactly those bytes, so the digest can be compared from another computer; it refuses once an operation is bound. The registration file route is the same JSON without a binary. Setup material needs HTTPS: only NGINX's truthful `$scheme`, forwarded as `X-Forwarded-Proto`, counts, which is `https` only on `harness-web`'s own TLS listener ([Browser HTTPS](../deploy/kubernetes/README.md#browser-https)); the managed hostname in `Host` does not, because `http://<hostname>` reaches port 80 too.
+`POST /api/devices/enrollments` allocates pending UUIDs; nothing is registered by generating a package. The generic installer, `GET /api/devices/installers/{platform}/{architecture}`, is the same binary with no trailer, over HTTPS, and asks for a registration file when run. `GET .../setup` streams the prebuilt binary followed by the trailer of the contract, stored nowhere. Because only a hash is stored, each download generates a fresh secret and replaces the hash, in the transaction that records the SHA-256 of exactly those bytes, so the digest can be compared from another computer; it refuses once an operation is bound. The registration file route is the same JSON without a binary. Setup material needs HTTPS: only NGINX's truthful `$scheme`, forwarded as `X-Forwarded-Proto`, counts, which is `https` only on `harness-web`'s own TLS listener ([Browser HTTPS](../deploy/kubernetes/sites/home/README.md#browser-https)); the managed hostname in `Host` does not, because `http://<hostname>` reaches port 80 too.
 
 Opening a setup file with no arguments shows a wizard: a welcome page saying which Harness this connects to and what that allows, with Next and Exit; a progress page of the real steps, each on screen for at least 0.7 seconds; and a finish page pointing at the Devices page and the tray icon. Exit changes nothing. `setup` or any option runs the same install with no window, as does a session with no display or a machine where the window cannot open.
 

@@ -4,11 +4,11 @@ Devices → Voice connects an ESPHome voice satellite directly to Harness. Libre
 
 ## Deployment
 
-Set `VoiceDevices__AllowedNetworks` to the approved private IPv4 CIDRs for this deployment. Prefer the Echo's reserved address as a `/32`. The Harness server must reach the Echo directly on TCP 6053. The allowlist starts empty. Provision the existing [credential key](configuration.md#credential-key) so Harness can store the ESPHome Noise key.
+Set `VoiceDevices__AllowedNetworks` to the approved private IPv4 CIDRs for your network. Prefer the Echo's reserved address as a `/32`. The Harness server must reach the Echo directly on TCP 6053. The allowlist starts empty. Provision the existing [credential key](configuration.md#credential-key) so Harness can store the ESPHome Noise key.
 
 Set `VoiceDevices__PlaybackBaseUrl` to the LAN HTTPS origin of the Harness web proxy, such as `https://harness.example.internal/`. From the Echo's network, the proxy hostname must resolve to a reachable IPv4 address. The Echo needs an accurate clock and must trust the proxy's certificate. If you install a private CA on LibreEcho 0.14.6 after its voice service has started, reapply the current voice pipeline to restart that service and load the new trust. The Echo fetches each spoken reply directly from the web proxy. The short-lived URL grants access only to that turn's audio and requires no browser session.
 
-Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/README.md#https-and-browser-notifications).
+Configure the instance's default [speech-to-text and text-to-speech providers](media.md#speech). On Kubernetes, set the two `VoiceDevices__` variables on the server Deployment and use the web proxy's [managed HTTPS hostname](../deploy/kubernetes/sites/home/README.md#https-and-browser-notifications).
 
 Before upgrading an existing deployment to schema 55, stop application writes and take a consistent PostgreSQL backup. The migration disables any older satellite binding attached to a conversation reserved for another workflow, such as a coding project or cron job. Its credentials and conversation history are preserved. To reactivate it, select an eligible private Chat conversation in Devices → Voice and enable the binding. For a rollback, restore the pre-upgrade database and redeploy the matching server and web images before restarting. Restoring that backup discards writes made after the snapshot. See [upgrades and recovery](setup.md#upgrades-and-recovery).
 

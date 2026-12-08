@@ -1,6 +1,6 @@
 // The instance's time zone: the one zone the model's status snapshot, the yield reply, Dreaming's local days and
 // commands (their TZ) share. It is HARNESS_EXEC_TIME_ZONE when that is deliberately set for the process, else the
-// process's own local zone, which the server takes from the node (deploy/kubernetes/README.md#time-zone). The execution
+// process's own local zone, which the server takes from the node (deploy/kubernetes/sites/home/README.md#time-zone). The execution
 // image sets the variable to its default, and the server names its zone on an owner Pod when it differs
 // (OwnerPodTemplate), so a command's `date` agrees with what the model was told.
 internal static class InstanceTimeZone

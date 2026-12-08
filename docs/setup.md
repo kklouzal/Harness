@@ -143,9 +143,9 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 ## Kubernetes and HTTPS
 
-Native companions need this deployment, because cert-manager issues their certificates. **A signed-in account's web access means command execution on every computer that account enrolled, as the enrolling user**, and a command running on a device can reach the web API over the LAN and use any browser session stored on that computer; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener ([runbook](../deploy/kubernetes/README.md#browser-https)); Harness manages no Ingress.
+Native companions need this deployment, because cert-manager issues their certificates. **A signed-in account's web access means command execution on every computer that account enrolled, as the enrolling user**, and a command running on a device can reach the web API over the LAN and use any browser session stored on that computer; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener ([runbook](../deploy/kubernetes/sites/home/README.md#browser-https)); Harness manages no Ingress.
 
-The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
+The [Kubernetes deployment guide](../deploy/kubernetes/README.md) describes the manifests and how to write a site overlay. The [original multi-node site's runbook](../deploy/kubernetes/sites/home/README.md) describes that site’s image distribution, secrets, PVCs and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 
 Attachment uploads send one file per HTTP request. The web proxy allows the deployment ceiling of **256 MiB + 64 KiB multipart**
 (268,500,992 bytes), for model media; anything else stops at 25 MiB in the server. The separate per-turn allowance is six files / 512 MiB.

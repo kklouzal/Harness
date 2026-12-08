@@ -169,7 +169,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.annotations['harness.openclaw.dev/source-commit']
-            # The node's time zone (README.md#time-zone): Dreaming and consolidation start at its local midnight.
+            # The node's time zone (sites/home/README.md#time-zone): Dreaming and consolidation start at its local midnight.
             # The image's /etc/localtime is a symlink to UTC, so a mount there would land on the zoneinfo file
             # and .NET would still report UTC; TZ names the mounted file instead.
             - name: TZ

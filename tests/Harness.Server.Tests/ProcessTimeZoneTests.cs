@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// The server's local zone follows the node: TZ names a mounted zone file (deploy/kubernetes/README.md#time-zone).
+// The server's local zone follows the node: TZ names a mounted zone file (deploy/kubernetes/sites/home/README.md#time-zone).
 // TimeZoneInfo.Local is process-wide and tests run in parallel, so the zone-dependent cases run in a child test
 // process with TZ naming the America/Chicago zone file, as the deployment does; the parent runs them too, in its
 // own zone, where the zone-specific ones are skipped.

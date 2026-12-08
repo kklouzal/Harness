@@ -558,8 +558,8 @@ The client validates returned instance/device identity, matching public key, cha
 
 The Harness server listens on plain HTTP 8080 behind a ClusterIP. Browsers reach it two ways, and both pass through NGINX in the web Pod, which adds `X-Harness-Proxy-Key`:
 
-- HTTPS: ingress-nginx at 172.16.8.17 (`harness.ad.kklouzal.com`) → `harness-web`. Milestone G moves this to `harness-web` itself.
-- Plain HTTP: the `harness-web-lan` LoadBalancer at 172.16.8.18.
+- HTTPS: ingress-nginx at its LoadBalancer address (`harness.example.lan`) → `harness-web`. Milestone G moves this to `harness-web` itself.
+- Plain HTTP: the `harness-web-lan` LoadBalancer address.
 
 Agent commands share the server Pod's network, so a connection to port 8080 proves nothing, and a Cilium policy keeps that Pod away from the web proxy and ingress addresses. The rules below preserve all of this.
 
@@ -574,8 +574,8 @@ Companion ──TLS 1.3, optional client certificate──▶ harness-companion-
 
 Why not ingress-nginx, which could also do this through its client-certificate annotations:
 
-- It is retired upstream, with no further security fixes announced, and this path would make it a security component. It is also shared with this cluster's Matrix deployment. [R20]
-- Its authentication applies per host and needs a second proxy hop to carry identity safely. Terminating in our NGINX means NGINX itself sets the identity headers from the real TLS session, so there is no forwarding hop to protect.
+- It is retired upstream, with no further security fixes announced, and this path would make it a security component. It is also shared with other services of the cluster it was designed on. [R20]
+- Its authentication applies per host and needs a second proxy hop to carry identity safely. Terminating in Harness's NGINX means NGINX itself sets the identity headers from the real TLS session, so there is no forwarding hop to protect.
 - Harness's NGINX is pinned in its image and rebuilt with each release, so fixes arrive through Harness's normal process.
 
 **Reverse proxy contract.** Harness depends on these properties, and the first release implements them with NGINX. The proxy MUST:
@@ -585,7 +585,7 @@ Why not ingress-nginx, which could also do this through its client-certificate a
 3. Set the verification-result and client-certificate headers itself on every request, replacing anything the client sent.
 4. Proxy WebSocket upgrades, and keep them open while traffic flows every 10 seconds.
 
-**`harness-companion-proxy`.** A new one-replica Deployment using the `harness-web` image, with a new `harness-companion-proxy-key` Secret and its own `default.conf`. It holds only the companion key, never the owner key, and is not restarted by web-only releases. `deploy/nginx-proxy-key.sh` is parameterized for header name and variable. Its Service is a LoadBalancer on port 443, on a dedicated address in the site manifest: `172.16.8.19` here, which no Service uses. Add this address and Deployment to the `harness-server-egress` deny lists, as the other proxy addresses are.
+**`harness-companion-proxy`.** A new one-replica Deployment using the `harness-web` image, with a new `harness-companion-proxy-key` Secret and its own `default.conf`. It holds only the companion key, never the owner key, and is not restarted by web-only releases. `deploy/nginx-proxy-key.sh` is parameterized for header name and variable. Its Service is a LoadBalancer on port 443, on a dedicated address in the site manifest (`COMPANION_ADDRESS`), which no other Service uses. Add this address and Deployment to the `harness-server-egress` deny lists, as the other proxy addresses are.
 
 ~~~nginx
 server {
@@ -635,7 +635,7 @@ An agent command that reaches the proxy, despite the Cilium policy, is an ordina
 
 The server adds `app.UseWebSockets()`, scoped in effect to `/api/companion/connect`.
 
-**Configurable DNS name.** Settings → HTTPS gains a **Companion hostname** field beside the existing Hostname, normalized by the same rules (DNS names only, as `NormalizeHostname` rejects IPs). `PUT /api/https` gains it as a second field, and `GET /api/https` reports the address its DNS record must point to, as it does for the ingress today. It has no default. Omitted, it stays unchanged, so an older page saving only the browser hostname cannot remove it. An explicit `null` clears it: the Devices page reports the feature unavailable, and existing devices show unreachable. `DELETE /api/https` removes the leaf Certificates and any Ingress, and retains the roots and the device CA for trust continuity, as it already does for the root. For this site, the suggested value is `harness-companion.ad.kklouzal.com`, with an A record for 172.16.8.19.
+**Configurable DNS name.** Settings → HTTPS gains a **Companion hostname** field beside the existing Hostname, normalized by the same rules (DNS names only, as `NormalizeHostname` rejects IPs). `PUT /api/https` gains it as a second field, and `GET /api/https` reports the address its DNS record must point to, as it does for the ingress today. It has no default. Omitted, it stays unchanged, so an older page saving only the browser hostname cannot remove it. An explicit `null` clears it: the Devices page reports the feature unavailable, and existing devices show unreachable. `DELETE /api/https` removes the leaf Certificates and any Ingress, and retains the roots and the device CA for trust continuity, as it already does for the root. For example `harness-companion.example.lan`, with an A record for the companion proxy's address.
 
 NGINX does not name the hostname in its configuration. Only the certificate does, so changing it needs no proxy change.
 
@@ -680,7 +680,7 @@ Assign each accepted connection a new session UUID. Associate it with the verifi
 
 Harness has no cookies or sessions, yet the browser's network position is still ambient authority: a page from another site can send requests to the LAN address, and a rebinding domain can read responses. Add an origin gate beside `ApiProxyKeyGate`, covering all owner `/api/*` routes except the health probes:
 
-1. **Host allowlist on every request.** The hostname in `Host`, ignoring any port, MUST be in `ApiAccess:AllowedHosts` or equal the managed HTTPS hostname. This stops DNS rebinding, including reads. NGINX already forwards `Host`, without the port. The default allowlist is `localhost`, `127.0.0.1` and `[::1]`, which keeps the documented loopback `curl` checks, the Vite dev proxy and default Compose working. `compose.yaml` exposes the setting for a LAN bind, and tests set their own host. This site's Kubernetes manifest adds `172.16.8.18`, so the plain-HTTP address always remains a way in to repair a wrong hostname.
+1. **Host allowlist on every request.** The hostname in `Host`, ignoring any port, MUST be in `ApiAccess:AllowedHosts` or equal the managed HTTPS hostname. This stops DNS rebinding, including reads. NGINX already forwards `Host`, without the port. The default allowlist is `localhost`, `127.0.0.1` and `[::1]`, which keeps the documented loopback `curl` checks, the Vite dev proxy and default Compose working. `compose.yaml` exposes the setting for a LAN bind, and tests set their own host. A Kubernetes site adds its plain-HTTP address (`ALLOWED_HOSTS` in its `site.env`), so that address always remains a way in to repair a wrong hostname.
 2. **Cross-site refusal on unsafe methods** (`POST`, `PUT`, `PATCH`, `DELETE`). If `Sec-Fetch-Site` is present, it MUST be `same-origin` or `none`. If it is absent, as it is on the plain-HTTP origin, then the hostname of an `Origin` header, when present, MUST equal the hostname in `Host`; ports are ignored, because `Host` has none by this point and `Origin` may. A request with neither is a non-browser client and is admitted as it is today. [R23]
 3. **Cross-site refusal on `/api/devices/*` reads**, because the setup download carries a secret.
 4. Refuse with a stable `cross_origin_refused` code, and log at a bounded rate as `ApiProxyKeyGate` does.
@@ -1460,12 +1460,12 @@ Every node-targeted call passes `ToolCallPolicyChain` before dispatch, and the r
 {
   "status": "node_unavailable",
   "code": "device_offline",
-  "node": "dev-01",
+  "node": "workstation",
   "executed": false,
   "retryable": true,
   "last_seen": "2026-11-02T18:00:00Z",
   "available_nodes": ["harness"],
-  "error": "Node dev-01 is offline, last seen 4 minutes ago. Nothing was run. Tell the user, try again later, or use another permitted node."
+  "error": "Node workstation is offline, last seen 4 minutes ago. Nothing was run. Tell the user, try again later, or use another permitted node."
 }
 ~~~
 
@@ -1533,7 +1533,7 @@ A Harness outage must not cause a false rollback. The new version reports health
 
 **Harness rollback.** Schema, cert-manager objects, the proxy Deployment, the LoadBalancer and the policy are additive, and rolling server and web images back leaves them in place. With a release predating this feature, companions see their routes unavailable and retry with backoff, no state is lost, and they resume once it returns.
 
-**One exception:** older code's schema initialization adds a 25 MiB CHECK on attachments and stops startup when a row exceeds it. Rolling back past the media-ceiling change therefore first requires removing larger attachments before the old image starts, which is a production write needing the owner's authorization. The implementation limits the size by a trigger rather than a wider CHECK, so no constraint has to be rewritten by hand. `deploy/kubernetes/README.md` states exactly what holds.
+**One exception:** older code's schema initialization adds a 25 MiB CHECK on attachments and stops startup when a row exceeds it. Rolling back past the media-ceiling change therefore first requires removing larger attachments before the old image starts, which is a production write needing the owner's authorization. The implementation limits the size by a trigger rather than a wider CHECK, so no constraint has to be rewritten by hand. The original multi-node site's runbook (`deploy/kubernetes/sites/home/README.md`) states exactly what holds.
 
 ### 18.2 Remove registration
 
@@ -1605,7 +1605,7 @@ Each is a real, recorded demonstration. Those that touch the cluster use a tempo
 - NGINX 1.31.8, with the block of section 8.2: a device leaf with its chain is verified, no certificate gives `NONE`, a foreign certificate is refused, and client-sent identity headers are replaced.
 - The watcher reloads on a renewed certificate and on a changed trust bundle, with no dropped WebSockets, and starts cleanly before any certificate exists.
 - A WebSocket survives the proxy under 10-second heartbeats for hours.
-- 172.16.8.19 is free outside Kubernetes, and Cilium gives it to the Service. The server Pod cannot reach it.
+- The companion address is free outside Kubernetes, and Cilium gives it to the Service. The server Pod cannot reach it.
 - Plasma Wayland on Dev-01: portal capture, input and clipboard with a real or virtual session, and whether a restore token avoids repeat prompts.
 - Which mechanism makes Chrome 156 trust the root on Dev-01 with no manual step.
 - The trust helper applies a test root as SYSTEM and as root, refuses every invalid document, and works with a spool writable by users. On Ubuntu 26.04, list the paths `update-ca-certificates` and its hooks write.
@@ -1676,7 +1676,7 @@ Each is a real, recorded demonstration. Those that touch the cluster use a tempo
 Owner-confirmed, and independent of the companion. This removes ingress-nginx from Harness entirely, since Harness then relies on one reverse proxy it ships and patches itself. Matrix still uses that controller, which remains a separate matter. Serving TLS on the new address ships first; the Ingress is removed only after the owner has moved the DNS record, so the browser path is never without a working route.
 
 - `harness-web` gains a TLS listener using the `harness-tls` Secret and the same watcher, with `harness-web-lan` adding port 443. Port 80 stays for LAN recovery.
-- The owner moves `harness.ad.kklouzal.com` from 172.16.8.17 to 172.16.8.18.
+- The owner moves the browser hostname's DNS record from the ingress controller's address to `harness-web-lan`'s.
 - `HttpsAutomation` stops managing the Ingress, and the Role and admission policy lose their Ingress verbs. `proxy-body-size` becomes NGINX's setting.
 - Browsers and phones get the cross-certificate chain during a root transition.
 
@@ -1831,7 +1831,7 @@ The original R15 (OpenAI computer-use guide) is removed, because Harness keeps p
 
 | ID | Item | Status |
 | --- | --- | --- |
-| Q1 | Move `harness.ad.kklouzal.com` from 172.16.8.17 to 172.16.8.18 when milestone G's TLS listener is live | Done 2026-11-04 |
+| Q1 | Move the browser hostname's DNS record from the ingress controller's address to `harness-web-lan`'s when milestone G's TLS listener is live | Done 2026-11-04 |
 | Q2 | Run the Windows acceptance items on the workstation, since it is not reachable from Dev-01 | Needed to verify Windows |
 | Q3 | Approve the Plasma Wayland portal dialog once, if milestone 0 cannot exercise it in a virtual session | Possibly needed |
 

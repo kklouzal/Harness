@@ -80,7 +80,7 @@ The volume holds only verified upstream release files. Its layout:
 <Tools:RootPath>/.staging/   .trash/
 ```
 
-The server writes it at `Tools:RootPath` (default `/var/lib/harness/tools`); the execution container mounts the same tree read-only at `/opt/harness-tools`, which the launcher's sandbox already grants read and execute ([Kubernetes runbook](../deploy/kubernetes/README.md#language-pack-tools-volume)). The nine packs use about 1.4 GiB installed (csharp 740 MiB, c-cpp 380 MiB, the others under 125 MiB each).
+The server writes it at `Tools:RootPath` (default `/var/lib/harness/tools`); the execution container mounts the same tree read-only at `/opt/harness-tools`, which the launcher's sandbox already grants read and execute ([Kubernetes runbook](../deploy/kubernetes/sites/home/README.md#language-pack-tools-volume)). The nine packs use about 1.4 GiB installed (csharp 740 MiB, c-cpp 380 MiB, the others under 125 MiB each).
 
 ## Runtime in the execution container
 

@@ -190,7 +190,7 @@ else `high`, else `medium`); reasoning is replayed only where the model's templa
 provider supports it. A model that answers in text is reminded (at most three times); a call that never submits a valid result fails.
 
 **Structured output** (`FeedbackCurationOutput`): every field of each submit schema is required (absent values are `none` or an empty
-list). The submit tools are not decoder-constrained (`RequiresStrictArguments: false`, like the web tools): on GB10 the constrained
+list). The submit tools are not decoder-constrained (`RequiresStrictArguments: false`, like the web tools): with gemma4 on an NVIDIA GB10 the constrained
 submit call ran into the request timeout in every live attempt while the unconstrained one completed (implementation record 7.5).
 Per request: 12,288 completion tokens and, when thinking is on, a 4,096-token thinking budget. The server validates every bound, rejects unknown fields, accepts a source
 path only if it is in the snapshot, a link only if it is an absolute http(s) URL, and a submission or topic id only if this call was

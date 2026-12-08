@@ -104,10 +104,10 @@ Arguments (action-specific fields only; any other field is refused, naming the a
 ```json
 {"summary":{"total":2,"ok":1,"failed":1},
  "results":[
-  {"host":"mikrotik-core","target":"admin@172.16.8.1:22","status":"ok","executed":true,"exit_code":0,
+  {"host":"mikrotik-core","target":"admin@192.0.2.1:22","status":"ok","executed":true,"exit_code":0,
    "stdout":"...","stderr":"","duration_ms":812},
-  {"host":"mikrotik-shed","target":"admin@172.16.9.4:22","status":"unreachable","executed":false,"retryable":true,
-   "error":"Could not connect to 172.16.9.4:22 from the execution environment (timed out). Nothing was run. Tell the user, or try again later."}]}
+  {"host":"mikrotik-shed","target":"admin@192.0.2.4:22","status":"unreachable","executed":false,"retryable":true,
+   "error":"Could not connect to 192.0.2.4:22 from the execution environment (timed out). Nothing was run. Tell the user, or try again later."}]}
 ```
 
 `status` is one of:

@@ -2,7 +2,7 @@
 
 Status: **implemented** on branch `audit2/actmem` (schema version 8); the user-facing contract is in
 `docs/memory.md#active-memory`. Deviations from this design: the reranker scores the top 4 fused candidates rather than all 20
-(latency on the deployed GPU); a format change rebuilds vectors through the existing guard, which searches only the new
+(latency on the GPU it was measured on); a format change rebuilds vectors through the existing guard, which searches only the new
 profile's vectors while it catches up rather than keeping the old ones; the formats live in the provider configuration;
 a binding's on/off decides for its conversations whatever the agent's; native steering follow-ups get no note; an
 uncalibrated profile injects nothing until weekly calibration fits it; the summarize gate's precision target is 70 %; the
@@ -62,7 +62,7 @@ pages, with its contract (result shape, limits) otherwise unchanged.
 
 ## 4. Embeddings: task prefixes
 
-EmbeddingGemma 2 (the deployed `embeddinggemma2` on dev-01) is trained with task prefixes, per its model card: queries as
+EmbeddingGemma 2 (served as `embeddinggemma2` where this was designed) is trained with task prefixes, per its model card: queries as
 `task: search result | query: {text}` and documents as `title: {title} | text: {content}`. Harness embedded raw text. Each
 embedding provider gains a query format and a document format, defaulting to EmbeddingGemma's and configurable for other
 models. Changing them changes the embedding space, so existing vectors are rebuilt with the existing embedding-space guard
@@ -90,8 +90,8 @@ A cross-encoder reads the query and passage together and returns a relevance sco
 comparing separate vectors and behaves like a calibrated probability. EmbeddingGemma 2 has no reranking mode (official
 model card; Google's guide places it at "first-stage shortlisting … before re-ranking").
 
-- Model: **Qwen3-Reranker-0.6B** (Apache 2.0) on llama.cpp's rerank endpoint (`--reranking`, `/v1/rerank`), in a new
-  container on dev-01 beside the embedding server, mirroring `~/services/embeddinggemma-2`.
+- Model: **Qwen3-Reranker-0.6B** (Apache 2.0) on llama.cpp's rerank endpoint (`--reranking`, `/v1/rerank`), in its own
+  container beside the embedding server.
 - Harness: a new **reranking** purpose with a default in Settings like the other roles. Shipped first as its own provider type
   (`llama.cpp-reranker`, schema 8); since schema 9 (owner, 2026-11-09) it is the **Reranking** value of a llama.cpp provider's
   Use for setting, exclusive of every other purpose.
@@ -166,8 +166,8 @@ passage table with embeddings and full-text vectors; the per-message memory fram
 history; embedding provider query/document formats; the reranking role. Release with a `pre-v8.dump` backup; rollback by
 restore or the tested down-migration.
 
-Targets, measured on the deployed system: no-model mode p95 under 200 ms added to the first provider call; summarize mode
-within its budget. The reranker container on dev-01 is deployed and wired up as the default reranking provider at release.
+Targets, measured on the system this was designed on: no-model mode p95 under 200 ms added to the first provider call; summarize mode
+within its budget. There, the reranker container was deployed and set as the default reranking provider at release.
 
 ## 12. Not adopted: a "Curated Facts" page
 

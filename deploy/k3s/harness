@@ -362,7 +362,7 @@ render() { # release
   mv -f "$RELEASES/$release/rendered.yaml.tmp" "$RELEASES/$release/rendered.yaml"
 }
 
-# deploy/kubernetes/README.md#provisioning-owner-pods. The .harness-backing markers say the store is really there: the
+# deploy/kubernetes/sites/home/README.md#provisioning-owner-pods. The .harness-backing markers say the store is really there: the
 # server and the storage helper create nothing beneath a root without one (an unmounted disk reads as unavailable).
 prepare_host_paths() {
   local path

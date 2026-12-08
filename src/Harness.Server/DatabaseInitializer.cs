@@ -3173,7 +3173,7 @@ internal sealed class DatabaseInitializer(
         -- start on a size CHECK it does not recognize, and rolling back to one has to work. A trigger stays
         -- in place harmlessly under it, and that release adds its own smaller CHECK, which is removed here
         -- on the way forward. Adding that CHECK fails, and so does its startup, while a row exceeds it; the
-        -- runbook has those dealt with first (deploy/kubernetes/README.md). Compare parser-owned expressions, not guessed deparser text: only a known
+        -- runbook has those dealt with first (deploy/kubernetes/sites/home/README.md). Compare parser-owned expressions, not guessed deparser text: only a known
         -- former bound may be replaced, and independent limits remain intact.
         CREATE TEMPORARY TABLE expected_attachment_file_checks (
             byte_length bigint,

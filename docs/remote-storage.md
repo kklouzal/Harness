@@ -58,7 +58,7 @@ the share at the project path:
 
 | Component | Where | Role |
 |---|---|---|
-| Storage-mount helper (`src/Harness.StorageHelper`) | DaemonSet `harness-storage/harness-storage-helper` on `k8s-wk-01` | The only privileged component. Validates requests, runs `mount.nfs`/`mount.cifs`/`umount`/`statfs` probes in bounded child processes. |
+| Storage-mount helper (`src/Harness.StorageHelper`) | DaemonSet `harness-storage/harness-storage-helper` on the storage node | The only privileged component. Validates requests, runs `mount.nfs`/`mount.cifs`/`umount`/`statfs` probes in bounded child processes. |
 | Validation contract (`src/Harness.StorageContracts`) | server and helper | One grammar and wire contract, enforced in both. |
 | `ProjectStorage` (`src/Harness.Server/ProjectStorage.cs`) | server | Cached per-project availability, mount/unmount, compatibility, the stall watchdog (`ProjectStorageMonitor`). |
 | `StorageHelperClient` | server | Typed client for the helper's Unix-socket protocol. |
@@ -189,13 +189,13 @@ nodes' addresses, which this node's interfaces do not expose, can be listed with
 `HARNESS_STORAGE_NODE_ADDRESSES` on the helper and `ProjectStorage:NodeAddresses` on the server (the
 server runs in a Pod and cannot see node addresses, so it checks only this list for an early field
 error; the helper is authoritative). Both are comma- or space-separated canonical IP addresses
-(for example `172.16.0.10,172.16.0.11,172.16.0.12`), empty by default. A failure to read the helper's
+(for example `10.0.0.11,10.0.0.12,10.0.0.13`), empty by default. A failure to read the helper's
 own interfaces refuses that mount (nothing is mounted), since the share cannot then be checked against them.
 
-The network deny list defaults to this
-cluster's pod network `172.16.64.0/18` (kube-controller-manager `--cluster-cidr`; nodes hold
-172.16.64.0/24, 172.16.65.0/24 and 172.16.67.0/24) and service network `10.96.0.0/12` (kube-apiserver
-`--service-cluster-ip-range`), both read from the cluster on 2026-10-26; it is set as
+The network deny list holds the cluster's pod network (kube-controller-manager `--cluster-cidr`) and
+service network (kube-apiserver `--service-cluster-ip-range`). Without a setting it is `172.16.64.0/18` and
+`10.96.0.0/12`, the networks of the [original multi-node site](../deploy/kubernetes/sites/home/README.md); a site sets its own
+(`CLUSTER_NETWORKS` in its `site.env`). It is set as
 `ProjectStorage:DeniedNetworks` on the server and `HARNESS_STORAGE_DENIED_NETWORKS` on the helper
 (the same comma-separated CIDRs; `none` for no extra networks). RFC 1918 LAN addresses outside those
 networks and the node addresses (a NAS) are allowed.
@@ -419,4 +419,4 @@ keep long-lived handles into a remote tree.
     HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:<tag> scripts/test-storage-helper
   ```
 
-Rollout steps are in the [Kubernetes runbook](../deploy/kubernetes/README.md#remote-project-storage).
+Rollout steps are in the [Kubernetes runbook](../deploy/kubernetes/sites/home/README.md#remote-project-storage).

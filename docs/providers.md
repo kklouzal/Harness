@@ -57,7 +57,7 @@ The skill-learning selection is independent of the goal selection. Environment s
 
 ## Stable Audio
 
-Two provider types talk to Stable Audio 3 servers built on Gradio 6 (the GB10's `gb10-stable-audio-medium` at port 7862 and `gb10-stable-audio-sfx` at 7861). **Stable Audio music** (`stable-audio-music`, Stable Audio 3 Medium) makes music and sound effects; **Stable Audio sound effects** (`stable-audio-sound-effects`, Small-SFX) makes sound effects only. Each has a base URL (the Gradio root), the request timeout and the optional [credential](#credentials); the model is fixed by the type (`stable-audio-3-medium`, `stable-audio-3-small-sfx`). Set them as the **music** and **sound-effect** defaults in Settings (`PUT /api/providers/default-music-generation/{id}`, `.../default-sound-effect-generation/{id}`); the agent tool [`generate_audio`](media.md#generated-audio) is offered only while one of them is configured and enabled.
+Two provider types talk to Stable Audio 3 servers built on Gradio 6 (for example a Medium server at port 7862 and a Small-SFX server at 7861). **Stable Audio music** (`stable-audio-music`, Stable Audio 3 Medium) makes music and sound effects; **Stable Audio sound effects** (`stable-audio-sound-effects`, Small-SFX) makes sound effects only. Each has a base URL (the Gradio root), the request timeout and the optional [credential](#credentials); the model is fixed by the type (`stable-audio-3-medium`, `stable-audio-3-small-sfx`). Set them as the **music** and **sound-effect** defaults in Settings (`PUT /api/providers/default-music-generation/{id}`, `.../default-sound-effect-generation/{id}`); the agent tool [`generate_audio`](media.md#generated-audio) is offered only while one of them is configured and enabled.
 
 The servers run their queue with `api_open=False`, so Harness speaks Gradio's queue protocol (`sse_v3`) as the official client (gradio_client 2.0.3, shipped with Gradio 6.3.0) does:
 
@@ -76,7 +76,7 @@ Health is the music server's `GET /health` (`{"status":"ready"}`; `503` when its
 
 ## Reranking
 
-A reranker is a **llama.cpp** provider with [Use for](#use-for) **Reranking**: a llama.cpp server started with `--reranking` and a cross-encoder model (the deployed one is Qwen3-Reranker-0.6B, alias `qwen3-reranker`), which can only rerank. It serves the **reranking** purpose only: active memory's relevance gate reads its scores ([design](design/active-memory.md#6-reranker)); it is never offered for chat, its background work or embeddings. It has the llama.cpp fields (the base URL is the server root without `/v1`; the chat-only ones, such as the thinking overrides, are unused), the model (the server's alias, typed or found with Discover models), the request timeout and the optional [credential](#credentials). Its model list, status and capabilities run no chat-template probes. Schema 9 converted providers of the former `llama.cpp-reranker` type into such providers in place (same id, settings, credential and default). Set it as the **reranking** default in Settings (`PUT /api/providers/default-reranking/{id}`, cleared with `DELETE /api/providers/default-reranking`); like every auxiliary default it names a shared provider, and a personal row never holds one (`provider_defaults_private_no_reranking`).
+A reranker is a **llama.cpp** provider with [Use for](#use-for) **Reranking**: a llama.cpp server started with `--reranking` and a cross-encoder model (for example Qwen3-Reranker-0.6B, alias `qwen3-reranker`), which can only rerank. It serves the **reranking** purpose only: active memory's relevance gate reads its scores ([design](design/active-memory.md#6-reranker)); it is never offered for chat, its background work or embeddings. It has the llama.cpp fields (the base URL is the server root without `/v1`; the chat-only ones, such as the thinking overrides, are unused), the model (the server's alias, typed or found with Discover models), the request timeout and the optional [credential](#credentials). Its model list, status and capabilities run no chat-template probes. Schema 9 converted providers of the former `llama.cpp-reranker` type into such providers in place (same id, settings, credential and default). Set it as the **reranking** default in Settings (`PUT /api/providers/default-reranking/{id}`, cleared with `DELETE /api/providers/default-reranking`); like every auxiliary default it names a shared provider, and a personal row never holds one (`provider_defaults_private_no_reranking`).
 
 Harness sends `POST {base}/v1/rerank` with `{"model", "query", "documents", "top_n"}`, one to 128 nonblank documents and `top_n` equal to their count, under the provider's request timeout. llama.cpp answers `{"model", "object": "list", "usage", "results": [{"index", "relevance_score"}]}`, sorted by descending score and cut to `top_n`; Harness maps each score back to its document by `index`, so the scores come back in input order. A result list without exactly one entry for every index, an index or score that is not a number, a non-finite score, invalid JSON or a body over 64 KiB is a protocol failure, and an HTTP error is reported by its status alone. Scores are kept as sent: Qwen3-Reranker's are probabilities in [0, 1], other rerankers send unbounded logits. Models are the server's `GET /v1/models` and health its `GET /health`.
 
@@ -197,7 +197,7 @@ The partial already shown stays on screen: while paused, the run's snapshot carr
 ## TensorFold
 
 Select **TensorFold** in Settings and enter the server root or OpenAI API base, for example
-`http://192.168.1.50:8888/v1`. Discover models and select the served model name. TensorFold is a
+`http://model-server.lan:8888/v1`. Discover models and select the served model name. TensorFold is a
 separate provider type (`tensorfold`), with its own server contract. It can be selected
 independently for chat, Goal Ledger, skill learning, compaction, and memory curation. Embeddings,
 speech, and image generation use their own providers.
@@ -275,11 +275,11 @@ implements it answers with llama.cpp-shaped `prompt_progress` events (`total`, `
 `processed`, `time_ms`) while the request waits or prefills, and the chat shows them as
 "Processing input · x / y tokens". Harness holds TensorFold progress to the llama.cpp contract:
 `cache <= processed <= total`, never regressing, and only before generated output; a violation
-fails the turn as a protocol error. The deployed 0.6.6 server ignores the field. Background
+fails the turn as a protocol error. The TensorFold 0.6.6 server ignores the field. Background
 turns do not request progress, because a yielded background stream replays its prompt.
 
 The provider request timeout is an inactivity deadline: every streamed byte resets it. The
-deployed TensorFold 0.6.6 stream sends its role frame at once and an SSE `: keepalive` comment
+TensorFold 0.6.6 stream sends its role frame at once and an SSE `: keepalive` comment
 every 15 seconds while the request waits for a lane or prefills its uncached prompt suffix
 (earlier audited releases sent nothing then). It sends nothing while it withholds reasoning
 written after a `<tool_call>` opener inside a still-open think block. A silent phase longer
@@ -351,7 +351,7 @@ decoding, and disk placement are deployment choices. Validate them against the s
 hardware rather than treating them as client compatibility requirements. The web **Help** tab
 also documents TensorFold setup and launch controls. Generic CLI acceptance does not prove
 that a flag is implemented by the selected backend/model family. Adding the MLX-only cache
-flags or `--checkpoint-slots` does not tune this site's Flash Next CUDA cache. Improving its
+flags or `--checkpoint-slots` does not tune the Flash Next CUDA cache. Improving its
 retention policy requires a supported upstream change or a deliberately maintained fork,
 with correctness, memory/concurrency and representative cache/latency verification—not an
 in-place edit of installed TensorFold dependencies.
@@ -389,7 +389,7 @@ that depends on what it showed:
 | `unavailable` | no response, a transport error or another HTTP error | 30 seconds |
 | `invalid` | not JSON, too large, duplicate keys, no integer `schema_version`, another `object` type, or a known field with the wrong type or range | 30 seconds |
 
-TensorFold releases before the statistics endpoint (including the deployed 0.6.6) answer 404,
+TensorFold releases before the statistics endpoint (including 0.6.6) answer 404,
 so the System status menu says the server does not report them and Harness gates nothing; the
 long reuse keeps the 404 probe out of TensorFold's request log except about every 5 minutes,
 and only while something asks. Unknown
@@ -557,7 +557,7 @@ not select this profile. Provider-default thinking and TensorFold's native
 unlimited budget remain unchanged. This integration contract does not by
 itself establish that a model will avoid repeated tool calls.
 
-GB10 serves a derived copy of that template since 2026-11-19 (TensorFold
+The TensorFold fork's NVIDIA GB10 deployment serves a derived copy of that template since 2026-11-19 (TensorFold
 `deploy/gb10/gemma4-chat-template-harness-20261119.jinja`, SHA256 `c59098e2…`), qualified
 with the same contract. With thinking off it also prompts the empty thought channel after
 a tool result, where Google's prompts none and gemma opened a channel itself and filled it

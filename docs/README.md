@@ -37,6 +37,6 @@ These guides describe the supplied Harness source, not a future implementation p
 
 The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md), [SSH hosts](design/ssh-implementation.md) and [feedback](design/feedback.md) (with its curation). The guides above are the current contract where the two differ.
 
-The [Kubernetes runbook](../deploy/kubernetes/README.md) retains its deployment-specific paths and examples. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
+To deploy to your own cluster, see the [Kubernetes deployment guide](../deploy/kubernetes/README.md). The [original multi-node site's runbook](../deploy/kubernetes/sites/home/README.md) is a worked example with that site's own paths and addresses. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
 
 [Project README](../README.md)

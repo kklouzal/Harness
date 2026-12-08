@@ -1,5 +1,5 @@
 # Harness's own PostgreSQL with pgvector. Its first start creates the two logins the server uses
-# (README: harness-postgres-migration owns the schema; harness-postgres-runtime is the row-level
+# (sites/home/README.md: harness-postgres-migration owns the schema; harness-postgres-runtime is the row-level
 # security subject, owning nothing). The harness CLI creates the Secrets before the first start.
 apiVersion: v1
 kind: ConfigMap

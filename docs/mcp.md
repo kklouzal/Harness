@@ -33,7 +33,7 @@ Every connection is made by the Harness server process through the shared destin
 - a request to any other origin that carries the server's bearer token or one of its static headers is refused (a legacy SSE server names its message endpoint itself; OAuth requests to the authorization server carry neither);
 - one response body, or one server-sent event of a stream, is limited to 32 MiB.
 
-The same client, with the same rules and the server's private-network allowance, carries every [OAuth](#oauth) request: protected-resource and authorization-server metadata, client registration, and the token endpoint (a refused discovery address simply fails the sign-in). In Kubernetes the server needs egress to the configured MCP endpoints and their authorization servers ([runbook](../deploy/kubernetes/README.md#mcp-server-egress)).
+The same client, with the same rules and the server's private-network allowance, carries every [OAuth](#oauth) request: protected-resource and authorization-server metadata, client registration, and the token endpoint (a refused discovery address simply fails the sign-in). In Kubernetes the server needs egress to the configured MCP endpoints and their authorization servers ([runbook](../deploy/kubernetes/sites/home/README.md#mcp-server-egress)).
 
 ## Credentials
 

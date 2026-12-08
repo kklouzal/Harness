@@ -1,6 +1,6 @@
 # Installing Harness on one machine
 
-One Linux computer runs all of Harness: its own small Kubernetes (k3s), its database, and the web app every device on your network opens. The `harness` command installs, checks, upgrades, backs up and repairs it. (The multi-node deployment is [deploy/kubernetes/README.md](../deploy/kubernetes/README.md).)
+One Linux computer runs all of Harness: its own small Kubernetes (k3s), its database, and the web app every device on your network opens. The `harness` command installs, checks, upgrades, backs up and repairs it. (For a multi-node cluster, see [Deploying Harness to a Kubernetes cluster](../deploy/kubernetes/README.md).)
 
 ## What you need
 

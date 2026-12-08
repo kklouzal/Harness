@@ -3,7 +3,7 @@ using System.Text.Json;
 
 // Timestamps a channel adapter (Cloak) reports must name their offset ("Z" or ±hh:mm); one without is ambiguous
 // and rejected. The offset converts them to UTC directly, never through the server's local zone, which follows the
-// node (deploy/kubernetes/README.md#time-zone). The accepted text is unchanged: what DateTime.TryParse accepts with
+// node (deploy/kubernetes/sites/home/README.md#time-zone). The accepted text is unchanged: what DateTime.TryParse accepts with
 // RoundtripKind (current culture) or, for JSON values, the JSON ISO 8601 profile.
 internal static class ChannelTimestamps
 {

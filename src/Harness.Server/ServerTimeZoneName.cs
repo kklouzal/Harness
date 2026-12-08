@@ -1,6 +1,6 @@
 using System.Globalization;
 
-// The name shown for the server's time zone. With TZ naming a zone file (deploy/kubernetes/README.md#time-zone),
+// The name shown for the server's time zone. With TZ naming a zone file (deploy/kubernetes/sites/home/README.md#time-zone),
 // .NET identifies the zone by finding a zoneinfo file with the same content. That may be a backward-compatibility
 // link rather than the canonical IANA name (GB for Europe/London, Asia/Calcutta for Asia/Kolkata; checked with the
 // aspnet 10.0.14 image), or no file at all, when the Id is "Local" and the display names are meaningless ("GMT"

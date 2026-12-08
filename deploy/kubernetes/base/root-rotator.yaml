@@ -2,7 +2,7 @@
 # image with its own identity, none of the server's configuration, secrets or volumes, and network
 # access to the Kubernetes API only. The server's Role cannot create Pods, Jobs or tokens, so it
 # cannot become this. Out-of-schedule rotation after a suspected problem is an administrator's,
-# through a Job made from this CronJob with HARNESS_ROTATE_NOW=true (see the README).
+# through a Job made from this CronJob with HARNESS_ROTATE_NOW=true (see sites/home/README.md#native-companion).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

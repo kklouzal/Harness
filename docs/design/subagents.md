@@ -6,7 +6,7 @@ and 15 (plan-conformance audit fixes). User-facing behavior: [Subagents](../exec
 
 ## Objective
 
-Cost first (provider tokens and time, GB10 decode time above all), without reducing capability. Every mechanism below
+Cost first (provider tokens and time, local-model decode time above all), without reducing capability. Every mechanism below
 names the cost it avoids.
 
 ## Data (`SubagentSchema.cs`)
