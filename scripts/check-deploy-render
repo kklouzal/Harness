@@ -4,7 +4,8 @@
 #   - no rendered field may still hold SITE-VALUE-REQUIRED, the base's placeholder for a site value;
 #   - an overlay other than sites/home may hold none of the home cluster's values (its node names, its 172.16
 #     addresses, its LLM host, its kklouzal.com names; the harness.kklouzal.com/ label keys are the code's, not the site's).
-# Usage: scripts/check-deploy-render [OVERLAY_DIRECTORY...]   (default: every deploy/kubernetes/sites/*)
+# Usage: scripts/check-deploy-render [OVERLAY_DIRECTORY...]   (default: every deploy/kubernetes/sites/* and a
+# single-machine overlay that deploy/k3s/site-overlay generates, as `harness install` does, from neutral answers)
 # Requires kubectl (its built-in kustomize) and python3. Reads no cluster.
 set -euo pipefail
 IFS=$'\n\t'
@@ -24,6 +25,19 @@ if ((${#overlays[@]} == 0)); then
   done
 fi
 ((${#overlays[@]} > 0)) || die "no overlays to check"
+if (($# == 0)); then
+  # The layout of an extracted release (deploy/k3s/harness fetch_release), so the overlay's relative paths are the real ones.
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  mkdir -p "$scratch/release/kubernetes/sites/this-machine"
+  cp -a "$repository/deploy/kubernetes/base" "$repository/deploy/kubernetes/components" "$scratch/release/kubernetes/"
+  echo 0123456789ab >"$scratch/release/RELEASE"
+  echo 0123456789abcdef0123456789abcdef01234567 >"$scratch/release/COMMIT"
+  printf '%s\n' ADDRESS=192.0.2.10 HOSTNAME=harness-box.local NODE=harness-box LAN=192.0.2.0/24 >"$scratch/site.env"
+  "$repository/deploy/k3s/site-overlay" "$scratch/site.env" "$scratch/release" registry.invalid/harness \
+    "$scratch/release/kubernetes/sites/this-machine"
+  overlays+=("$scratch/release/kubernetes/sites/this-machine")
+fi
 
 # Reads the render on stdin; argv: the overlay's name, and whether it is the home site.
 readonly check='
