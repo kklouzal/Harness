@@ -111,7 +111,8 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
             reader.IsDBNull(12) ? null : reader.GetInt64(12),
             reader.IsDBNull(13) ? null : reader.GetInt64(13),
             NullableTime(reader, 14),
-            NullableString(reader, 15)) { CompanionPort = _companionPort };
+            NullableString(reader, 15))
+        { CompanionPort = _companionPort };
     }
 
     public async Task SetManagedHostnameAsync(string? hostname, CancellationToken cancellationToken)
