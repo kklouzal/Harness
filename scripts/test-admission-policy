@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks the owner-Pod admission policy (deploy/kubernetes/execution.yaml) on a disposable local API server before a
+# Checks the owner-Pod admission policy (deploy/kubernetes/base/execution.yaml, as a site overlay renders it: the home
+# site by default, or the overlay directory given as the one argument) on a disposable local API server before a
 # release applies it. The policy is failurePolicy: Fail, so a mistake in it stops every owner Pod. The check:
 #   - the policy type-checks with no warnings (the status the controller writes, as `kubectl apply` would show);
 #   - the server's real owner and sign-in Pod templates (OwnerPodTemplate, written by an opt-in test) are admitted;
@@ -13,7 +14,7 @@ repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly repository
 readonly kubernetes_version=${HARNESS_ADMISSION_KUBERNETES_VERSION:-v1.36.6}
 readonly etcd_image=${HARNESS_ADMISSION_ETCD_IMAGE:-registry.k8s.io/etcd:3.6.6-0}
-readonly policy="$repository/deploy/kubernetes/execution.yaml"
+readonly overlay=${1:-$repository/deploy/kubernetes/sites/home}
 readonly name="harness-admission-$$"
 work=$(mktemp -d /tmp/harness-admission.XXXXXX)
 readonly work
@@ -28,21 +29,12 @@ trap cleanup EXIT
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 for tool in docker kubectl jq openssl dotnet; do command -v "$tool" >/dev/null || die "$tool is required"; done
 
-# The images and node the policy pins, read from the policy itself.
-pinned() { sed -n "s/^ *expression: \"'\\($1:[^']*\\)'\"\$/\\1/p" "$policy"; }
-exec_image=$(pinned harness-exec-runtime)
-native_image=$(pinned harness-native-worker)
-node=$(sed -n "s/.*nodeSelector\['kubernetes.io\/hostname'\] == '\([^']*\)'.*/\1/p" "$policy")
-[[ -n $exec_image && -n $native_image && -n $node ]] || die "cannot read the pinned images and node from $policy"
-
-echo "== templates (OwnerPodTemplate.Build/BuildSignIn) =="
-mkdir -p "$work/templates"
-HARNESS_ADMISSION_TEMPLATES="$work/templates" HARNESS_ADMISSION_EXEC_IMAGE="$exec_image" \
-  HARNESS_ADMISSION_NATIVE_IMAGE="$native_image" HARNESS_ADMISSION_NODE="$node" \
-  dotnet test --project "$repository/tests/Harness.Server.Tests" -- \
-  --filter-method 'Harness.Server.Tests.OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck' >"$work/templates.log" 2>&1 \
-  || { cat "$work/templates.log" >&2; die "writing the templates failed"; }
-[[ -s $work/templates/owner-pod.json && -s $work/templates/signin-pod.json ]] || die "the templates were not written"
+# The Namespace, RBAC and admission objects of the execution namespace, as the site renders them; the Cilium policy
+# needs its CRD and is not under test here.
+kubectl kustomize "$overlay" >"$work/rendered.yaml" || die "cannot render $overlay"
+awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: (Namespace|Role|RoleBinding|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)\n/ && /\n  name: (harness-execution|harness-owner-runtimes|harness-owner-pods)(\n|$)/' \
+  <(printf '\n'; cat "$work/rendered.yaml") >"$work/policy.yaml"
+[[ $(grep -c '^kind: ' "$work/policy.yaml") == 5 ]] || die "the render does not hold the five execution-namespace objects"
 
 echo "== API server $kubernetes_version =="
 mkdir -p "$work/keys"
@@ -82,9 +74,6 @@ docker run -d --name "$name-controller" --network "$name" -v "$work/keys:/keys:r
   --leader-elect=false --controllers=validatingadmissionpolicy-status-controller >/dev/null
 
 echo "== policy =="
-# The Namespace, RBAC and admission objects; the Cilium policy needs its CRD and is not under test here.
-awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: (Namespace|Role|RoleBinding|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)\n/' \
-  <(printf '\n'; cat "$policy") >"$work/policy.yaml"
 kubectl apply -f "$work/policy.yaml" >/dev/null
 # The namespace's default service account, which the controller manager's service-account controller would make.
 kubectl -n harness-execution create serviceaccount default --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -100,6 +89,30 @@ if [[ $warnings != '[]' ]]; then
   die "the policy does not type-check cleanly"
 fi
 echo "type checking: no warnings"
+
+echo "== templates (OwnerPodTemplate.Build/BuildSignIn) =="
+# The images, node and host roots the policy pins: each is a variable whose expression is one quoted string literal.
+pinned() {
+  kubectl get validatingadmissionpolicy harness-owner-pods -o json | jq -er --arg name "$1" --arg q "'" '
+    [.spec.variables[] | select(.name == $name) | .expression] | if length != 1 then error("no variable \($name)") else .[0] end
+    | if startswith($q) and endswith($q) and length > 2 and (.[1:-1] | contains($q) | not) then .[1:-1]
+      else error("\($name) is not one quoted string literal") end'
+}
+exec_image=$(pinned execImage)
+native_image=$(pinned nativeImage)
+node=$(pinned storageNode)
+workspace_root=$(pinned hostWorkspaceRoot)
+native_root=$(pinned hostNativeRoot)
+tools_root=$(pinned hostToolsRoot)
+mkdir -p "$work/templates"
+HARNESS_ADMISSION_TEMPLATES="$work/templates" HARNESS_ADMISSION_EXEC_IMAGE="$exec_image" \
+  HARNESS_ADMISSION_NATIVE_IMAGE="$native_image" HARNESS_ADMISSION_NODE="$node" \
+  HARNESS_ADMISSION_HOST_WORKSPACE_ROOT="$workspace_root" HARNESS_ADMISSION_HOST_NATIVE_ROOT="$native_root" \
+  HARNESS_ADMISSION_HOST_TOOLS_ROOT="$tools_root" \
+  dotnet test --project "$repository/tests/Harness.Server.Tests" -- \
+  --filter-method 'Harness.Server.Tests.OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck' >"$work/templates.log" 2>&1 \
+  || { cat "$work/templates.log" >&2; die "writing the templates failed"; }
+[[ -s $work/templates/owner-pod.json && -s $work/templates/signin-pod.json ]] || die "the templates were not written"
 # The binding takes effect once the API server's policy informer has it: wait for a variant only it denies.
 jq -c '.spec.hostNetwork = true' "$work/templates/owner-pod.json" >"$work/probe.json"
 for _ in $(seq 1 60); do
@@ -137,7 +150,7 @@ expect denied "exec-tmp disk-backed" "$(variant owner-pod.json '(.spec.volumes[]
 expect denied "an extra memory volume" "$(variant owner-pod.json '.spec.volumes += [{"name":"extra","emptyDir":{"medium":"Memory","sizeLimit":"1Gi"}}]')"
 expect denied "sign-in native-tmp 1024Mi" "$(variant signin-pod.json '(.spec.volumes[] | select(.name=="native-tmp") .emptyDir.sizeLimit) = "1024Mi"')"
 expect denied "another exec image" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .image) = "harness-exec-runtime:other"')"
-expect denied "a host path outside the owner's leaves" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="tools") .hostPath.path) = "/srv/harness"')"
+expect denied "a host path outside the owner's leaves" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="tools") .hostPath.path) = "'"$(dirname -- "$tools_root")"'"')"
 expect denied "host networking" "$(variant owner-pod.json '.spec.hostNetwork = true')"
 expect denied "an exec container running as root" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .securityContext.runAsUser) = 0')"
 expect denied "an owner Pod without the network-policy label" "$(variant owner-pod.json 'del(.metadata.labels["app.kubernetes.io/managed-by"])')"

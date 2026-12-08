@@ -1,0 +1,30 @@
+# The web proxy's LAN address on this cluster, from the Cilium LB IPAM pool.
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness-web-lan
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: web
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: "1742ab1b6b8c"
+  annotations:
+    harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
+    # WEB_ADDRESS in site.env, the same as the server's HttpsAutomation__ExternalAddress.
+    io.cilium/lb-ipam-ips: SITE-VALUE-REQUIRED
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP

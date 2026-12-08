@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1fe16d409fa3"
   annotations:
-    harness.openclaw.dev/source-commit: c57acc3a79404e845dc1ade5e1e16863c3c65cde
+    harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
     harness.openclaw.dev/rebuilt-at: "2026-10-26T02:20:46.847619+00:00"
 spec:
   replicas: 1
@@ -25,13 +25,13 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "1fe16d409fa3"
       annotations:
-        harness.openclaw.dev/source-commit: c57acc3a79404e845dc1ade5e1e16863c3c65cde
+        harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:c57acc3a7940
+          image: harness-web:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           # Rendered into the /api proxy's X-Harness-Proxy-Key header at start
           # (deploy/nginx-proxy-key.sh); the server rejects API requests without it.
@@ -133,7 +133,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1742ab1b6b8c"
   annotations:
-    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
+    harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
 spec:
   type: ClusterIP
   selector:
@@ -143,33 +143,4 @@ spec:
     - name: http
       port: 80
       targetPort: http
-      protocol: TCP
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: harness-web-lan
-  namespace: harness
-  labels:
-    app.kubernetes.io/name: harness
-    app.kubernetes.io/component: web
-    app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1742ab1b6b8c"
-  annotations:
-    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
-    io.cilium/lb-ipam-ips: 172.16.8.18
-spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local
-  selector:
-    app.kubernetes.io/name: harness
-    app.kubernetes.io/component: web
-  ports:
-    - name: http
-      port: 80
-      targetPort: http
-      protocol: TCP
-    - name: https
-      port: 443
-      targetPort: https
       protocol: TCP

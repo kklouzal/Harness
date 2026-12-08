@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1fe16d409fa3"
   annotations:
-    harness.openclaw.dev/source-commit: c57acc3a79404e845dc1ade5e1e16863c3c65cde
+    harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -27,7 +27,7 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "1fe16d409fa3"
       annotations:
-        harness.openclaw.dev/source-commit: c57acc3a79404e845dc1ade5e1e16863c3c65cde
+        harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -35,7 +35,7 @@ spec:
       initContainers:
         # The schema, with its own credentials: the serving role below cannot change it, and owns nothing.
         - name: migrate-schema
-          image: harness-server:c57acc3a7940
+          image: harness-server:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           args:
             - --migrate
@@ -91,7 +91,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
         - name: initialize-workspace-permissions
-          image: harness-server:c57acc3a7940
+          image: harness-server:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           command:
             - /bin/bash
@@ -159,7 +159,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: server
-          image: harness-server:c57acc3a7940
+          image: harness-server:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
           # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
@@ -178,17 +178,17 @@ spec:
               value: "true"
             # The worker Pod can reach this control-plane endpoint with the projected CA and service-account token.
             - name: HttpsAutomation__ApiBaseUrl
-              value: https://172.16.0.12:6443/
+              value: SITE-VALUE-REQUIRED
             - name: HttpsAutomation__Namespace
               value: harness
             - name: HttpsAutomation__ExternalAddress
-              value: 172.16.8.18
+              value: SITE-VALUE-REQUIRED
             - name: HttpsAutomation__CompanionExternalAddress
-              value: 172.16.8.19
+              value: SITE-VALUE-REQUIRED
             # Owner routes refuse any other Host (docs/architecture.md#trust-boundaries). The plain-HTTP
             # address stays allowed, so it always remains a way in to repair a wrong hostname.
             - name: ApiAccess__AllowedHosts
-              value: 172.16.8.18
+              value: SITE-VALUE-REQUIRED
             # Web proxy key (docs/architecture.md#trust-boundaries): every API request except
             # the probes must carry it. Only this container and the web container receive it.
             - name: ApiAccess__ProxyKey
@@ -250,17 +250,17 @@ spec:
             - name: ConnectionStrings__Postgres
               value: Host=$(POSTGRES_HOST);Port=$(POSTGRES_PORT);Database=$(POSTGRES_DATABASE);Username=$(POSTGRES_USERNAME);Password=$(POSTGRES_PASSWORD)
             - name: LlamaCpp__BaseUrl
-              value: http://192.168.1.250:18080/
+              value: SITE-VALUE-REQUIRED
             - name: LlamaCpp__Model
-              value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+              value: SITE-VALUE-REQUIRED
             - name: LlamaCpp__RequestTimeoutSeconds
               value: "120"
             - name: LlamaCpp__ReservedCompletionTokens
               value: "4096"
             - name: Compaction__BaseUrl
-              value: http://192.168.1.250:18080/
+              value: SITE-VALUE-REQUIRED
             - name: Compaction__Model
-              value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+              value: SITE-VALUE-REQUIRED
             - name: Compaction__RequestTimeoutSeconds
               value: "120"
             - name: Compaction__TriggerPercentage
@@ -278,17 +278,17 @@ spec:
             - name: GoalLedger__ProviderType
               value: llama.cpp
             - name: GoalLedger__BaseUrl
-              value: http://192.168.1.250:18080/
+              value: SITE-VALUE-REQUIRED
             - name: GoalLedger__Model
-              value: /models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+              value: SITE-VALUE-REQUIRED
             - name: GoalLedger__RequestTimeoutSeconds
               value: "120"
             - name: Embeddings__BaseUrl
-              value: http://192.168.1.250:18081/
+              value: SITE-VALUE-REQUIRED
             - name: Embeddings__Model
-              value: embeddinggemma2
+              value: SITE-VALUE-REQUIRED
             - name: Embeddings__Dimensions
-              value: "768"
+              value: SITE-VALUE-REQUIRED
             - name: Embeddings__RequestTimeoutSeconds
               value: "120"
             - name: WebSearch__StatePath
@@ -296,29 +296,29 @@ spec:
             - name: Upstream__CredentialKeyPath
               value: /var/lib/harness/upstream-key/credential-key
             - name: Accounts__PublicOrigin
-              value: https://harness.ad.kklouzal.com
+              value: SITE-VALUE-REQUIRED
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
             - name: Tools__RootPath
               value: /var/lib/harness/tools
-            # One on-demand Pod per owner (docs/execution.md#owner-pods). The image tags are the release tag, and
-            # with the node must equal what the admission policy in execution.yaml pins.
+            # One on-demand Pod per owner (docs/execution.md#owner-pods). The images, the node and the host roots
+            # come from the same site.env entries as what the admission policy in execution.yaml pins.
             - name: Execution__Namespace
               value: harness-execution
             - name: Execution__Node
-              value: k8s-wk-01
+              value: SITE-VALUE-REQUIRED
             - name: Execution__ExecutionImage
-              value: harness-exec-runtime:c57acc3a7940
+              value: harness-exec-runtime:SITE-VALUE-REQUIRED
             - name: Execution__NativeImage
-              value: harness-native-worker:c57acc3a7940
+              value: harness-native-worker:SITE-VALUE-REQUIRED
             - name: Execution__HostWorkspaceRoot
-              value: /srv/harness/workspaces
+              value: SITE-VALUE-REQUIRED
             - name: Execution__HostNativeRoot
-              value: /srv/harness/native
+              value: SITE-VALUE-REQUIRED
             - name: Execution__HostControlRoot
               value: /run/hc
             - name: Execution__HostToolsRoot
-              value: /srv/harness/tools
+              value: SITE-VALUE-REQUIRED
             - name: Execution__ServerNativeRoot
               value: /var/lib/harness/native
             - name: Execution__ServerControlRoot
@@ -330,18 +330,19 @@ spec:
             - name: ProjectStorage__CredentialPath
               value: /var/lib/harness/storage-credentials
             # This cluster's pod (--cluster-cidr) and service (--service-cluster-ip-range) networks;
-            # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md).
+            # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md):
+            # both are CLUSTER_NETWORKS in site.env.
             - name: ProjectStorage__DeniedNetworks
-              value: 172.16.64.0/18,10.96.0.0/12
+              value: SITE-VALUE-REQUIRED
             # Cluster node LAN addresses (docs/remote-storage.md "Server addresses"). The server runs
             # in a Pod and cannot see node addresses, so this list is only an early field error; the
             # helper derives its own node's addresses at mount time and is authoritative.
             - name: ProjectStorage__NodeAddresses
-              value: 172.16.0.10,172.16.0.11,172.16.0.12,172.16.0.101
+              value: SITE-VALUE-REQUIRED
             - name: VoiceDevices__AllowedNetworks
-              value: "192.168.251.183/32"
+              value: SITE-VALUE-REQUIRED
             - name: VoiceDevices__PlaybackBaseUrl
-              value: https://harness.ad.kklouzal.com/
+              value: SITE-VALUE-REQUIRED
             - name: Channels__Sidechat__FirstContactEnabled
               value: "true"
             - name: Channels__Cloak__VoiceTurnDetection
@@ -433,22 +434,23 @@ spec:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 40
+      # The five claims are the site's: a site overlay provides them, or points these at its own.
       volumes:
         - name: workspaces
           persistentVolumeClaim:
-            claimName: harness-workspaces-wk-01
+            claimName: harness-workspaces
         - name: channel-state
           persistentVolumeClaim:
-            claimName: harness-channel-state-wk-01
+            claimName: harness-channel-state
         - name: web-search-state
           persistentVolumeClaim:
-            claimName: harness-web-search-state-wk-01
+            claimName: harness-web-search-state
         - name: tools
           persistentVolumeClaim:
-            claimName: harness-tools-wk-01
+            claimName: harness-tools
         - name: storage-credentials
           persistentVolumeClaim:
-            claimName: harness-storage-credentials-wk-01
+            claimName: harness-storage-credentials
         # Socket and token of the storage-mount helper DaemonSet on this node
         # (storage-helper.yaml). Read-only here: connecting needs no write access.
         - name: storage-helper-control
@@ -469,7 +471,7 @@ spec:
         # Must already exist on the real store: an unmounted disk stays unavailable, not empty (spec 12.2).
         - name: native-state
           hostPath:
-            path: /srv/harness/native
+            path: SITE-VALUE-REQUIRED
             type: Directory
         # The node's zone file, read once at startup (TZ above): a node zone change takes a Pod restart.
         - name: node-localtime
@@ -521,7 +523,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1742ab1b6b8c"
   annotations:
-    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
+    harness.openclaw.dev/source-commit: SITE-VALUE-REQUIRED
 spec:
   type: ClusterIP
   selector:

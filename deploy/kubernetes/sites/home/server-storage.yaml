@@ -1,0 +1,25 @@
+# The server's claims on this site: the k8s-wk-01 volumes in worker-storage.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness-server
+  namespace: harness
+spec:
+  template:
+    spec:
+      volumes:
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: harness-workspaces-wk-01
+        - name: channel-state
+          persistentVolumeClaim:
+            claimName: harness-channel-state-wk-01
+        - name: web-search-state
+          persistentVolumeClaim:
+            claimName: harness-web-search-state-wk-01
+        - name: tools
+          persistentVolumeClaim:
+            claimName: harness-tools-wk-01
+        - name: storage-credentials
+          persistentVolumeClaim:
+            claimName: harness-storage-credentials-wk-01

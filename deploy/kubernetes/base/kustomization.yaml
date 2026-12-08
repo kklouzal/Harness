@@ -1,0 +1,16 @@
+# What every Harness site deploys, with no site value. A site overlay (sites/<name>) adds its storage and
+# network specifics and fills every SITE-VALUE-REQUIRED from its site.env through components/site-values.
+# This base alone is not deployable: scripts/check-deploy-render fails an overlay that leaves a placeholder.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - tls-automation-rbac.yaml
+  - admission-policy.yaml
+  - root-rotator.yaml
+  - execution.yaml
+  - server.yaml
+  - network-policy.yaml
+  - web.yaml
+  - companion-proxy.yaml
+  - storage-helper.yaml

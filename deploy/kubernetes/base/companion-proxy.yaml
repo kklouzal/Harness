@@ -27,7 +27,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: proxy
-          image: harness-web:c57acc3a7940
+          image: harness-web:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           args:
             - nginx
@@ -133,11 +133,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: companion-proxy
     app.kubernetes.io/part-of: harness
-  annotations:
-    io.cilium/lb-ipam-ips: 172.16.8.19
 spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local
+  # How it is reached from outside the cluster is the site's (sites/home: a LoadBalancer address).
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: companion-proxy

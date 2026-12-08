@@ -1,0 +1,139 @@
+# The home cluster (multi-node, Cilium LB IPAM, PostgreSQL outside the cluster): the base, this site's values
+# (site.env), its storage and its network specifics. Check with `kubectl diff -k` before `kubectl apply -k`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  # The server's storage on k8s-wk-01, and the original k8s-cp-03 volumes kept for rollback.
+  - worker-storage.yaml
+  - workspace-storage.yaml
+  - storage-credentials.yaml
+  - web-lan.yaml
+components:
+  - ../../components/site-values
+configMapGenerator:
+  - name: harness-site
+    envs:
+      - site.env
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        config.kubernetes.io/local-config: "true"
+patches:
+  - path: server-storage.yaml
+  - path: companion-proxy-lan.yaml
+  # This site's front doors, nodes and ingress controller, which neither the server nor owner Pods may reach.
+  - target:
+      kind: CiliumNetworkPolicy
+      name: harness-server-egress
+    patch: |-
+      # The ingress-nginx controller: a reverse proxy that routed to the web proxy until 2026-11-04, and that
+      # one Ingress object in the harness namespace would point at it again.
+      - op: add
+        path: /spec/egressDeny/0/toEndpoints/-
+        value:
+          matchLabels:
+            k8s:io.kubernetes.pod.namespace: ingress-nginx
+            app.kubernetes.io/name: ingress-nginx
+            app.kubernetes.io/component: controller
+      # harness-web-lan, the ingress-nginx controller's and harness-companion-proxy's LoadBalancer addresses,
+      # should a connection reach them untranslated.
+      - op: add
+        path: /spec/egressDeny/1
+        value:
+          toCIDR:
+            - 172.16.8.17/32
+            - 172.16.8.18/32
+            - 172.16.8.19/32
+  - target:
+      kind: CiliumNetworkPolicy
+      name: harness-owner-pods
+    patch: |-
+      # Harness front doors, PostgreSQL and the ingress controller by their LoadBalancer addresses, and the
+      # nodes by address, ahead of the base's metadata endpoint.
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/0
+        value: 172.16.8.17/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/1
+        value: 172.16.8.18/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/2
+        value: 172.16.8.19/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/3
+        value: 172.16.8.20/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/4
+        value: 172.16.0.10/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/5
+        value: 172.16.0.11/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/6
+        value: 172.16.0.12/32
+      - op: add
+        path: /spec/egressDeny/1/toCIDR/7
+        value: 172.16.0.101/32
+replacements:
+  # This site's own objects take the same site.env entries as the base.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.STORAGE_NODE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: harness-(workspaces|channel-state|web-search-state|tools|storage-credentials)-wk-01
+        fieldPaths:
+          - spec.nodeAffinity.required.nodeSelectorTerms.0.matchExpressions.0.values.0
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.HOST_WORKSPACE_ROOT
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: harness-workspaces-wk-01
+        fieldPaths:
+          - spec.hostPath.path
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.HOST_TOOLS_ROOT
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: harness-tools-wk-01
+        fieldPaths:
+          - spec.hostPath.path
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.WEB_SOURCE_COMMIT
+    targets:
+      - select:
+          kind: Service
+          name: harness-web-lan
+        fieldPaths:
+          - metadata.annotations.[harness.openclaw.dev/source-commit]
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.WEB_ADDRESS
+    targets:
+      - select:
+          kind: Service
+          name: harness-web-lan
+        fieldPaths:
+          - metadata.annotations.[io.cilium/lb-ipam-ips]
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.COMPANION_ADDRESS
+    targets:
+      - select:
+          kind: Service
+          name: harness-companion-proxy
+        fieldPaths:
+          - metadata.annotations.[io.cilium/lb-ipam-ips]
