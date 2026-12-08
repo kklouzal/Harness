@@ -86,7 +86,7 @@ The [installation guide](docs/install.md) covers trusting the certificate on eac
 
 ## What you get
 
-| | |
+| Area | Included |
 |---|---|
 | **Models** | llama.cpp, vLLM, TensorFold, native Codex and Claude Code; separate defaults for chat, compaction, memory, goals, skills, embeddings, reranking, speech, images and audio. A missing capability is reported, never silently swapped for another model. |
 | **Agents and work** | Durable transcripts, cancellation, parallel read-only tool calls, background jobs, timers, Cron schedules, subagent teams, and automatic pause and resume when a model server goes down. |
@@ -112,7 +112,7 @@ flowchart LR
     S["Harness server<br/>ASP.NET Core"]
     DB[("PostgreSQL<br/>+ pgvector")]
     subgraph O["One Pod per account"]
-      E["Execution container<br/>shell · git · browser · language servers"]
+      E["Execution<br/>shell · git · browser"]
     end
   end
   B -- HTTPS --> W --> S
