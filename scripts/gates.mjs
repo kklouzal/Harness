@@ -108,6 +108,7 @@ const checks = [
   { name: 'web-proxy-key', command: () => ['node', 'scripts/test-web-proxy-key.mjs'], affected: () => touches(/^(deploy\/|web\/nginx|scripts\/test-web-proxy-key)/) },
   { name: 'companion-proxy', command: () => ['node', 'scripts/test-companion-proxy.mjs'], affected: () => touches(/^(deploy\/|web\/nginx|scripts\/test-companion-proxy)/) },
   { name: 'companion-protocol', command: () => ['node', 'scripts/generate-companion-protocol.mjs', '--check'], affected: () => touches(/^(src\/Harness\.Companion\/protocol\/|src\/Harness\.Server\/Companion|scripts\/generate-companion-protocol)/) },
+  { name: 'deploy-render', command: () => ['bash', 'scripts/check-deploy-render'], affected: () => touches(/^(deploy\/kubernetes\/|scripts\/check-deploy-render)/) },
   { name: 'compose-config', command: () => ['docker', 'compose', 'config', '--quiet'], env: { HARNESS_PROXY_KEY: 'gate'.repeat(16) }, affected: () => touches(/^(compose\.yaml|deploy\/compose\/)/) },
   { name: 'diff-check', command: () => ['git', 'diff', '--check'], affected: () => true }
 ]

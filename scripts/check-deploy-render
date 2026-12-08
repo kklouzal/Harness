@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Renders Kustomize site overlays and refuses a render that is not a complete site of its own:
+#   - every overlay must render (a site.env key or a replacement's target field that is missing fails kustomize);
+#   - no rendered field may still hold SITE-VALUE-REQUIRED, the base's placeholder for a site value;
+#   - an overlay other than sites/home may hold none of the home cluster's values (its node names, its 172.16
+#     addresses, its LLM host, its kklouzal.com names; the harness.kklouzal.com/ label keys are the code's, not the site's).
+# Usage: scripts/check-deploy-render [OVERLAY_DIRECTORY...]   (default: every deploy/kubernetes/sites/*)
+# Requires kubectl (its built-in kustomize) and python3. Reads no cluster.
+set -euo pipefail
+IFS=$'\n\t'
+
+repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly repository
+home=$(cd -- "$repository/deploy/kubernetes/sites/home" && pwd -P)
+readonly home
+
+die() { printf 'error: %s\n' "$1" >&2; exit 2; }
+for tool in kubectl python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
+
+overlays=("$@")
+if ((${#overlays[@]} == 0)); then
+  for kustomization in "$repository"/deploy/kubernetes/sites/*/kustomization.yaml; do
+    overlays+=("$(dirname -- "$kustomization")")
+  done
+fi
+((${#overlays[@]} > 0)) || die "no overlays to check"
+
+# Reads the render on stdin; argv: the overlay's name, and whether it is the home site.
+readonly check='
+import re, sys
+name, is_home = sys.argv[1], sys.argv[2] == "home"
+text = sys.stdin.read()
+documents = re.split(r"(?m)^---\n", text)
+home_values = [
+    ("a home node name", re.compile(r"k8s-wk-01|k8s-cp-0")),
+    ("a home 172.16 address", re.compile(r"172\.16\.(?!0\.0/12\b)")),
+    ("the home LLM host", re.compile(r"192\.168\.1\.250")),
+    ("a kklouzal.com name", re.compile(r"kklouzal\.com")),
+]
+# The label keys the server and the admission policy use: harness.kklouzal.com/<key>, not inside a URL.
+label_key = re.compile(r"(?<![\w./-])harness\.kklouzal\.com/(?=[a-z])")
+failures = []
+if not text.strip():
+    failures.append("the render is empty")
+for document in documents:
+    kind = re.search(r"(?m)^kind: (\S+)", document)
+    object_name = re.search(r"(?m)^  name: (\S+)", document)
+    where = (kind.group(1) if kind else "?") + "/" + (object_name.group(1) if object_name else "?")
+    for line in document.splitlines():
+        if "SITE-VALUE-REQUIRED" in line:
+            failures.append(f"{where}: unreplaced placeholder: {line.strip()}")
+        if not is_home:
+            stripped = label_key.sub("", line)
+            for what, pattern in home_values:
+                if pattern.search(stripped):
+                    failures.append(f"{where}: {what}: {line.strip()}")
+for failure in failures:
+    print(f"{name}: {failure}", file=sys.stderr)
+sys.exit(1 if failures else 0)
+'
+
+status=0
+for overlay in "${overlays[@]}"; do
+  directory=$(cd -- "$overlay" && pwd -P) || { printf '%s: not a directory\n' "$overlay" >&2; status=1; continue; }
+  role=site
+  [[ $directory == "$home" ]] && role=home
+  if ! rendered=$(kubectl kustomize "$directory"); then
+    printf '%s: does not render\n' "$overlay" >&2
+    status=1
+    continue
+  fi
+  if python3 -I -c "$check" "$overlay" "$role" <<<"$rendered"; then
+    printf '%s: ok (%s)\n' "$overlay" "$role"
+  else
+    status=1
+  fi
+done
+exit "$status"
