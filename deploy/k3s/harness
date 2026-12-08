@@ -47,6 +47,10 @@ bad() { printf '  %s✗%s %s\n' "$red" "$plain" "$*"; }
 
 kc() { KUBECONFIG=$KUBECONFIG_PATH k3s kubectl "$@"; }
 
+# k3s names its node after the host name, lower-cased; avahi announces <first label>.local.
+node_name() { hostname | tr '[:upper:]' '[:lower:]'; }
+machine_name() { hostname -s | tr '[:upper:]' '[:lower:]'; }
+
 require_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo harness $*"; }
 
 # One harness command at a time: two upgrades at once would interleave applies and backups.
@@ -95,10 +99,16 @@ site_set() {
   mv -f "$temporary" "$SITE"
 }
 
-current_release() { readlink "$RELEASES/current" 2>/dev/null | xargs -r basename; }
+# Empty, and success, when nothing is installed: callers assign it under errexit and then say so themselves.
+current_release() { local link; link=$(readlink "$RELEASES/current") || return 0; basename "$link"; }
 
 # Backups are named by UTC time, so name order is age order.
-list_backups() { local entry; for entry in "$BACKUPS"/2*/; do [[ -d $entry ]] && printf '%s\n' "${entry%/}"; done; return 0; }
+# A *.partial directory is a backup that failed midway, never one to count, keep or restore.
+list_backups() {
+  local entry
+  for entry in "$BACKUPS"/2*/; do [[ -d $entry && $entry != *.partial/ ]] && printf '%s\n' "${entry%/}"; done
+  return 0
+}
 
 # --- checks before installing ---------------------------------------------------------------------------------------
 
@@ -126,7 +136,7 @@ preflight() {
     fi
     local port
     for port in 80 443 6443 8443; do
-      if ss -Hltn "sport = :$port" | grep -q .; then
+      if [[ -n $(ss -Hltn "sport = :$port") ]]; then
         [[ $port == 6443 ]] && systemctl is-active -q k3s && continue
         die "port $port is already in use: $(ss -Hltnp "sport = :$port" | head -n 1)"
       fi
@@ -153,16 +163,21 @@ install_k3s() {
     ok "k3s $K3S_VERSION is running"; return
   fi
   step "Installing k3s $K3S_VERSION"
-  local work; work=$(mktemp -d); trap 'rm -rf "$work"' RETURN
+  local work; work=$(mktemp -d)
   download "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION//+/%2B}/install.sh" "$K3S_INSTALL_SHA256" "$work/install.sh"
   # Cilium replaces flannel, the network policy controller and kube-proxy. ServiceLB must stay off: it publishes the
   # node's own address as a load-balancer address, which Cilium then answers for on every port, cutting off SSH.
   INSTALL_K3S_VERSION=$K3S_VERSION INSTALL_K3S_EXEC="server --flannel-backend=none --disable-network-policy \
 --disable-kube-proxy --disable=traefik --disable=servicelb --write-kubeconfig-mode=0600 \
 --cluster-cidr=$POD_CIDR --service-cidr=$SERVICE_CIDR" sh "$work/install.sh" >/dev/null
-  for _ in $(seq 60); do kc get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
-  kc get --raw /readyz >/dev/null 2>&1 || die "k3s did not become ready; see: journalctl -u k3s"
+  rm -rf "$work"
+  wait_k3s
   ok "k3s installed"
+}
+
+wait_k3s() {
+  for _ in $(seq 60); do kc get --raw /readyz >/dev/null 2>&1 && return; sleep 2; done
+  die "k3s did not become ready; see: journalctl -u k3s"
 }
 
 install_cilium() {
@@ -199,7 +214,10 @@ install_cert_manager() {
     "$CERT_MANAGER_SHA256" "$work/cert-manager.yaml"
   kc apply --server-side --force-conflicts -f "$work/cert-manager.yaml" >/dev/null
   rm -rf "$work"
-  kc -n cert-manager rollout status deploy/cert-manager deploy/cert-manager-webhook deploy/cert-manager-cainjector --timeout=5m >/dev/null
+  local deployment
+  for deployment in cert-manager cert-manager-webhook cert-manager-cainjector; do
+    kc -n cert-manager rollout status "deploy/$deployment" --timeout=5m >/dev/null
+  done
   ok "cert-manager installed"
 }
 
@@ -221,7 +239,7 @@ install_avahi() {
   fi
   # avahi announces the machine's own name; the browser name (if it differs) and the companion's are announced here.
   local names=("companion.$hostname") unit=/etc/systemd/system/harness-mdns@.service name
-  [[ $hostname == "$(hostname).local" ]] || names+=("$hostname")
+  [[ $hostname == "$(machine_name).local" ]] || names+=("$hostname")
   cat >"$unit.tmp" <<'UNIT'
 [Unit]
 Description=Announce %I for Harness on the local network (mDNS)
@@ -250,34 +268,43 @@ UNIT
 registry_user() { sed -n 1p "$ETC/registry"; }
 registry_token() { sed -n 2p "$ETC/registry"; }
 
+# The token never appears in a command line (any local user can read those): its files are created mode 0600 and
+# replaced whole, and curl reads it through a descriptor.
 configure_registry() { # user token
+  local registries=/etc/rancher/k3s/registries.yaml
   install -d -m 0755 "$ETC" /etc/rancher/k3s
-  umask 077
-  printf '%s\n%s\n' "$1" "$2" >"$ETC/registry"
-  # Node-wide: owner Pods carry no imagePullSecrets (their admission policy refuses them).
-  cat >/etc/rancher/k3s/registries.yaml <<EOF
+  (
+    umask 077
+    printf '%s\n%s\n' "$1" "$2" >"$ETC/.registry.tmp"
+    mv -f "$ETC/.registry.tmp" "$ETC/registry"
+    # Node-wide: owner Pods carry no imagePullSecrets (their admission policy refuses them).
+    cat >"$registries.tmp" <<EOF
 configs:
   "${REGISTRY%%/*}":
     auth:
       username: "$1"
       password: "$2"
 EOF
-  umask 022
-  chmod 0600 "$ETC/registry" /etc/rancher/k3s/registries.yaml
+  )
+  if cmp -s "$registries.tmp" "$registries"; then rm -f "$registries.tmp"; return; fi
+  mv -f "$registries.tmp" "$registries"
+  # k3s reads it only when it starts; running containers survive the restart.
+  if systemctl is-active -q k3s; then systemctl restart k3s; wait_k3s; fi
 }
 
 check_registry_login() { # user token -> fails when the token cannot read the server image
-  local scope="repository:${REGISTRY#*/}/harness-server:pull" token
-  token=$(curl -fsS -u "$1:$2" "https://${REGISTRY%%/*}/token?scope=$scope&service=${REGISTRY%%/*}" 2>/dev/null \
+  local host=${REGISTRY%%/*} scope="repository:${REGISTRY#*/}/harness-server:pull" token
+  token=$(curl -fsS --netrc-file <(printf 'machine %s login %s password %s\n' "$host" "$1" "$2") \
+      "https://$host/token?scope=$scope&service=$host" 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))') || return 1
-  [[ -n $token ]] && curl -fsS -o /dev/null -H "Authorization: Bearer $token" \
+  [[ -n $token ]] && curl -fsS -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$token") \
     -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-    "https://${REGISTRY%%/*}/v2/${REGISTRY#*/}/harness-server/manifests/stable"
+    "https://$host/v2/${REGISTRY#*/}/harness-server/manifests/stable"
 }
 
+# Through the CRI, which signs in with registries.yaml (configure_registry): no credential on the command line.
 pull() { # image reference
-  k3s ctr -n k8s.io images pull --user "$(registry_user):$(registry_token)" "$1" >/dev/null \
-    || die "could not download $1 (check the registry token: sudo harness login)"
+  k3s crictl pull "$1" >/dev/null || die "could not download $1 (check the registry token: sudo harness login)"
 }
 
 # Extracts the deploy files a server image carries into releases/<its release>; prints the release.
@@ -335,25 +362,50 @@ random_key() { openssl rand -hex 32; }
 
 secret_exists() { kc -n "$1" get secret "$2" >/dev/null 2>&1; }
 
-# Created once and never replaced: rotating any of them is a deliberate operator action (docs/install.md#secrets).
+# Values reach kubectl through a descriptor, never its command line.
+create_secret() { # name key=value...
+  kc -n harness create secret generic "$1" --from-env-file=<(printf '%s\n' "${@:2}") >/dev/null
+}
+
+# Created once and never replaced: rotating any of them is a deliberate operator action.
 ensure_secrets() {
   kc get namespace harness >/dev/null 2>&1 || kc create namespace harness >/dev/null
   local name
   for name in harness-proxy-key harness-companion-proxy-key; do
-    secret_exists harness "$name" || kc -n harness create secret generic "$name" --from-literal=proxy-key="$(random_key)" >/dev/null
+    secret_exists harness "$name" || create_secret "$name" "proxy-key=$(random_key)"
   done
-  secret_exists harness harness-upstream-credential-key || kc -n harness create secret generic harness-upstream-credential-key \
-    --from-literal=credential-key="$(openssl rand -base64 32)" >/dev/null
-  secret_exists harness harness-postgres-superuser || kc -n harness create secret generic harness-postgres-superuser \
-    --from-literal=password="$(random_key)" >/dev/null
-  local role login
-  for role in migration runtime; do
-    login=harness_$role; [[ $role == migration ]] && login=harness_owner
-    secret_exists harness "harness-postgres-$role" || kc -n harness create secret generic "harness-postgres-$role" \
-      --from-literal=host=harness-postgres.harness.svc.cluster.local --from-literal=port=5432 \
-      --from-literal=database=harness --from-literal=username="$login" --from-literal=password="$(random_key)" >/dev/null
-  done
+  secret_exists harness harness-upstream-credential-key \
+    || create_secret harness-upstream-credential-key "credential-key=$(openssl rand -base64 32)"
+  secret_exists harness harness-postgres-superuser || create_secret harness-postgres-superuser "password=$(random_key)"
+  # harness_runtime is also the server's Database__RuntimeRole (deploy/kubernetes/base/server.yaml).
+  secret_exists harness harness-postgres-migration || create_secret harness-postgres-migration \
+    host=harness-postgres.harness.svc.cluster.local port=5432 database=harness username=harness_owner "password=$(random_key)"
+  secret_exists harness harness-postgres-runtime || create_secret harness-postgres-runtime \
+    host=harness-postgres.harness.svc.cluster.local port=5432 database=harness username=harness_runtime "password=$(random_key)"
   secret_exists harness harness-web-push || create_web_push_secret
+}
+
+# A database login from its Secret, checked before it is written into SQL.
+database_login() { # migration|runtime field
+  local value; value=$(kc -n harness get secret "harness-postgres-$1" -o "jsonpath={.data.$2}" | base64 -d)
+  [[ $value =~ ^[A-Za-z0-9_+/=-]+$ ]] || die "the $2 in Secret harness-postgres-$1 is not one this script wrote"
+  printf '%s' "$value"
+}
+
+postgres_sql() { # SQL on standard input, run as the superuser over the Pod's local socket
+  kc -n harness exec -i statefulset/harness-postgres -c postgres -- psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres >/dev/null
+}
+
+# The logins' passwords follow their Secrets. The first start creates the logins (harness-postgres-init), but a data
+# directory kept across an uninstall, or the Secrets of a restored backup, hold other passwords. Through standard input,
+# never a command line.
+sync_database_logins() {
+  local role user password sql=''
+  for role in migration runtime; do
+    user=$(database_login "$role" username); password=$(database_login "$role" password)
+    sql+="ALTER ROLE \"$user\" LOGIN PASSWORD '$password';"$'\n'
+  done
+  postgres_sql <<<"$sql" || die "the database logins could not be updated: sudo harness logs postgres"
 }
 
 # VAPID keys for browser notifications: a P-256 pair as the Web Push protocol encodes it.
@@ -372,24 +424,34 @@ import sys, base64
 der = sys.stdin.buffer.read()
 print(base64.urlsafe_b64encode(der[-65:]).rstrip(b"=").decode())')
   rm -rf "$work"
-  kc -n harness create secret generic harness-web-push --from-literal=public-key="$public" \
-    --from-literal=private-key="$private" --from-literal=subject="https://$(site_get HOSTNAME)" >/dev/null
+  create_secret harness-web-push "public-key=$public" "private-key=$private" "subject=https://$(site_get HOSTNAME)"
 }
 
 apply_release() { # release
-  local rendered=$RELEASES/$1/rendered.yaml
-  # CRDs and namespaces first, so the objects that use them validate.
-  kc apply --server-side --force-conflicts -f "$rendered" >/dev/null
+  # Kustomize puts the Namespaces first; the CRDs it uses come with Cilium and cert-manager.
+  kc apply --server-side --force-conflicts -f "$RELEASES/$1/rendered.yaml" >/dev/null
   ln -sfn "$RELEASES/$1" "$RELEASES/.current" && mv -Tf "$RELEASES/.current" "$RELEASES/current"
 }
 
 wait_ready() {
   step "Waiting for Harness to start (the first start takes a few minutes)"
-  kc -n harness rollout status statefulset/harness-postgres --timeout=10m >/dev/null || die "the database did not start: harness logs postgres"
-  kc -n harness rollout status deploy/harness-server --timeout=15m >/dev/null || die "the server did not start: harness logs server"
-  kc -n harness rollout status deploy/harness-web deploy/harness-companion-proxy --timeout=5m >/dev/null \
-    || die "the web proxy did not start: harness logs web"
+  kc -n harness rollout status statefulset/harness-postgres --timeout=10m >/dev/null || die "the database did not start: sudo harness logs postgres"
+  sync_database_logins
+  kc -n harness rollout status deploy/harness-server --timeout=15m >/dev/null || die "the server did not start: sudo harness logs server"
+  kc -n harness rollout status deploy/harness-web --timeout=5m >/dev/null || die "the web proxy did not start: sudo harness logs web"
+  kc -n harness rollout status deploy/harness-companion-proxy --timeout=5m >/dev/null \
+    || die "the companion proxy did not start: sudo harness logs companion"
   ok "Harness is running"
+}
+
+# Scaled to zero and gone: a Deployment reports its rollout done while the old Pod is still terminating.
+stop_server() {
+  kc -n harness scale deploy/harness-server --replicas=0 >/dev/null
+  for _ in $(seq 150); do
+    [[ -z $(kc -n harness get pods -l app.kubernetes.io/name=harness,app.kubernetes.io/component=server -o name) ]] && return
+    sleep 2
+  done
+  die "the server did not stop; see: sudo harness logs server"
 }
 
 server_exec() { kc -n harness exec deploy/harness-server -c server -- dotnet /app/Harness.Server.dll "$@"; }
@@ -400,12 +462,14 @@ configure_https() {
   server_exec --configure-https --hostname "$hostname" --companion-hostname "companion.$hostname" \
     || die "HTTPS could not be set up; run: sudo harness doctor"
   kc -n harness rollout restart deploy/harness-server >/dev/null
-  kc -n harness rollout status deploy/harness-server --timeout=10m >/dev/null
+  kc -n harness rollout status deploy/harness-server --timeout=10m >/dev/null || die "the server did not restart: sudo harness logs server"
   for _ in $(seq 60); do
-    [[ $(kc -n harness get certificate harness-tls -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]] && break
+    if [[ $(kc -n harness get certificate harness-tls -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then
+      ok "certificate issued for $hostname"; return
+    fi
     sleep 5
   done
-  ok "certificate issued for $hostname"
+  warn "the certificate for $hostname is not issued yet; see: sudo harness doctor"
 }
 
 # --- backups --------------------------------------------------------------------------------------------------------
@@ -420,7 +484,7 @@ backup() { # [reason]
   step "Backing up to $target"
   kc -n harness exec statefulset/harness-postgres -- sh -c 'pg_dump -U postgres -Fc harness' >"$target.partial/harness.dump" \
     || die "the database backup failed"
-  kc -n harness get secrets -o yaml >"$target.partial/secrets.yaml"
+  kc -n harness get secrets -o json >"$target.partial/secrets.json"
   current_release >"$target.partial/RELEASE"
   cp "$SITE" "$target.partial/site.env"
   chmod 0600 "$target.partial"/*
@@ -469,10 +533,10 @@ cmd_install() {
   local version=stable hostname='' address='' token=${HARNESS_REGISTRY_TOKEN:-} user=${HARNESS_REGISTRY_USER:-harness} admin=''
   while (( $# )); do
     case $1 in
-      --version) version=$2; shift 2 ;;
-      --hostname) hostname=$2; shift 2 ;;
-      --address) address=$2; shift 2 ;;
-      --admin) admin=$2; shift 2 ;;
+      --version) version=${2:?--version needs a value}; shift 2 ;;
+      --hostname) hostname=${2:?--hostname needs a value}; shift 2 ;;
+      --address) address=${2:?--address needs a value}; shift 2 ;;
+      --admin) admin=${2:?--admin needs a value}; shift 2 ;;
       --yes) HARNESS_YES=1; shift ;;
       *) die "unknown option $1 (see: harness help)" ;;
     esac
@@ -480,7 +544,7 @@ cmd_install() {
   preflight
   step "A few questions (Enter keeps the suggestion)"
   [[ -n $address ]] || address=$(ask "This machine's LAN address" "$(site_get ADDRESS || default_address)")
-  [[ -n $hostname ]] || hostname=$(ask "Name to open Harness at" "$(site_get HOSTNAME || echo "$(hostname -s | tr '[:upper:]' '[:lower:]').local")")
+  [[ -n $hostname ]] || hostname=$(ask "Name to open Harness at" "$(site_get HOSTNAME || echo "$(machine_name).local")")
   [[ $hostname =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "not a DNS name: $hostname"
   [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not an IPv4 address: $address"
   if [[ -z $token && -f $ETC/registry ]]; then user=$(registry_user); token=$(registry_token); fi
@@ -490,6 +554,7 @@ cmd_install() {
   fi
   check_registry_login "$user" "$token" || die "that token cannot download Harness; check it with whoever gave it to you"
   [[ -n $admin ]] || admin=$(ask "Username for your Administrator account" "$(site_get ADMIN || echo admin)")
+  [[ $admin =~ ^[A-Za-z0-9._-]{3,64}$ ]] || die "a username has 3 to 64 letters, digits, dots, underscores or hyphens"
   local model_url model
   model_url=$(ask "URL of a llama.cpp server on your network, if you run one (blank: add providers later in Settings)" "$(site_get MODEL_URL || true)")
   if [[ -n $model_url ]]; then
@@ -497,9 +562,8 @@ cmd_install() {
     model=$(ask "Its model name" "$(site_get MODEL || true)")
   fi
   local lan; lan=$(lan_of "$address") || die "$address is not an address of this machine"
-  site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(hostname)"; site_set LAN "$lan"
+  site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(node_name)"; site_set LAN "$lan"
   site_set MODEL_URL "$model_url"; site_set MODEL "${model:-}"
-  site_set TIME_ZONE "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
   site_set ADMIN "$admin"
   configure_registry "$user" "$token"
 
@@ -525,8 +589,11 @@ install_release() { # release
   wait_ready
   configure_https
   site_set RELEASE "$release"
-  local link=''
-  if link=$(server_exec --bootstrap-admin --username "$admin" 2>/dev/null); then :; else link=''; fi
+  # Exit status 2: the instance already has accounts (AccountOperatorCommand), as on a re-run. Anything else is a failure.
+  local link='' status=0
+  link=$(server_exec --bootstrap-admin --username "$admin" 2>/dev/null) || status=$?
+  if (( status == 2 )); then link=''
+  elif (( status )); then die "the Administrator account could not be created; try: sudo harness admin $admin"; fi
   echo
   step "Harness is installed"
   info "1. On each device, download and trust the Harness certificate authority:"
@@ -553,13 +620,14 @@ cmd_status() {
 
 cmd_doctor() {
   require_root doctor
-  local fix=0 failures=0; [[ ${1:-} == --fix ]] && fix=1
+  local fix=0 failures=0
+  if [[ ${1:-} == --fix ]]; then fix=1; lock; fi # repairs apply and restart, like the other commands
   local release; release=$(current_release)
   check() { if "$@" >/dev/null 2>&1; then return 0; else return 1; fi; }
   step "Platform"
   if systemctl is-active -q k3s; then ok "k3s is running"; else bad "k3s is not running"; failures=$((failures+1))
     if (( fix )); then systemctl restart k3s && info "restarted k3s"; else info "fix: sudo systemctl restart k3s"; fi; fi
-  if [[ $(kc get node "$(hostname)" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then ok "node is ready"
+  if [[ $(kc get node "$(node_name)" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then ok "node is ready"
   else bad "node is not ready"; failures=$((failures+1)); info "see: journalctl -u k3s -n 100"; fi
   if check env KUBECONFIG=$KUBECONFIG_PATH cilium status --wait-duration 30s; then ok "Cilium is healthy"
   else bad "Cilium is not healthy"; failures=$((failures+1)); info "see: sudo cilium status"; fi
@@ -583,9 +651,13 @@ cmd_doctor() {
     open) bad "network policies are NOT enforced: the server reached the web proxy"; failures=$((failures+1)); info "see: sudo cilium status" ;;
     *) bad "could not check network policies (is the server running?)"; failures=$((failures+1)) ;;
   esac
-  local drift; drift=$(kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null | grep -c '^[-+] ' || true)
-  if [[ $drift == 0 ]]; then ok "running configuration matches release $release"
-  else bad "running configuration differs from release $release ($drift changed lines)"; failures=$((failures+1))
+  # kubectl diff exits 0 for no difference, 1 for differences and above 1 when it could not compare.
+  local difference='' diff_status=0
+  difference=$(kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null) || diff_status=$?
+  if (( diff_status == 0 )); then ok "running configuration matches release $release"
+  elif (( diff_status > 1 )); then bad "could not compare the running configuration with release $release"; failures=$((failures+1))
+    info "see: sudo k3s kubectl diff --server-side -f $RELEASES/$release/rendered.yaml"
+  else bad "running configuration differs from release $release ($(grep -c '^[-+] ' <<<"$difference") changed lines)"; failures=$((failures+1))
     if (( fix )); then apply_release "$release" && info "reapplied release $release"; else info "fix: sudo harness doctor --fix"; fi; fi
 
   step "Machine"
@@ -620,7 +692,8 @@ print("open" if connection.connect_ex(address) == 0 else "enforced")' 2>/dev/nul
 
 cmd_upgrade() {
   require_root upgrade; lock
-  local target=stable; [[ ${1:-} == --to ]] && target=$2
+  local target=stable
+  if [[ ${1:-} == --to ]]; then target=${2:?usage: harness upgrade [--to <release>]}; fi
   local from; from=$(current_release)
   [[ -n $from ]] || die "Harness is not installed (sudo harness install)"
   step "Checking for $target"
@@ -631,8 +704,7 @@ cmd_upgrade() {
   converge_platform
   pull_images "$release"
   render "$release"
-  kc -n harness scale deploy/harness-server --replicas=0 >/dev/null
-  kc -n harness rollout status deploy/harness-server --timeout=5m >/dev/null
+  stop_server
   backup "before-$release"
   apply_release "$release"
   wait_ready
@@ -649,20 +721,48 @@ cmd_backup() { require_root backup; lock; backup manual; }
 cmd_restore() {
   require_root restore; lock
   local source=${1:?usage: harness restore <backup directory>}
-  [[ -f $source/harness.dump && -f $source/secrets.yaml && -f $source/RELEASE ]] || die "$source is not a Harness backup"
+  [[ -f $source/harness.dump && -f $source/secrets.json && -f $source/RELEASE ]] || die "$source is not a Harness backup"
+  [[ -n $(current_release) ]] || die "install Harness first (sudo harness install), then restore"
   local release; release=$(cat "$source/RELEASE")
+  [[ $release =~ ^[0-9a-f]{12}$ ]] || die "$source names no release"
   step "Restoring $(basename "$source") (release $release)"
   [[ -d $RELEASES/$release ]] || release=$(fetch_release "$release")
   pull_images "$release"
-  kc -n harness scale deploy/harness-server --replicas=0 >/dev/null
-  kc -n harness rollout status deploy/harness-server --timeout=5m >/dev/null
+  stop_server
   backup "before-restore"
-  kc -n harness apply -f "$source/secrets.yaml" >/dev/null
-  kc -n harness exec -i statefulset/harness-postgres -- sh -c \
-    'psql -U postgres -q -c "DROP DATABASE IF EXISTS harness WITH (FORCE)" -c "CREATE DATABASE harness OWNER harness_owner" && pg_restore -U postgres -d harness --no-owner --role=harness_owner' \
-    <"$source/harness.dump" || die "the database restore failed; the previous state is in the newest backup"
+  # The backup's Secrets without what this cluster's API server assigns (identity, versions, owners), which would make
+  # the apply conflict with the objects it holds; service-account tokens belong to this cluster's accounts.
+  python3 -I -c '
+import json, sys
+backup = json.load(sys.stdin)
+items = []
+for item in backup["items"]:
+    if item.get("type") == "kubernetes.io/service-account-token":
+        continue
+    metadata = item["metadata"]
+    for field in ("uid", "resourceVersion", "creationTimestamp", "generation", "managedFields", "ownerReferences", "selfLink"):
+        metadata.pop(field, None)
+    metadata.get("annotations", {}).pop("kubectl.kubernetes.io/last-applied-configuration", None)
+    items.append(item)
+json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)' <"$source/secrets.json" \
+    | kc -n harness apply --server-side --force-conflicts -f - >/dev/null
+  local owner runtime
+  owner=$(database_login migration username); runtime=$(database_login runtime username)
+  postgres_sql <<SQL || die "the database could not be recreated; the previous state is in $LAST_BACKUP"
+DROP DATABASE IF EXISTS harness WITH (FORCE);
+CREATE DATABASE harness OWNER "$owner";
+REVOKE ALL ON DATABASE harness FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE harness TO "$runtime";
+SQL
+  # As the superuser, keeping the dump's owners: the vector extension is the superuser's and the schema the migration
+  # login's, and the runtime login's grants come back with it (harness-postgres-init made the same split).
+  kc -n harness exec -i statefulset/harness-postgres -c postgres -- \
+    pg_restore -U postgres -d harness --exit-on-error --single-transaction <"$source/harness.dump" >/dev/null \
+    || die "the database restore failed; the previous state is in $LAST_BACKUP"
   render "$release"
   apply_release "$release"
+  # The proxies read their keys from the restored Secrets only when they start.
+  kc -n harness rollout restart deploy/harness-web deploy/harness-companion-proxy >/dev/null
   wait_ready
   site_set RELEASE "$release"
   ok "restored"
@@ -685,7 +785,6 @@ cmd_login() {
   read -r -s -p "New registry token: " token </dev/tty; echo
   check_registry_login "$user" "$token" || die "that token cannot download Harness"
   configure_registry "$user" "$token"
-  systemctl restart k3s
   ok "token saved"
 }
 

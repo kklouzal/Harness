@@ -15,9 +15,12 @@ data:
     #!/bin/sh
     # Runs once, on an empty data directory (the image's docker-entrypoint-initdb.d contract).
     set -eu
-    psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
-      -v owner="$MIGRATION_USERNAME" -v owner_password="$MIGRATION_PASSWORD" \
-      -v runtime="$RUNTIME_USERNAME" -v runtime_password="$RUNTIME_PASSWORD" <<'SQL'
+    # The values come from the environment, never psql's command line (any process can read that).
+    psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres <<'SQL'
+    \getenv owner MIGRATION_USERNAME
+    \getenv owner_password MIGRATION_PASSWORD
+    \getenv runtime RUNTIME_USERNAME
+    \getenv runtime_password RUNTIME_PASSWORD
     CREATE ROLE :"owner" LOGIN PASSWORD :'owner_password';
     CREATE ROLE :"runtime" LOGIN NOBYPASSRLS PASSWORD :'runtime_password';
     CREATE DATABASE harness OWNER :"owner";
@@ -118,9 +121,11 @@ spec:
                 secretKeyRef:
                   name: harness-postgres-runtime
                   key: password
+          # Over TCP: while the first start runs the init script, the image's temporary server answers on the
+          # socket only, and the harness CLI must not reach the logins before that script has made them.
           readinessProbe:
             exec:
-              command: ["pg_isready", "--username", "postgres", "--dbname", "harness"]
+              command: ["pg_isready", "--host", "127.0.0.1", "--username", "postgres", "--dbname", "harness"]
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:

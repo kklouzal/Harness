@@ -45,14 +45,14 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 | `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, the disk, backups. `--fix` repairs what is safe to repair |
 | `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. `--to <release>` picks one |
 | `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
-| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first) |
+| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). On a new machine, or after `uninstall`, install first, then restore |
 | `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
 | `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
 | `sudo harness login` | replaces the registry token |
 | `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
 | `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge` |
 
-A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords.
+A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords. A reinstall creates new keys, so after `uninstall` (which leaves a `before-uninstall` backup) install again and restore that backup.
 
 ## When something is wrong
 
