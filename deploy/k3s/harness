@@ -356,13 +356,16 @@ render() { # release
   mv -f "$RELEASES/$release/rendered.yaml.tmp" "$RELEASES/$release/rendered.yaml"
 }
 
+# deploy/kubernetes/README.md#provisioning-owner-pods. The .harness-backing markers say the store is really there: the
+# server and the storage helper create nothing beneath a root without one (an unmounted disk reads as unavailable).
 prepare_host_paths() {
   local path
-  for path in workspaces channels web-search tools native storage-credentials postgres; do
-    install -d -m 0700 -o 1654 -g 1654 "$DATA/$path"
-  done
-  chmod 0755 "$DATA/tools" "$DATA/workspaces"
-  chown 999:999 "$DATA/postgres"
+  for path in channels web-search storage-credentials; do install -d -m 0700 -o 1654 -g 1654 "$DATA/$path"; done
+  install -d -m 0755 -o 1654 -g 1654 "$DATA/tools"
+  install -d -m 0700 -o 1654 -g 1654 "$DATA/native"
+  install -d -m 1770 -o root -g 1654 "$DATA/workspaces" "$DATA/workspaces/users"
+  touch "$DATA/workspaces/.harness-backing" "$DATA/native/.harness-backing"
+  install -d -m 0700 -o 999 -g 999 "$DATA/postgres"
 }
 
 random_key() { openssl rand -hex 32; }
@@ -678,6 +681,10 @@ cmd_doctor() {
     if (( fix )); then apply_release "$release" && info "reapplied release $release"; else info "fix: sudo harness doctor --fix"; fi; fi
 
   step "Machine"
+  # Not repaired here: a missing marker can mean the disk under /srv/harness is not mounted.
+  if [[ -f $DATA/workspaces/.harness-backing && -f $DATA/native/.harness-backing ]]; then ok "workspace store is present"
+  else bad "the workspace store under $DATA is missing its marker files (is its disk mounted?)"; failures=$((failures+1))
+    info "if the disk is mounted and this is a fresh store: sudo harness install"; fi
   # The API server URL, the proxies' addresses and the mDNS records all carry the install-time address.
   local address; address=$(site_get ADDRESS || true)
   if ip -o -4 addr show | awk '{ split($4, part, "/"); print part[1] }' | grep -qxF "$address"; then ok "address $address"
@@ -725,6 +732,7 @@ cmd_upgrade() {
   step "Upgrading $from -> $release"
   converge_platform
   pull_images "$release"
+  prepare_host_paths
   render "$release"
   stop_server
   backup "before-$release"
