@@ -4,7 +4,8 @@
 #
 # Layout on the machine:
 #   /etc/harness/site.env          the answers given at install (no secrets)
-#   /etc/harness/registry          GHCR credentials (mode 0600), also in /etc/rancher/k3s/registries.yaml
+#   /etc/harness/registry          registry credentials, only for a private registry (mode 0600), also in
+#                                  /etc/rancher/k3s/registries.yaml
 #   /var/lib/harness/releases/<T>  a release's deploy files, extracted from its server image; current -> the live one
 #   /var/lib/harness/backups       database and Secret backups (mode 0700)
 #   /srv/harness                   Harness data (workspaces, channels, tools, native homes, database)
@@ -64,7 +65,7 @@ lock() {
 }
 
 # The release's own copy of this script finishes what this one started: the platform versions it pins and the way
-# it applies its manifests are that release's. The copy a friend was handed may be older than the release it installs.
+# it applies its manifests are that release's. The copy someone downloaded may be older than the release it installs.
 handoff() { # release command [arguments]
   local next=$RELEASES/$1/k3s/harness
   [[ ${HARNESS_HANDOFF:-} == "$1" ]] && return
@@ -297,9 +298,9 @@ EOF
   if systemctl is-active -q k3s; then systemctl restart k3s; wait_k3s; fi
 }
 
-check_registry_login() { # user token -> fails when the token cannot read the server image
+check_registry_login() { # [user token] -> fails when this machine cannot read the server image; no token: anonymously
   local host=${REGISTRY%%/*} scope="repository:${REGISTRY#*/}/harness-server:pull" token
-  token=$(curl -fsS --netrc-file <(printf 'machine %s login %s password %s\n' "$host" "$1" "$2") \
+  token=$(curl -fsS --netrc-file <(if [[ -n ${2:-} ]]; then printf 'machine %s login %s password %s\n' "$host" "$1" "$2"; fi) \
       "https://$host/token?scope=$scope&service=$host" 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null) || return 1
   # The tag list, not a tag: whether the token can read Harness, whichever release is asked for later.
@@ -316,7 +317,7 @@ pull() { # image reference
     (( attempt < 3 )) && sleep $((attempt * 10))
   done
   tail -n 3 "$errors" >&2; rm -f "$errors"
-  die "could not download $1 (check the network, and the registry token: sudo harness login)"
+  die "could not download $1 (check the network; for a private registry, its token: sudo harness login)"
 }
 
 # Extracts the deploy files a server image carries into releases/<its release>; prints the release.
@@ -532,7 +533,7 @@ harness: run Harness on this machine.
   sudo harness restore DIR  put a backup back (stops Harness while it runs)
   sudo harness admin NAME   create the first Administrator and print a sign-in link
   sudo harness recover ID   print a new sign-in link for an account that lost its password
-  sudo harness login        change the registry token
+  sudo harness login        set the token for a private registry
   sudo harness logs [server|web|postgres|companion]
   sudo harness uninstall    remove Harness and k3s; keeps $DATA and $BACKUPS unless --purge
 EOF
@@ -575,11 +576,14 @@ cmd_install() {
   [[ $hostname =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "not a DNS name: $hostname"
   [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not an IPv4 address: $address"
   if [[ -z $token && -f $ETC/registry ]]; then user=$(registry_user); token=$(registry_token); fi
-  if [[ -z $token ]]; then
-    [[ ${HARNESS_YES:-} == 1 ]] && die "set HARNESS_REGISTRY_TOKEN (the token you were given)"
-    read -r -s -p "Registry token you were given: " token </dev/tty; echo
+  # Public images need no token; a private registry (a fork's, say) does.
+  if [[ -z $token ]] && ! check_registry_login; then
+    [[ ${HARNESS_YES:-} == 1 ]] && die "cannot download Harness from $REGISTRY: check the network, or set HARNESS_REGISTRY_TOKEN for a private registry"
+    read -r -s -p "This registry needs a token: " token </dev/tty; echo
   fi
-  check_registry_login "$user" "$token" || die "that token cannot download Harness; check it with whoever gave it to you"
+  if [[ -n $token ]]; then
+    check_registry_login "$user" "$token" || die "that token cannot download Harness from $REGISTRY"
+  fi
   [[ -n $admin ]] || admin=$(ask "Username for your Administrator account" "$(site_get ADMIN || echo admin)")
   [[ $admin =~ ^[A-Za-z0-9._-]{3,64}$ ]] || die "a username has 3 to 64 letters, digits, dots, underscores or hyphens"
   local model_url model
@@ -592,7 +596,7 @@ cmd_install() {
   site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(node_name)"; site_set LAN "$lan"
   site_set MODEL_URL "$model_url"; site_set MODEL "${model:-}"
   site_set ADMIN "$admin"
-  configure_registry "$user" "$token"
+  if [[ -n $token ]]; then configure_registry "$user" "$token"; fi
 
   converge_platform
   step "Downloading Harness ($version)"

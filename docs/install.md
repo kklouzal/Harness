@@ -6,16 +6,16 @@ One Linux computer runs all of Harness: its own small Kubernetes (k3s), its data
 
 - A 64-bit x86 (amd64) computer running Ubuntu 22.04 or later, or Debian 12 or 13, that stays on: 8 GiB of memory or more (16 GiB is comfortable), and 40 GiB free under `/srv`. Harness keeps everything in `/srv/harness`; put a big disk there if you have one.
 - Nothing else using ports 80, 443, 6443 or 8443, and no other Kubernetes on it.
-- From whoever gave you Harness: the `harness` file and a **registry token** (it lets this machine download Harness).
 - A fixed address on your network for the machine is best: set a DHCP reservation in your router.
 
 ## Install
 
 ```bash
+curl -fsSLO https://raw.githubusercontent.com/kklouzal/Harness/master/deploy/k3s/harness
 sudo bash harness install
 ```
 
-It asks for the machine's address, the name to open Harness at (default `<machine>.local`, which other devices find on their own), the registry token, an optional local model server, and a username for your Administrator account. Then it installs everything; the first install takes 15 to 30 minutes, most of it downloading. At the end it prints:
+It asks for the machine's address, the name to open Harness at (default `<machine>.local`, which other devices find on their own), an optional local model server, and a username for your Administrator account. Harness's images are public on GitHub's container registry, so no account or token is needed. (A fork that publishes private images sets `HARNESS_REGISTRY` to its registry and gives the token when asked.) Then it installs everything; the first install takes 15 to 30 minutes, most of it downloading. At the end it prints:
 
 1. the address of the Harness certificate authority (see [Trust](#trust));
 2. the address to open, `https://<name>/`;
@@ -48,7 +48,7 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 | `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). On a new machine, or after `uninstall`, install first, then restore |
 | `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
 | `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
-| `sudo harness login` | replaces the registry token |
+| `sudo harness login` | sets the token for a private registry (not needed for the public images) |
 | `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
 | `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge` |
 
