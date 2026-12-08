@@ -319,7 +319,7 @@ fetch_release() { # tag-or-stable
   local reference="$REGISTRY/harness-server:$1" mount release
   pull "$reference"
   mount=$(mktemp -d)
-  k3s ctr -n k8s.io images mount "$reference" "$mount" >/dev/null 2>&1
+  k3s ctr -n k8s.io images mount "$reference" "$mount" >/dev/null 2>&1 || die "could not open $reference"
   release=$(cat "$mount/app/deploy/RELEASE" 2>/dev/null || true)
   if [[ ! $release =~ ^[0-9a-f]{12}$ ]]; then
     k3s ctr -n k8s.io images unmount "$mount" >/dev/null 2>&1; rmdir "$mount"
