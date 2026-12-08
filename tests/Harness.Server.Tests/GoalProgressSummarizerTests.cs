@@ -210,7 +210,7 @@ public sealed class GoalProgressSummarizerTests
             int maximum, double? temperature, int bytes, HarnessPromptCaching caching, HarnessTextCompletionOptions options, CancellationToken token)
         {
             Calls++;
-            Assert.Same(counted, messages); Assert.Same(countedOptions, options);
+            Assert.Same(counted, messages); Assert.Equal(countedOptions, options with { Attribution = null });
             Assert.Equal(ReasoningBudgetPolicy.CompletionAllowance(
                 GoalProgressSummary.CompletionTokens, options.ThinkingTokenBudget), maximum);
             Assert.Equal(GoalProgressSummary.MaximumProviderResponseBytes, bytes);

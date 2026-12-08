@@ -1053,7 +1053,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             StartedAt = now - PlaywrightSessionManager.UnmanagedSessionLifetime
                             - TimeSpan.FromMinutes(2)
         };
-        var unmanaged = Enumerable.Range(0, 9)
+        var unmanaged = Enumerable.Range(0, PlaywrightSessionManager.MaximumSessions + 1)
             .Select(index => new PlaywrightDaemonSession(
                 index + 2,
                 workspace,

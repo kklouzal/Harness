@@ -513,7 +513,8 @@ public sealed class GoalLedgerCadenceTests
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
             Assert.Equal(new HarnessTextCompletionOptions(false,
-                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options with { Attribution = null });
+            Assert.Equal(ProviderCallPurpose.GoalLedger, options.Attribution?.Purpose);
             var call = Interlocked.Increment(ref observerCalls);
             lock (ObserverPayloads) ObserverPayloads.Add(messages[1].Content!);
             if (call == 1 && FirstCompletionStarted is not null)

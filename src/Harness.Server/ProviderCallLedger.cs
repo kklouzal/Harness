@@ -129,8 +129,6 @@ internal static class ProviderCallContract
 internal sealed class ProviderCallRecorder(IConfiguration configuration, ILogger<ProviderCallRecorder> logger, TimeProvider? timeProvider = null)
 {
     internal static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(10);
-    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
-        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
 
     internal DateTimeOffset Now() => _clock.GetUtcNow();
@@ -141,7 +139,10 @@ internal sealed class ProviderCallRecorder(IConfiguration configuration, ILogger
         try
         {
             using var timeout = new CancellationTokenSource(WriteTimeout, _clock);
-            await WriteAsync(_connectionString, call, timeout.Token);
+            // Read per write: a host without the database (some test hosts) still builds the adapters, and logs here.
+            var connectionString = configuration.GetConnectionString("Postgres")
+                ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+            await WriteAsync(connectionString, call, timeout.Token);
         }
         catch (Exception exception)
         {

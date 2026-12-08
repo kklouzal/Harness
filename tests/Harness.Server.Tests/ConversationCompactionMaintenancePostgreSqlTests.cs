@@ -700,7 +700,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         {
             // This fixture supports background plain-text summaries with thinking
             // disabled; no schema, private function, or reasoning budget is modeled.
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
         }
 
@@ -714,7 +714,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             HarnessTextCompletionOptions options,
             CancellationToken cancellationToken)
         {
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens,
                 temperature, maxResponseBytes, promptCaching, cancellationToken);
         }

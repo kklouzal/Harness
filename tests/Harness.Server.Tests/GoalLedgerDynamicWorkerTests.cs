@@ -242,7 +242,8 @@ public sealed partial class GoalLedgerDynamicWorkerTests
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
             Assert.Equal(new HarnessTextCompletionOptions(false,
-                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options with { Attribution = null });
+            Assert.Equal(ProviderCallPurpose.GoalLedger, options.Attribution?.Purpose);
             Interlocked.Increment(ref calls);
             return Task.FromResult(new HarnessTextCompletion(GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
                 "Implement the requested feature", "Finish the work"), HarnessFinishReason.Completed, new(100, 30, 130)));

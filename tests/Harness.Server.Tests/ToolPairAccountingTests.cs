@@ -334,7 +334,7 @@ public sealed class ToolPairAccountingTests
         {
             // The synthetic counter/result supports only the fixture's background
             // plain-text summary mode with thinking disabled and no other controls.
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
         }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
@@ -342,7 +342,7 @@ public sealed class ToolPairAccountingTests
             int maxResponseBytes, HarnessPromptCaching promptCaching,
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens,
                 temperature, maxResponseBytes, promptCaching, cancellationToken);
         }

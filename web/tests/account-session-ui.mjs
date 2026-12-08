@@ -529,7 +529,8 @@ try {
 
   await check('a User reads their own storage in Account, from a reply without the server-wide figures', async () => {
     await nav(first, 'Account').click()
-    await first.getByRole('button', { name: /^Usage/ }).click()
+    // The Account section, not the Usage view's navigation button of the same name.
+    await first.locator('[data-view="account"]').getByRole('button', { name: /^Usage/ }).click()
     const usage = first.locator('section[aria-labelledby="account-usage-title"]')
     await usage.getByText('12 · 2.0 KiB', { exact: true }).waitFor()
     const text = (await usage.innerText()).replace(/\s+/g, ' ')

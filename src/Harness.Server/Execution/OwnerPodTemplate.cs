@@ -17,7 +17,8 @@ internal static class OwnerPodTemplate
     internal const string RoleEnvironmentVariable = "HARNESS_RUNTIME_ROLE";
     // The execution container's memory limit; execution.yaml's admission policy pins the same value. Exceeding it ends the
     // whole container (memory.oom.group), which RunWorker.EnvironmentLossRecoveryNotice tells the resumed turn.
-    internal const string ExecutionMemoryLimit = "4Gi";
+    internal const string ExecutionMemoryRequest = "2Gi";
+    internal const string ExecutionMemoryLimit = "5Gi";
     private const long WorkspaceUid = 1654;
     // The only root process in the Pod, so it trusts nothing the server could have left at the host path (spec 12.2). The kubelet resolves
     // a hostPath, links included, so /workspaces is whatever directory the name reached; its inode is fixed once mounted. It is accepted
@@ -161,7 +162,9 @@ internal static class OwnerPodTemplate
                         securityContext = Hardened,
                         resources = new
                         {
-                            requests = new { cpu = "50m", memory = "128Mi" },
+                            // The request reserves room for four owner Pods on the execution node beside its other workloads,
+                            // and is what a node with swap shares swap by (Kubernetes LimitedSwap).
+                            requests = new { cpu = "50m", memory = ExecutionMemoryRequest },
                             limits = new { cpu = "2", memory = ExecutionMemoryLimit }
                         },
                         startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.ExecutionControlInPod) }, periodSeconds = 1, failureThreshold = 110 },

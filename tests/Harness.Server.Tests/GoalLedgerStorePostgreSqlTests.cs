@@ -1055,7 +1055,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
-            Assert.Equal(ExpectedOptions, options);
+            Assert.Equal(ExpectedOptions, options with { Attribution = null });
             return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
         }
 
@@ -1079,7 +1079,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             HarnessTextCompletionOptions options,
             CancellationToken cancellationToken)
         {
-            Assert.Equal(ExpectedOptions, options);
+            Assert.Equal(ExpectedOptions, options with { Attribution = null });
             CallCount++;
             if (BeforeCompletion is not null) await BeforeCompletion(cancellationToken);
             LastCompletionAllowance = maxCompletionTokens;

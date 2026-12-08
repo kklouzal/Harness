@@ -208,7 +208,7 @@ public sealed partial class RunWorkerContextToolsTests
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
         }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
@@ -216,7 +216,7 @@ public sealed partial class RunWorkerContextToolsTests
             int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options,
             CancellationToken cancellationToken)
         {
-            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            Assert.Equal(new HarnessTextCompletionOptions(false), options with { Attribution = null });
             return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens, temperature,
                 maxResponseBytes, promptCaching, cancellationToken);
         }

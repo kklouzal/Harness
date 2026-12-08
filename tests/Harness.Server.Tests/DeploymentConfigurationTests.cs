@@ -188,10 +188,12 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("/tmp:size=1073741824,mode=1777", compose, StringComparison.Ordinal);
         Assert.Contains("Memory(\"exec-tmp\", \"1Gi\")", template, StringComparison.Ordinal);
         Assert.Contains("new { name = \"exec-tmp\", mountPath = \"/tmp\" }", template, StringComparison.Ordinal);
-        Assert.Matches("(?s)name = \"exec\".*?limits = new \\{ cpu = \"2\", memory = ExecutionMemoryLimit \\}", template);
+        Assert.Matches("(?s)name = \"exec\".*?requests = new \\{ cpu = \"50m\", memory = ExecutionMemoryRequest \\},\\s*limits = new \\{ cpu = \"2\", memory = ExecutionMemoryLimit \\}", template);
         // The admission policy pins the same limit.
-        Assert.Equal("4Gi", OwnerPodTemplate.ExecutionMemoryLimit);
-        Assert.Contains("limits['memory'] == '4Gi'", File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/execution.yaml")), StringComparison.Ordinal);
+        Assert.Equal(("2Gi", "5Gi"), (OwnerPodTemplate.ExecutionMemoryRequest, OwnerPodTemplate.ExecutionMemoryLimit));
+        var policy = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/execution.yaml"));
+        Assert.Contains("limits['memory'] == '5Gi'", policy, StringComparison.Ordinal);
+        Assert.Contains("requests['memory'] == '2Gi'", policy, StringComparison.Ordinal);
         Assert.Contains(
             "const char *writable_temporary[] = { \"/tmp\", \"/dev/shm\" };",
             launcher,

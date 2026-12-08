@@ -10,7 +10,7 @@ Three tools share one managed browser session, split by what the agent is doing 
 
 An action sent to the wrong one of the three is rejected with the name of the tool that has it. All three take the same arguments and run the same way. The browser runs the pinned Playwright CLI and bundled headless Chromium inside the owner's credential-separated execution container ([Owner Pods](execution.md#owner-pods)), so it starts that Pod like other execution work. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
 
-A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and eight per owner's execution container. **Idle lifetime defaults to 30 minutes**; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
+A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and four per owner's execution container. **Idle lifetime defaults to 30 minutes**; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
 
 `state_save`/`state_load` preserve cookies and local storage where appropriate. Loading can reopen a reaped session, but cannot restore tabs, navigation history or interrupted work. Restoring a newly opened session unsuccessfully triggers exact cleanup. The end of the owner's Pod (its idle stop or replacement) ends all live sessions.
 

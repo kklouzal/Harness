@@ -54,7 +54,7 @@ internal sealed record OwnerRuntimeSettings(
             ConfigurationValue.Required(configuration["Workspaces:RootPath"], "Workspaces:RootPath"),
             Required(section, "ServerNativeRoot"),
             Required(section, "ServerControlRoot"),
-            section.GetValue("MaximumActivePods", 5),
+            section.GetValue("MaximumActivePods", 4),
             TimeSpan.FromSeconds(section.GetValue("IdleTimeoutSeconds", 600)),
             TimeSpan.FromSeconds(section.GetValue("StartupDeadlineSeconds", 120)),
             TimeSpan.FromSeconds(section.GetValue("TerminationGraceSeconds", 60)),

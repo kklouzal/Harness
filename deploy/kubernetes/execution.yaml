@@ -180,8 +180,9 @@ spec:
       message: A sign-in Pod's worker runs in the sign-in role.
     - expression: >-
         variables.nativeContainer[0].resources.limits['cpu'] == '1' && variables.nativeContainer[0].resources.limits['memory'] == '1Gi'
-        && (variables.signIn || (variables.execContainer[0].resources.limits['cpu'] == '2' && variables.execContainer[0].resources.limits['memory'] == '4Gi'))
-      message: Owner Pods keep their fixed resource limits, which capacity is sized from.
+        && (variables.signIn || (variables.execContainer[0].resources.limits['cpu'] == '2' && variables.execContainer[0].resources.limits['memory'] == '5Gi'
+          && variables.execContainer[0].resources.requests['memory'] == '2Gi'))
+      message: Owner Pods keep their fixed resource requests and limits, which capacity is sized from.
     - expression: "!variables.signIn || !has(object.spec.initContainers)"
       message: A sign-in Pod touches no workspace, so it has no initializer.
     - expression: >-

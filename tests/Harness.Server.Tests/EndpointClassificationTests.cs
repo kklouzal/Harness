@@ -194,6 +194,7 @@ public sealed class EndpointClassificationTests
         "GET /api/skills/settings",
         "GET /api/skills/{skillId}",
         "GET /api/storage",
+        "GET /api/usage",
         "GET /api/tool-executions/{toolExecutionId}/call",
         "GET /api/tool-executions/{toolExecutionId}/image",
         "GET /api/tool-executions/{toolExecutionId}/audio",
@@ -310,6 +311,7 @@ public sealed class EndpointClassificationTests
         "POST /api/providers/model-catalog",
         "PUT /api/providers/reorder",
         "PUT /api/providers/{providerId}",
+        "PUT /api/providers/{providerId}/pricing",
     ];
 
     // Split by the rule's scope in the handler: a Global rule (stored or requested) needs Administrator and answers 403
@@ -368,6 +370,8 @@ public sealed class EndpointClassificationTests
         "GET /api/admin/feedback/{feedbackId}/review",
         "GET /api/admin/mail-settings",
         "GET /api/admin/providers",
+        "GET /api/admin/usage",
+        "GET /api/admin/usage/users",
         "GET /api/channel-plugins",
         "GET /api/command-templates",
         "GET /api/goal-ledger/status",

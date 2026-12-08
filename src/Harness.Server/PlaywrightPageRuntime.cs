@@ -473,7 +473,7 @@ internal static partial class PlaywrightPageRunner
 internal sealed class PlaywrightSessionManager : IAsyncDisposable
 {
     internal const int MaximumSessionsPerConversation = 2;
-    internal const int MaximumSessions = 8;
+    internal const int MaximumSessions = 4;
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(PlaywrightPageTool.DefaultIdleMinutes);
     internal static readonly TimeSpan UnmanagedSessionLifetime = TimeSpan.FromHours(24);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
@@ -862,7 +862,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                         && (item.Entry.Owner is not null || item.Entry.Open || item.Entry.Users != 0))
                         throw new InvalidOperationException("An unsettled browser reservation disappeared during cleanup.");
             }
-            // At most eight independent owners: join every selected cleanup and
+            // At most MaximumSessions independent owners: join every selected cleanup and
             // report the full set rather than serializing their native deadlines.
             var outcomes = await Task.WhenAll(selected.Select(async item =>
             {
