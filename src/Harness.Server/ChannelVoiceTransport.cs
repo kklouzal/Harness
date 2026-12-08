@@ -1,4 +1,5 @@
 using Npgsql;
+using NpgsqlTypes;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -888,6 +889,39 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     /// demotion or a closed binding during synthesis, spec 10.3): then the row is skipped here, in the
     /// same statement, and nothing may be played.
     /// </summary>
+    // The transcript heard so far and when its audio stopped (NULL: a segment may be playing). See
+    // ChannelReplySceneReader.HeardEndSql.
+    internal async Task RecordHeardAsync(ChannelVoiceOutboxItem item, DateTime? audioEndedAt, string heard,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_voice_outbox SET audio_ended_at=@ended, heard_content=@heard, updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        command.Parameters.Add("ended", NpgsqlDbType.TimestampTz).Value = (object?)audioEndedAt ?? DBNull.Value;
+        ChannelInboxStore.AddNullableText(command, "heard", heard.Length == 0 ? null : heard);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task MarkSpeakingAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_voice_outbox SET audio_ended_at=NULL, updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt AND audio_ended_at IS NOT NULL;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     internal async Task<bool> MarkFirstAudioAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1389,6 +1423,8 @@ internal sealed class ChannelVoiceOutboxWorker(
             var first = true;
             long? lastEnded = null;
             DateTime? lastSpeechEnded = null;
+            // The row already says a segment may be playing (audio_ended_at NULL); true before the first segment.
+            var speaking = true;
             while (true)
             {
                 Prepared next;
@@ -1471,6 +1507,8 @@ internal sealed class ChannelVoiceOutboxWorker(
                     var firstSegment = first;
                     var awaitQuiet = first
                         || lastEnded is { } ended && System.Diagnostics.Stopwatch.GetElapsedTime(ended) >= QuietAgainAfter;
+                    // Before audio can start again, the row stops saying the agent is silent.
+                    if (!speaking) { await store.MarkSpeakingAsync(item, cancellationToken); speaking = true; }
                     if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
                         {
                             transferred = true;
@@ -1503,6 +1541,11 @@ internal sealed class ChannelVoiceOutboxWorker(
                             }
                             if (firstSegment) reply.First = played.Timing;
                             reply.EndedAt = played.Timing?.EndedAt ?? DateTime.UtcNow;
+                            // What the room has heard, and when it stopped, unless the next segment follows at once (then
+                            // the row keeps saying a segment may be playing, with no write between the two).
+                            speaking = prepared.Reader.TryPeek(out var queued) && queued.Kind == PreparedKind.Segment;
+                            await store.RecordHeardAsync(item, speaking ? null : played.Timing?.EndedAt, reply.Transcript.ToString(),
+                                cancellationToken);
                         }))
                     {
                         reply.Outcome = "skipped_settled_elsewhere";

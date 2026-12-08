@@ -425,6 +425,97 @@ public sealed partial class ChannelTransportPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
 
+        [PostgreSqlFact]
+        public async Task AReplyIsHeardWhenItsAudioStopsNotWhenItsRunEnds()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"voice-heard-{Guid.NewGuid():N}", "Voice Heard"), token);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var account = Guid.NewGuid();
+                var binding = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, account, binding, conversation.AgentId, conversation.Id,
+                    channelMode: "voice", requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, """
+                    UPDATE agents SET name='Nova' WHERE id=@id;
+                    UPDATE channel_bindings SET sidechat_enabled=true WHERE agent_id=@id;
+                    """, conversation.AgentId);
+                var scored = new ConcurrentQueue<VoiceSidechatRequest>();
+                var model = new VoiceSidechatModelSpec(VoiceSidechatPolicy.ModelRevision, VoiceSidechatPolicy.Threshold,
+                    () => new FakeSidechatModel(scene => { scored.Enqueue(scene); return VoiceSidechatPolicy.Threshold; }));
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString,
+                    ["Channels:Sidechat:LiveTimeoutMilliseconds"] = "2000",
+                }).Build();
+                var roster = new ChannelReplyRoster(new FixedVoicePresence(), configuration);
+                await using var sidechat = new VoiceSidechatAdmission(configuration, roster, TimeProvider.System,
+                    NullLogger<VoiceSidechatAdmission>.Instance, model, null);
+                await sidechat.WarmupCompletion.WaitAsync(TimeSpan.FromSeconds(5), token);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = CreateReplyInboxWorker(factory, inbox,
+                    new ChannelReplyAdmission(configuration, sidechat, NullLogger<ChannelReplyAdmission>.Instance));
+                var epoch = DateTime.UtcNow;
+                async Task<ChannelInboundReceipt> SayAsync(string id, string text, int milliseconds)
+                {
+                    await inbox.ReceiveAsync(new ChannelAccountContext(account, owner.Id, CloakChannelAdapter.Type,
+                        JsonSerializer.SerializeToElement(new { })), Envelope(id, "allowed", text) with
+                    {
+                        ChannelMode = "voice",
+                        OccurredAt = epoch.AddMilliseconds(milliseconds),
+                        VoiceOthersSpeaking = false,
+                    }, token);
+                    var receipt = Require(await inbox.ClaimAsync(token));
+                    await worker.ProcessAsync(receipt, token);
+                    return receipt;
+                }
+
+                var called = await SayAsync("named", "Nova, play something calm.", 0);
+                Assert.Equal("admitted/call", await Status(connectionString, called.Id));
+                // The reply's spoken text has been played but its run is still in a tool call: the delivery stays
+                // 'playing' with no completed_at.
+                const string heard = "Playing something calm now.";
+                var delivery = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync(token);
+                    await using var command = new NpgsqlCommand("""
+                        INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                            native_scope_id, native_conversation_id, content, status, first_audio_at, heard_content, created_at)
+                        SELECT @delivery, owner_user_id, account_id, binding_id, id, run_id,
+                            native_scope_id, native_conversation_id, @heard || ' Want it louder?', 'playing',
+                            @at + interval '2 milliseconds', @heard, @at + interval '1 millisecond'
+                        FROM channel_inbound_events WHERE id=@id;
+                        """, connection);
+                    command.Parameters.AddWithValue("delivery", delivery);
+                    command.Parameters.AddWithValue("id", called.Id);
+                    command.Parameters.AddWithValue("heard", heard);
+                    command.Parameters.AddWithValue("at", NpgsqlDbType.TimestampTz, epoch);
+                    Assert.Equal(1, await command.ExecuteNonQueryAsync(token));
+                }
+
+                // A segment may still be playing: an answer is spoken over the reply.
+                var over = await SayAsync("over", "Yes please.", 5);
+                Assert.Equal("reference_guard/false/false/none", await Decision(connectionString, over.Id));
+
+                // Its audio stopped (the bridge's time); the run has not ended. The same person following up is scored with
+                // what the room heard: the reply's unspoken question neither takes the question shortcut nor enters history.
+                await ExecuteAsync(connectionString, $"""
+                    UPDATE channel_voice_outbox SET audio_ended_at=TIMESTAMPTZ '{epoch.AddMilliseconds(6):O}' WHERE id=@id
+                    """, delivery);
+                var followed = await SayAsync("follow", "Something with piano would be nice.", 7);
+                Assert.Equal("scored/true/true/model", await Decision(connectionString, followed.Id));
+                var scene = Assert.Single(scored);
+                Assert.Equal(heard, Assert.Single(scene.History, turn => turn.Role == "agent").Text);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
         private sealed class FixedVoicePresence : IChannelVoicePresence
         {
             public IReadOnlySet<string> PresentAt(ChannelVoiceRoom room, DateTime at) => new HashSet<string> { "allowed", "quiet" };

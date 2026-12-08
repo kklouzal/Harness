@@ -73,6 +73,29 @@ internal static class ChannelReplySceneReader
     // Only this receipt's witnessed first handoff can be excluded. All earlier and unrelated deliveries
     // retain their original interruption and continuation semantics, including uncertain playbacks.
     internal const string MightHaveStartedSql = "o.id IS DISTINCT FROM @unstarted";
+
+    // A reply delivery is heard in segments. After each segment the bridge confirms, the delivery records when that
+    // audio really stopped (the bridge's clock, the same clock as an utterance's time) and the transcript heard so far;
+    // audio_ended_at is NULL while a segment may be playing. A delivery stays 'playing' until its run ends, which can be
+    // long after its last audio (a tool call after the spoken text), and completed_at is the server's later
+    // finalization, so neither marks when the room last heard the agent.
+    internal const string HeardPlaybackSchemaSql = """
+        ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS audio_ended_at timestamp with time zone;
+        ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS heard_content text;
+        """;
+
+    // When the delivery's audio last stopped: a playing delivery between segments, or a finished one (rows from before
+    // schema 57 have only completed_at). NULL while a segment may be playing.
+    internal const string HeardEndSql =
+        "CASE WHEN o.status='playing' THEN o.audio_ended_at WHEN o.status='played' THEN COALESCE(o.audio_ended_at, o.completed_at) END";
+
+    // Heard without interruption up to its last stop before @at: a reply between segments, or one that finished with
+    // no failure note.
+    internal const string HeardBeforeSql =
+        $"((o.status='playing' OR (o.status='played' AND o.last_error IS NULL)) AND {HeardEndSql} < @at)";
+
+    // What of the delivery was heard: the confirmed transcript so far while it plays, the final one after.
+    internal const string HeardTextSql = "CASE WHEN o.status='playing' THEN o.heard_content ELSE o.content END";
     internal static void AddUnstartedPlaybackParameter(NpgsqlCommand command, ChannelInboundReceipt receipt) =>
         command.Parameters.Add("unstarted", NpgsqlDbType.Uuid).Value = (object?)receipt.VoiceUnstartedOutboxId ?? DBNull.Value;
 
@@ -89,12 +112,11 @@ internal static class ChannelReplySceneReader
             WITH latest AS MATERIALIZED (
                 SELECT COALESCE(o.first_audio_at, o.completed_at) AS started_at, timing.ended_at,
                        CASE WHEN r.conversation_id=@conversation THEN COALESCE(r.channel_origin_event_id, o.source_event_id) END AS origin_id,
-                       CASE WHEN r.conversation_id=@conversation AND o.status='played' AND o.last_error IS NULL
-                            AND o.completed_at < @at THEN o.content END AS confirmed_text
+                       CASE WHEN r.conversation_id=@conversation AND {HeardBeforeSql} THEN {HeardTextSql} END AS confirmed_text
                 FROM channel_voice_outbox o
                 JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
                 CROSS JOIN LATERAL (
-                    SELECT COALESCE(o.completed_at, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
+                    SELECT COALESCE({HeardEndSql}, CASE WHEN o.status='indeterminate' THEN LEAST(o.updated_at, @at) END, @at) AS ended_at
                 ) timing
                 WHERE o.binding_id=@binding AND o.owner_user_id=@owner AND {MightHaveStartedSql}
                   AND o.route_generation=@route AND o.connection_generation=@connection

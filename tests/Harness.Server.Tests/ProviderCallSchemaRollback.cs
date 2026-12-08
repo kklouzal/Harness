@@ -4,7 +4,7 @@ namespace Harness.Server.Tests;
 // review/usage-stats-20261207/rollback.sql is the same statement for the operator.
 public static class ProviderCallSchemaRollback
 {
-    internal const string RestoreSchemaFiftyFiveSql = """
+    internal const string RestoreSchemaFiftyFiveSql = HeardPlaybackSchemaRollback.RestoreSchemaFiftySixSql + """
         DO $restore55$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 56 THEN RETURN; END IF;
             DROP TABLE provider_usage_hourly;

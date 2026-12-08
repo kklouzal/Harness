@@ -19,9 +19,9 @@ internal sealed record VoiceSidechatScene(VoiceSidechatRequest Request, IReadOnl
               AND e.content=@utterance AND e.disposition IS DISTINCT FROM 'message_deleted'
               AND COALESCE(e.occurred_at, e.created_at)=@at
         ), recent_replies AS MATERIALIZED (
-            SELECT o.id, COALESCE(o.first_audio_at, o.completed_at) AS heard_at, o.content, origin.native_user_id AS addressed_to,
-                   CASE WHEN o.status='played' AND o.last_error IS NULL AND o.completed_at < @at
-                        THEN o.completed_at END AS confirmed_end
+            SELECT o.id, COALESCE(o.first_audio_at, o.completed_at) AS heard_at, {ChannelReplySceneReader.HeardTextSql} AS content,
+                   origin.native_user_id AS addressed_to,
+                   CASE WHEN {ChannelReplySceneReader.HeardBeforeSql} THEN {ChannelReplySceneReader.HeardEndSql} END AS confirmed_end
             FROM target t
             JOIN channel_voice_outbox o ON o.binding_id=@binding AND o.owner_user_id=@owner
             JOIN runs r ON r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id AND r.conversation_id=@conversation

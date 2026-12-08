@@ -305,7 +305,11 @@ same-conversation history preceding the message. Voice decisions preserve the cr
 a clear answer to the agent's question can pass immediately, while a continuation needs confirmed playback to the
 same speaker within ten seconds, or within sixty seconds if none of the last eight turns came from another human.
 A question shortcut uses the transcript of a confirmed, uninterrupted reply in this conversation. Harness records the
-segments the bridge finished playing, including a marker for generated clips. When the bridge emits an utterance
+segments the bridge finished playing, including a marker for generated clips. A reply counts as heard, and ended, at
+the bridge's end time for its last played segment (schema 57: `audio_ended_at`, `heard_content`), not when its run
+finishes: a reply whose run continues with a tool call after the spoken text can be answered as soon as the audio
+stops, with only the spoken part in history and the question check. While a segment may still be playing the reply
+counts as playing. When the bridge emits an utterance
 while the exact first delivery is still waiting for quiet in the same room, schema 54 preserves its ID on that
 utterance. Sidechat excludes that delivery from the guard and history for this utterance. Earlier playbacks and
 uncertain handoffs keep their usual guards after restarts, source edits and room changes.
