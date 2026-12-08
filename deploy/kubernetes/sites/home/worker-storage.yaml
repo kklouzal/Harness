@@ -1,4 +1,6 @@
 # Static worker-node storage for the server. The original cp-03 volumes and claims retain their existing bindings.
+# The node (STORAGE_NODE) and the workspace and tools roots (HOST_WORKSPACE_ROOT, HOST_TOOLS_ROOT) come from site.env,
+# the same entries the server and the owner-Pod admission policy take them from.
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -12,7 +14,7 @@ spec:
     name: harness-workspaces-wk-01
     namespace: harness
   hostPath:
-    path: /srv/harness/workspaces
+    path: SITE-VALUE-REQUIRED
     type: Directory
   nodeAffinity:
     required:
@@ -21,7 +23,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - k8s-wk-01
+                - SITE-VALUE-REQUIRED
   persistentVolumeReclaimPolicy: Retain
   volumeMode: Filesystem
 ---
@@ -62,7 +64,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - k8s-wk-01
+                - SITE-VALUE-REQUIRED
   persistentVolumeReclaimPolicy: Retain
   volumeMode: Filesystem
 ---
@@ -103,7 +105,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - k8s-wk-01
+                - SITE-VALUE-REQUIRED
   persistentVolumeReclaimPolicy: Retain
   volumeMode: Filesystem
 ---
@@ -135,7 +137,7 @@ spec:
     name: harness-tools-wk-01
     namespace: harness
   hostPath:
-    path: /srv/harness/tools
+    path: SITE-VALUE-REQUIRED
     type: Directory
   nodeAffinity:
     required:
@@ -144,7 +146,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - k8s-wk-01
+                - SITE-VALUE-REQUIRED
   persistentVolumeReclaimPolicy: Retain
   volumeMode: Filesystem
 ---
@@ -185,7 +187,7 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                - k8s-wk-01
+                - SITE-VALUE-REQUIRED
   persistentVolumeReclaimPolicy: Retain
   volumeMode: Filesystem
 ---

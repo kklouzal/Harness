@@ -202,15 +202,15 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
     }
 
     // Not a check by itself: scripts/test-admission-policy runs it to get the server's real owner and sign-in templates,
-    // with the images and paths deploy/kubernetes/execution.yaml pins, and submits them to a local API server.
+    // with the images and paths the home site's owner-Pod admission policy pins, and submits them to a local API server.
     [Fact]
     public void WritesPodTemplatesForTheAdmissionCheck()
     {
         var directory = Environment.GetEnvironmentVariable("HARNESS_ADMISSION_TEMPLATES");
         Assert.SkipWhen(string.IsNullOrEmpty(directory), "Set HARNESS_ADMISSION_TEMPLATES (scripts/test-admission-policy).");
-        var settings = new OwnerRuntimeSettings("harness-execution", Environment.GetEnvironmentVariable("HARNESS_ADMISSION_NODE")!,
-            Environment.GetEnvironmentVariable("HARNESS_ADMISSION_EXEC_IMAGE")!, Environment.GetEnvironmentVariable("HARNESS_ADMISSION_NATIVE_IMAGE")!,
-            "/srv/harness/workspaces", "/srv/harness/native", "/run/hc", "/srv/harness/tools", "/var/lib/harness/workspaces", "/var/lib/harness/native", "/run/hc",
+        string Pinned(string name) => Environment.GetEnvironmentVariable("HARNESS_ADMISSION_" + name)!;
+        var settings = new OwnerRuntimeSettings("harness-execution", Pinned("NODE"), Pinned("EXEC_IMAGE"), Pinned("NATIVE_IMAGE"),
+            Pinned("HOST_WORKSPACE_ROOT"), Pinned("HOST_NATIVE_ROOT"), "/run/hc", Pinned("HOST_TOOLS_ROOT"), "/var/lib/harness/workspaces", "/var/lib/harness/native", "/run/hc",
             6, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
         var (owner, generation, signIn) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         Directory.CreateDirectory(directory!);
@@ -244,7 +244,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             volume => Assert.Equal("Directory", volume.GetProperty("hostPath").GetProperty("type").GetString()));
         Assert.Contains(Container("exec").GetProperty("env").EnumerateArray(), item => item.GetProperty("name").GetString() == "TMPDIR");
 
-        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml"));
+        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/base/execution.yaml"));
         Assert.Contains(OwnerPodTemplate.InitializerCommand, policy, StringComparison.Ordinal);
         Assert.Equal(OwnerPodTemplate.InitializerCommand,
             spec.GetProperty("initContainers")[0].GetProperty("command")[2].GetString());
@@ -406,7 +406,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         foreach (var field in new[] { "restartPolicy", "automountServiceAccountToken", "enableServiceLinks", "shareProcessNamespace", "hostNetwork", "hostPID", "hostIPC", "nodeSelector", "terminationGracePeriodSeconds" })
             Assert.Equal(ownerPod.RootElement.GetProperty("spec").GetProperty(field).GetRawText(), spec.GetProperty(field).GetRawText());
 
-        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml"));
+        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/base/execution.yaml"));
         // The two values are the only ones admitted, and each selects its own shape rather than widening the other.
         Assert.Contains($"'{OwnerPodTemplate.RoleLabel}'", policy, StringComparison.Ordinal);
         Assert.Contains($"variables.role == '{OwnerPodTemplate.RoleOwner}' || variables.signIn", policy, StringComparison.Ordinal);
@@ -417,7 +417,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Contains($"!variables.signIn || variables.nativeContainer[0].env.exists(e, e.name == '{OwnerPodTemplate.RoleEnvironmentVariable}')", policy, StringComparison.Ordinal);
         // Each host path and scratch volume the sign-in shape's own branch admits, and none of the owner shape's.
         var hostPaths = System.Text.RegularExpressions.Regex.Match(policy, @"- name: expectedHostPaths\s+expression: >-\s+variables\.signIn\s+\? \{(?<signIn>[^}]+)\}").Groups["signIn"].Value;
-        Assert.Contains("'native-home': '/srv/harness/native/' + variables.owner", hostPaths, StringComparison.Ordinal);
+        Assert.Contains("'native-home': variables.hostNativeRoot + '/' + variables.owner", hostPaths, StringComparison.Ordinal);
         Assert.Contains("'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'", hostPaths, StringComparison.Ordinal);
         Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(hostPaths, "':").Count);
         var scratch = System.Text.RegularExpressions.Regex.Match(policy, @"- name: memoryVolumes\s+expression: ""variables\.signIn \? \{(?<signIn>[^}]+)\}").Groups["signIn"].Value;

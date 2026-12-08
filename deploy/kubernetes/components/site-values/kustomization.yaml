@@ -1,0 +1,443 @@
+# Writes a site's scalar values into the base. A site overlay generates the ConfigMap harness-site from its
+# site.env, marked config.kubernetes.io/local-config so it is never applied, and lists this component. Each
+# entry is one site.env key and every field it fills, so fields that must agree (an image and the admission
+# policy that pins it, the storage node and its helper) cannot drift apart. A missing key or field fails the render.
+#
+# Admission-policy CEL takes a value through a policy variable whose whole expression is a quoted string literal,
+# "'SITE-VALUE-REQUIRED'": the delimiter option replaces what is between the quotes, so site.env carries the
+# plain value. Variable-length lists (CIDR denies) and site-only objects are the overlay's own.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+replacements:
+  # Images.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.SERVER_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=migrate-schema].image
+          - spec.template.spec.initContainers.[name=initialize-workspace-permissions].image
+          - spec.template.spec.containers.[name=server].image
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.ROTATOR_IMAGE
+    targets:
+      - select:
+          kind: CronJob
+          name: harness-root-rotator
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=rotator].image
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.WEB_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-web
+        fieldPaths:
+          - spec.template.spec.containers.[name=web].image
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.COMPANION_PROXY_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-companion-proxy
+        fieldPaths:
+          - spec.template.spec.containers.[name=proxy].image
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.STORAGE_HELPER_IMAGE
+    targets:
+      - select:
+          kind: DaemonSet
+          name: harness-storage-helper
+        fieldPaths:
+          - spec.template.spec.containers.[name=storage-helper].image
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.EXEC_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__ExecutionImage].value
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=execImage].expression
+        options:
+          delimiter: "'"
+          index: 1
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.NATIVE_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__NativeImage].value
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=nativeImage].expression
+        options:
+          delimiter: "'"
+          index: 1
+  # The source commit each release stamps on its workloads (the server reads its own as Harness__SourceCommit).
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.SERVER_SOURCE_COMMIT
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - metadata.annotations.[harness.openclaw.dev/source-commit]
+          - spec.template.metadata.annotations.[harness.openclaw.dev/source-commit]
+      - select:
+          kind: Service
+          name: server
+        fieldPaths:
+          - metadata.annotations.[harness.openclaw.dev/source-commit]
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.WEB_SOURCE_COMMIT
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-web
+        fieldPaths:
+          - metadata.annotations.[harness.openclaw.dev/source-commit]
+          - spec.template.metadata.annotations.[harness.openclaw.dev/source-commit]
+      - select:
+          kind: Service
+          name: harness-web
+        fieldPaths:
+          - metadata.annotations.[harness.openclaw.dev/source-commit]
+  # The storage node, where owner Pods, the storage-mount helper and the server run, and its host directories.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.STORAGE_NODE
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__Node].value
+      - select:
+          kind: DaemonSet
+          name: harness-storage-helper
+        fieldPaths:
+          - spec.template.spec.nodeSelector.[kubernetes.io/hostname]
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=storageNode].expression
+        options:
+          delimiter: "'"
+          index: 1
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.HOST_WORKSPACE_ROOT
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__HostWorkspaceRoot].value
+      - select:
+          kind: DaemonSet
+          name: harness-storage-helper
+        fieldPaths:
+          - spec.template.spec.volumes.[name=workspaces].hostPath.path
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=hostWorkspaceRoot].expression
+        options:
+          delimiter: "'"
+          index: 1
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.HOST_NATIVE_ROOT
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__HostNativeRoot].value
+          - spec.template.spec.volumes.[name=native-state].hostPath.path
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=hostNativeRoot].expression
+        options:
+          delimiter: "'"
+          index: 1
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.HOST_TOOLS_ROOT
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Execution__HostToolsRoot].value
+      - select:
+          kind: ValidatingAdmissionPolicy
+          name: harness-owner-pods
+        fieldPaths:
+          - spec.variables.[name=hostToolsRoot].expression
+        options:
+          delimiter: "'"
+          index: 1
+  # Remote project storage: the networks shares may not be in, and the cluster's node addresses.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.CLUSTER_NETWORKS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=ProjectStorage__DeniedNetworks].value
+      - select:
+          kind: DaemonSet
+          name: harness-storage-helper
+        fieldPaths:
+          - spec.template.spec.containers.[name=storage-helper].env.[name=HARNESS_STORAGE_DENIED_NETWORKS].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.NODE_ADDRESSES
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=ProjectStorage__NodeAddresses].value
+      - select:
+          kind: DaemonSet
+          name: harness-storage-helper
+        fieldPaths:
+          - spec.template.spec.containers.[name=storage-helper].env.[name=HARNESS_STORAGE_NODE_ADDRESSES].value
+  # The root rotator: the node it runs on, and that node's API server, by URL and by address for its network policy.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.ROTATOR_NODE
+    targets:
+      - select:
+          kind: CronJob
+          name: harness-root-rotator
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.nodeSelector.[kubernetes.io/hostname]
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.ROTATOR_API_BASE_URL
+    targets:
+      - select:
+          kind: CronJob
+          name: harness-root-rotator
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=rotator].env.[name=HARNESS_ROTATOR_API_BASE_URL].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.ROTATOR_API_ADDRESS
+    targets:
+      - select:
+          kind: CiliumNetworkPolicy
+          name: harness-root-rotator
+        fieldPaths:
+          - spec.egress.1.toCIDR.0
+        options:
+          delimiter: "/"
+          index: 0
+  # Server settings that only the site knows.
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.API_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=HttpsAutomation__ApiBaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.WEB_ADDRESS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=HttpsAutomation__ExternalAddress].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.COMPANION_ADDRESS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=HttpsAutomation__CompanionExternalAddress].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.ALLOWED_HOSTS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=ApiAccess__AllowedHosts].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.PUBLIC_ORIGIN
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Accounts__PublicOrigin].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.VOICE_ALLOWED_NETWORKS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=VoiceDevices__AllowedNetworks].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.VOICE_PLAYBACK_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=VoiceDevices__PlaybackBaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.LLAMACPP_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=LlamaCpp__BaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.LLAMACPP_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=LlamaCpp__Model].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.COMPACTION_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Compaction__BaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.COMPACTION_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Compaction__Model].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.GOAL_LEDGER_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=GoalLedger__BaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.GOAL_LEDGER_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=GoalLedger__Model].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.EMBEDDINGS_BASE_URL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Embeddings__BaseUrl].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.EMBEDDINGS_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Embeddings__Model].value
+  - source:
+      kind: ConfigMap
+      name: harness-site
+      fieldPath: data.EMBEDDINGS_DIMENSIONS
+    targets:
+      - select:
+          kind: Deployment
+          name: harness-server
+        fieldPaths:
+          - spec.template.spec.containers.[name=server].env.[name=Embeddings__Dimensions].value

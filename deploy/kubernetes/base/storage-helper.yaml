@@ -1,6 +1,6 @@
 # Storage-mount helper (docs/remote-storage.md): the only privileged Harness component.
-# It mounts per-project NFS/SMB shares at /srv/harness/workspaces/users/<owner>/projects/<project-id>
-# on k8s-wk-01 for the Harness server Pod and that owner's Pod on the same node, which see them through
+# It mounts per-project NFS/SMB shares at <workspace root>/users/<owner>/projects/<project-id>
+# on the storage node (STORAGE_NODE in the site's site.env) for the Harness server Pod and that owner's Pod on the same node, which see them through
 # HostToContainer propagation. It has no network listener, no Kubernetes API access and no
 # Service; the server reaches it over the Unix socket in /run/harness-storage on the node.
 apiVersion: v1
@@ -55,7 +55,7 @@ spec:
     spec:
       # The node holding the workspace hostPath (workspace-storage.yaml) and the server Pod.
       nodeSelector:
-        kubernetes.io/hostname: k8s-wk-01
+        kubernetes.io/hostname: SITE-VALUE-REQUIRED
       serviceAccountName: harness-storage-helper
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -67,21 +67,22 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: storage-helper
-          image: harness-storage-helper:c57acc3a7940
+          image: harness-storage-helper:SITE-VALUE-REQUIRED
           imagePullPolicy: IfNotPresent
           # The workspace root, socket, token and credential directory are the image's (its Dockerfile ENV and the
           # helper's built-in defaults); the volume mounts below place the host directories there.
           env:
             # Share servers are refused in these networks (this cluster's pod and service CIDRs),
             # besides loopback, link-local, unspecified, multicast and broadcast; must equal the
-            # server's ProjectStorage__DeniedNetworks (docs/remote-storage.md "Server addresses").
+            # server's ProjectStorage__DeniedNetworks (docs/remote-storage.md "Server addresses"): both are
+            # CLUSTER_NETWORKS in site.env, as the node addresses below are NODE_ADDRESSES.
             - name: HARNESS_STORAGE_DENIED_NETWORKS
-              value: 172.16.64.0/18,10.96.0.0/12
+              value: SITE-VALUE-REQUIRED
             # Peer cluster node LAN addresses (docs/remote-storage.md "Server addresses"). This node's
             # own addresses are derived from the helper's interfaces at mount time; listing all nodes
             # here also refuses shares that name another node.
             - name: HARNESS_STORAGE_NODE_ADDRESSES
-              value: 172.16.0.10,172.16.0.11,172.16.0.12,172.16.0.101
+              value: SITE-VALUE-REQUIRED
           resources:
             requests:
               cpu: 10m
@@ -111,7 +112,7 @@ spec:
       volumes:
         - name: workspaces
           hostPath:
-            path: /srv/harness/workspaces
+            path: SITE-VALUE-REQUIRED
             type: Directory
         - name: control
           hostPath:

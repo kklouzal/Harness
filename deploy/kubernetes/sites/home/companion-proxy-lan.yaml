@@ -1,0 +1,12 @@
+# The companion proxy's own LAN address on this cluster, from the Cilium LB IPAM pool.
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness-companion-proxy
+  namespace: harness
+  annotations:
+    # COMPANION_ADDRESS in site.env, the same as the server's HttpsAutomation__CompanionExternalAddress.
+    io.cilium/lb-ipam-ips: SITE-VALUE-REQUIRED
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local

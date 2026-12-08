@@ -88,10 +88,10 @@ public sealed class InstanceTimeZoneTests
         foreach (var refused in new[] { "..", "Europe/..", "./Europe/Berlin", "/etc/localtime", "Europe//Berlin", "Europe/Ber lin" })
             Assert.Empty(Zones(refused, "exec"));
         Assert.Contains("!e.value.split('/').exists(s, s == '.' || s == '..')",
-            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml")), StringComparison.Ordinal);
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/base/execution.yaml")), StringComparison.Ordinal);
 
         var root = Path.Combine(AppContext.BaseDirectory, "../../../../../");
-        Assert.Contains("e.name == 'HARNESS_EXEC_TIME_ZONE'", File.ReadAllText(Path.Combine(root, "deploy/kubernetes/execution.yaml")), StringComparison.Ordinal);
+        Assert.Contains("e.name == 'HARNESS_EXEC_TIME_ZONE'", File.ReadAllText(Path.Combine(root, "deploy/kubernetes/base/execution.yaml")), StringComparison.Ordinal);
         Assert.Contains($"ENV {ExecTool.TimeZoneEnvironmentVariable}={ExecTool.DefaultTimeZone}",
             File.ReadAllText(Path.Combine(root, "src/Harness.Server/Dockerfile")), StringComparison.Ordinal);
     }

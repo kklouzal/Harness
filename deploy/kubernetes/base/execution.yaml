@@ -52,9 +52,9 @@ roleRef:
 # content, so this is what stops a compromised server from mounting another owner's tree or a wider host path.
 # Any change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two, and scripts/test-admission-policy
 # runs the real templates and rejected variants through a local API server; staging does the same on the cluster (AC46).
-# The two image tags below are the release tag, rewritten with every other harness-*:<tag> by the release
-# procedure, and must equal Execution__ExecutionImage and Execution__NativeImage in server.yaml. The node
-# must equal Execution__Node there and the storage PVs' affinity.
+# The site's values (the image pair, the storage node and the host roots) are the variables whose whole expression is
+# a quoted SITE-VALUE-REQUIRED: components/site-values writes each from the same site.env entry as the matching
+# Execution__* setting in server.yaml, so the two cannot disagree. Every other expression refers to them by name.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -86,23 +86,31 @@ spec:
     - name: signIn
       expression: "variables.role == 'native-sign-in'"
     - name: execImage
-      expression: "'harness-exec-runtime:c57acc3a7940'"
+      expression: "'SITE-VALUE-REQUIRED'"
     - name: nativeImage
-      expression: "'harness-native-worker:c57acc3a7940'"
+      expression: "'SITE-VALUE-REQUIRED'"
+    - name: storageNode
+      expression: "'SITE-VALUE-REQUIRED'"
+    - name: hostWorkspaceRoot
+      expression: "'SITE-VALUE-REQUIRED'"
+    - name: hostNativeRoot
+      expression: "'SITE-VALUE-REQUIRED'"
+    - name: hostToolsRoot
+      expression: "'SITE-VALUE-REQUIRED'"
     - name: hostVolumes
       expression: "object.spec.volumes.filter(v, has(v.hostPath))"
     - name: expectedHostPaths
       expression: >-
         variables.signIn
         ? {
-          'native-home': '/srv/harness/native/' + variables.owner,
+          'native-home': variables.hostNativeRoot + '/' + variables.owner,
           'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
         }
         : {
-          'workspaces': '/srv/harness/workspaces/users/' + variables.owner,
-          'tools': '/srv/harness/tools',
+          'workspaces': variables.hostWorkspaceRoot + '/users/' + variables.owner,
+          'tools': variables.hostToolsRoot,
           'exec-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/exec',
-          'native-home': '/srv/harness/native/' + variables.owner,
+          'native-home': variables.hostNativeRoot + '/' + variables.owner,
           'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
         }
     - name: memoryVolumes
@@ -148,7 +156,7 @@ spec:
     # A false host namespace field is left out of the object, so has() is the check.
     - expression: "object.spec.shareProcessNamespace == false && !has(object.spec.hostNetwork) && !has(object.spec.hostPID) && !has(object.spec.hostIPC)"
       message: Owner Pods use separate process namespaces and no host namespaces.
-    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-wk-01' && !has(object.spec.nodeName)"
+    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == variables.storageNode && !has(object.spec.nodeName)"
       message: Owner Pods run on the storage node.
     - expression: >-
         !has(object.spec.hostAliases) && !has(object.spec.runtimeClassName) && !has(object.spec.dnsConfig)
@@ -302,15 +310,7 @@ spec:
         - host
         - remote-node
         - kube-apiserver
-    # Harness front doors, PostgreSQL and the ingress controller by their load-balancer addresses, the nodes
-    # by address, and metadata endpoints. These hold whatever an account's allowlist says.
+    # Metadata endpoints, and ahead of them each site's own Harness front doors, PostgreSQL and the nodes by
+    # address (a site overlay inserts those). These hold whatever an account's allowlist says.
     - toCIDR:
-        - 172.16.8.17/32
-        - 172.16.8.18/32
-        - 172.16.8.19/32
-        - 172.16.8.20/32
-        - 172.16.0.10/32
-        - 172.16.0.11/32
-        - 172.16.0.12/32
-        - 172.16.0.101/32
         - 169.254.169.254/32

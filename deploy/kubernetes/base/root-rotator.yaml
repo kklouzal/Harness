@@ -569,11 +569,12 @@ spec:
             app.kubernetes.io/part-of: harness
         spec:
           restartPolicy: Never
-          # On this cluster a Pod reaches the API address of its own node only (found by a real run; the
+          # On the home cluster a Pod reaches the API address of its own node only (found by a real run; the
           # Service address has the same limit), so this runs where the address below is local. The server
-          # has the same limit, and uses the API address of its own node.
+          # has the same limit, and uses the API address of its own node. ROTATOR_NODE, ROTATOR_API_BASE_URL
+          # and ROTATOR_API_ADDRESS (the network policy below) in site.env.
           nodeSelector:
-            kubernetes.io/hostname: k8s-cp-01
+            kubernetes.io/hostname: SITE-VALUE-REQUIRED
           serviceAccountName: harness-root-rotator
           # The token exists only in this short-lived Pod, and agent commands never see it. Its own
           # projection, because Kubernetes extends a default mount's token to a year: this one dies with
@@ -599,7 +600,7 @@ spec:
                             fieldPath: metadata.namespace
           containers:
             - name: rotator
-              image: harness-server:c57acc3a7940
+              image: harness-server:SITE-VALUE-REQUIRED
               imagePullPolicy: IfNotPresent
               volumeMounts:
                 - name: api-access
@@ -609,7 +610,7 @@ spec:
                 - --harness-root-rotator
               env:
                 - name: HARNESS_ROTATOR_API_BASE_URL
-                  value: https://172.16.0.10:6443/
+                  value: SITE-VALUE-REQUIRED
                 - name: DOTNET_EnableDiagnostics
                   value: "0"
               resources:
@@ -653,7 +654,7 @@ spec:
     - toEntities:
         - kube-apiserver
     - toCIDR:
-        - 172.16.0.10/32
+        - SITE-VALUE-REQUIRED/32
       toPorts:
         - ports:
             - port: "6443"

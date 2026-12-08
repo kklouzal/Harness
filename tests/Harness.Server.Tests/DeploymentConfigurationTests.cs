@@ -9,7 +9,7 @@ namespace Harness.Server.Tests;
 public sealed class DeploymentConfigurationTests
 {
     [Theory]
-    [InlineData("deploy/kubernetes/server.yaml", "name: initialize-workspace-permissions", "resources:")]
+    [InlineData("deploy/kubernetes/base/server.yaml", "name: initialize-workspace-permissions", "resources:")]
     public async Task InitEntropyPipelineCannotMaskItsProducerFailure(string file, string start, string end)
     {
         var source = File.ReadAllText(Path.Combine(RepositoryRoot, file));
@@ -116,7 +116,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void KubernetesServerUsesDedicatedEmbeddingEndpointAndIdentity()
     {
-        var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var yaml = Home("Deployment", "harness-server");
 
         Assert.Matches(@"(?s)name: Embeddings__BaseUrl\s+value: http://192\.168\.1\.250:18081/", yaml);
         Assert.Matches(@"(?s)name: Embeddings__Model\s+value: embeddinggemma2", yaml);
@@ -128,7 +128,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void KubernetesServerFollowsTheNodeTimeZone()
     {
-        var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/base/server.yaml"));
         var server = yaml[yaml.IndexOf("        - name: server\n", StringComparison.Ordinal)..];
 
         Assert.Matches(@"name: TZ\s+value: /etc/harness/localtime\n", server);
@@ -191,7 +191,7 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches("(?s)name = \"exec\".*?requests = new \\{ cpu = \"50m\", memory = ExecutionMemoryRequest \\},\\s*limits = new \\{ cpu = \"2\", memory = ExecutionMemoryLimit \\}", template);
         // The admission policy pins the same limit.
         Assert.Equal(("2Gi", "5Gi"), (OwnerPodTemplate.ExecutionMemoryRequest, OwnerPodTemplate.ExecutionMemoryLimit));
-        var policy = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/execution.yaml"));
+        var policy = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/base/execution.yaml"));
         Assert.Contains("limits['memory'] == '5Gi'", policy, StringComparison.Ordinal);
         Assert.Contains("requests['memory'] == '2Gi'", policy, StringComparison.Ordinal);
         Assert.Contains(
@@ -252,7 +252,7 @@ public sealed class DeploymentConfigurationTests
     public void KubernetesPersistentStorageHasUniformDeploymentProvenance()
     {
         var yaml = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
+            RepositoryRoot, "deploy/kubernetes/sites/home/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
         Assert.Equal(8, resources.Length);
@@ -286,11 +286,11 @@ public sealed class DeploymentConfigurationTests
     public void ManagedHttpsUsesCertManagerWithServerOnlyLeastPrivilegeCredentials()
     {
         var deployment = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+            RepositoryRoot, "deploy/kubernetes/base/server.yaml"));
         var rbac = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/tls-automation-rbac.yaml"));
+            RepositoryRoot, "deploy/kubernetes/base/tls-automation-rbac.yaml"));
         var kustomization = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/kustomization.yaml"));
+            RepositoryRoot, "deploy/kubernetes/base/kustomization.yaml"));
 
         Assert.Contains("serviceAccountName: harness-server", deployment, StringComparison.Ordinal);
         Assert.Contains("automountServiceAccountToken: false", deployment, StringComparison.Ordinal);
@@ -308,7 +308,7 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("- harness-local-ca", rbac, StringComparison.Ordinal);
         Assert.Contains("- harness-tls", rbac, StringComparison.Ordinal);
         Assert.DoesNotContain("secrets", rbac, StringComparison.OrdinalIgnoreCase);
-        Assert.False(File.Exists(Path.Combine(RepositoryRoot, "deploy/kubernetes/ingress.yaml")));
+        Assert.False(File.Exists(Path.Combine(RepositoryRoot, "deploy/kubernetes/base/ingress.yaml")));
     }
 
     [Fact]
@@ -316,7 +316,7 @@ public sealed class DeploymentConfigurationTests
     {
         var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
         var kubernetes = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+            RepositoryRoot, "deploy/kubernetes/base/server.yaml"));
         var dockerfile = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.Server/Dockerfile"));
         var package = File.ReadAllText(Path.Combine(
@@ -438,7 +438,7 @@ public sealed class DeploymentConfigurationTests
         var server = dockerfile.Split(" AS final", StringSplitOptions.None)[1];
         foreach (var gone in new[] { "/usr/local/bin/codex", "/usr/local/bin/claude", "CODEX_HOME", "var/lib/harness/codex", "var/lib/harness/claude" })
             Assert.DoesNotContain(gone, server, StringComparison.Ordinal);
-        foreach (var file in new[] { "compose.yaml", "deploy/kubernetes/server.yaml", "deploy/kubernetes/workspace-storage.yaml" })
+        foreach (var file in new[] { "compose.yaml", "deploy/kubernetes/base/server.yaml", "deploy/kubernetes/sites/home/workspace-storage.yaml" })
         {
             var text = File.ReadAllText(Path.Combine(RepositoryRoot, file));
             foreach (var gone in new[] { "CODEX_HOME", "Codex__", "ClaudeCode__", "codex-home", "claude-home", "codex-data", "claude-data", "/srv/harness/codex", "/srv/harness/claude" })
@@ -454,10 +454,13 @@ public sealed class DeploymentConfigurationTests
     public void RemoteProjectStorageConfinesPrivilegeToTheHelperAndPropagatesMountsToBothContainers()
     {
         string Read(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes", file));
-        var server = Read("server.yaml");
-        var helper = Read("storage-helper.yaml");
-        var workerStorage = Read("worker-storage.yaml");
-        var kustomization = Read("kustomization.yaml");
+        var server = Read("base/server.yaml");
+        var helper = Read("base/storage-helper.yaml");
+        var workerStorage = Read("sites/home/worker-storage.yaml");
+        var kustomization = Read("base/kustomization.yaml");
+        var homeKustomization = Read("sites/home/kustomization.yaml");
+        var renderedServer = Home("Deployment", "harness-server");
+        var renderedHelper = Home("DaemonSet", "harness-storage-helper");
         string Section(string start, string end) => server[server.IndexOf(start, StringComparison.Ordinal)..server.IndexOf(end, StringComparison.Ordinal)];
         var init = Section("- name: initialize-workspace-permissions", "      containers:");
         var core = Section("        - name: server\n", "      securityContext:\n        fsGroup");
@@ -478,7 +481,7 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("storage-credentials", execution, StringComparison.Ordinal);
         Assert.Matches(@"name: storage-helper-control\s+hostPath:\s+path: /run/harness-storage\s+type: DirectoryOrCreate", server);
         Assert.Contains("ProjectStorage__CredentialPath", core, StringComparison.Ordinal);
-        Assert.Matches(@"(?m)^ +claimName: harness-storage-credentials-wk-01$", server);
+        Assert.Matches(@"(?m)^ +claimName: harness-storage-credentials-wk-01$", renderedServer);
         Assert.Contains("path: /srv/harness/storage-credentials", workerStorage, StringComparison.Ordinal);
 
         // The helper is the only privileged component: its own namespace, host network (mounts
@@ -491,19 +494,19 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("containerPort", helper, StringComparison.Ordinal);
         Assert.DoesNotContain("RoleBinding", helper, StringComparison.Ordinal);
         Assert.Equal(2, Regex.Matches(helper, "automountServiceAccountToken: false").Count);
-        Assert.Contains("kubernetes.io/hostname: k8s-wk-01", helper, StringComparison.Ordinal);
+        Assert.Contains("kubernetes.io/hostname: k8s-wk-01", renderedHelper, StringComparison.Ordinal);
         Assert.Contains("hostNetwork: true", helper, StringComparison.Ordinal);
         Assert.Contains("privileged: true", helper, StringComparison.Ordinal);
         Assert.Contains("readOnlyRootFilesystem: true", helper, StringComparison.Ordinal);
         Assert.Matches(@"name: workspaces\s+mountPath: /srv/harness/workspaces\s+mountPropagation: Bidirectional", helper);
-        Assert.Matches(@"name: workspaces\s+hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\n", helper);
-        Assert.Contains("path: /srv/harness/workspaces", workerStorage, StringComparison.Ordinal);
+        Assert.Matches(@"name: workspaces\s+hostPath:\s+path: \S+\s+type: Directory\n", helper);
+        Assert.Matches(@"hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\s+name: workspaces\n", renderedHelper);
+        Assert.Matches(@"hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\n", Home("PersistentVolume", "harness-workspaces-wk-01"));
         Assert.Matches(@"name: credentials\s+emptyDir:\s+medium: Memory", helper);
-        var image = Regex.Match(server, @"image: harness-server:(?<tag>\S+)").Groups["tag"].Value;
-        Assert.Contains($"image: harness-storage-helper:{image}", helper, StringComparison.Ordinal);
+        Assert.Matches(@"image: harness-storage-helper:[0-9a-f]{12}\n", renderedHelper);
         Assert.Contains("- storage-helper.yaml", kustomization, StringComparison.Ordinal);
-        Assert.Contains("- storage-credentials.yaml", kustomization, StringComparison.Ordinal);
-        Assert.Contains("- worker-storage.yaml", kustomization, StringComparison.Ordinal);
+        Assert.Contains("- storage-credentials.yaml", homeKustomization, StringComparison.Ordinal);
+        Assert.Contains("- worker-storage.yaml", homeKustomization, StringComparison.Ordinal);
 
         var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.StorageHelper/Dockerfile"));
         Assert.Contains("nfs-common cifs-utils", dockerfile, StringComparison.Ordinal);
@@ -525,7 +528,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void UpstreamCredentialKeyIsAnOptionalServerOnlyReadOnlySecret()
     {
-        var kubernetes = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var kubernetes = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/base/server.yaml"));
         Assert.Matches(@"(?s)name: Upstream__CredentialKeyPath\s+value: /var/lib/harness/upstream-key/credential-key", kubernetes);
         Assert.Matches(@"(?s)- name: upstream-credential-key\s+secret:\s+secretName: harness-upstream-credential-key\s+optional: true\s+defaultMode: 288", kubernetes);
         // Mounted once, read-only, and only in the server container (never the execution sidecar).
@@ -540,7 +543,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void NoDeploymentConfiguresATrustedLanIdentity()
     {
-        foreach (var file in new[] { "deploy/kubernetes/server.yaml", "compose.yaml" })
+        foreach (var file in new[] { "deploy/kubernetes/base/server.yaml", "compose.yaml" })
         {
             var text = File.ReadAllText(Path.Combine(RepositoryRoot, file));
             Assert.DoesNotContain("TrustedLan", text, StringComparison.Ordinal);
@@ -552,10 +555,12 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void OwnerPodsReplaceTheSidecarAndEveryManifestAgrees()
     {
-        var server = Deploy("kubernetes/server.yaml");
-        var execution = Deploy("kubernetes/execution.yaml");
+        var server = Deploy("kubernetes/base/server.yaml");
+        var execution = Deploy("kubernetes/base/execution.yaml");
+        var renderedServer = Home("Deployment", "harness-server");
+        var renderedPolicy = Home("ValidatingAdmissionPolicy", "harness-owner-pods");
         var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
-        string Value(string name) => Assert.Single(Regex.Matches(server, $@"(?m)^\s+- name: {name}\r?\n\s+value: (.+)$")).Groups[1].Value.TrimEnd();
+        string Value(string name) => EnvironmentValue(renderedServer, name);
 
         Assert.DoesNotContain("name: exec-runtime", server, StringComparison.Ordinal);
         Assert.DoesNotContain("exec-control", server, StringComparison.Ordinal);
@@ -564,49 +569,50 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("ExecutionRuntime__", server, StringComparison.Ordinal);
         Assert.DoesNotContain("IMAGE_TAG", execution, StringComparison.Ordinal);
         Assert.DoesNotContain("STORAGE_NODE", execution, StringComparison.Ordinal);
-        Assert.Contains("- execution.yaml", Deploy("kubernetes/kustomization.yaml"), StringComparison.Ordinal);
+        Assert.Contains("- execution.yaml", Deploy("kubernetes/base/kustomization.yaml"), StringComparison.Ordinal);
 
-        // One release tag, rewritten with every other harness-*:<tag>, and what the admission policy pins.
-        var tag = Regex.Match(server, @"image: harness-server:(?<tag>\S+)").Groups["tag"].Value;
-        Assert.Equal($"harness-exec-runtime:{tag}", Value("Execution__ExecutionImage"));
-        Assert.Equal($"harness-native-worker:{tag}", Value("Execution__NativeImage"));
-        Assert.Contains($"'harness-exec-runtime:{tag}'", execution, StringComparison.Ordinal);
-        Assert.Contains($"'harness-native-worker:{tag}'", execution, StringComparison.Ordinal);
+        // The image pair the server is told to run is exactly what the admission policy pins (one site.env entry each).
+        Assert.Matches(@"^harness-exec-runtime:[0-9a-f]{12}$", Value("Execution__ExecutionImage"));
+        Assert.Matches(@"^harness-native-worker:[0-9a-f]{12}$", Value("Execution__NativeImage"));
+        Assert.Equal(Value("Execution__ExecutionImage"), PolicyVariable(renderedPolicy, "execImage"));
+        Assert.Equal(Value("Execution__NativeImage"), PolicyVariable(renderedPolicy, "nativeImage"));
+        Assert.Contains("variables.nativeContainer[0].image == variables.nativeImage", execution, StringComparison.Ordinal);
+        Assert.Contains("variables.execContainer[0].image == variables.execImage", execution, StringComparison.Ordinal);
         Assert.Equal("harness-execution", Value("Execution__Namespace"));
         var node = Value("Execution__Node");
-        Assert.Contains($"== '{node}'", execution, StringComparison.Ordinal);
-        Assert.Contains($"kubernetes.io/hostname: {node}", Deploy("kubernetes/storage-helper.yaml"), StringComparison.Ordinal);
-        foreach (var file in new[] { "kubernetes/workspace-storage.yaml", "kubernetes/storage-credentials.yaml" })
+        Assert.Equal(node, PolicyVariable(renderedPolicy, "storageNode"));
+        Assert.Contains("object.spec.nodeSelector['kubernetes.io/hostname'] == variables.storageNode", execution, StringComparison.Ordinal);
+        Assert.Contains($"kubernetes.io/hostname: {node}", Home("DaemonSet", "harness-storage-helper"), StringComparison.Ordinal);
+        foreach (var file in new[] { "kubernetes/sites/home/workspace-storage.yaml", "kubernetes/sites/home/storage-credentials.yaml" })
         {
             var retainedStorage = Deploy(file);
             Assert.DoesNotContain("DirectoryOrCreate", retainedStorage, StringComparison.Ordinal);
             Assert.DoesNotContain("k8s-cp-01", retainedStorage, StringComparison.Ordinal);
             Assert.Contains("- k8s-cp-03", retainedStorage, StringComparison.Ordinal);
         }
-        var storage = Deploy("kubernetes/worker-storage.yaml").Split("\n---\n", StringSplitOptions.TrimEntries);
-        var claims = Regex.Matches(server, @"(?m)^ +claimName: ([a-z0-9-]+)$");
+        Assert.Equal(10, Deploy("kubernetes/sites/home/worker-storage.yaml").Split("\n---\n", StringSplitOptions.TrimEntries).Length);
+        var claims = Regex.Matches(renderedServer, @"(?m)^ +claimName: ([a-z0-9-]+)$");
         Assert.Equal(5, claims.Count);
-        Assert.Equal(2 * claims.Count, storage.Length);
         foreach (Match match in claims)
         {
             var claim = match.Groups[1].Value;
             Assert.EndsWith("-wk-01", claim, StringComparison.Ordinal);
-            var name = $@"(?m)^  name: {Regex.Escape(claim)}$";
-            var volume = Assert.Single(storage, item => item.Contains("kind: PersistentVolume\n", StringComparison.Ordinal)
-                && Regex.IsMatch(item, name));
-            var claimResource = Assert.Single(storage, item => item.Contains("kind: PersistentVolumeClaim\n", StringComparison.Ordinal)
-                && Regex.IsMatch(item, name));
+            var volume = Home("PersistentVolume", claim);
+            var claimResource = Home("PersistentVolumeClaim", claim);
             Assert.Contains($"- {node}", volume, StringComparison.Ordinal);
             Assert.Contains("type: Directory\n", volume, StringComparison.Ordinal);
             Assert.Contains("persistentVolumeReclaimPolicy: Retain", volume, StringComparison.Ordinal);
             Assert.Contains($"volumeName: {claim}", claimResource, StringComparison.Ordinal);
         }
         // The admission policy names the same host paths the server is told to use.
-        Assert.Contains($"'{Value("Execution__HostWorkspaceRoot")}/users/' + variables.owner", execution, StringComparison.Ordinal);
-        Assert.Contains($"'{Value("Execution__HostToolsRoot")}'", execution, StringComparison.Ordinal);
-        Assert.Contains($"'{Value("Execution__HostNativeRoot")}/' + variables.owner", execution, StringComparison.Ordinal);
+        Assert.Equal(Value("Execution__HostWorkspaceRoot"), PolicyVariable(renderedPolicy, "hostWorkspaceRoot"));
+        Assert.Equal(Value("Execution__HostToolsRoot"), PolicyVariable(renderedPolicy, "hostToolsRoot"));
+        Assert.Equal(Value("Execution__HostNativeRoot"), PolicyVariable(renderedPolicy, "hostNativeRoot"));
+        Assert.Contains("variables.hostWorkspaceRoot + '/users/' + variables.owner", execution, StringComparison.Ordinal);
+        Assert.Contains("'tools': variables.hostToolsRoot", execution, StringComparison.Ordinal);
+        Assert.Contains("variables.hostNativeRoot + '/' + variables.owner", execution, StringComparison.Ordinal);
         Assert.Contains($"'{Value("Execution__HostControlRoot")}/' + variables.owner", execution, StringComparison.Ordinal);
-        Assert.Matches(@"name: native-state\s+hostPath:\s+path: /srv/harness/native\s+type: Directory\n", server);
+        Assert.Matches($@"hostPath:\s+path: {Regex.Escape(Value("Execution__HostNativeRoot"))}\s+type: Directory\s+name: native-state\n", renderedServer);
 
         // The schema has its own credentials; the serving role cannot change it.
         var migrate = server[server.IndexOf("- name: migrate-schema", StringComparison.Ordinal)..server.IndexOf("- name: initialize-workspace-permissions", StringComparison.Ordinal)];
@@ -642,6 +648,29 @@ public sealed class DeploymentConfigurationTests
 
     private static string Deploy(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy", file));
 
+    // The home site as `kubectl apply -k deploy/kubernetes/sites/home` applies it: the base with the site's values,
+    // storage and network specifics. Kustomize sorts each object's keys. Site values are asserted here, structure in the base.
+    private static readonly Lazy<string> RenderedHomeSite = new(() =>
+    {
+        var info = new ProcessStartInfo("kubectl") { RedirectStandardOutput = true, RedirectStandardError = true };
+        info.ArgumentList.Add("kustomize");
+        info.ArgumentList.Add(Path.Combine(RepositoryRoot, "deploy/kubernetes/sites/home"));
+        using var process = Process.Start(info)!;
+        var stderr = process.StandardError.ReadToEndAsync();
+        var rendered = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return process.ExitCode == 0 ? rendered : throw new InvalidOperationException($"kubectl kustomize failed: {stderr.Result}");
+    });
+
+    private static string Home(string kind, string name) => Kind(RenderedHomeSite.Value, kind, name);
+
+    private static string EnvironmentValue(string workload, string name) =>
+        Assert.Single(Regex.Matches(workload, $@"(?m)^\s+- name: {Regex.Escape(name)}\r?\n\s+value: (.+)$")).Groups[1].Value.TrimEnd();
+
+    // A site value the owner-Pod admission policy holds as a variable whose expression is one quoted string literal.
+    private static string PolicyVariable(string policy, string name) =>
+        Assert.Single(Regex.Matches(policy, $@"(?m)^  - expression: '''(?<value>[^']+)'''\n    name: {Regex.Escape(name)}$")).Groups["value"].Value;
+
     private static string[] Documents(string yaml) => Regex.Split(yaml, @"(?m)^---\s*$");
 
     private static string Kind(string yaml, string kind, string name) => Assert.Single(Documents(yaml), document =>
@@ -651,7 +680,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void TheCompanionProxyHoldsOnlyItsOwnKeyAndNeverTheOwnerKey()
     {
-        var proxy = Deploy("kubernetes/companion-proxy.yaml");
+        var proxy = Deploy("kubernetes/base/companion-proxy.yaml");
         var deployment = Kind(proxy, "Deployment", "harness-companion-proxy");
         Assert.Contains("name: harness-companion-proxy-key", deployment, StringComparison.Ordinal);
         Assert.DoesNotContain("harness-proxy-key", deployment, StringComparison.Ordinal);
@@ -661,46 +690,48 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches(@"(?s)name: trust-bundle\s+configMap:\s+name: harness-trust-bundle\s+optional: true", deployment);
         Assert.Matches(@"(?s)name: nginx-run\s+emptyDir:\s+medium: Memory", deployment);
         Assert.Contains("readOnlyRootFilesystem: true", deployment, StringComparison.Ordinal);
-        // The same image as web, running its own configuration.
-        var web = Deploy("kubernetes/web.yaml");
-        var tag = Regex.Match(web, @"image: harness-web:(\S+)").Groups[1].Value;
-        Assert.Contains($"image: harness-web:{tag}", deployment, StringComparison.Ordinal);
+        // The web image, running its own configuration.
+        var web = Deploy("kubernetes/base/web.yaml");
+        Assert.Contains("image: harness-web:", deployment, StringComparison.Ordinal);
+        Assert.Matches(@"image: harness-web:[0-9a-f]{12}\n", Home("Deployment", "harness-companion-proxy"));
         Assert.Contains("/etc/nginx/nginx-companion.conf", deployment, StringComparison.Ordinal);
         // Readiness is the plain health port and never depends on the watcher or the server.
         Assert.Matches(@"(?s)readinessProbe:\s+httpGet:\s+path: /healthz\s+port: health", deployment);
         Assert.DoesNotContain("exec:", deployment, StringComparison.Ordinal);
 
         var service = Kind(proxy, "Service", "harness-companion-proxy");
-        Assert.Contains("type: LoadBalancer", service, StringComparison.Ordinal);
-        Assert.Contains("io.cilium/lb-ipam-ips: 172.16.8.19", service, StringComparison.Ordinal);
         Assert.Matches(@"(?s)port: 443\s+targetPort: https", service);
+        // On the home site, its own LoadBalancer address.
+        var homeService = Home("Service", "harness-companion-proxy");
+        Assert.Contains("type: LoadBalancer", homeService, StringComparison.Ordinal);
+        Assert.Contains("io.cilium/lb-ipam-ips: 172.16.8.19", homeService, StringComparison.Ordinal);
 
         // The web and execution containers never see the companion key; only the server's gate does.
         Assert.DoesNotContain("harness-companion-proxy-key", web, StringComparison.Ordinal);
-        var server = Deploy("kubernetes/server.yaml");
+        var server = Deploy("kubernetes/base/server.yaml");
         var core = server[server.IndexOf("        - name: server\n", StringComparison.Ordinal)..];
         var execution = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs"));
         Assert.Matches(@"(?s)name: ApiAccess__CompanionProxyKey\s+valueFrom:\s+secretKeyRef:\s+name: harness-companion-proxy-key", core);
         Assert.DoesNotContain("harness-companion-proxy-key", execution, StringComparison.Ordinal);
         Assert.DoesNotContain("companion-tls", server, StringComparison.Ordinal);
-        Assert.Matches(@"(?s)name: ApiAccess__AllowedHosts\s+value: 172\.16\.8\.18", core);
-        Assert.Matches(@"(?s)name: HttpsAutomation__CompanionExternalAddress\s+value: 172\.16\.8\.19", core);
+        Assert.Equal("172.16.8.18", EnvironmentValue(Home("Deployment", "harness-server"), "ApiAccess__AllowedHosts"));
+        Assert.Equal("172.16.8.19", EnvironmentValue(Home("Deployment", "harness-server"), "HttpsAutomation__CompanionExternalAddress"));
     }
 
     [Fact]
     public void TheServerHasNoSecretAccessAndOnlyPublicCertificatesAreProjected()
     {
-        var rbac = Deploy("kubernetes/tls-automation-rbac.yaml");
+        var rbac = Deploy("kubernetes/base/tls-automation-rbac.yaml");
         Assert.DoesNotContain("secrets", rbac, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("pods", rbac, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("jobs", rbac, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("serviceaccounts", rbac, StringComparison.OrdinalIgnoreCase);
-        var server = Deploy("kubernetes/server.yaml");
+        var server = Deploy("kubernetes/base/server.yaml");
         Assert.Matches(@"(?s)name: harness-public-ca\s+secret:\s+secretName: harness-local-ca\s+optional: true\s+items:\s+- key: tls\.crt\s+path: ca\.crt", server);
         Assert.Matches(@"(?s)name: harness-public-device-ca\s+secret:\s+secretName: harness-device-ca\s+optional: true\s+items:\s+- key: tls\.crt\s+path: ca\.crt", server);
         Assert.DoesNotContain("tls.key", server, StringComparison.Ordinal);
         // Later generations are read-only for the server.
-        var role = Kind(Deploy("kubernetes/tls-automation-rbac.yaml"), "Role", "harness-tls-automation");
+        var role = Kind(Deploy("kubernetes/base/tls-automation-rbac.yaml"), "Role", "harness-tls-automation");
         var patchable = role[..role.IndexOf("Status of later generations", StringComparison.Ordinal)];
         Assert.DoesNotContain("-g2", patchable, StringComparison.Ordinal);
     }
@@ -708,7 +739,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void TheServerAdmissionPolicyPinsEveryKindItCanCreate()
     {
-        var policy = Deploy("kubernetes/admission-policy.yaml");
+        var policy = Deploy("kubernetes/base/admission-policy.yaml");
         var binding = Kind(policy, "ValidatingAdmissionPolicyBinding", "harness-server-certificates");
         Assert.Matches(@"validationActions:\s+- Deny", binding);
         Assert.Contains("kubernetes.io/metadata.name: harness", binding, StringComparison.Ordinal);
@@ -737,7 +768,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void TheRootRotatorHasItsOwnNarrowIdentityAndNothingOfTheServers()
     {
-        var rotator = Deploy("kubernetes/root-rotator.yaml");
+        var rotator = Deploy("kubernetes/base/root-rotator.yaml");
         var role = Kind(rotator, "Role", "harness-root-rotator");
         // Two rules touch Secrets: creating the next root's, which admission pins, and deleting retired generations' keys.
         // It reads no key, of any generation, ever.
@@ -767,7 +798,7 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("name: harness-companion-tls", secretsBinding, StringComparison.Ordinal);
         Assert.Contains("parameterNotFoundAction: Deny", secretsBinding, StringComparison.Ordinal);
         // No policy may take a built-in kind as its parameter, or fail open when its parameter is missing.
-        foreach (var manifest in Directory.EnumerateFiles(Path.Combine(RepositoryRoot, "deploy", "kubernetes"), "*.yaml"))
+        foreach (var manifest in Directory.EnumerateFiles(Path.Combine(RepositoryRoot, "deploy", "kubernetes"), "*.yaml", SearchOption.AllDirectories))
         {
             var text = File.ReadAllText(manifest);
             Assert.DoesNotContain("parameterNotFoundAction: Allow", text, StringComparison.Ordinal);
@@ -779,12 +810,14 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("concurrencyPolicy: Forbid", cronJob, StringComparison.Ordinal);
         Assert.Contains("serviceAccountName: harness-root-rotator", cronJob, StringComparison.Ordinal);
         // Its API address is reachable only from that node, as the server's is.
-        Assert.Contains("kubernetes.io/hostname: k8s-cp-01", cronJob, StringComparison.Ordinal);
+        var homeCronJob = Home("CronJob", "harness-root-rotator");
+        Assert.Contains("kubernetes.io/hostname: k8s-cp-01", homeCronJob, StringComparison.Ordinal);
         // Its token dies with the Job's deadline, rather than the year Kubernetes gives a default mount.
         Assert.Contains("automountServiceAccountToken: false", cronJob, StringComparison.Ordinal);
         Assert.Contains("expirationSeconds: 900", cronJob, StringComparison.Ordinal);
         Assert.Contains("activeDeadlineSeconds: 900", cronJob, StringComparison.Ordinal);
-        Assert.Contains("value: https://172.16.0.10:6443/", cronJob, StringComparison.Ordinal);
+        Assert.Contains("value: https://172.16.0.10:6443/", homeCronJob, StringComparison.Ordinal);
+        Assert.Contains("- 172.16.0.10/32", Home("CiliumNetworkPolicy", "harness-root-rotator"), StringComparison.Ordinal);
         Assert.Contains("- --harness-root-rotator", cronJob, StringComparison.Ordinal);
         Assert.Contains("readOnlyRootFilesystem: true", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("secretKeyRef", cronJob, StringComparison.Ordinal);
@@ -794,9 +827,9 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("HARNESS_ROTATE_NOW", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("ConnectionStrings", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("ApiAccess", cronJob, StringComparison.Ordinal);
-        var server = Deploy("kubernetes/server.yaml");
-        var image = Regex.Match(server, @"image: harness-server:(\S+)").Groups[1].Value;
-        Assert.Contains($"image: harness-server:{image}", cronJob, StringComparison.Ordinal);
+        // A mode of the server image.
+        Assert.Contains("image: harness-server:", cronJob, StringComparison.Ordinal);
+        Assert.Matches(@"image: harness-server:[0-9a-f]{12}\n", homeCronJob);
 
         var policy = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator");
         Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'", policy, StringComparison.Ordinal);
@@ -828,17 +861,21 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void NetworkPolicyKeepsTheServerPodFromTheCompanionProxyToo()
     {
-        var policy = Deploy("kubernetes/network-policy.yaml");
+        var policy = Deploy("kubernetes/base/network-policy.yaml");
         Assert.Matches(@"(?s)app\.kubernetes\.io/component: companion-proxy", policy);
-        Assert.Contains("172.16.8.19/32", policy, StringComparison.Ordinal);
-        Assert.Contains("172.16.8.17/32", policy, StringComparison.Ordinal);
-        Assert.Contains("172.16.8.18/32", policy, StringComparison.Ordinal);
+        // The home site adds its ingress controller and the three LoadBalancer addresses.
+        var home = Home("CiliumNetworkPolicy", "harness-server-egress");
+        Assert.Contains("app.kubernetes.io/component: companion-proxy", home, StringComparison.Ordinal);
+        Assert.Contains("k8s:io.kubernetes.pod.namespace: ingress-nginx", home, StringComparison.Ordinal);
+        Assert.Contains("172.16.8.19/32", home, StringComparison.Ordinal);
+        Assert.Contains("172.16.8.17/32", home, StringComparison.Ordinal);
+        Assert.Contains("172.16.8.18/32", home, StringComparison.Ordinal);
     }
 
     [Fact]
     public void TheKustomizationDeploysTheWholeBoundary()
     {
-        var kustomization = Deploy("kubernetes/kustomization.yaml");
+        var kustomization = Deploy("kubernetes/base/kustomization.yaml");
         foreach (var resource in new[] { "admission-policy.yaml", "root-rotator.yaml", "companion-proxy.yaml", "tls-automation-rbac.yaml", "network-policy.yaml" })
             Assert.Contains($"- {resource}", kustomization, StringComparison.Ordinal);
     }
@@ -866,11 +903,12 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("listen 8443 ssl;", config, StringComparison.Ordinal);
         Assert.Contains("include /run/harness-tls/tls-active.conf;", config, StringComparison.Ordinal);
 
-        var web = Deploy("kubernetes/web.yaml");
+        var web = Deploy("kubernetes/base/web.yaml");
         Assert.Matches(@"(?s)name: browser-tls\s+secret:\s+secretName: harness-tls\s+optional: true", web);
-        Assert.Matches(@"(?s)name: https\s+port: 443\s+targetPort: https", web);
+        var lan = Deploy("kubernetes/sites/home/web-lan.yaml");
+        Assert.Matches(@"(?s)name: https\s+port: 443\s+targetPort: https", lan);
         // Port 80 stays for LAN recovery.
-        Assert.Matches(@"(?s)name: harness-web-lan.*name: http\s+port: 80", web);
+        Assert.Matches(@"(?s)name: harness-web-lan.*name: http\s+port: 80", lan);
         Assert.DoesNotContain("harness-companion-tls", web, StringComparison.Ordinal);
     }
 
@@ -957,15 +995,15 @@ public sealed class DeploymentConfigurationTests
     public void TheServerManagesNoIngress()
     {
         var kubernetes = Path.Combine(RepositoryRoot, "deploy/kubernetes");
-        foreach (var path in Directory.GetFiles(kubernetes, "*.yaml"))
+        foreach (var path in Directory.GetFiles(kubernetes, "*.yaml", SearchOption.AllDirectories))
         {
             var text = File.ReadAllText(path);
             Assert.DoesNotMatch(@"(?m)^\s*-\s*ingresses\s*$", text);
             Assert.DoesNotContain("HttpsAutomation__ManageIngress", text, StringComparison.Ordinal);
             Assert.DoesNotContain("HttpsAutomation__IngressClassName", text, StringComparison.Ordinal);
         }
-        Assert.Empty(Directory.GetFiles(kubernetes, "*ingress*"));
-        Assert.Matches(@"name: HttpsAutomation__ExternalAddress\s+value: 172\.16\.8\.18", Deploy("kubernetes/server.yaml"));
+        Assert.Empty(Directory.GetFiles(kubernetes, "*ingress*", SearchOption.AllDirectories));
+        Assert.Equal("172.16.8.18", EnvironmentValue(Home("Deployment", "harness-server"), "HttpsAutomation__ExternalAddress"));
     }
 
     [Fact]
