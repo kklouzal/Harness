@@ -134,6 +134,13 @@ internal static class ProviderThinkingProfiles
             "enable_thinking", [],
             "https://github.com/kklouzal/TensorFold/blob/d393266eed97d67c47d9d98967279f63597ea9d8/deploy/gb10/gemma4-chat-template-harness-20261119-t4.jinja",
             ProviderReasoningReplayPolicy.CurrentUserTurn, true),
+        // The same with T5: returned reasoning renders as the model generated it ('<|channel>thought\n' + reasoning +
+        // '<channel|>', without the newline the earlier files add before the close), so a tool step replayed with its
+        // reasoning re-renders token for token. Renders without returned reasoning are unchanged. Same thinking contract.
+        new Definition("6e40d0624f96f98cb45c18322ff0c352a4f11d8457d38a50e098e8a8ecf723c1",
+            "enable_thinking", [],
+            "https://github.com/kklouzal/TensorFold/blob/22061d6a05c49bff4c86787beb2747f3da7cb503/deploy/gb10/gemma4-chat-template-harness-20261208-t4.jinja",
+            ProviderReasoningReplayPolicy.CurrentUserTurn, true),
         new Definition("45690185067ea25c073bff2d3e425a45ee2564d2bbf6cdf7d885e139d460b8e0",
             "thinking", [],
             "https://huggingface.co/deepseek-ai/DeepSeek-V3.1/resolve/c0781d039fb7a1ba2abc4add0bdc293e92d2b8db/tokenizer_config.json",

@@ -567,6 +567,10 @@ text before its tool calls. Its T4 successor (`-20261119-t4.jinja`, SHA256 `c9bf
 the thought channel after a user turn when thinking is on: in long multi-turn conversations the checkpoint otherwise
 opened an unnamed channel, wrote its reply inside and never closed it (an empty answer, or an unbounded channel that
 degenerated into repetition).
+Its T5 successor (`-20261208-t4.jinja`, SHA256 `6e40d062…`, same contract) renders returned reasoning as the model
+generated it, `<|channel>thought\n` + reasoning + `<channel|>`: the earlier files add a newline before the close that
+the model never writes, so a tool step replayed with its reasoning did not re-render as generated. Renders without
+returned reasoning are byte-identical.
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
