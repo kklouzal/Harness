@@ -47,7 +47,12 @@ public sealed class SchemaVersionTwentyFivePostgreSqlTests
         await using (var listening = new Npgsql.NpgsqlConnection(cs))
         {
             await listening.OpenAsync(token);
-            listening.Notification += (_, notice) => { if (notice.Payload.Contains("\"activity\"", StringComparison.Ordinal)) heard.Add(notice.Payload); };
+            // The channel is database-wide: tests running beside this one announce their own owners' runs on it.
+            listening.Notification += (_, notice) =>
+            {
+                if (notice.Payload.Contains("\"activity\"", StringComparison.Ordinal)
+                    && notice.Payload.Contains(owner.ToString(), StringComparison.Ordinal)) heard.Add(notice.Payload);
+            };
             await using (var listen = new Npgsql.NpgsqlCommand($"LISTEN {ConversationDirectory.Channel}", listening))
                 await listen.ExecuteNonQueryAsync(token);
             await using (var writer = new Npgsql.NpgsqlConnection(cs))
