@@ -38,10 +38,11 @@ public sealed class GemmaThinkingReplayTests
         Assert.Empty(namedUnknown.SupportedSelections);
     }
 
-    // GB10's derived templates (TensorFold 6fde8106, and d393266e with T4) carry Google's thinking and replay contract.
+    // GB10's derived templates (TensorFold 6fde8106, d393266e with T4, 22061d6a with T5) carry Google's thinking and replay contract.
     [Theory]
     [InlineData("gemma4-harness-20261119.jinja", "c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33", "6fde81066fbc216f6876cf77fed6078f4d7670f8")]
     [InlineData("gemma4-harness-20261119-t4.jinja", "c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539", "d393266eed97d67c47d9d98967279f63597ea9d8")]
+    [InlineData("gemma4-harness-20261208-t4.jinja", "6e40d0624f96f98cb45c18322ff0c352a4f11d8457d38a50e098e8a8ecf723c1", "22061d6a05c49bff4c86787beb2747f3da7cb503")]
     public async Task DerivedGb10TemplateKeepsGooglesThinkingContract(string fixture, string derived, string commit)
     {
         var template = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,

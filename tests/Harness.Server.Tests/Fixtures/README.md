@@ -33,6 +33,9 @@ derived copy at TensorFold `6fde81066fbc216f6876cf77fed6078f4d7670f8`
 `gemma4-harness-20261119-t4.jinja` is the same with T4 (thinking on opens the thought channel after a user turn),
 TensorFold `d393266eed97d67c47d9d98967279f63597ea9d8`, SHA256
 `c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539`; GB10's template since 2026-11-19 (second swap).
+`gemma4-harness-20261208-t4.jinja` adds T5 (returned reasoning renders as generated, without a newline before the
+channel close), TensorFold `22061d6a05c49bff4c86787beb2747f3da7cb503`, SHA256
+`6e40d0624f96f98cb45c18322ff0c352a4f11d8457d38a50e098e8a8ecf723c1`. Same rule: copy bytes exactly.
 
 ## Project-check outputs
 
