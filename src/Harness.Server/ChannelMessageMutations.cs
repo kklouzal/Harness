@@ -199,7 +199,7 @@ internal sealed class ChannelMessageMutationService(
                      && source.RunStatus is "queued" or "running")
             {
                 var prefix = ProjectContent(input.Content!, source);
-                var oldPrefix = ProjectContent(source.Content!, source);
+                var oldPrefix = ProjectContent(source.ModelContent!, source);
                 var projected = await ProjectWithinBudgetAsync(connection, transaction,
                     editRunId, oldPrefix, prefix, cancellationToken);
                 var canSteer = source.ProviderType is { } type
@@ -308,7 +308,7 @@ internal sealed class ChannelMessageMutationService(
             if (cancelled is not null)
             {
                 var deletedContent = await ProjectWithinBudgetAsync(connection, transaction,
-                    deleteRunId, ProjectContent(source.Content!, source), DeletedMarker, cancellationToken);
+                    deleteRunId, ProjectContent(source.ModelContent!, source), DeletedMarker, cancellationToken);
                 if (deletedContent is null)
                 {
                     await FinishAsync(connection, transaction, mutationId, "failed", "deletion_capacity_exceeded",
@@ -479,7 +479,7 @@ internal sealed class ChannelMessageMutationService(
                    e.native_reply_content, e.conversation_id,
                    e.native_scope_id, e.native_conversation_id,
                    e.native_thread_id, e.native_attachments::text, e.source_mutation_revision,
-                   e.sender_label, e.reply_label, h.conversation_id
+                   e.sender_label, e.reply_label, h.conversation_id, COALESCE(e.content_markup, e.content)
             FROM channel_inbound_events e
             LEFT JOIN channel_chatter_history h ON h.event_id=e.id AND h.owner_user_id=e.owner_user_id AND NOT h.retired
             WHERE e.owner_user_id=@owner AND e.account_id=@account
@@ -515,7 +515,8 @@ internal sealed class ChannelMessageMutationService(
                 null, null, reader.GetInt64(12),
                 reader.IsDBNull(13) ? null : reader.GetString(13),
                 reader.IsDBNull(14) ? null : reader.GetString(14),
-                HistoricalChatterConversationId: reader.IsDBNull(15) ? null : reader.GetGuid(15)));
+                HistoricalChatterConversationId: reader.IsDBNull(15) ? null : reader.GetGuid(15),
+                ModelContent: reader.IsDBNull(16) ? null : reader.GetString(16)));
         return result;
     }
 
@@ -858,7 +859,9 @@ internal sealed class ChannelMessageMutationService(
         // The admitted run also carries other inbound events: a combined voice turn
         // (ChannelVoiceCoalescing), whose user message no per-message rewrite can express.
         bool SharedRun = false,
-        Guid? HistoricalChatterConversationId = null);
+        Guid? HistoricalChatterConversationId = null,
+        // What the admitted user message was projected from: a voice transcript's emphasis markup, else Content.
+        string? ModelContent = null);
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {

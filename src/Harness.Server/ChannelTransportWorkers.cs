@@ -44,7 +44,14 @@ internal sealed record ChannelInboundReceipt(
     int? VoiceSpeechMilliseconds = null,
     bool RecordedModelWake = false,
     Guid? RecordedConversationId = null,
-    Guid? VoiceUnstartedOutboxId = null);
+    Guid? VoiceUnstartedOutboxId = null,
+    // Read only at admission, under the source lock: the voice transcript's emphasis markup (SpeechEmphasisMarkup).
+    string? ContentMarkup = null)
+{
+    /// <summary>The message text the model and the transcript get: the emphasis markup of a voice utterance, when it has
+    /// one, otherwise the plain content every classifier reads.</summary>
+    internal string? ModelContent => ContentMarkup ?? Content;
+}
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -133,7 +140,7 @@ internal sealed class ChannelInboxStore(
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name, native_user_name,
                 native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition,
-                voice_others_speaking, voice_speech_milliseconds, voice_unstarted_outbox_id)
+                voice_others_speaking, voice_speech_milliseconds, voice_unstarted_outbox_id, content_markup)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
@@ -142,7 +149,7 @@ internal sealed class ChannelInboxStore(
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
                 @question_id, @command_name, @user_name, @reply_user_name,
                 @binding_id, @route_generation, @connection_generation, @status, @disposition,
-                @voice_others_speaking, @voice_speech_milliseconds, @voice_unstarted_outbox_id);
+                @voice_others_speaking, @voice_speech_milliseconds, @voice_unstarted_outbox_id, @content_markup);
             """;
         var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
             new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
@@ -154,6 +161,7 @@ internal sealed class ChannelInboxStore(
                 var kept = authorized ? input : input with
                 {
                     Content = null,
+                    ContentMarkup = null,
                     RepliedTo = null,
                     Mentions = [],
                     Attachments = [],
@@ -185,6 +193,7 @@ internal sealed class ChannelInboxStore(
                 command.Parameters.AddWithValue("message_id", kept.NativeMessageId);
                 AddNullableText(command, "group_id", kept.NativeGroupId);
                 AddNullableText(command, "content", kept.Content);
+                AddNullableText(command, "content_markup", kept.ContentMarkup);
                 command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
                     (object?)kept.OccurredAt ?? DBNull.Value;
                 command.Parameters.AddWithValue("channel_mode", kept.ChannelMode);
@@ -1065,7 +1074,8 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds, conversation_id, voice_unstarted_outbox_id
+                   reply_label, created_at, disposition, disposition_detail, voice_others_speaking, voice_speech_milliseconds, conversation_id, voice_unstarted_outbox_id,
+                   content_markup
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -1097,7 +1107,7 @@ internal sealed class ChannelInboxWorker(
                 await reader.DisposeAsync();
                 return await RequeueChangedSourceAsync();
             }
-            receipt = receipt with { Content = reader.GetString(1) };
+            receipt = receipt with { Content = reader.GetString(1), ContentMarkup = reader.IsDBNull(14) ? null : reader.GetString(14) };
             senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
             replyLabel = reader.IsDBNull(6) ? null : reader.GetString(6);
             createdAt = reader.GetDateTime(7);
@@ -1215,7 +1225,7 @@ internal sealed class ChannelInboxWorker(
         var projected = ProjectContent(receipt with
         {
             // Files left out at staging are named after the text, so the model knows they were sent.
-            Content = (commandTurn?.Content ?? receipt.Content!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
+            Content = (commandTurn?.Content ?? receipt.ModelContent!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
         }, senderLabel, replyLabel);
         // The messages nobody addressed to the agent since its last turn come with the one that does, as context.
         var carriesContext = addressedOnly && commandTurn is null && receipt.QuestionId is null;
@@ -1329,7 +1339,7 @@ internal sealed class ChannelInboxWorker(
         CancellationToken cancellationToken)
     {
         var head = new ChannelVoiceCoalescing.Utterance(receipt.Id, turnRevision, receipt.NativeUserId, senderLabel,
-            receipt.Content!);
+            receipt.ModelContent!);
         var latest = await ChannelVoiceCoalescing.ReadLatestAsync(connection, transaction, route, providerPlugins,
             cancellationToken);
         var candidate = latest.Candidate;

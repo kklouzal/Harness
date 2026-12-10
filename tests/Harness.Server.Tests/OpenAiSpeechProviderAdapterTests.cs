@@ -68,6 +68,76 @@ public sealed class OpenAiSpeechProviderAdapterTests
         Assert.True(audio.CanRead);
     }
 
+    [Fact]
+    public async Task WordEmphasisAsksForScoredWordsAndMarksTheTranscript()
+    {
+        string? form = null;
+        var handler = new StubHandler(async request =>
+        {
+            form = Encoding.UTF8.GetString(await request.Content!.ReadAsByteArrayAsync());
+            return Json(HttpStatusCode.OK, """
+                {"task":"transcribe","language":"en","duration":1.5,"text":"I really need this, now.","emphasis":"scored",
+                 "words":[{"word":"I","start":0.1,"end":0.2,"emphasis":0.05},{"word":"really","start":0.2,"end":0.5,"emphasis":0.66},
+                          {"word":"need","start":0.5,"end":0.7,"emphasis":0.62},{"word":"this,","start":0.7,"end":1.0,"emphasis":0.9},
+                          {"word":"now.","start":1.1,"end":1.4,"emphasis":0.2}]}
+                """);
+        });
+        var provider = SpeechProvider(ProviderTypes.OpenAiSpeechToText, extra: new() { [SpeechEmphasisSettings.EnabledKey] = true });
+        var result = await SpeechToText(handler).TranscribeAsync(provider, new(new MemoryStream([1]), "audio/wav"), CancellationToken.None);
+
+        Assert.Contains("verbose_json", form, StringComparison.Ordinal);
+        Assert.Contains("name=\"timestamp_granularities[]\"", form, StringComparison.Ordinal);
+        Assert.Contains("name=emphasis", form, StringComparison.Ordinal);
+        Assert.Equal("I really need this, now.", result.Text);
+        Assert.Equal("I *really need *this**, now.", result.EmphasizedText);
+    }
+
+    [Theory]
+    [InlineData("no_words")]
+    [InlineData("unalignable")]
+    [InlineData("audio_too_long")]
+    public async Task UnscoredOrDisabledEmphasisLeavesThePlainTranscript(string status)
+    {
+        var words = """[{"word":"Hi","emphasis":0.99}]""";
+        var enabled = SpeechEmphasisSettings.From(SpeechProvider(ProviderTypes.OpenAiSpeechToText,
+            extra: new() { [SpeechEmphasisSettings.EnabledKey] = true }));
+        var body = JsonDocument.Parse($$"""{"text":"Hi","emphasis":"{{status}}","words":{{words}}}""").RootElement;
+        Assert.Null(OpenAiSpeechTransport.ParseTranscription(body, enabled).EmphasizedText);
+        var scored = JsonDocument.Parse($$"""{"text":"Hi","emphasis":"scored","words":{{words}}}""").RootElement;
+        Assert.Equal("**Hi**", OpenAiSpeechTransport.ParseTranscription(scored, enabled).EmphasizedText);
+        Assert.Null(OpenAiSpeechTransport.ParseTranscription(scored).EmphasizedText);
+        Assert.Null(SpeechEmphasisSettings.From(SpeechProvider(ProviderTypes.OpenAiSpeechToText)));
+    }
+
+    [Theory]
+    [InlineData("""{"text":"Hi","emphasis":"scored","words":[{"word":"Hi","emphasis":1.5}]}""")]
+    [InlineData("""{"text":"Hi","emphasis":"scored","words":[{"word":"Hi","emphasis":"high"}]}""")]
+    [InlineData("""{"text":"Hi","emphasis":"scored","words":[{"emphasis":0.5}]}""")]
+    [InlineData("""{"text":"Hi","emphasis":"scored","words":{"word":"Hi"}}""")]
+    [InlineData("""{"text":"Hi","emphasis":7,"words":[]}""")]
+    [InlineData("""{"text":"Hi","emphasis":"scored","words":[{"word":"Hi"}]}""")]
+    [InlineData("""{"text":"Hi","emphasis":"scored","emphasis":"no_words","words":[{"word":"Hi","emphasis":0.9}]}""")]
+    public void MalformedEmphasisIsAProtocolFailure(string json)
+    {
+        var enabled = new SpeechEmphasisSettings(0.6, 0.75);
+        Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiSpeechTransport.ParseTranscription(JsonDocument.Parse(json).RootElement, enabled));
+    }
+
+    [Fact]
+    public void EmphasisThresholdsDefaultAndRejectStoredValuesOutsideTheirRange()
+    {
+        ProviderConfig With(Dictionary<string, object?> fields) => SpeechProvider(ProviderTypes.OpenAiSpeechToText,
+            extra: new(fields) { [SpeechEmphasisSettings.EnabledKey] = true });
+        Assert.Equal(new SpeechEmphasisSettings(0.6, 0.75), SpeechEmphasisSettings.From(With([])));
+        Assert.Equal(new SpeechEmphasisSettings(0.5, 0.9), SpeechEmphasisSettings.From(With(new()
+            { [SpeechEmphasisSettings.EmphasisKey] = 50, [SpeechEmphasisSettings.StrongKey] = 90 })));
+        foreach (var invalid in new object[] { 0, 101, 55.5, "60" })
+            Assert.Throws<InvalidOperationException>(() => SpeechEmphasisSettings.From(With(new() { [SpeechEmphasisSettings.EmphasisKey] = invalid })));
+        Assert.Null(SpeechEmphasisSettings.From(SpeechProvider(ProviderTypes.OpenAiTextToSpeech,
+            extra: new() { [SpeechEmphasisSettings.EnabledKey] = true })));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData(" \r\n\t ")]
@@ -843,9 +913,9 @@ public sealed class OpenAiSpeechProviderAdapterTests
     }
 
     private static ProviderConfig SpeechProvider(string type, string? defaultVoice = null, bool? removeAsterisks = null,
-        bool? zonosExpression = null, bool? zonosOutputGain = null)
+        bool? zonosExpression = null, bool? zonosOutputGain = null, Dictionary<string, object?>? extra = null)
     {
-        var fields = new Dictionary<string, object?> { ["baseUrl"] = "https://speech.invalid/root/" };
+        var fields = new Dictionary<string, object?>(extra ?? []) { ["baseUrl"] = "https://speech.invalid/root/" };
         if (defaultVoice is not null) fields["defaultVoice"] = defaultVoice;
         if (removeAsterisks.HasValue) fields["removeAsterisks"] = removeAsterisks.Value;
         if (zonosExpression.HasValue) fields[OpenAiSpeechProviderConfiguration.ZonosExpressionKey] = zonosExpression.Value;

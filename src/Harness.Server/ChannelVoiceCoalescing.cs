@@ -89,7 +89,8 @@ internal static class ChannelVoiceCoalescing
             ON channel_voice_supersedes(conversation_id, created_at);
         """;
 
-    /// <summary>One utterance of a turn: its inbound event and the stored sender-label decision.</summary>
+    /// <summary>One utterance of a turn: its inbound event, the stored sender-label decision and the text the turn carries
+    /// (the emphasis markup of the transcript when it has one, ChannelInboundReceipt.ModelContent).</summary>
     internal sealed record Utterance(Guid EventId, int TurnRevision, string NativeUserId, string Label, string Content);
 
     /// <summary>
@@ -164,7 +165,8 @@ internal static class ChannelVoiceCoalescing
                    e.status='received' AND e.channel_mode='voice' AND e.content IS NOT NULL AND e.question_id IS NULL
                        AND e.native_reply_message_id IS NULL AND e.native_attachments='[]'::jsonb
                        AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending',
-                   u.id IS NOT NULL, u.display_name, e.native_user_name, {ChannelReplyAdmission.WaitingForModelSql}
+                   u.id IS NOT NULL, u.display_name, e.native_user_name, {ChannelReplyAdmission.WaitingForModelSql},
+                   COALESCE(e.content_markup, e.content)
             FROM channel_inbound_events e
             LEFT JOIN channel_allowed_users u
               ON u.binding_id=@binding AND u.owner_user_id=e.owner_user_id
@@ -214,7 +216,8 @@ internal static class ChannelVoiceCoalescing
                 ? ChannelSenderLabel.Decide(route.MultiUser, reader.IsDBNull(3) ? null : reader.GetString(3),
                     reader.IsDBNull(9) ? null : reader.GetString(9), reader.IsDBNull(8) ? null : reader.GetString(8))
                 : reader.GetString(5);
-            var utterance = new Utterance(id, reader.GetInt32(1), reader.GetString(2), label, content);
+            // The plain content decides whether the agent was called; the turn carries the emphasis markup.
+            var utterance = new Utterance(id, reader.GetInt32(1), reader.GetString(2), label, reader.GetString(11));
             remainingBytes -= ContentBytes(utterance);
             if (remainingBytes < 0) break;
             joined.Add(utterance);
@@ -368,7 +371,7 @@ internal static class ChannelVoiceCoalescing
 
         var utterances = new List<Utterance>();
         await using (var command = new NpgsqlCommand("""
-            SELECT id, turn_revision, native_user_id, content, sender_label,
+            SELECT id, turn_revision, native_user_id, COALESCE(content_markup, content), sender_label,
                    status='admitted' AND kind='message' AND channel_mode='voice'
                    AND content IS NOT NULL AND sender_label IS NOT NULL
             FROM channel_inbound_events

@@ -453,7 +453,9 @@ internal sealed class ChannelVoiceIngressWorker(
             if (transcription.Text.Length > 0)
             {
                 var utterance = (await WithKnownNamesAsync(item, roomOwner, requestToken)).Utterance;
-                contexts.Append(item.Account, item.Context!, utterance, transcription.Text, authority.ContextRoute!);
+                // The live voice context shows what the agent reads: the emphasis markup when there is any.
+                contexts.Append(item.Account, item.Context!, utterance, transcription.EmphasizedText ?? transcription.Text,
+                    authority.ContextRoute!);
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
                         utterance.EventKey, "message", "group",
@@ -462,7 +464,8 @@ internal sealed class ChannelVoiceIngressWorker(
                         utterance.NativeMessageId, null, transcription.Text,
                         utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName,
                         VoiceOthersSpeaking: utterance.OthersSpeaking,
-                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds, VoiceUnstartedOutboxId: utterance.UnstartedDeliveryId), requestToken);
+                        VoiceSpeechMilliseconds: utterance.SpeechMilliseconds, VoiceUnstartedOutboxId: utterance.UnstartedDeliveryId,
+                        ContentMarkup: transcription.EmphasizedText), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);

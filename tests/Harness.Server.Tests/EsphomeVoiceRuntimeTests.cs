@@ -58,6 +58,16 @@ public sealed class EsphomeVoiceRuntimeTests
             SELECT count(*) FROM messages WHERE conversation_id=@conversation AND role='user'
             """, ("conversation", conversation.Id)));
 
+        // An emphasis-marked transcript becomes the user message; the name check reads the plain transcript.
+        await FinishAsync(noWake);
+        var renamed = Assert.IsType<EsphomeVoiceRegistration>(await store.SaveAsync(owner.Id, deviceId,
+            EsphomeVoiceEndpoints.Normalize(request with { ContinuousListening = true, RequireAgentName = true }),
+            null, create: false, open.Revision, token));
+        var stressed = Assert.IsType<Guid>(await turns.AdmitAsync(renamed, Guid.NewGuid(), "Claudia, I really need this",
+            ambient: true, admitted.Add, token, marked: "*Claudia*, I **really** need this"));
+        Assert.Equal("*Claudia*, I **really** need this", await SchemaVersionFivePostgreSqlTests.ScalarAsync<string>(cs,
+            "SELECT content FROM messages WHERE run_id=@run AND role='user'", ("run", stressed)));
+
         Task<Guid?> AdmitAsync(EsphomeVoiceRegistration registration, string transcript, bool ambient) =>
             turns.AdmitAsync(registration, Guid.NewGuid(), transcript, ambient, admitted.Add, token);
 

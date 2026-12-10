@@ -547,7 +547,9 @@ internal sealed record ChannelInboundEnvelope(
     string? NativeUserName = null,
     bool? VoiceOthersSpeaking = null,
     int? VoiceSpeechMilliseconds = null,
-    Guid? VoiceUnstartedOutboxId = null);
+    Guid? VoiceUnstartedOutboxId = null,
+    // Harness's own speech-to-text markup of a voice utterance (SpeechEmphasisMarkup); adapters never send it.
+    string? ContentMarkup = null);
 
 /// <summary>
 /// What an adapter refused before it could deliver it (an over-long command argument, more files than a message may
@@ -614,6 +616,10 @@ internal static class ChannelInboundContract
             throw new ChannelProtocolException("Channel adapter returned invalid detected voice speech length.");
         if (input.VoiceUnstartedOutboxId is { } unstarted && (input.ChannelMode != "voice" || unstarted == Guid.Empty))
             throw new ChannelProtocolException("Channel adapter returned invalid first playback evidence.");
+        if (input.ContentMarkup is { } markup && (input.ChannelMode != "voice" || input.Kind != "message"
+                || input.Content is null || markup.Length > SpeechEmphasisMarkup.MaximumLength
+                || !SpeechEmphasisMarkup.Marks(markup, input.Content)))
+            throw new ChannelProtocolException("Voice transcript markup does not match its transcript.");
         var address = ChannelManagementValidation.ValidateNativeAddress(input.Address);
         var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             input.NativeUserId, "Native user ID");

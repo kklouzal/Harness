@@ -195,8 +195,8 @@ internal sealed class StorageGovernanceStore
                       AND receipt.projection_version=@projection_version)),
               (SELECT count(*) FROM channel_inbound_events
                 WHERE owner_user_id=@owner AND content IS NOT NULL),
-              (SELECT COALESCE(sum(octet_length(content)), 0) FROM channel_inbound_events
-                WHERE owner_user_id=@owner AND content IS NOT NULL),
+              (SELECT COALESCE(sum(octet_length(content) + COALESCE(octet_length(content_markup), 0)), 0)
+                FROM channel_inbound_events WHERE owner_user_id=@owner AND content IS NOT NULL),
               (SELECT count(*) FROM channel_inbound_events event
                 WHERE event.owner_user_id=@owner AND event.content IS NOT NULL
                   AND event.created_at < @cutoff

@@ -75,7 +75,14 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         audio.Headers.ContentType = MediaTypeHeaderValue.Parse(input.MediaType);
         form.Add(audio, "file", input.FileName);
         form.Add(new StringContent(provider.Model), "model");
-        form.Add(new StringContent("json"), "response_format");
+        // Word emphasis needs the words (verbose_json with word timings) and the provider's per-word scores.
+        var emphasis = SpeechEmphasisSettings.From(provider);
+        form.Add(new StringContent(emphasis is null ? "json" : "verbose_json"), "response_format");
+        if (emphasis is not null)
+        {
+            form.Add(new StringContent("word"), "timestamp_granularities[]");
+            form.Add(new StringContent("true"), "emphasis");
+        }
         if (input.Language is not null)
             form.Add(new StringContent(input.Language), "language");
         request.Content = form;
@@ -87,13 +94,14 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             throw new ProviderUnavailableException(
                 $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode})."
                 + GenerationProviderFailures.StatusHint(response.StatusCode));
-        if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxTranscriptionBytes)
+        var limit = emphasis is null ? ProviderSpeechContract.MaxTranscriptionBytes : ProviderSpeechContract.MaxWordTranscriptionBytes;
+        if (response.Content.Headers.ContentLength > limit)
             throw new ProviderProtocolException(
-                "Speech-to-text provider response exceeded the 64 KiB limit.");
+                $"Speech-to-text provider response exceeded the {limit / 1024} KiB limit.");
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        return ParseTranscription(document.RootElement);
+        using var document = await ReadBoundedJsonAsync(stream, limit, timeout.Token);
+        return ParseTranscription(document.RootElement, emphasis);
     }
 
     internal async Task<ProviderSpeechAudio> SynthesizeAsync(
@@ -183,9 +191,10 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 
     private static Task<JsonDocument> ReadBoundedJsonAsync(
         Stream stream,
+        int limit,
         CancellationToken cancellationToken) =>
-        ProviderHttp.ReadBoundedJsonAsync(stream, ProviderSpeechContract.MaxTranscriptionBytes,
-            static () => new ProviderProtocolException("Speech-to-text provider response exceeded the 64 KiB limit."),
+        ProviderHttp.ReadBoundedJsonAsync(stream, limit,
+            () => new ProviderProtocolException($"Speech-to-text provider response exceeded the {limit / 1024} KiB limit."),
             "Speech-to-text provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
@@ -193,7 +202,12 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
                 MaxDepth = 16
             }, cancellationToken);
 
-    internal static ProviderSpeechToTextResult ParseTranscription(JsonElement root)
+    /// <summary>
+    /// The transcription; with <paramref name="emphasis"/> also its markup, from the words' <c>emphasis</c> scores when
+    /// the provider reports <c>"emphasis": "scored"</c>. Any other status (no words, audio too long, unalignable) or a
+    /// provider without emphasis support leaves the plain transcript only.
+    /// </summary>
+    internal static ProviderSpeechToTextResult ParseTranscription(JsonElement root, SpeechEmphasisSettings? emphasis = null)
     {
         try
         {
@@ -204,8 +218,24 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             string? language = null;
             var seenText = false;
             var seenLanguage = false;
+            JsonElement? words = null;
+            string? status = null;
             foreach (var property in root.EnumerateObject())
             {
+                if (emphasis is not null && property.Name == "words")
+                {
+                    if (words is not null || property.Value.ValueKind != JsonValueKind.Array)
+                        throw new ProviderProtocolException("Speech-to-text provider returned invalid word timings.");
+                    words = property.Value;
+                    continue;
+                }
+                if (emphasis is not null && property.Name == "emphasis")
+                {
+                    if (status is not null || property.Value.ValueKind != JsonValueKind.String)
+                        throw new ProviderProtocolException("Speech-to-text provider returned an invalid emphasis status.");
+                    status = property.Value.GetString()!;
+                    continue;
+                }
                 if (property.Name == "text")
                 {
                     if (seenText || property.Value.ValueKind != JsonValueKind.String)
@@ -223,9 +253,12 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             }
             if (!seenText)
                 throw new ProviderProtocolException("Speech-to-text provider returned an invalid transcription response.");
+            var text = textValue.GetString()?.Trim() ?? string.Empty;
+            var marked = emphasis is not null && status == "scored" && words is { } scoredWords
+                ? SpeechEmphasisMarkup.Render(text, ParseWords(scoredWords), emphasis)
+                : null;
             return ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(
-                textValue.GetString()?.Trim() ?? string.Empty,
-                string.IsNullOrWhiteSpace(language) ? null : language.Trim()));
+                text, string.IsNullOrWhiteSpace(language) ? null : language.Trim(), marked));
         }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
@@ -235,10 +268,46 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
                 "Speech-to-text provider returned invalid transcription text.", exception);
         }
     }
+
+    // The words of a scored verbose_json transcription: {"word": text, "emphasis": 0..1, ...}. A scored response scores
+    // every word, so a missing score is a protocol failure. Timings and other members are not used.
+    private static List<ProviderSpeechWord> ParseWords(JsonElement words)
+    {
+        if (words.GetArrayLength() > ProviderSpeechContract.MaxTranscriptionWords)
+            throw new ProviderProtocolException("Speech-to-text provider returned too many words.");
+        var parsed = new List<ProviderSpeechWord>(words.GetArrayLength());
+        foreach (var item in words.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("word", out var word)
+                || word.ValueKind != JsonValueKind.String)
+                throw new ProviderProtocolException("Speech-to-text provider returned an invalid word.");
+            if (!item.TryGetProperty("emphasis", out var value) || value.ValueKind != JsonValueKind.Number
+                || !value.TryGetDouble(out var score) || !(score >= 0 && score <= 1))
+                throw new ProviderProtocolException("Speech-to-text provider returned an invalid word emphasis score.");
+            parsed.Add(new(word.GetString()!, score));
+        }
+        return parsed;
+    }
 }
 
 internal static class OpenAiSpeechProviderConfiguration
 {
+    internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> EmphasisFields =
+    [
+        new(SpeechEmphasisSettings.EnabledKey, "Mark emphasized words", ProviderConfigurationFieldType.Boolean,
+            HelpText: "Ask the server for per-word emphasis scores and mark stressed words in voice transcripts with " +
+                      "asterisks (*word*, and **word** for strong stress) for the agent and the chat view. Needs a server " +
+                      "that scores emphasis (the GB10 Parakeet service). Disabled by default."),
+        new(SpeechEmphasisSettings.EmphasisKey, "Emphasis threshold (%)", ProviderConfigurationFieldType.Integer,
+            HelpText: "A word is marked *word* when its emphasis score (the estimated share of listeners who would hear it " +
+                      $"as stressed) reaches this percentage. Default {SpeechEmphasisSettings.DefaultEmphasisPercent}.",
+            Minimum: 1, Maximum: 100),
+        new(SpeechEmphasisSettings.StrongKey, "Strong emphasis threshold (%)", ProviderConfigurationFieldType.Integer,
+            HelpText: "A word is marked **word** when its score reaches this percentage and the emphasis threshold. " +
+                      $"Default {SpeechEmphasisSettings.DefaultStrongPercent}.",
+            Minimum: 1, Maximum: 100),
+    ];
+
     internal const string ZonosExpressionKey = "zonosExpression";
     internal const string ZonosOutputGainKey = "zonosOutputGain";
 
@@ -278,7 +347,7 @@ internal sealed class OpenAiSpeechToTextProviderAdapter(
         ProviderTypes.OpenAiSpeechToText,
         "OpenAI-compatible speech to text",
         ProviderCapabilities.SpeechToText | ProviderCapabilities.Health,
-        [OpenAiSpeechProviderConfiguration.BaseUrl]);
+        [OpenAiSpeechProviderConfiguration.BaseUrl, .. OpenAiSpeechProviderConfiguration.EmphasisFields]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
 

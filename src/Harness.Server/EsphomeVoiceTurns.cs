@@ -30,10 +30,12 @@ internal sealed class EsphomeVoiceTurns(
         var wave = ToWave(pcm);
         CryptographicOperations.ZeroMemory(pcm);
         string transcript;
+        string? marked;
         try
         {
             using var input = new MemoryStream(wave, writable: false);
-            transcript = (await speech.TranscribeAsync(device.OwnerUserId, new(input, "audio/wav"), token)).Text.Trim();
+            var transcription = await speech.TranscribeAsync(device.OwnerUserId, new(input, "audio/wav"), token);
+            (transcript, marked) = (transcription.Text, transcription.EmphasizedText);
         }
         finally { CryptographicOperations.ZeroMemory(wave); }
         if (transcript.Length is 0 or > 8_000 || IsStop(transcript, device.StopPhrases)) return null;
@@ -41,7 +43,7 @@ internal sealed class EsphomeVoiceTurns(
         Guid? runId = null;
         try
         {
-            var admitted = await AdmitAsync(device, turnId, transcript, ambient, run => runId = run, token);
+            var admitted = await AdmitAsync(device, turnId, transcript, ambient, run => runId = run, token, marked);
             if (admitted is not { } run) return null;
             var reply = await WaitForReplyAsync(device, run, token);
             if (string.IsNullOrWhiteSpace(reply)) return null;
@@ -72,8 +74,10 @@ internal sealed class EsphomeVoiceTurns(
         }
     }
 
+    /// <param name="marked">The transcript's emphasis markup (SpeechEmphasisMarkup), which becomes the user message; the
+    /// plain <paramref name="transcript"/> is what the name check reads.</param>
     internal async Task<Guid?> AdmitAsync(EsphomeVoiceRegistration device, Guid turnId, string transcript, bool ambient,
-        Action<Guid> recordBeforeCommit, CancellationToken token)
+        Action<Guid> recordBeforeCommit, CancellationToken token, string? marked = null)
     {
         await using var db = await OwnerDb.BeginAsync(_connectionString, device.OwnerUserId, token);
         // The account lock serializes device edits. Conversation deletion takes the conversation
@@ -103,7 +107,7 @@ internal sealed class EsphomeVoiceTurns(
                 return null;
         }
         var outcome = await admission.AdmitInTransactionAsync(db.Connection, db.Transaction, device.OwnerUserId,
-            device.ConversationId, transcript, $"esphome:{device.Id:D}:{turnId:D}", null, token);
+            device.ConversationId, marked ?? transcript, $"esphome:{device.Id:D}:{turnId:D}", null, token);
         // Replays keep their existing transcript but never repeat the physical playback.
         if (outcome is not { Status: ConversationTurnAdmissionStatus.Admitted, RunId: { } run }) return null;
         await using var update = new NpgsqlCommand("""

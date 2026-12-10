@@ -201,9 +201,14 @@ internal sealed record ProviderSpeechToTextRequest(
     string? Language = null,
     string FileName = "audio.wav");
 
+/// <param name="EmphasizedText">
+/// <paramref name="Text"/> with emphasis markup (<see cref="SpeechEmphasisMarkup"/>), when the provider scored word emphasis
+/// and at least one word reached a level; null otherwise.
+/// </param>
 internal sealed record ProviderSpeechToTextResult(
     string Text,
-    string? Language = null);
+    string? Language = null,
+    string? EmphasizedText = null);
 
 internal interface IProviderSpeechToTextCapability
 {
@@ -274,6 +279,9 @@ internal static class ProviderSpeechContract
 {
     internal const int MaxAudioBytes = 25 * 1024 * 1024;
     internal const int MaxTranscriptionBytes = 64 * 1024;
+    /// <summary>A transcription with per-word timings and emphasis: about 80 bytes per word, 600 s of speech.</summary>
+    internal const int MaxWordTranscriptionBytes = 512 * 1024;
+    internal const int MaxTranscriptionWords = 10_000;
     internal const int MaxTextCharacters = 4_096;
     internal const int MaxLanguageLength = 100;
     internal const int MaxVoiceLength = 500;
@@ -313,7 +321,9 @@ internal static class ProviderSpeechContract
             || !TextBounds.IsPersistable(result.Text)
             || result.Text.Length > 20_000
             || result.Text != result.Text.Trim()
-            || !ProviderResultContract.ValidOptionalText(result.Language, MaxLanguageLength))
+            || !ProviderResultContract.ValidOptionalText(result.Language, MaxLanguageLength)
+            || result.EmphasizedText is { } marked && (marked.Length > SpeechEmphasisMarkup.MaximumLength
+                || !SpeechEmphasisMarkup.Marks(marked, result.Text)))
             throw new ProviderProtocolException("Speech provider returned an invalid transcription.");
         return result;
     }
