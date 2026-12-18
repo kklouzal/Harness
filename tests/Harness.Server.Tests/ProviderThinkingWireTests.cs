@@ -53,7 +53,6 @@ public sealed class ProviderThinkingWireTests
     [InlineData((int)ProviderReasoningReplayPolicy.Unknown, false, false)]
     [InlineData((int)ProviderReasoningReplayPolicy.Preserve, true, true)]
     [InlineData((int)ProviderReasoningReplayPolicy.CurrentUserTurn, false, true)]
-    [InlineData((int)ProviderReasoningReplayPolicy.ToolTurns, false, true)]
     public void CountingAndGenerationShareSeparateModelSpecificReasoningReplay(
         int policyValue, bool earlier, bool toolTurn)
     {

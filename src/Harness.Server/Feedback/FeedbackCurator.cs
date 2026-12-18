@@ -620,7 +620,7 @@ internal sealed class FeedbackCurator(
         try
         {
             return (await executor.GetModelSupportAsync(provider, cancellationToken)).ReplayPolicy
-                is ProviderReasoningReplayPolicy.ToolTurns or ProviderReasoningReplayPolicy.Preserve;
+                == ProviderReasoningReplayPolicy.Preserve;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested && exception is not OperationCanceledException)
         {

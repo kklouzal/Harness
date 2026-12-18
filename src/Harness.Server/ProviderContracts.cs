@@ -5,7 +5,6 @@ internal enum ProviderReasoningReplayPolicy
 {
     Unknown,
     CurrentUserTurn,
-    ToolTurns,
     Preserve
 }
 

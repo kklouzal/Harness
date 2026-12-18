@@ -1741,9 +1741,9 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     ledgerRefresh?.Request();
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
-                        replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns
+                        replayPolicy == ProviderReasoningReplayPolicy.Unknown
                             || string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent)
-                        .WithReasoningSource(replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns ? null : noticeReasoning));
+                        .WithReasoningSource(replayPolicy == ProviderReasoningReplayPolicy.Unknown ? null : noticeReasoning));
                     messages.Add(HarnessMessage.User(nonterminalNotice));
                     HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
                     continue;

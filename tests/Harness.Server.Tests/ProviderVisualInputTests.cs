@@ -45,7 +45,7 @@ public sealed class ProviderVisualInputTests
 
     private sealed class ModelSupportMetrics : IProviderPromptMetricsCapability
     {
-        internal HarnessProviderModelSupport Support { get; } = new(true, false, ProviderReasoningReplayPolicy.ToolTurns);
+        internal HarnessProviderModelSupport Support { get; } = new(true, false, ProviderReasoningReplayPolicy.CurrentUserTurn);
         internal ProviderConfig? Provider { get; private set; }
         public Task<HarnessProviderModelSupport> GetModelSupportAsync(ProviderConfig provider, CancellationToken token)
         {
