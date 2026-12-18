@@ -222,10 +222,11 @@ Harness relies on TensorFold for the following. The launcher lives with the serv
   history can be counted so compaction can reduce it. The response must carry
   `harness_tokenizer_version: 1`, the model name, `context_length` and `count`. Missing required
   counting is reported explicitly; an estimated count is not a substitute.
-- **Thinking facts for any template.** Discovery reads `capabilities.thinking_control`,
-  `preserve_reasoning` and `reasoning_replay_field`, then checks them with its own render probes. A
-  template Harness has pinned must not contradict its pin. Without these facts and without a pin,
-  explicit thinking requests fail before generation and reasoning is not replayed.
+- **Thinking facts for the loaded model.** Discovery reads the facts under `capabilities` (below)
+  and checks the advertised selections with its own render probes. Harness does not read, hash or
+  classify the chat template: the template is TensorFold's concern, and changing it changes nothing
+  in Harness unless the advertised facts change. Without these facts, explicit thinking requests
+  fail before generation (unless the provider configures a control) and reasoning is not replayed.
 - **Clean replies.** Reasoning is separated however the model writes it, and `content` and
   `reasoning_content` carry no literal Gemma channel, turn or think tokens. Harness does not
   normalize TensorFold's output.
@@ -234,12 +235,25 @@ Harness relies on TensorFold for the following. The launcher lives with the serv
 - **Schema decoding with thinking.** `response_format` applies after reasoning closes, including
   when `thinking_budget` closes it.
 
-The launcher advertises the loaded template fingerprint, thinking control, canonical
-efforts, and reasoning replay facts. Harness validates those model-specific capabilities
-rather than treating arbitrary distinct template output as proof of a supported effort.
-For the pinned Qwen3.8 Flash-Next contract, earlier `minimal`, `high`, and `max` values map to
-canonical `low`, `xhigh`, and `xhigh`; the dropdown lists the canonical choices. Counting and
-generation apply the same selected mode. Harness sends positive budgets as native
+The launcher advertises these facts in `capabilities` on each `/v1/tokenize` response; an omitted
+or invalid fact is unknown, never guessed:
+
+| Field | Type | Meaning when present | When omitted |
+|---|---|---|---|
+| `thinking_control` | `{keyword, on_value, off_value, top_level}` or `{supported: false}` | The request field that turns thinking on and off. `keyword` is `enable_thinking`, `thinking`, `enable_reasoning` or `reasoning_effort`; values are distinct JSON scalars; the required boolean `top_level` is `true` only for `reasoning_effort` with string values (sent as a request field), otherwise `false` (sent as a `chat_template_kwargs` entry). Gives the `off` and `on` choices. | No on/off control: explicit `off`/`on` requests fail. |
+| `reasoning_efforts` | array of `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | The canonical effort tiers, sent as top-level `reasoning_effort`. They replace `on` as choices (with `off` when `thinking_control` gives one). | No effort tiers. |
+| `reasoning_effort_aliases` | object, earlier spelling → canonical choice | Spellings the server still accepts (for persisted selections); they normalize to the canonical choice and are not menu choices. Keys are effort names that are not themselves choices; a key or target that does not fit voids the whole object. | Only `none` → `off`, when `off` exists. |
+| `reasoning_replay_field` | `reasoning_content` or `reasoning` | The assistant-message field that carries replayed reasoning. | Reasoning is not replayed. |
+| `preserve_reasoning` | boolean | `true`: replay reasoning from every turn; `false`: only within the current user turn. | Reasoning is not replayed. |
+| `reasoning_with_tools` | boolean | `false`: a request with tools offers only the `off` choice. | Thinking is allowed with tools. |
+| `structured_output`, `vision`, `video`, `audio` | boolean | `false` refuses JSON-schema output or that input before generation. | Not refused. |
+
+Tool support is not a TensorFold capability field: a request with tools is refused only when a
+provider's metadata says `chat_template_caps.supports_tools: false` (llama.cpp's `/props` form),
+and `chat_template_caps.supports_parallel_tool_calls: false` makes Harness send
+`parallel_tool_calls: false`. Harness validates the advertised selections with render probes
+rather than treating arbitrary distinct template output as proof of a supported effort. Counting
+and generation apply the same selected mode. Harness sends positive budgets as native
 `thinking_budget`, sends no budget for its provider default `-1` so the launch value applies, and
 sends only `enable_thinking: false` when Harness requests a zero budget.
 
@@ -537,40 +551,14 @@ bindings, and scheduled jobs request the model catalog with their selected model
 it when that model changes. Catalog reads do not change the provider's saved default model.
 Selection validation checks that model's advertised choices before saving.
 
-Local discovery uses explicit native capability metadata, exact fingerprints of supported
-pinned official templates, or a configured operator control. vLLM's optional
-`/tokenizer_info`, llama.cpp's `/props`, and the TensorFold launcher's metadata supply the
-effective template and server facts. Generation-free `/tokenize` or `/apply-template`
-checks validate declared controls; distinct output alone does not establish an effort
-contract. Unknown templates do not acquire guessed controls from a model name or a
-protocol-wide enum.
-
-The exact Google Gemma 4 template from `google/gemma-4-26B-A4B-it` revision
-`4d7ae4984b7db7de8f8457170b3f1a419ee76d52` (SHA256 `ae53464b…`) is qualified
-for its binary `enable_thinking` control and `reasoning_content` replay within
-the current user turn. This preserves thoughts between tool calls, as required
-by [Google's function-calling contract](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4#managing-thought-context-between-turns),
-while omitting thoughts from earlier user turns under that template's default
-history policy. Counting and generation use the same message projection. Other
-template bytes remain unknown unless separately qualified; a model name does
-not select this profile. Provider-default thinking and TensorFold's native
-unlimited budget remain unchanged. This integration contract does not by
-itself establish that a model will avoid repeated tool calls.
-
-The TensorFold fork's NVIDIA GB10 deployment serves a derived copy of that template since 2026-11-19 (TensorFold
-`deploy/gb10/gemma4-chat-template-harness-20261119.jinja`, SHA256 `c59098e2…`), qualified
-with the same contract. With thinking off it also prompts the empty thought channel after
-a tool result, where Google's prompts none and gemma opened a channel itself and filled it
-with stray text (shown as reasoning although thinking was off); it re-renders that channel
-in the current turn so each tool step extends the previous prompt, and renders a message's
-text before its tool calls. Its T4 successor (`-20261119-t4.jinja`, SHA256 `c9bfe97c…`, same contract) also opens
-the thought channel after a user turn when thinking is on: in long multi-turn conversations the checkpoint otherwise
-opened an unnamed channel, wrote its reply inside and never closed it (an empty answer, or an unbounded channel that
-degenerated into repetition).
-Its T5 successor (`-20261208-t4.jinja`, SHA256 `6e40d062…`, same contract) renders returned reasoning as the model
-generated it, `<|channel>thought\n` + reasoning + `<channel|>`: the earlier files add a newline before the close that
-the model never writes, so a tool step replayed with its reasoning did not re-render as generated. Renders without
-returned reasoning are byte-identical.
+Local discovery uses explicit native capability metadata (TensorFold's launcher, above; vLLM's
+optional `/tokenizer_info` `capabilities.audio`; llama.cpp's `/props` `chat_template_caps`) or a
+configured operator control. Harness never reads, fingerprints or classifies a chat template or a
+model name to decide behavior: the template is the provider's responsibility, so a provider's
+template change does not change what Harness sends. Generation-free `/v1/tokenize` checks validate
+TensorFold's declared selections; distinct output alone does not establish an effort contract.
+vLLM and llama.cpp advertise no thinking controls, so their thinking choices come only from the
+overrides below, and their reasoning is not replayed.
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.

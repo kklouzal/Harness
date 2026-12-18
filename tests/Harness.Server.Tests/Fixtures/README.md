@@ -15,28 +15,6 @@ ffmpeg -nostdin -v error -f lavfi -i color=red:size=16x16 -frames:v 1 cover.png
 ffmpeg -nostdin -v error -i video-view.mp4 -i cover.png -map 0 -map 1 -c copy -disposition:v:1 attached_pic -fflags +bitexact -flags:v +bitexact -map_metadata -1 video-view.cover.mp4
 ```
 
-## Google Gemma 4 template
-
-`gemma4-google-4d7ae498.jinja` retains the exact official
-`google/gemma-4-26B-A4B-it` template at revision
-`4d7ae4984b7db7de8f8457170b3f1a419ee76d52`, SHA256
-`ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4`.
-The pinned Hugging Face tree identifies its Git blob as
-`4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd`; the fixture matches that blob.
-This is immutable test input for the exact model-profile identity, not a runtime
-template override. Preserve its bytes, including whitespace, when copying it.
-
-`gemma4-harness-20261119.jinja` is GB10's production template since 2026-11-19, the
-derived copy at TensorFold `6fde81066fbc216f6876cf77fed6078f4d7670f8`
-(`deploy/gb10/gemma4-chat-template-harness-20261119.jinja`), SHA256
-`c59098e2887e6739a3a64aa74fd2dd5e2e98ab3fbf27937a34e0421f2f4fed33`. Same rule: copy bytes exactly.
-`gemma4-harness-20261119-t4.jinja` is the same with T4 (thinking on opens the thought channel after a user turn),
-TensorFold `d393266eed97d67c47d9d98967279f63597ea9d8`, SHA256
-`c9bfe97c9d9e90beef33adfeaea4b38ec7e6b0410c3427cca6f82874fe950539`; GB10's template since 2026-11-19 (second swap).
-`gemma4-harness-20261208-t4.jinja` adds T5 (returned reasoning renders as generated, without a newline before the
-channel close), TensorFold `22061d6a05c49bff4c86787beb2747f3da7cb503`, SHA256
-`6e40d0624f96f98cb45c18322ff0c352a4f11d8457d38a50e098e8a8ecf723c1`. Same rule: copy bytes exactly.
-
 ## Project-check outputs
 
 `project-checks/` holds unmodified output of the real tools, captured on 2026-10-28 from

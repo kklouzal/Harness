@@ -19,7 +19,7 @@ public sealed class ThinkingControlHttpFramingTests
         var control = await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken);
 
         Assert.Equal("enable_thinking", control.Keyword);
-        Assert.Equal("pinned-template:" + FlashNextHash, control.Source);
+        Assert.Equal("native-metadata", control.Source);
         Assert.Equal(11, server.Requests.Count);
         Assert.All(server.Requests, AssertValidTokenizationRequest);
         Assert.Equal(control, await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken));
@@ -69,8 +69,6 @@ public sealed class ThinkingControlHttpFramingTests
 
     private sealed record CapturedRequest(string RequestLine, bool Chunked, int? ContentLength,
         string? ContentType, int BodyBytes, JsonElement Body);
-
-    private const string FlashNextHash = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
 
     // Uses a real TCP connection: mock handlers do not exercise HttpClient's wire framing.
     // Only the fixed ASCII discovery fixture is accepted; no external service is contacted.
@@ -144,8 +142,11 @@ public sealed class ThinkingControlHttpFramingTests
                         model = "model",
                         context_length = 8192,
                         harness_tokenizer_version = 1,
-                        chat_template_sha256 = FlashNextHash,
-                        capabilities = new { reasoning_efforts = new[] { "low", "medium", "xhigh" } }
+                        capabilities = new
+                        {
+                            thinking_control = new { keyword = "enable_thinking", on_value = true, off_value = false, top_level = false },
+                            reasoning_efforts = new[] { "low", "medium", "xhigh" }
+                        }
                     }), token);
                 }
             }

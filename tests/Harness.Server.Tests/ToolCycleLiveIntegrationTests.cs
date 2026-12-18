@@ -19,7 +19,6 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
 {
     private const string Sentence = "The speech integration check is ready.";
     private const string Confirmation = "Speech check complete.";
-    private const string Template = "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         NumberHandling = JsonNumberHandling.Strict,
@@ -100,7 +99,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             var endpoint = new Endpoint(Guid.Empty, ProviderTypes.TensorFold,
                 "http://192.168.1.50:8888/v1/", "CPU boundary only", 1, default);
             var snapshot = new Snapshot(1, DateTimeOffset.UnixEpoch, "CPU boundary only", "", "", "",
-                Template, endpoint, endpoint, new RuntimeSettings(1, 1, 1, 1, 512, 512, 0));
+                endpoint, endpoint, new RuntimeSettings(1, 1, 1, 1, 512, 512, 0));
             var evidence = new Evidence(directory.FullName, snapshot, "unused");
             var content = new TrackedContent(closeFails);
             using var invoker = new HttpMessageInvoker(new RecordingHandler(evidence,
@@ -220,10 +219,9 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             Assert.Equal(speechId, (await registry.GetDefaultTextToSpeechAsync(owner.Id, deadline.Token))?.Id);
             var profile = await factory.Services.GetRequiredService<ThinkingControlDiscovery>().ResolveProfileAsync(chat, deadline.Token);
             await evidence.SaveAsync("resolved-profile.json", profile);
-            Assert.Equal(Template, profile.TemplateSha256);
             Assert.Equal("reasoning_content", profile.ReasoningReplayField);
             Assert.Equal(ProviderReasoningReplayPolicy.CurrentUserTurn, profile.ReplayPolicy);
-            Assert.True(profile.SupportsReasoningWithTools);
+            Assert.NotEqual(false, profile.SupportsReasoningWithTools);
 
             using (var response = await client.PostAsJsonAsync("/api/agents", new
             {
@@ -440,7 +438,6 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
         Assert.Equal("http://192.168.1.50:8005/", snapshot.TextToSpeech.BaseUrl);
         Assert.Equal("tts-1", snapshot.TextToSpeech.Model);
         Assert.Equal(120, snapshot.TextToSpeech.RequestTimeoutSeconds);
-        Assert.Equal(Template, snapshot.TemplateSha256);
         Assert.NotNull(snapshot.RuntimeSettings);
         Assert.True(RuntimeSettingsDefaults.IsValidReservedCompletionTokens(snapshot.RuntimeSettings.ReservedCompletionTokens));
         Assert.Equal("claudia", snapshot.TextToSpeech.Configuration.GetProperty("defaultVoice").GetString());
@@ -611,7 +608,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
     private sealed record Snapshot(int Schema, DateTimeOffset CapturedAt, string HarnessSource,
         string TensorFoldImage, string TensorFoldSource, string TensorFoldContainerId,
-        string TemplateSha256, Endpoint Chat, Endpoint TextToSpeech, RuntimeSettings RuntimeSettings);
+        Endpoint Chat, Endpoint TextToSpeech, RuntimeSettings RuntimeSettings);
     private sealed record Endpoint(Guid SourceProviderId, string Type, string BaseUrl, string Model,
         int RequestTimeoutSeconds, JsonElement Configuration);
     private sealed class CapturedSettings(RuntimeSettings settings) : IRuntimeSettingsAccessor

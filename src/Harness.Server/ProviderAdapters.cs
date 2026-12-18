@@ -144,7 +144,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             Projection: ProviderConfigurationProjection.EmbeddingDimensions),
         ProviderUsage.Field,
         new("thinkingKeyword", "Thinking control override", ProviderConfigurationFieldType.String,
-            HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank for verified model/template capability discovery. Applies to every model selected through this provider.", MaximumLength: 64),
+            HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank to use the capabilities the provider advertises (vLLM and llama.cpp advertise no thinking control). Applies to every model selected through this provider.", MaximumLength: 64),
         new("thinkingOnValue", "Thinking on value (JSON)", ProviderConfigurationFieldType.String,
             HelpText: "Required with an override. JSON scalar, e.g. true or \"high\". Used when thinking is explicitly enabled. Provider default omits explicit controls.", MaximumLength: 128),
         new("thinkingOffValue", "Thinking off value (JSON)", ProviderConfigurationFieldType.String,

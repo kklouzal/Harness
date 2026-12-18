@@ -17,10 +17,15 @@ public sealed class ThinkingControlLiveTests(ITestOutputHelper output)
             new Uri(endpoint!), model!, TimeSpan.FromSeconds(10), true, 0);
         var discovery = new ThinkingControlDiscovery(new Factory());
         var result = await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken);
-        Assert.NotNull(result.Keyword);
-        Assert.Equal("template-probe", result.Source);
+        // Only TensorFold's launcher advertises a control; a vLLM or llama.cpp template grants none.
+        if (type == ProviderTypes.TensorFold)
+        {
+            Assert.NotNull(result.Keyword);
+            Assert.Equal("native-metadata", result.Source);
+        }
+        else Assert.Null(result.Keyword);
         output.WriteLine("keyword={0}; top_level={1}; on={2}; off={3}; source={4}",
-            result.Keyword, result.IsTopLevel, result.OnValue?.ToString() ?? "unset", result.OffValue?.ToString() ?? "unset", result.Source);
+            result.Keyword ?? "none", result.IsTopLevel, result.OnValue?.ToString() ?? "unset", result.OffValue?.ToString() ?? "unset", result.Source);
     }
 
     private sealed class Factory : IHttpClientFactory
