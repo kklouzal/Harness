@@ -405,10 +405,6 @@ internal static class OpenAiChatMessageTranslator
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
-            if (thinkingProfile?.RequiresNativeHarmonyReplay == true
-                && message.Kind == HarnessMessageKind.Assistant
-                && (message.ToolCalls.Count > 1 || message.ToolCalls.Count > 0 && !string.IsNullOrEmpty(message.Content)))
-                throw new ProviderProtocolException("The native Harmony template cannot preserve grouped tool calls or visible commentary with tool calls through this chat replay interface; a native replay adapter is required.");
             var translated = Translate(message, serverOwnsMarkup);
             if (message.Kind == HarnessMessageKind.Assistant && thinkingProfile?.ReasoningReplayField is { } field
                 && HarnessReasoningReplay.Includes(messages, index, thinkingProfile.ReplayPolicy, lastUser))

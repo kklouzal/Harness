@@ -2,8 +2,8 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-// Rendering validates the effective wire control. Model support comes from
-// an explicit contract or a pinned template profile, not the render's text.
+// Rendering validates the effective wire control. Model support comes from the
+// provider's advertised contract or a configured control, not the render's text.
 internal sealed record ThinkingControl(string? Keyword, JsonElement? OnValue = null,
     JsonElement? OffValue = null, bool IsTopLevel = false, string Source = "unknown",
     ThinkingControl? OnControl = null)
@@ -388,26 +388,18 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         ["return_tokens"] = true
     };
 
+    // Only TensorFold metadata advertises selections, so only its tokenizer renders them.
     private async Task<string?> RenderAsync(ProviderConfig provider, ThinkingControl control, bool enabled,
         CancellationToken cancellationToken)
     {
         var payload = ProbePayload(provider);
-        if (provider.Type != ProviderTypes.TensorFold) payload.Remove("return_tokens");
         ThinkingControl.ApplyForPrompt(provider.Type, payload, control, enabled);
-        using var response = await SendAsync(provider, provider.Type == ProviderTypes.TensorFold
-            ? "v1/tokenize" : provider.Type == ProviderTypes.Vllm ? "tokenize" : "apply-template",
-            payload, cancellationToken);
-        if (response is null || response.RootElement.ValueKind != JsonValueKind.Object) return null;
-        if (provider.Type is ProviderTypes.Vllm or ProviderTypes.TensorFold)
-        {
-            if (!response.RootElement.TryGetProperty("tokens", out var tokens) || tokens.ValueKind != JsonValueKind.Array
-                || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number
-                    || !token.TryGetInt64(out var id) || id < 0)) return null;
-            return string.Join(',', tokens.EnumerateArray().Select(token => token.GetInt64()));
-        }
-        return response.RootElement.TryGetProperty("prompt", out var prompt)
-            && ConfigurationJson.TryReadString(prompt, out var rendered)
-            && !string.IsNullOrWhiteSpace(rendered) ? rendered : null;
+        using var response = await SendAsync(provider, "v1/tokenize", payload, cancellationToken);
+        if (response is null || response.RootElement.ValueKind != JsonValueKind.Object
+            || !response.RootElement.TryGetProperty("tokens", out var tokens) || tokens.ValueKind != JsonValueKind.Array
+            || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number
+                || !token.TryGetInt64(out var id) || id < 0)) return null;
+        return string.Join(',', tokens.EnumerateArray().Select(token => token.GetInt64()));
     }
 
     private static bool ValidTensorFoldEnvelope(ProviderConfig provider, JsonElement root) =>

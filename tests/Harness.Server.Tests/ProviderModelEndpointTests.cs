@@ -50,66 +50,33 @@ public sealed class ProviderModelEndpointTests
         Assert.Equal(["/prefix/v1/models"], handler.Paths);
     }
 
+    // The served template grants no thinking choices; an operator-configured control does, without render probes.
     [Theory]
     [InlineData(ProviderTypes.LlamaCpp)]
     [InlineData(ProviderTypes.Vllm)]
-    public async Task HttpProviders_AdvertisePinnedControlsWithStablePreparation(string providerType)
+    public async Task HttpProviders_AdvertiseConfiguredControlsWhateverTheTemplate(string providerType)
     {
-        foreach (var (template, efforts, graded) in new[]
+        foreach (var (template, configured) in new[]
         {
-            (ProviderThinkingFixtures.Qwen3Template, new[] { "off", "on" }, false),
-            (ProviderThinkingFixtures.GptOssTemplate, new[] { "low", "medium", "high" }, true)
+            (ProviderThinkingFixtures.Qwen3Template, false),
+            (ProviderThinkingFixtures.GptOssTemplate, false),
+            (ProviderThinkingFixtures.GptOssTemplate, true)
         })
         {
-            var provider = Provider(providerType);
+            var provider = Provider(providerType) with
+            {
+                ConfigurationJson = configured ? ThinkingTestConfiguration.Boolean : "{}"
+            };
             var metadataPath = providerType == ProviderTypes.Vllm ? "/prefix/tokenizer_info" : "/prefix/props";
-            var preparationPath = providerType == ProviderTypes.Vllm ? "/prefix/tokenize" : "/prefix/apply-template";
             var handler = new StubHandler(request =>
             {
                 var path = request.RequestUri!.AbsolutePath;
+                Assert.Equal(HttpMethod.Get, request.Method);
                 if (path == "/prefix/v1/models")
-                {
-                    Assert.Equal(HttpMethod.Get, request.Method);
                     return Json("{\"data\":[{\"id\":\"runtime-model\",\"max_model_len\":8192}]}");
-                }
-                if (path == metadataPath)
-                {
-                    Assert.Equal(HttpMethod.Get, request.Method);
-                    Assert.Null(request.Content);
-                    return Json(JsonSerializer.Serialize(new { chat_template = template }));
-                }
-                Assert.Equal(preparationPath, path);
-                Assert.Equal(HttpMethod.Post, request.Method);
-                using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-                var root = body.RootElement;
-                Assert.Equal("runtime-model", root.GetProperty("model").GetString());
-                Assert.Equal("user", root.GetProperty("messages")[0].GetProperty("role").GetString());
-                Assert.Equal("Reply briefly.", root.GetProperty("messages")[0].GetProperty("content").GetString());
-                Assert.True(root.GetProperty("add_generation_prompt").GetBoolean());
-                Assert.False(root.GetProperty("add_special_tokens").GetBoolean());
-                int rendering;
-                if (graded)
-                {
-                    var control = providerType == ProviderTypes.Vllm
-                        ? root.GetProperty("chat_template_kwargs") : root;
-                    var effort = control.GetProperty("reasoning_effort").GetString();
-                    Assert.Contains(effort, efforts);
-                    if (providerType == ProviderTypes.Vllm)
-                    {
-                        Assert.False(root.TryGetProperty("reasoning_effort", out _));
-                        Assert.True(control.GetProperty("enable_thinking").GetBoolean());
-                    }
-                    else Assert.False(root.TryGetProperty("chat_template_kwargs", out _));
-                    rendering = Array.IndexOf(efforts, effort) + 1;
-                }
-                else
-                {
-                    Assert.False(root.TryGetProperty("reasoning_effort", out _));
-                    rendering = root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean() ? 1 : 2;
-                }
-                return providerType == ProviderTypes.Vllm
-                    ? Json(JsonSerializer.Serialize(new { tokens = new[] { rendering } }))
-                    : Json(JsonSerializer.Serialize(new { prompt = $"render-{rendering}" }));
+                Assert.Equal(metadataPath, path);
+                Assert.Null(request.Content);
+                return Json(JsonSerializer.Serialize(new { chat_template = template }));
             });
             await using var factory = new CatalogFactory(provider, handler, new StubCodexAccountService());
             using var client = factory.CreateClient();
@@ -122,11 +89,11 @@ public sealed class ProviderModelEndpointTests
             Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("error").ValueKind);
             var model = Assert.Single(body.RootElement.GetProperty("models").EnumerateArray());
             Assert.Equal("runtime-model", model.GetProperty("id").GetString());
-            Assert.Equal(efforts, model.GetProperty("supportedReasoningEfforts").EnumerateArray().Select(value => value.GetString()));
-            if (graded) Assert.Equal(JsonValueKind.Null, model.GetProperty("reasoningEffortAliases").ValueKind);
-            else Assert.Equal("off", model.GetProperty("reasoningEffortAliases").GetProperty("none").GetString());
-            Assert.Equal(new[] { "/prefix/v1/models", metadataPath }
-                .Concat(Enumerable.Repeat(preparationPath, efforts.Length * 2)), handler.Paths);
+            Assert.Equal(configured ? ["off", "on"] : Array.Empty<string>(),
+                model.GetProperty("supportedReasoningEfforts").EnumerateArray().Select(value => value.GetString()));
+            if (configured) Assert.Equal("off", model.GetProperty("reasoningEffortAliases").GetProperty("none").GetString());
+            else Assert.Equal(JsonValueKind.Null, model.GetProperty("reasoningEffortAliases").ValueKind);
+            Assert.Equal(new[] { "/prefix/v1/models", metadataPath }, handler.Paths);
         }
     }
 

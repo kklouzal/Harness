@@ -130,11 +130,8 @@ public sealed class HarnessReasoningReplayTests
 
         Assert.Contains("aggregate UTF-8 content limit", Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Create("i", messages, tools,
             replayPolicy: ProviderReasoningReplayPolicy.Preserve)).Message);
-        foreach (var policy in new[] { ProviderReasoningReplayPolicy.CurrentUserTurn, ProviderReasoningReplayPolicy.ToolTurns })
-        {
-            var selected = HarnessTranscript.Create("i", messages, tools, replayPolicy: policy);
-            Assert.Equal("required analysis", Assert.Single(selected, message => message.ReasoningContent is not null).ReasoningContent);
-        }
+        var selected = HarnessTranscript.Create("i", messages, tools, replayPolicy: ProviderReasoningReplayPolicy.CurrentUserTurn);
+        Assert.Equal("required analysis", Assert.Single(selected, message => message.ReasoningContent is not null).ReasoningContent);
         Assert.All(HarnessTranscript.Create("i", messages, tools, replayPolicy: ProviderReasoningReplayPolicy.Unknown),
             message => Assert.Null(message.ReasoningContent));
         Assert.All(HarnessTranscript.Create("i", messages, tools, candidateUserMessage: "next",

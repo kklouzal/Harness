@@ -53,7 +53,6 @@ public sealed class ProviderThinkingWireTests
     [InlineData((int)ProviderReasoningReplayPolicy.Unknown, false, false)]
     [InlineData((int)ProviderReasoningReplayPolicy.Preserve, true, true)]
     [InlineData((int)ProviderReasoningReplayPolicy.CurrentUserTurn, false, true)]
-    [InlineData((int)ProviderReasoningReplayPolicy.ToolTurns, false, true)]
     public void CountingAndGenerationShareSeparateModelSpecificReasoningReplay(
         int policyValue, bool earlier, bool toolTurn)
     {
@@ -113,7 +112,7 @@ public sealed class ProviderThinkingWireTests
     public void TensorFoldHardZeroRequiresAnAuthoritativeOffSwitch(bool knownAlwaysThinking)
     {
         var profile = knownAlwaysThinking
-            ? ProviderThinkingProfiles.FromTemplate(ProviderThinkingFixtures.GptOssTemplate)
+            ? ProviderThinkingFixtures.TensorFold("""{"reasoning_efforts":["low","medium","high"]}""")
             : ProviderThinkingProfile.Unknown;
         var control = knownAlwaysThinking ? profile.Select("low") : ThinkingControl.Unknown;
         Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
@@ -127,8 +126,7 @@ public sealed class ProviderThinkingWireTests
     [Fact]
     public void TensorFoldHardZeroRetainsIndependentOffSwitchForConfiguredEffortAlias()
     {
-        var model = ProviderThinkingProfiles.FromTemplateFingerprint(
-            "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041");
+        var model = ProviderThinkingFixtures.TensorFold(ProviderThinkingFixtures.GradedCapabilities);
         var configured = new ThinkingControl("reasoning_effort", JsonSerializer.SerializeToElement("low"),
             JsonSerializer.SerializeToElement("none"), true, "configured");
         var profile = ProviderThinkingProfiles.Configured(configured, model);
@@ -144,25 +142,10 @@ public sealed class ProviderThinkingWireTests
             counting.RootElement.GetProperty("chat_template_kwargs")));
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void LossfulNativeHarmonyHistoryIsRejectedForCountingAndGeneration(bool commentary)
-    {
-        var calls = commentary ? new HarnessToolCall[] { new("call_1", "fixture_tool", "{}") }
-            : [new("call_1", "fixture_tool", "{}"), new("call_2", "fixture_tool", "{}")];
-        IReadOnlyList<HarnessMessage> history = [HarnessMessage.User("Synthetic task"),
-            HarnessMessage.Assistant(commentary ? "Visible commentary" : null, calls, "analysis"),
-            .. calls.Select(call => HarnessMessage.ToolResult(call.CallId, "Synthetic receipt"))];
-        var profile = ProviderThinkingProfile.Unknown with { RequiresNativeHarmonyReplay = true };
-        Assert.Throws<ProviderProtocolException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            "model", history, false, 32, tools: [], thinkingProfile: profile));
-        Assert.Throws<ProviderProtocolException>(() => OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
-            history, tools: [], thinkingProfile: profile));
-    }
-
+    // The served template, here gpt-oss's Harmony template, is the provider's concern: it neither blocks
+    // exact counting nor alters what Harness sends.
     [Fact]
-    public async Task NativeHarmonyCountingGapCannotBeReportedAsVerifiedCompatibility()
+    public async Task ServedTemplateDoesNotDecideVllmCountingCompatibility()
     {
         var genericCounts = 0;
         using var handler = new WireHandler(async request =>
@@ -175,7 +158,7 @@ public sealed class ProviderThinkingWireTests
             {
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
                 if (body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()
-                    != "Reply briefly.") genericCounts++;
+                    == "Synthetic task") genericCounts++;
                 return Json("{\"count\":10,\"tokens\":[1,2,3],\"prompt\":\"stable native fixture\"}");
             }
             throw new InvalidOperationException("Unexpected fixture protocol request.");
@@ -185,14 +168,24 @@ public sealed class ProviderThinkingWireTests
             new Uri("http://fixture.invalid/"), "synthetic-harmony", TimeSpan.FromSeconds(10), true, 0);
         var metadata = await service.GetVllmMetadataAsync(provider, TestContext.Current.CancellationToken);
         var orchestration = await service.GetVllmOrchestrationMetadataAsync(provider, TestContext.Current.CancellationToken);
-        Assert.Equal("incompatible", metadata.Compatibility.Status);
-        Assert.Equal("incompatible", orchestration.Compatibility.Status);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+        Assert.Equal("compatible", orchestration.Compatibility.Status);
         Assert.Equal(8192, metadata.Capability.ContextMaximum);
-        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountVllmPromptTokensAsync(
+        Assert.Equal(10, await service.CountVllmPromptTokensAsync(
             provider, [HarnessMessage.User("Synthetic task")], "auto", TestContext.Current.CancellationToken));
-        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountPlainVllmPromptTokensAsync(
+        Assert.Equal(10, await service.CountPlainVllmPromptTokensAsync(
             provider, [HarnessMessage.User("Synthetic task")], TestContext.Current.CancellationToken));
-        Assert.Equal(0, genericCounts);
+        Assert.Equal(2, genericCounts);
+        // Grouped calls with visible commentary are sent as they are; how the template renders them is the provider's.
+        var profile = await service.ResolveThinkingProfileAsync(provider, TestContext.Current.CancellationToken);
+        HarnessToolCall[] calls = [new("call_1", "fixture_tool", "{}"), new("call_2", "fixture_tool", "{}")];
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("synthetic-harmony",
+            [HarnessMessage.User("Synthetic task"), HarnessMessage.Assistant("Visible commentary", calls, "analysis"),
+                .. calls.Select(call => HarnessMessage.ToolResult(call.CallId, "Synthetic receipt"))],
+            false, 32, tools: [], thinkingProfile: profile));
+        var assistant = request.RootElement.GetProperty("messages")[1];
+        Assert.Equal("Visible commentary", assistant.GetProperty("content").GetString());
+        Assert.Equal(2, assistant.GetProperty("tool_calls").GetArrayLength());
     }
 
     [Fact]

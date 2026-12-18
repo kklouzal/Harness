@@ -40,8 +40,6 @@ internal sealed class OpenAiCompatibleContextService
     // Optional capability probes (runtime-system placement, props) are bounded
     // well below a generation timeout; TensorFold's probe uses the same bound.
     internal static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
-    private const string VllmNativeCountingUnavailable =
-        "This vLLM model uses native Harmony generation, which the generic tokenizer endpoint does not reproduce; exact prompt admission is unavailable.";
     private const string RuntimeProbeBaseInstruction =
         "Harness runtime-system-message capability probe base instruction.";
     private const string RuntimeProbeLateInstruction =
@@ -345,12 +343,6 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             probeTimeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            // Profile resolution shares the existing bounded probe deadline.
-            // A successful generic token response cannot attest native Harmony.
-            var profile = await thinkingDiscovery.ResolveProfileAsync(provider, probeTimeout.Token);
-            if (profile.SupportsExactChatCounting == false)
-                return new(new(ProviderContextState.Available, context),
-                    new(ProviderCompatibilityState.Incompatible, VllmNativeCountingUnavailable));
             await CountVllmPromptTokensAsync(
                 provider,
                 () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
@@ -394,11 +386,6 @@ internal sealed class OpenAiCompatibleContextService
                     "vLLM model metadata was unavailable."));
         }
 
-        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
-        if (profile.SupportsExactChatCounting == false)
-            return new(new(ProviderContextState.Available, context),
-                new(ProviderCompatibilityState.Incompatible, VllmNativeCountingUnavailable));
-
         // Orchestration exact-counts the real request immediately after metadata admission.
         // Avoid a redundant synthetic tokenize request here; that real count remains the
         // authoritative chat-template compatibility check.
@@ -416,8 +403,6 @@ internal sealed class OpenAiCompatibleContextService
         string? reasoningEffort = null)
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
-        if (profile.SupportsExactChatCounting == false)
-            throw new ProviderContextDiagnosticException(VllmNativeCountingUnavailable);
         var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
         return await CountVllmPromptTokensAsync(
             provider,
@@ -443,8 +428,6 @@ internal sealed class OpenAiCompatibleContextService
         OpenAiCompatibleRequestBuilder.ValidateModelCapabilities(profile, messages, function is not null,
             jsonSchema is not null, enableThinking is null ? ThinkingControl.Unknown
                 : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
-        if (profile.SupportsExactChatCounting == false)
-            throw new ProviderContextDiagnosticException(VllmNativeCountingUnavailable);
         return await CountVllmPromptTokensAsync(
             provider,
             () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, selectedControl, additionalFunction, profile),

@@ -774,7 +774,6 @@ internal static class HarnessReasoningReplay
             ? LastUserBoundary(messages) : -1;
         for (var index = 0; index < messages.Count; index++)
             if (messages[index] is { ReasoningContent: not null, ReasoningSource: not null } message
-                && !(policy == ProviderReasoningReplayPolicy.ToolTurns && message.ToolCalls.Count > 0)
                 && !(policy == ProviderReasoningReplayPolicy.CurrentUserTurn && index > lastUser))
                 messages[index] = message.WithoutReasoning();
     }
@@ -783,7 +782,6 @@ internal static class HarnessReasoningReplay
         int lastUserBoundary) => policy switch
         {
             ProviderReasoningReplayPolicy.Preserve => true,
-            ProviderReasoningReplayPolicy.ToolTurns => messages[index].ToolCalls.Count > 0,
             ProviderReasoningReplayPolicy.CurrentUserTurn => index > lastUserBoundary,
             ProviderReasoningReplayPolicy.Unknown => false,
             _ => throw new ArgumentOutOfRangeException(nameof(policy))
@@ -874,9 +872,6 @@ internal static class HarnessReasoningReplay
         if (policy == ProviderReasoningReplayPolicy.Preserve
             || !messages.Any(message => message.ReasoningContent is not null || message.ReasoningSource is not null)
                 && !tools.Any(tool => tool.ReasoningContent is not null || tool.ReasoningSource is not null)) return new(messages, tools);
-        var linkedAssistants = policy == ProviderReasoningReplayPolicy.ToolTurns
-            ? tools.Where(tool => tool.AssistantMessageId.HasValue).Select(tool => tool.AssistantMessageId!.Value).ToHashSet()
-            : null;
         HarnessDurableMessage? lastUser = null;
         if (policy == ProviderReasoningReplayPolicy.CurrentUserTurn && !candidateUserMessage)
         {
@@ -896,11 +891,9 @@ internal static class HarnessReasoningReplay
             && run == current && sequence > lastUser.RunSequence;
         return new(
             messages.Select(message => message.ReasoningContent is null && message.ReasoningSource is null
-                || policy == ProviderReasoningReplayPolicy.ToolTurns && linkedAssistants!.Contains(message.Id)
                 || policy == ProviderReasoningReplayPolicy.CurrentUserTurn && InCurrentTurn(message.RunId, message.RunSequence)
                 ? message : message with { ReasoningContent = null, ReasoningSource = null }).ToArray(),
             tools.Select(tool => tool.ReasoningContent is null && tool.ReasoningSource is null
-                || policy == ProviderReasoningReplayPolicy.ToolTurns
                 || policy == ProviderReasoningReplayPolicy.CurrentUserTurn && InCurrentTurn(tool.RunId, tool.RunSequence)
                 ? tool : tool with { ReasoningContent = null, ReasoningSource = null }).ToArray());
     }
