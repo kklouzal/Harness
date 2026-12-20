@@ -88,6 +88,7 @@ type AccountDraft = {
 
 type BindingDraft = {
   displayName: string
+  displayNameFromDirectory: boolean
   conversationKind: 'direct' | 'group'
   nativeScopeId: string
   nativeConversationId: string
@@ -143,6 +144,7 @@ const emptyBinding = (
   const provider = defaultProvider(providers, providerPlugins)
   return {
     displayName: '',
+    displayNameFromDirectory: false,
     conversationKind: 'group',
     nativeScopeId: '',
     nativeConversationId: '',
@@ -922,6 +924,7 @@ export function ChannelSettings({
     setBindingEditRevision(captureEditRevision(binding))
     setBindingDraft({
       displayName: binding.displayName,
+      displayNameFromDirectory: false,
       conversationKind: binding.conversationKind,
       nativeScopeId: binding.nativeScopeId ?? '',
       nativeConversationId: binding.nativeConversationId,
@@ -1272,7 +1275,9 @@ export function ChannelSettings({
       channelMode: channel.kind === 'voice' ? 'voice' : 'text',
       channelModeSourceId: channel.nativeConversationId,
       routingMode: channel.kind === 'forum' ? 'subconversation' : 'single',
-      displayName: current.displayName || channel.name,
+      // Keep a user-entered label even when it happens to equal the previous channel name.
+      ...(!current.displayName || current.displayNameFromDirectory
+        ? { displayName: channel.name, displayNameFromDirectory: true } : {}),
     }))
   }
 
@@ -1420,7 +1425,7 @@ export function ChannelSettings({
                   setSelectedAccountId(accountId)
                 })
               }}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-              <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
+              <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value, displayNameFromDirectory: false })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
               {bindingDraft.channelMode === 'text' && <label><span>Project</span><select aria-describedby="channel-binding-project-help" aria-label="Project" value={bindingDraft.projectId} onChange={(event) => setBindingProject(event.target.value)}><option value="">No project (conversation binding)</option>{bindingDraft.projectId && !projects.some((project) => project.id === bindingDraft.projectId) && <option value={bindingDraft.projectId}>{bindings.find((binding) => binding.id === editingBindingId)?.projectName ?? 'Saved project'} (unavailable)</option>}{projects.map((project) => <option disabled={!project.ready} key={project.id} value={project.id}>{project.name}{project.ready ? '' : ' (being created)'}</option>)}</select><small id="channel-binding-project-help">{projectsError ? `Projects could not be loaded (${projectsError}); the list may be incomplete. ` : ''}{bindingDraft.projectId ? bindingDraft.routingMode === 'subconversation' ? 'Coding binding: each forum post is a coding conversation of this project with its own branch and worktree. Allowed users can use /plan, /build, /undo and /pr.' : 'Coding binding: the channel is one coding conversation of this project on its own branch; /new starts a fresh branch from the default branch. Allowed users can use /plan, /build, /undo and /pr.' : 'Choose a project to make this a coding binding. Changing the project later starts fresh conversations; earlier branches are kept.'}</small></label>}
               <label><span>Agent</span><select aria-describedby="channel-binding-agent-help" aria-label="Agent" required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small id="channel-binding-agent-help">Changing the agent later starts a fresh conversation with the new agent.</small></label>
               <label><span>Provider</span><select aria-describedby={providerCatalogError ? 'channel-binding-provider-help channel-binding-provider-error' : 'channel-binding-provider-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Provider" required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small id="channel-binding-provider-help">{bindingDraft.routingMode === 'subconversation' ? 'The provider new forum posts start with. Existing posts keep their own selection.' : 'The provider this channel’s conversation uses.'}</small></label>

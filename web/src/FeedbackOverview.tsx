@@ -19,7 +19,7 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
   others: readonly FeedbackTopic[]
   busy: boolean
   onOpen: (feedbackId: string) => void
-  onAct: (path: string, body: object, method: string, done: string) => Promise<void>
+  onAct: (path: string, body: object, method: string, done: string) => Promise<boolean>
 }) {
   const [status, setStatus] = useState<TopicStatus>(topic.status)
   const [mergeFrom, setMergeFrom] = useState('')
@@ -81,25 +81,25 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
           `“${content.title}” is ${topicStatusLabel(status)}; its submissions show it.`)
       }}>
         <label htmlFor={ids.status}>Decision</label>
-        <select id={ids.status} onChange={(event) => setStatus(event.target.value as TopicStatus)} value={status}>
+        <select disabled={busy} id={ids.status} onChange={(event) => setStatus(event.target.value as TopicStatus)} value={status}>
           {TOPIC_STATUSES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select>
         <button disabled={busy || status === topic.status} type="submit">Save decision</button>
       </form>
       {others.length > 0 && <div>
         <label htmlFor={ids.merge}>Merge another topic into this one</label>
-        <select id={ids.merge} onChange={(event) => setMergeFrom(event.target.value)} value={mergeFrom}>
+        <select disabled={busy} id={ids.merge} onChange={(event) => setMergeFrom(event.target.value)} value={mergeFrom}>
           <option value="">Choose a topic</option>
           {others.map((other) => <option key={other.id} value={other.id}>{other.content.title}</option>)}
         </select>
         <ConfirmButton confirmLabel="Confirm merge" disabled={busy || mergeFrom === ''}
           message="Its submissions move into this topic, which the curator then rewrites; the other topic is retired with its history."
-          onConfirm={() => void onAct(feedbackPaths.merge(topic.id), { topicIds: [mergeFrom] }, 'POST', 'Merged; the curator rewrites the topic.').then(() => setMergeFrom(''))}>
+          onConfirm={() => void onAct(feedbackPaths.merge(topic.id), { topicIds: [mergeFrom] }, 'POST', 'Merged; the curator rewrites the topic.').then(saved => { if (saved) setMergeFrom('') })}>
           Merge</ConfirmButton>
       </div>}
       {topic.members.length > 1 && <button disabled={busy || split.size === 0 || split.size === topic.members.length}
         onClick={() => void onAct(feedbackPaths.split(topic.id), { feedbackIds: [...split] }, 'POST', 'Split off into a new topic; the curator rewrites both.')
-          .then(() => setSplit(new Set()))} type="button">Split off selected ({split.size})</button>}
+          .then(saved => { if (saved) setSplit(new Set()) })} type="button">Split off selected ({split.size})</button>}
     </div>
   </article>
 }
@@ -130,6 +130,7 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
 
   const overview = useRef<HTMLDivElement>(null)
   async function act(path: string, body: object, method: string, done: string) {
+    if (busy) return false
     // A changed topic is drawn again as a new card, without the control that was used: focus then goes to that
     // topic's Decision field, or to Sort by when the topic is no longer shown.
     const topic = document.activeElement?.closest<HTMLElement>('[data-topic]')?.dataset.topic
@@ -141,11 +142,13 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
       await api<unknown>(path, jsonRequest(body, method))
       setStatus({ failed: false, text: done })
       onChanged()
+      return true
     } catch (failure) {
       setStatus({ failed: true, text: failure instanceof ApiError && failure.status === 409 ? failure.message : failureText(failure, 'That did not work.') })
+      return false
     } finally {
-      setBusy(false)
       await load()
+      setBusy(false)
       restoreFocus()
     }
   }

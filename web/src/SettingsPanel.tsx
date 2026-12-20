@@ -89,6 +89,7 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
       {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <McpServerRegistry
         active={settingsRegistry === 'mcp'} onSelect={() => openSettingsSection('mcp')}>
         {(mcp) => <WorkspaceFrame
+          contentRevision={settings.sectionRevision}
           labelledBy="settings-title"
           railLabel="Settings"
           view="settings"
@@ -226,7 +227,8 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
     {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
   </>
   return (
-    <WorkspaceContent labelledBy="settings-content-title">
+    <WorkspaceContent label={providerFormMode !== 'closed' || selectedSettingsProviderId
+      ? 'Provider details' : `${settingsSectionPresentation.title} settings`}>
       <WorkspaceHeader
         actions={providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels'
           ? channelSettings.actions
@@ -563,8 +565,8 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
       {!providersLoading && providers.length === 0 && providersReadFailed && <p className="muted">The provider list could not be read, so the roles cannot be shown.</p>}
       {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
-        <p>No provider is registered yet. Add the model server this Harness should talk to; it becomes available for the roles below.</p>
-        <button onClick={() => openProviderForm()} type="button">Add provider</button>
+        <p>No shared providers yet. Add a model server to make it available to accounts on this Harness.</p>
+        <button className="primary-button" onClick={() => openProviderForm()} type="button"><Icon name="plus" />Add provider</button>
       </div>}
       {providers.length > 0 && <ul className="provider-roles-list">
         {providerDefaultRoles.map((definition) => {
@@ -598,7 +600,7 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
 }
 
 function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
-  const { configureHttps, disableHttps, httpsAutomation, httpsCompanionHostname, httpsError, httpsHostname, httpsLoading, httpsNotice,
+  const { configureHttps, disableHttps, discardHttpsDraft, httpsDirty, httpsAutomation, httpsCompanionHostname, httpsError, httpsHostname, httpsLoading, httpsNotice,
     httpsSaving, invalidateHttpsRead, loadHttpsAutomation, setHttpsCompanionHostname, setHttpsHostname, setHttpsNotice } = settings
   const companion = httpsAutomation?.companion ?? null
   const clearingCompanion = Boolean(companion?.hostname) && httpsCompanionHostname.trim().length === 0
@@ -609,7 +611,12 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
         {httpsError && <p className="error" role="alert">{httpsError}</p>}
         {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
         {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
-        {!httpsLoading && httpsAutomation && <>
+        {!httpsLoading && httpsAutomation && !httpsAutomation.supported && !httpsAutomation.configured
+          ? <>
+            <p className="muted">{httpsAutomation.message ?? 'Managed HTTPS is unavailable in this deployment.'}</p>
+            <button type="button" disabled={httpsSaving} onClick={() => void loadHttpsAutomation()}>Refresh status</button>
+          </>
+          : !httpsLoading && httpsAutomation && <>
           <div className="https-status-line">
             <strong>{httpsAutomation.state === 'ready' ? 'HTTPS ready' : httpsAutomation.state === 'provisioning' ? 'Certificate provisioning' : httpsAutomation.supported ? 'HTTPS disabled' : 'Unavailable in this deployment'}</strong>
             <span className={`status-chip ${httpsAutomation.state === 'ready' ? 'reachable' : httpsAutomation.state === 'provisioning' ? 'checking' : 'unavailable'}`}>{httpsAutomation.state}</span>
@@ -631,13 +638,14 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           <CompanionHttpsStatus companion={companion} trust={httpsAutomation.trust ?? null} />
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
           <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
-          {httpsAutomation.configured && <p className="muted">Disabling HTTPS cuts off tabs on the HTTPS address; they must reopen at the direct HTTP address.</p>}
+          {httpsAutomation.configured && <p className="muted">Disabling managed HTTPS can lock you out. Confirm that you have another working HTTPS address or server access to restore it. Registered devices will lose access.</p>}
           <div className="form-actions">
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
+            {httpsDirty && <button className="secondary-button" disabled={httpsSaving} onClick={discardHttpsDraft} type="button">Discard hostname changes</button>}
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
             {httpsAutomation.caCertificateAvailable && <a className="button-link" download href={sessionResourceUrl('/api/https/ca-certificate')}>Download Harness CA</a>}
             {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
-              message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address, and registered devices cannot reach Harness until HTTPS and a companion hostname are saved again. The private CA is retained so future certificates remain trusted."
+              message="Disable the managed HTTPS route? Your browser and registered devices may lose access. You may need server access to restore HTTPS and the companion hostname. The private CA is retained so future certificates remain trusted."
               onConfirm={() => void disableHttps()}>Disable HTTPS</ConfirmButton>}
           </div>
         </>}
@@ -815,34 +823,40 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
             <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
             <div><dt>Memory Wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
             <div>
-              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd>
-              <small>Not yet read into the Memory Wiki.</small>
+              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages
+                <small>Not yet read into the Memory Wiki.</small>
+              </dd>
             </div>
             <div>
-              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}</dd>
-              <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
-              {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
-              {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}
+                <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
+                {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
+                {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+              </dd>
             </div>
             <div>
-              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd>
-              <small>Uploaded or produced, never sent in a message.</small>
-              {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}
+                <small>Uploaded or produced, never sent in a message.</small>
+                {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+              </dd>
             </div>
             {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined && storageStatus.pendingManagedCopyRetirements > 0 &&
               <div>
-                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}</dd>
-                <small>Removed unsent files whose copy on disk is still to be deleted.</small>
-                {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}
+                  <small>Removed unsent files whose copy on disk is still to be deleted.</small>
+                  {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+                </dd>
               </div>}
             <div>
-              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}</dd>
-              <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
-              {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}
+                <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
+                {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+              </dd>
             </div>
             {storageStatus.databaseBytes !== null && <div>
-              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd>
-              <small>The whole server, every account.</small>
+              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}
+                <small>The whole server, every account.</small>
+              </dd>
             </div>}
           </dl>
           <p className="storage-policy-note">Learned skills follow their own rule: one nobody has used for {storageStatus.minimumAgeDays} days is removed, and the Skill Library shows each skill’s date. Database backups and volume snapshots are not managed here.</p>

@@ -466,6 +466,7 @@ async function route(state, request) {
     if (!current) return json({ error: 'Not found' }, 404)
     if (!tail && method === 'PUT') {
       const request = body()
+      if (state.holdProjectUpdate) await state.holdProjectUpdate
       if (request.revision !== current.revision) return json({ error: 'The project changed; reload it.' }, 409)
       if (request.storageCredential?.action === 'replace') {
         if (request.storageCredential.username === 'refused') return json({ error: 'SMB username must be 1-256 characters without control characters.',
@@ -481,7 +482,10 @@ async function route(state, request) {
       return json(current)
     }
     // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
-    if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
+    if (tail === 'deletion') {
+      if (state.holdDeletionCheck) await state.holdDeletionCheck
+      return json({ blocker: state.projectRefusals[id] ?? null })
+    }
     if (!tail && method === 'DELETE') {
       // A failure of the project's own deletion that no pre-check can know (a share that would not unmount).
       if (state.projectDeleteFailures?.[id]) return json({ error: state.projectDeleteFailures[id] }, 503)
@@ -677,7 +681,11 @@ async function route(state, request) {
       state.modes[id] = { mode: request.mode, revision: current.revision + 1 }
       return json(state.modes[id])
     }
-    if (tail === 'terminals' && method === 'GET') return json((state.terminals[id] ?? []).map(terminalView))
+    if (tail === 'terminals' && method === 'GET') {
+      const result = json((state.terminals[id] ?? []).map(terminalView))
+      if (state.holdTerminalList) await state.holdTerminalList
+      return result
+    }
     if (tail === 'terminals' && method === 'POST') {
       const request = body()
       const items = state.terminals[id] ??= []
@@ -1001,6 +1009,10 @@ try {
       await page.locator('.workspace-content').getByRole('button', { name: 'New conversation in Owner project' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
+      await page.keyboard.press('Escape')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Fix the build')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await title.filter({ hasText: 'Fix the build' }).waitFor()
@@ -1182,7 +1194,17 @@ try {
     })
     await check('a channel binding that targets the project stops the deletion before any conversation is deleted', async () => {
       state.projectRefusals[p1] = 'The project is the target of 1 channel binding(s) (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
-      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      const deletion = Promise.withResolvers()
+      state.holdDeletionCheck = deletion.promise
+      try {
+        await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+        await dialog.getByText('Checking that the project can be deleted…').waitFor()
+        const tab = dialog.getByRole('tab', { name: 'Delete' })
+        await tab.press('Home')
+        assert.equal(await tab.getAttribute('aria-selected'), 'true', 'keyboard tab navigation cannot abandon an active deletion')
+        await page.keyboard.press('Escape')
+        assert.equal(await dialog.isVisible(), true)
+      } finally { deletion.resolve(); delete state.holdDeletionCheck }
       await dialog.getByRole('alert').getByText(/The project is the target of 1 channel binding\(s\) \(Cloak #dev\).* Nothing was deleted\./).waitFor()
       assert.deepEqual(deletes(), [], 'no conversation and no project was deleted')
       assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
@@ -1676,13 +1698,26 @@ try {
       await dialog.getByRole('tab', { name: 'GitHub' }).click()
       await dialog.getByText('No token', { exact: true }).waitFor()
       await dialog.getByLabel('Repository URL').fill('https://github.com/example/scratch')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await dialog.getByRole('tab', { name: 'GitHub' }).press('ArrowRight')
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Repository URL').inputValue(), 'https://github.com/example/scratch')
       await dialog.getByRole('button', { name: 'Connect repository' }).click()
       await dialog.getByRole('button', { name: 'Save GitHub settings' }).waitFor()
       const upstream = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${p2}/upstream`).body
       assert.equal(upstream.credentialAction, 'keep')
       assert.equal('token' in upstream, false)
       assert.equal(await dialog.getByRole('alert').count(), 0)
-      // A press that starts on the backdrop still closes it.
+      // Saving GitHub did not save the name. The backdrop must protect that draft, even on another tab.
+      await page.mouse.click(4, 4)
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      await dialog.getByRole('tab', { name: 'General' }).click()
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      // A press that starts on the backdrop still closes a clean dialog.
+      await name.fill('Scratch')
       await page.mouse.click(4, 4)
       await dialog.waitFor({ state: 'detached' })
       delete state.upstreams[p2]
@@ -1845,7 +1880,11 @@ try {
       await composer.pressSequentially('/b')
       const listbox = page.getByRole('listbox', { name: 'Slash commands' })
       await listbox.getByRole('option', { name: /\/btw/ }).waitFor()
-      assert.equal(await composer.getAttribute('aria-expanded'), 'true')
+      assert.equal(await composer.and(page.getByRole('textbox', { name: /^New user message/ })).count(), 1)
+      assert.equal(await composer.getAttribute('aria-haspopup'), 'listbox')
+      assert.equal(await composer.getAttribute('aria-autocomplete'), 'list')
+      assert.equal(await composer.getAttribute('aria-expanded'), null)
+      assert.equal(await composer.getAttribute('aria-controls'), await listbox.getAttribute('id'))
       assert.equal(await listbox.getByRole('option').count(), 1, 'the prefix filters the listing')
       await page.keyboard.press('Enter')
       assert.equal(await composer.inputValue(), '/btw ')
@@ -2073,14 +2112,23 @@ try {
       await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
       const planTerminal = state.terminals[c1][0]
       assert.equal(planTerminal.mode, 'plan')
+      // A list started with the current terminal must not restore it after a later close.
+      const list = Promise.withResolvers()
+      state.holdTerminalList = list.promise
+      const pending = page.waitForRequest(request => request.method() === 'GET' && request.url().endsWith(`/conversations/${c1}/terminals`))
       await emitState(c1, agentA)
+      const request = await pending
       await inspector.getByRole('tab', { name: /Terminal 1.*Read-only/ }).waitFor()
       await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)), planTerminal.id)
       await emitFrame(planTerminal, 'terminal-output', frame(planTerminal, { output: '. $ ', nextOffset: 4, outputBytes: 4 }))
       await inspector.getByText('Connected · read-only worktree (started in Plan mode)').waitFor()
       await shot('desktop-terminal-plan')
-      await inspector.getByRole('button', { name: 'Close', exact: true }).click()
-      await inspector.getByText(/No terminal is open/).waitFor()
+      try {
+        await inspector.getByRole('button', { name: 'Close', exact: true }).click()
+        await inspector.getByText(/No terminal is open/).waitFor()
+      } finally { list.resolve(); delete state.holdTerminalList }
+      assert.equal(await request.response(), null, 'the outdated list request was cancelled')
+      assert.equal(await inspector.getByRole('tab', { name: /Terminal 1/ }).count(), 0)
       assert.deepEqual(state.bodies.filter(item => item.method === 'DELETE').map(item => item.path), [`/api/conversations/${c1}/terminals/${planTerminal.id}`])
     })
     await check('terminal tabs: one Tab stop on the shown terminal; arrows, Home and End move between terminals and show each one', async () => {
@@ -2447,6 +2495,23 @@ try {
       assert.equal(await dialog.getByLabel('New password').inputValue(), '', 'the password is never prefilled')
       await username.fill('refused')
       await dialog.getByLabel('New password').fill('N3w-pass')
+      await dialog.getByRole('tab', { name: 'General' }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.waitFor()
+      assert.equal(await discard.locator('input').count(), 0)
+      await page.keyboard.press('Escape')
+      assert.equal(await username.inputValue(), 'refused')
+      // The separate credential form also issues a full project PUT at the current revision.
+      const update = Promise.withResolvers()
+      state.holdProjectUpdate = update.promise
+      try {
+        await dialog.getByLabel('Soft quota (GiB)').fill('12')
+        await dialog.getByRole('button', { name: 'Save changes' }).click()
+        await dialog.getByRole('button', { name: 'Saving…' }).waitFor()
+        assert.equal(await dialog.getByRole('button', { name: 'Save credential' }).isDisabled(), true)
+      } finally { update.resolve(); delete state.holdProjectUpdate }
+      await dialog.getByText('Settings saved.').waitFor()
+      assert.equal(await username.inputValue(), 'refused')
       await dialog.getByRole('button', { name: 'Save credential' }).click()
       await dialog.getByText('SMB username must be 1-256 characters without control characters.').waitFor()
       assert.equal(await username.getAttribute('aria-invalid'), 'true')
@@ -3226,6 +3291,10 @@ try {
       await page.locator('.project-rail .project-group', { hasText: 'Harness web' }).getByRole('button', { name: 'New conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
+      await page.keyboard.press('Escape')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Fix the build')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await page.locator('#messages-title', { hasText: 'Fix the build' }).waitFor()

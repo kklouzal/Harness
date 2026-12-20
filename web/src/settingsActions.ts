@@ -143,7 +143,7 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setProviderRemovalReview: Setter<ProviderDeletionPreview | null>
   setConversations: Setter<Conversation[]>
   setContextEstimate: (value: null) => void
-  acknowledgeContextControlChange: () => void
+  acknowledgeContextControlChange: (editedProviderId?: string) => void
   refreshRegistryProviderStatus: (providerId: string) => void
   loadProviders: (signal?: AbortSignal) => Promise<boolean>
   api: typeof defaultApi
@@ -310,7 +310,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
         }
       }
       // Acknowledgement belongs to this write; the list read is ancillary.
-      acknowledgeContextControlChange()
+      acknowledgeContextControlChange(editing?.id)
       // Navigation may have opened another form while the request was pending.
       if (providerEditorGenerationRef.current === editorGeneration) {
         if (createdId) showCreatedProvider(createdId)

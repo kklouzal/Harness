@@ -14,7 +14,6 @@ import {
 } from './runtimeSettings.ts'
 import {
   providerDraft,
-  providerModelValue,
   decodeRegistryProviderStatus,
   providerStatusRequestIsCurrent,
   providerSupports,
@@ -166,9 +165,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
     void settings.loadHttpsAutomation()
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
-  const openSection = useStableCallback((section: SettingsSection) => {
-    return section === 'channels' || section === 'mcp' ? settings.openSettingsRegistry(section) : settings.openSettingsSection(section)
-  })
+  const openSection = useStableCallback((section: SettingsSection) => settings.openExternalSection(section))
   useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection }), [open, openProjectRules, openSection])
   // Which shared providers are down now, for their cards: read each time Settings is shown, and only when there is a
   // provider to mark.
@@ -260,6 +257,14 @@ function useSettingsController({
   const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
   const [httpsHostname, setHttpsHostname] = useState('')
   const [httpsCompanionHostname, setHttpsCompanionHostname] = useState('')
+  const hostnameEdited = httpsHostname !== (httpsAutomation?.hostname ?? '')
+  const companionEdited = httpsCompanionHostname !== (httpsAutomation?.companion?.hostname ?? '')
+  function discardHttpsDraft() {
+    setHttpsHostname(httpsAutomation?.hostname ?? '')
+    setHttpsCompanionHostname(httpsAutomation?.companion?.hostname ?? '')
+    setHttpsError(null)
+    setHttpsNotice(null)
+  }
   const [httpsLoading, setHttpsLoading] = useState(false)
   const [httpsSaving, setHttpsSaving] = useState(false)
   const [httpsError, setHttpsError] = useState<string | null>(null)
@@ -429,8 +434,7 @@ function useSettingsController({
         // Rejects a response for another provider as well as a malformed one.
         setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
         // A provider listed as down that answers now: the server probes its outage at once, so read the list again shortly.
-        if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId))
-{
+        if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId)) {
           // One pending re-read at a time, dropped when Settings goes away.
           if (outageRereadRef.current !== null) window.clearTimeout(outageRereadRef.current)
           outageRereadRef.current = window.setTimeout(() => { outageRereadRef.current = null; refreshProviderOutages() }, 2000)
@@ -476,8 +480,9 @@ function useSettingsController({
       if (!httpsMountedRef.current || !isCurrent()) return
       setHttpsAutomation(loaded)
       setHttpsNotice(null)
-      if (loaded.hostname) setHttpsHostname(loaded.hostname)
-      setHttpsCompanionHostname(loaded.companion?.hostname ?? '')
+      // Each field follows server changes until edited. An edit invalidates an in-flight read.
+      if (!httpsAutomation || !hostnameEdited) setHttpsHostname(loaded.hostname ?? '')
+      if (!httpsAutomation || !companionEdited) setHttpsCompanionHostname(loaded.companion?.hostname ?? '')
     } catch (error) {
       if (httpsMountedRef.current && isCurrent())
         setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS status could not be loaded.')
@@ -690,9 +695,7 @@ function useSettingsController({
   /** The provider form differs from the provider it was opened for (or, when adding, has anything typed). */
   const providerFormDirty = providerFormMode === 'edit'
     ? editingProvider !== undefined && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(editingProvider, providerPlugins))
-    : providerFormMode === 'add' && (providerForm.name.trim() !== '' || providerModelValue(providerForm.type, providerForm.model) !== providerModelValue(providerForm.type, '')
-      || Object.values(providerForm.configuration).some((value) => typeof value === 'string' && value.trim() !== '')
-      || providerForm.credential.kind !== 'none')
+    : providerFormMode === 'add' && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(undefined, providerPlugins))
   // A form whose save is in flight has been submitted: switching away then drops nothing.
   const hasUnsavedChanges = () => unsavedFormsRef.current.size > 0 || providerFormDirty && providerMutation === null
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
@@ -706,12 +709,24 @@ function useSettingsController({
     return !asking
   }
 
+  // External navigation (Go to, a route or a setup link) has no rail click
+  // to reveal the destination on phones. Wait for any discard decision.
+  const [sectionRevision, setSectionRevision] = useState(0)
+  function openExternalSection(section: SettingsSection, project: RulesProjectFilter | null = null) {
+    return leavingForm(() => {
+      openSettingsSection(section)
+      if (project) setRulesProjectFilter(project)
+      setSectionRevision(value => value + 1)
+    })
+  }
+
   function openProjectRules(project: RulesProjectFilter) {
-    openSettingsSection('rules')
-    setRulesProjectFilter(project)
+    openExternalSection('rules', project)
   }
 
   function openSettingsSection(section: SettingsSection) {
+    if (section === 'connections') setSettingsRegistry('providers')
+    else if (section === 'channels' || section === 'mcp') setSettingsRegistry(section)
     setRulesProjectFilter(null)
     providerEditorGenerationRef.current += 1
     providerFormReturnFocusRef.current = null
@@ -733,19 +748,18 @@ function useSettingsController({
   }
 
   function openSettingsRegistry(registry: SettingsRegistry) {
-    setSettingsRegistry(registry)
-    // Channels and MCP servers each have their own detail section; Providers show in Connections.
-    if (registry === 'channels' || registry === 'mcp') {
-      openSettingsSection(registry)
-    } else if (settingsSection === 'channels' || settingsSection === 'mcp') {
-      openSettingsSection('connections')
-    }
+    // The visible provider list must match the Connections destination.
+    if (registry !== 'providers') openSettingsSection(registry)
+    else if (settingsSection === 'channels' || settingsSection === 'mcp') openSettingsSection('connections')
+    else setSettingsRegistry('providers')
   }
 
   return {
     rulesProjectFilter,
     clearRulesProjectFilter: () => setRulesProjectFilter(null),
     openProjectRules,
+    sectionRevision,
+    openExternalSection,
     loadRuntimeSettings,
     loadStorageStatus,
     skillMode,
@@ -764,6 +778,8 @@ function useSettingsController({
     editingProvider,
     goalLedgerDeployment,
     httpsAutomation,
+    discardHttpsDraft,
+    httpsDirty: hostnameEdited || companionEdited,
     httpsCompanionHostname,
     httpsError,
     httpsHostname,

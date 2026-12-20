@@ -52,7 +52,7 @@ const when = (value: string | null, none = 'Never'): string => value ? formatDat
 export type SshInventoryState = {
   inventory: SshInventory | null
   error: string | null
-  reload: () => Promise<void>
+  reload: () => Promise<boolean>
   /** Publishes a host a write or Test returned, unless the list already holds a newer revision. */
   applyHost: (host: SshHost) => void
 }
@@ -66,21 +66,23 @@ export function useSshInventory(request: Request): SshInventoryState {
     const isCurrent = latestRequestGuard(generation, signal)
     try {
       const loaded = decodeSshInventory(await request<unknown>('/api/devices/ssh', signal ? { signal } : {}))
-      if (!isCurrent()) return
+      if (!isCurrent()) return false
       // A Test can return a newer host than a read that was already on its way; status alone keeps the revision.
       setInventory((current) => {
         const known = new Map(current?.hosts.map((host) => [host.id, host]))
         return { ...loaded, hosts: loaded.hosts.map((host) => { const seen = known.get(host.id); return seen && seen.revision > host.revision ? seen : host }) }
       })
       setError(null)
+      return true
     } catch (failure) {
       if (isCurrent()) setError(failureText(failure, 'SSH hosts could not be read.'))
+      return false
     }
   }, [request])
 
   useEffect(() => {
     const controller = new AbortController()
-    pollWhileVisible(() => load(controller.signal), () => SSH_POLL_MS, controller.signal)
+    pollWhileVisible(async () => { await load(controller.signal) }, () => SSH_POLL_MS, controller.signal)
     return () => controller.abort()
   }, [load])
 
@@ -173,7 +175,7 @@ const fieldAttributes = (id: string, help: boolean, error: string | null | undef
 
 // Keys -----------------------------------------------------------------------------------------------------------------
 
-function SshKeys({ inventory, request, reload, select }: { inventory: SshInventory; request: Request; reload: () => Promise<void>; select: (pane: SshPane) => void }) {
+function SshKeys({ inventory, request, reload, select }: { inventory: SshInventory; request: Request; reload: () => Promise<boolean>; select: (pane: SshPane) => void }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -222,7 +224,7 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
   hostIds: Map<string, string>
   busy: boolean
   request: Request
-  reload: () => Promise<void>
+  reload: () => Promise<boolean>
   remove: () => void
   select: (pane: SshPane) => void
 }) {
@@ -237,7 +239,7 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
   const cancelRename = () => { setRenaming(null); backToRename() }
   async function rename(event: FormEvent) {
     event.preventDefault()
-    if (renaming === null) return
+    if (renaming === null || saving) return
     const restoreFocus = rememberFocus()
     setSaving(true)
     setRenameError(null)
@@ -266,7 +268,7 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
     </div>
     {renaming !== null && <form className="ssh-inline-form" onSubmit={(event) => void rename(event)}>
       <label htmlFor={renameId}>New name</label>
-      <input aria-describedby={renameError ? `${renameId}-error` : undefined} aria-invalid={renameError ? true : undefined} autoFocus id={renameId} maxLength={64} onChange={(event) => setRenaming(event.target.value)}
+      <input aria-describedby={renameError ? `${renameId}-error` : undefined} aria-invalid={renameError ? true : undefined} autoFocus disabled={saving} id={renameId} maxLength={64} onChange={(event) => setRenaming(event.target.value)}
         onKeyDown={(event) => { if (event.key === 'Escape' && !saving) { event.preventDefault(); cancelRename() } }} required value={renaming} />
       {renameError && <span className="field-error" id={`${renameId}-error`}>{renameError}</span>}
       <div className="form-actions"><button disabled={saving} type="submit">{saving ? 'Saving…' : 'Save name'}</button><button className="secondary-button" disabled={saving} onClick={cancelRename} type="button">Cancel</button></div>
@@ -297,7 +299,7 @@ function SshKeyRow({ sshKey: key, hostIds, busy, request, reload, remove, select
   </li>
 }
 
-function SshGenerateKey({ available, request, reload }: { available: boolean; request: Request; reload: () => Promise<void> }) {
+function SshGenerateKey({ available, request, reload }: { available: boolean; request: Request; reload: () => Promise<boolean> }) {
   const [name, setName] = useState('')
   const [algorithm, setAlgorithm] = useState<'ed25519' | 'rsa'>('ed25519')
   const [saving, setSaving] = useState(false)
@@ -307,6 +309,7 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (saving) return
     const form = event.currentTarget as HTMLFormElement
     const restoreFocus = rememberFocus()
     setSaving(true)
@@ -334,10 +337,10 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
     <WorkspaceSurfaceHeader description="Harness creates the key pair and keeps the private key. Only the public key is ever shown." title="Generate a key" titleId={`${id}-title`} />
     <form className="ssh-form" onSubmit={(event) => void submit(event)}>
       <SshField error={nameError} id={`${id}-name`} label="Key name">
-        <input {...fieldAttributes(`${id}-name`, false, nameError)} disabled={!available} maxLength={64} onChange={(event) => setName(event.target.value)} placeholder="homelab" required value={name} />
+        <input {...fieldAttributes(`${id}-name`, false, nameError)} disabled={!available || saving} maxLength={64} onChange={(event) => setName(event.target.value)} placeholder="homelab" required value={name} />
       </SshField>
       <SshField id={`${id}-type`} label="Type">
-        <select disabled={!available} id={`${id}-type`} onChange={(event) => setAlgorithm(event.target.value === 'rsa' ? 'rsa' : 'ed25519')} value={algorithm}>
+        <select disabled={!available || saving} id={`${id}-type`} onChange={(event) => setAlgorithm(event.target.value === 'rsa' ? 'rsa' : 'ed25519')} value={algorithm}>
           <option value="ed25519">Ed25519 (recommended)</option>
           <option value="rsa">RSA 3072, for older devices such as RouterOS before 7.12</option>
         </select>
@@ -349,7 +352,7 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
   </section>
 }
 
-function SshImportKey({ available, request, reload }: { available: boolean; request: Request; reload: () => Promise<void> }) {
+function SshImportKey({ available, request, reload }: { available: boolean; request: Request; reload: () => Promise<boolean> }) {
   const [name, setName] = useState('')
   const [privateKey, setPrivateKey] = useState('')
   const [keyFile, setKeyFile] = useState<File | null>(null)
@@ -362,6 +365,7 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (saving) return
     const form = event.currentTarget as HTMLFormElement
     const restoreFocus = rememberFocus()
     setSaving(true)
@@ -400,7 +404,7 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
     <WorkspaceSurfaceHeader description="Paste an OpenSSH, PEM or PuTTY key, or choose a PuTTY .ppk file. Harness encrypts it, with its passphrase, and never shows either again." title="Import a key" titleId={`${id}-title`} />
     <form autoComplete="off" className="ssh-form" onSubmit={(event) => void submit(event)}>
       <SshField error={fieldError('name')} id={`${id}-name`} label="Key name">
-        <input {...fieldAttributes(`${id}-name`, false, fieldError('name'))} disabled={!available} maxLength={64} onChange={(event) => setName(event.target.value)} required value={name} />
+        <input {...fieldAttributes(`${id}-name`, false, fieldError('name'))} disabled={!available || saving} maxLength={64} onChange={(event) => setName(event.target.value)} required value={name} />
       </SshField>
       <SshField error={fieldError('privateKey')} id={keyFile ? `${id}-privateKey-file-button` : `${id}-privateKey`} label="Private key">
         <div className="form-actions">
@@ -431,10 +435,10 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
         </div>
         {keyFile
           ? <p aria-live="polite" className="muted">{keyFile.name}</p>
-          : <textarea {...fieldAttributes(`${id}-privateKey`, false, fieldError('privateKey'))} className="ssh-private-key" disabled={!available} onChange={(event) => setPrivateKey(event.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required rows={6} spellCheck={false} value={privateKey} />}
+          : <textarea {...fieldAttributes(`${id}-privateKey`, false, fieldError('privateKey'))} className="ssh-private-key" disabled={!available || saving} onChange={(event) => setPrivateKey(event.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required rows={6} spellCheck={false} value={privateKey} />}
       </SshField>
       <SshField error={fieldError('passphrase')} id={`${id}-passphrase`} label="Passphrase (if the key has one)">
-        <input {...fieldAttributes(`${id}-passphrase`, false, fieldError('passphrase'))} autoComplete="new-password" disabled={!available} onChange={(event) => setPassphrase(event.target.value)} type="password" value={passphrase} />
+        <input {...fieldAttributes(`${id}-passphrase`, false, fieldError('passphrase'))} autoComplete="new-password" disabled={!available || saving} onChange={(event) => setPassphrase(event.target.value)} type="password" value={passphrase} />
       </SshField>
       {error && !['name', 'privateKey', 'passphrase'].includes(error.field ?? '') && <p className="error" role="alert">{error.message}</p>}
       {created && <p className="workspace-success" role="status">{created}</p>}
@@ -454,7 +458,8 @@ const editableEqual = (a: SshHost, b: SshHost, keys: SshKey[]) => JSON.stringify
  * becomes the base without touching the draft; one that changed the settings replaces an untouched draft and
  * otherwise leaves the old revision, so the save reports the conflict instead of overwriting.
  */
-function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
+function SshHostForm({ host, keys, submitLabel, submit, select, setDirty, locked = false }: {
+  locked?: boolean
   host: SshHost | null
   keys: SshKey[]
   submitLabel: string
@@ -493,6 +498,7 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault()
+    if (saving || locked || !keys.length) return
     setAttempted(true)
     const form = event.currentTarget as HTMLFormElement
     // Once the errors are rendered: the first field that carries one.
@@ -510,7 +516,7 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
     }
   }
 
-  const field = (name: SshHostField) => fieldAttributes(`${id}-${name}`, true, errors[name])
+  const field = (name: SshHostField) => ({ ...fieldAttributes(`${id}-${name}`, true, errors[name]), disabled: saving || locked })
   const shown = (name: SshHostField, label: string, help: ReactNode, control: ReactNode) =>
     <SshField error={errors[name]} help={help} id={`${id}-${name}`} label={label}>{control}</SshField>
   const clearsPin = host?.hostKey && sshDraftClearsPin(host, draft)
@@ -529,7 +535,7 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
     {shown('username', 'User name', 'The account Harness signs in as.',
       <input {...field('username')} autoCapitalize="none" maxLength={64} onChange={(event) => change({ username: event.target.value })} placeholder="admin" spellCheck={false} value={draft.username} />)}
     {shown('keyId', 'Key', 'Its public key must be installed for this user on the host.',
-      <select {...field('keyId')} disabled={keys.length === 0} onChange={(event) => change({ keyId: event.target.value })} value={draft.keyId}>
+      <select {...field('keyId')} disabled={saving || locked || keys.length === 0} onChange={(event) => change({ keyId: event.target.value })} value={draft.keyId}>
         {keys.length === 0 && <option value="">No keys yet</option>}
         {keyMissing && <option value={draft.keyId}>{host?.keyName || 'Deleted key'}</option>}
         {keys.map((key) => <option key={key.id} value={key.id}>{key.name} ({sshAlgorithmLabel(key.algorithm)})</option>)}
@@ -542,8 +548,8 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
       <input {...field('tags')} autoCapitalize="none" onChange={(event) => change({ tags: event.target.value })} placeholder="mikrotik, core" spellCheck={false} value={draft.tags} />)}
     {shown('notes', 'Notes', <>Describe the host’s purpose and any precautions. The agent sees these notes when it lists hosts. {draft.notes.length}/{SSH_NOTES_MAXIMUM}</>,
       <textarea {...field('notes')} maxLength={SSH_NOTES_MAXIMUM} onChange={(event) => change({ notes: event.target.value })} rows={4} value={draft.notes} />)}
-    <label className="checkbox-label"><input checked={draft.enabled} onChange={(event) => change({ enabled: event.target.checked })} type="checkbox" /><span>Enabled<small className="muted">A disabled host stays listed but nothing connects to it.</small></span></label>
-    <div className="form-actions"><button disabled={saving || keys.length === 0} type="submit">{saving ? 'Saving…' : submitLabel}</button></div>
+    <label className="checkbox-label"><input checked={draft.enabled} disabled={saving || locked} onChange={(event) => change({ enabled: event.target.checked })} type="checkbox" /><span>Enabled<small className="muted">A disabled host stays listed but nothing connects to it.</small></span></label>
+    <div className="form-actions"><button disabled={saving || locked || keys.length === 0} type="submit">{saving ? 'Saving…' : submitLabel}</button></div>
   </form>
 }
 
@@ -603,12 +609,15 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
   const [saved, setSaved] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [formKey, setFormKey] = useState(0)
+  const [reloading, setReloading] = useState(false)
+  const [updating, setUpdating] = useState(false)
   const status = sshHostStatus(host)
   const key = keys.find((item) => item.id === host.keyId) ?? null
 
   async function submit(draft: SshHostDraft, expectedRevision: number | undefined): Promise<FieldErrors | null> {
     setError(null)
     setSaved(null)
+    setUpdating(true)
     try {
       const updated = decodeSshHost(await request<unknown>(`/api/devices/ssh/hosts/${encodeURIComponent(host.id)}`, jsonRequest(sshHostBody(draft, expectedRevision ?? host.revision), 'PUT')))
       state.applyHost(updated)
@@ -620,13 +629,24 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
         setError({ message: failureText(shown, 'The host could not be saved.'), conflict: sshRefusal(failure, '').code === 'revision_conflict' })
         return {}
       }
+    } finally {
+      setUpdating(false)
     }
   }
 
   async function reloadForm() {
-    await state.reload()
-    setError(null)
-    setFormKey((value) => value + 1)
+    const restoreFocus = rememberFocus(() => document.querySelector<HTMLElement>('.ssh-host-form input'))
+    setReloading(true)
+    try {
+      // An unsuccessful or superseded read must leave the conflict and the draft intact.
+      if (await state.reload()) {
+        setError(null)
+        setFormKey((value) => value + 1)
+      }
+    } finally {
+      setReloading(false)
+      restoreFocus()
+    }
   }
 
   async function remove() {
@@ -664,15 +684,16 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
       </dl>
     </section>
     <SshTest available={available} host={host} key={host.id} request={request} select={select} sshKey={key} state={state} />
-    {error && <div className="error" role="alert"><span>{error.message}</span>{error.conflict && <button onClick={() => void reloadForm()} type="button">Reload</button>}</div>}
+    {error && <div className="error" role="alert"><span>{error.message}</span>{error.conflict && <ConfirmButton disabled={reloading || deleting || updating}
+      message="Reload the host settings and discard your unsaved changes?" confirmLabel="Confirm host reload" onConfirm={() => void reloadForm()}>Reload</ConfirmButton>}</div>}
     {saved && <p className="workspace-success" role="status">{saved}</p>}
     <section aria-labelledby="ssh-host-edit-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader title="Settings" titleId="ssh-host-edit-title" />
-      <SshHostForm host={host} key={formKey} keys={keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Save host" />
+      <SshHostForm host={host} key={formKey} locked={reloading || deleting} keys={keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Save host" />
     </section>
     <section className="danger-zone">
       <div><strong>Delete host</strong><p>Agents can no longer reach it. The key stays, and so does its public key on the host.</p></div>
-      <ConfirmButton className="danger-button" confirmLabel={`Confirm delete ${host.name}`} disabled={deleting} label={`Delete ${host.name}`}
+      <ConfirmButton className="danger-button" confirmLabel={`Confirm delete ${host.name}`} disabled={deleting || updating || reloading} label={`Delete ${host.name}`}
         message={`Delete ${host.name}? Agents can no longer run commands on it. Its confirmed host key is forgotten.`} onConfirm={() => void remove()}>Delete host</ConfirmButton>
     </section>
   </>

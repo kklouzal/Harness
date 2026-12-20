@@ -7,8 +7,24 @@ import { viewRouteHash } from './viewRoute.ts'
 // without Settings. The view changes through its hash route, as Back and Forward
 // do; the panel is asked for here, once, and taken by the Account view when it is shown.
 
-/** The Account panels another view links to. */
-export type LinkedAccountPanel = 'mcp' | 'providers' | 'rules'
+/** The rail and Go to share the same panel names and visibility rules. */
+const accountPanels = [
+  { id: 'profile', label: 'Profile and security', detail: 'Name, appearance and password', keywords: 'username appearance theme dark light mode password email security recovery cloak ID sign out logout' },
+  { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in', keywords: 'browser devices login signed in revoke' },
+  { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code', keywords: 'personal defaults models codex claude code authentication subscription' },
+  { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens', keywords: 'tool servers credentials authorization token authentication' },
+  { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents', keywords: 'guardrails permission deny tools commands paths' },
+  { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications', keywords: 'alerts desktop push sounds' },
+  { id: 'usage', label: 'Usage', detail: 'What your work stores', keywords: 'storage files quota' },
+  { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status', keywords: 'reports bugs ideas requests status' },
+] as const
+
+export type LinkedAccountPanel = typeof accountPanels[number]['id']
+
+export function visibleAccountPanels(administrator: boolean) {
+  // An Administrator edits personal and global rules together in Settings.
+  return administrator ? accountPanels.filter(panel => panel.id !== 'rules') : accountPanels
+}
 
 const REQUEST = 'harness:account-panel'
 let requested: LinkedAccountPanel | null = null

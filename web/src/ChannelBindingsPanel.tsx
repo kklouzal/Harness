@@ -16,7 +16,7 @@ export function ChannelBindingsPanel({ channels }: { channels: ChannelSettingsVi
       {channels.rail}
     </WorkspaceRail>}
   >
-    <WorkspaceContent labelledBy="channel-bindings-content-title">
+    <WorkspaceContent label="Binding details">
       <WorkspaceHeader actions={channels.actions} eyebrow="Channel bindings" title={channels.title} titleId="channel-bindings-content-title" meta="Route external conversations to agents and manage their access and voice settings." />
       <WorkspaceBody className="settings-body">{channels.detail}</WorkspaceBody>
     </WorkspaceContent>

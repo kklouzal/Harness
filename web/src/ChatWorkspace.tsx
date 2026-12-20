@@ -242,6 +242,7 @@ const INVALID_SNAPSHOT_BACKOFF_MS = 2_000
 
 export type ChatWorkspaceHandle = {
   reloadConversation(): void
+  providerEdited(providerId: string): void
   resetConversationState(): void
   /** Shows a subagent child inside its parent, the conversation being (or about to be) selected. */
   showSubagent(parentConversationId: string, conversationId: string): void
@@ -361,6 +362,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const channelConversations = useChannelConversations(active && openProjectRules !== null, conversationListSignal, api)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
+  const [catalogRevision, setCatalogRevision] = useState(0)
   const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
   const [conversationModelCatalogLoading, setConversationModelCatalogLoading] = useState(false)
   const conversationCatalogGenerationRef = useRef(0)
@@ -640,7 +642,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationSettingsToggleRef.current?.focus()
   }
   useEffect(() => {
-    if (conversationSettingsOpen) conversationSettingsRef.current?.querySelector<HTMLElement>('select:not(:disabled), button')?.focus()
+    const panel = conversationSettingsRef.current
+    if (!conversationSettingsOpen || !panel) return
+    const first = panel.querySelector<HTMLElement>('select:not(:disabled)') ?? panel.querySelector('button')
+    first?.focus()
   }, [conversationSettingsOpen])
   useEffect(() => setConversationSettingsOpen(false), [selectedConversationId])
   // Why the Thinking menu offers nothing, said in the menu and its tooltip.
@@ -1234,7 +1239,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
     }
-  }, [selectedConversationId, selectedConversation?.providerId, selectedConversation?.selectedModel, conversationLoadEnabled])
+  }, [selectedConversationId, selectedConversation?.providerId, selectedConversation?.selectedModel, conversationLoadEnabled, catalogRevision])
 
   useEffect(() => {
     conversationReloadingRef.current = false
@@ -2960,7 +2965,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   function retryFailedQueuedTurn() {
-    if (!selectedConversationId || !failedQueuedTurn) return
+    if (!selectedConversationId || !failedQueuedTurn || queuedHeadDispatching(selectedConversationId, failedQueuedTurn.id)) return
     if (failedQueuedTurn.steerRunId) {
       void steerQueuedTurn(failedQueuedTurn, failedQueuedTurn.steerRunId)
       return
@@ -3479,6 +3484,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setCodingSnapshot(null)
   }
   const stableReloadConversation = useStableCallback(reloadConversation)
+  const providerEdited = useStableCallback((providerId: string) => {
+    if (selectedConversation?.providerId === providerId) setCatalogRevision(value => value + 1)
+  })
   const stableResetConversationState = useStableCallback(resetConversationState)
   const stableConfirmConversationDirectory = useStableCallback((agentId: string, items: readonly { id: string }[]) => {
     const batch = pendingAttachmentBatchRef.current
@@ -3506,6 +3514,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableCreateQuickConversation = useStableCallback(createQuickConversation)
   useImperativeHandle(ref, () => ({
     reloadConversation: stableReloadConversation,
+    providerEdited,
     resetConversationState: stableResetConversationState,
     confirmConversationDirectory: stableConfirmConversationDirectory,
     conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
@@ -3516,7 +3525,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
     newConversation: stableCreateQuickConversation,
     channelChatterChanged: (change: ChatterChange) => chatterSignals.emit(change),
-  }), [chatterSignals, stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
+  }), [chatterSignals, stableCreateQuickConversation, stableReloadConversation, providerEdited, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3838,7 +3847,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         <WorkspaceHeader
           eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : chatMode === 'coding' ? 'Coding' : 'Messages'}
           title={<span className="conversation-title-with-timer">
-            <span>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
+            <span title={selectedConversation?.title}>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
               && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
@@ -3851,14 +3860,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
               title="Provider, model, thinking and node of this conversation" type="button">
-              <Icon name="sliders" /><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+              <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
               id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
               // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
               onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
-              ref={conversationSettingsRef} role="group">
+              ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
               <button onClick={closeConversationSettings} type="button">Done</button></div>
             <label className="conversation-selection-field" htmlFor="conversation-provider">
@@ -3960,7 +3969,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           checkStorage={checkCodingStorage}
           upstream={codingUpstream}
         /></LazyView>}
-        {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
+        {conversationProviderError && <p className="provider-switch-error" role="alert">
+          <span id="conversation-provider-error">{conversationProviderError}</span>
+          {/* Retry the read for the current provider only, never a selection write. */}
+          {selectedConversation && !conversationModelCatalogLoading && !switchingProvider &&
+            (!conversationModelCatalog || conversationModelCatalog.availability === 'unavailable' || !conversationModelCatalog.models.length) &&
+            <button className="link-button" onClick={() => {
+              setCatalogRevision(value => value + 1)
+              const target = conversationSettingsToggleRef.current
+              const focusTarget = target?.getClientRects().length ? target : document.querySelector('#conversation-provider:enabled')
+              if (focusTarget instanceof HTMLElement) focusTarget.focus()
+              else document.getElementById('workspace')?.focus()
+            }} type="button">Reload models</button>}
+        </p>}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
@@ -3976,7 +3997,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </p>
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
-          conversationId={selectedConversation.id} revision={`${latestRun.id}:${latestRun.status}`} />}
+          key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} />

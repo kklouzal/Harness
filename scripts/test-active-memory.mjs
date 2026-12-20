@@ -322,8 +322,13 @@ try {
       memory.state.extraCalibrations = []
     })
     await check('each toggle saves all three settings through the active memory PUT, not the agent PUT', async () => {
+      const score = section.getByRole('spinbutton', { name: 'Without summary: minimum score', exact: true })
+      await score.fill('0.92')
       await box('Active memory').check()
       await settled()
+      assert.equal(await score.inputValue(), '0.92', 'an unrelated toggle preserves an override draft')
+      await section.getByRole('button', { name: 'Reset to saved thresholds' }).click()
+      assert.equal(await score.inputValue(), '0.9')
       assert.deepEqual(memoryWrites().at(-1), { method: 'PUT', path: `/api/agents/${agentId}/active-memory`, body: { enabled: true, summarize: true, pastConversations: false } })
       await box('Include past conversations').check()
       await settled()

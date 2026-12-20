@@ -34,13 +34,41 @@ export function LoginScreen({ controller, emailRecovery, notice, username = null
   const [mode, setMode] = useState<'login' | 'forgot'>('login')
   // What was typed survives a look at Forgot password? and goes with it, so nobody types the name twice.
   const [typed, setTyped] = useState(username ?? '')
+  if (setupRequired) return <InitialSetup controller={controller} notice={notice} />
   return mode === 'login'
-    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} setupRequired={setupRequired} username={typed} />
+    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} username={typed} />
     : <ForgotPasswordForm back={() => setMode('login')} setUsername={setTyped} username={typed} />
 }
 
-function LoginForm({ controller, forgot, notice, username, setUsername, setupRequired }: {
-  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void; setupRequired: boolean
+function InitialSetup({ controller, notice }: { controller: AccountSessionController; notice: string | null }) {
+  const [checking, setChecking] = useState(false)
+  const [checked, setChecked] = useState(false)
+  async function check() {
+    const restoreFocus = rememberFocus()
+    setChecking(true)
+    try {
+      await controller.revalidate()
+      setChecked(true)
+    } finally {
+      setChecking(false)
+      restoreFocus()
+    }
+  }
+  return <AuthScreenFrame title="Set up Harness">
+    {notice && <p className="storage-warning" role="status">{notice}</p>}
+    {checked && !checking && <p className="muted" role="status">Still waiting for the first account.</p>}
+    <p>This Harness has no accounts yet. Ask the server operator for an activation link.</p>
+    <p className="muted">If you run this server, create the first Administrator with
+      {' '}<code className="auth-command">--bootstrap-admin</code>{' '}<code className="auth-command">--username &lt;name&gt;</code>.
+      Open the one-time link it prints to choose a password.</p>
+    <div className="form-actions auth-actions">
+      <button disabled={checking} onClick={() => void check()} type="button">{checking ? 'Checking…' : 'Check setup status'}</button>
+    </div>
+  </AuthScreenFrame>
+}
+
+function LoginForm({ controller, forgot, notice, username, setUsername }: {
+  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void
 }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -62,7 +90,6 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
   }
   return <AuthScreenFrame title="Sign in">
     {notice && <p className="storage-warning" role="status">{notice}</p>}
-    {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code className="auth-command">--bootstrap-admin</code> <code className="auth-command">--username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
     <form onSubmit={(event) => void submit(event)}>
       <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
       <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
@@ -73,7 +100,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
       </div>
     </form>
     {/* Without email recovery there is no self-service way back, and an Administrator cannot reset a password either. */}
-    {!forgot && !setupRequired && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
+    {!forgot && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
   </AuthScreenFrame>
 }
 

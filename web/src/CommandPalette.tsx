@@ -1,14 +1,19 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
-import { filterPaletteItems, groupPaletteItems, mergePaletteItems, PALETTE_REMOTE_SEARCH_MIN, type PaletteItem } from './commandPalette.ts'
+import { Icon, type IconName } from './icons.tsx'
+import { filterPaletteItems, groupPaletteItems, mergePaletteItems, PALETTE_REMOTE_SEARCH_MIN, type PaletteGroup, type PaletteItem } from './commandPalette.ts'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 
 /** A destination the palette offers; `run` goes there. */
-export type PaletteDestination = PaletteItem & { run: () => void }
+export type PaletteDestination = PaletteItem & { run: () => void; icon?: IconName }
+
+const groupIcons: Record<PaletteGroup, IconName> = {
+  Views: 'monitor', Actions: 'plus', Conversations: 'chat', Agents: 'agent', Account: 'account', Settings: 'sliders', Help: 'help',
+}
 
 /**
  * "Go to": one search over the views, a few actions, the conversations (the current agent's at once; by title across
- * every agent once two characters are typed), the agents and (for an Administrator) the Settings sections. Typing
+ * every agent once two characters are typed), the agents, Account panels and (for an Administrator) the Settings sections. Typing
  * narrows the list, the arrow keys move through it and Enter goes to the highlighted destination. It is a modal
  * dialog: Escape or a press outside closes it and focus returns to where it was.
  */
@@ -21,7 +26,8 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
   onClose: () => void
 }) {
   const [query, setQuery] = useState('')
-  const [active, setActive] = useState(0)
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const list = useRef<HTMLDivElement>(null)
   const listId = useId()
   const text = query.trim()
   const [found, setFound] = useState<{ text: string; items: PaletteDestination[]; failed: boolean } | null>(null)
@@ -40,53 +46,65 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
   const searching = searchConversations && text.length >= PALETTE_REMOTE_SEARCH_MIN && !current
   const feedback = useFeedbackShell()
   const offered = useMemo((): readonly PaletteDestination[] => {
-    const local = feedback
-      ? [...destinations, { id: 'action:feedback', group: 'Actions' as const, label: 'Send feedback', keywords: 'report problem idea question bug', run: feedback.open }]
+    const local: readonly PaletteDestination[] = feedback
+      ? [...destinations, { id: 'action:feedback', group: 'Actions', label: 'Send feedback', icon: 'feedback', keywords: 'report problem idea question bug', run: feedback.open }]
       : destinations
     return current ? mergePaletteItems(local, current.items) : local
   }, [destinations, feedback, current])
   const sections = useMemo(() => groupPaletteItems(filterPaletteItems(offered, query)), [offered, query])
   const shown = useMemo(() => sections.flatMap((section) => section.items), [sections])
-  const activeIndex = Math.min(active, shown.length - 1)
+  // A title search can add rows above a keyboard selection. Keep the
+  // destination itself selected instead of opening whatever now has its index.
+  const chosenIndex = activeId === null ? -1 : shown.findIndex(item => item.id === activeId)
+  const activeIndex = activeId === null && shown.length ? 0 : chosenIndex
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0
+  }, [query])
   const optionId = (index: number) => `${listId}-option-${index}`
   const go = (destination: PaletteDestination | undefined) => {
     if (!destination) return
     onClose()
     destination.run()
   }
-  const move = (index: number) => {
-    setActive(index)
-    document.getElementById(optionId(index))?.scrollIntoView({ block: 'nearest' })
-  }
+  const move = (index: number) => setActiveId(shown[index]!.id)
+  // Keep a selected row in view after an asynchronous insertion, too.
+  useLayoutEffect(() => {
+    if (chosenIndex >= 0) list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [chosenIndex])
   let position = 0
   return (
-    <Dialog className="command-palette" description={`Use ↑ and ↓ to choose, then Enter to open. ${shortcut} opens this from anywhere.`}
+    <Dialog className="command-palette" description="Find a view, action, conversation, agent or setting."
+      footer={<div className="palette-shortcuts"><span><kbd>↑</kbd> <kbd>↓</kbd> Choose</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span><kbd>{shortcut}</kbd></div>}
       onClose={onClose} title="Go to">
       <input
-        aria-activedescendant={shown.length > 0 ? optionId(activeIndex) : undefined}
+        aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
         aria-autocomplete="list"
         aria-controls={listId}
         aria-expanded="true"
         aria-label="Search views, actions, conversations, agents and settings"
         autoComplete="off"
         data-autofocus
-        onChange={(event) => { setQuery(event.target.value); setActive(0) }}
+        onChange={(event) => { setQuery(event.target.value); setActiveId(null) }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
-            if (shown.length > 0) move((activeIndex + (event.key === 'ArrowDown' ? 1 : shown.length - 1)) % shown.length)
+            if (shown.length > 0) {
+              const down = event.key === 'ArrowDown'
+              if (activeIndex < 0) move(down ? 0 : shown.length - 1)
+              else move((activeIndex + (down ? 1 : shown.length - 1)) % shown.length)
+            }
           } else if (event.key === 'Home' && shown.length > 0 && query === '') { event.preventDefault(); move(0) }
           else if (event.key === 'End' && shown.length > 0 && query === '') { event.preventDefault(); move(shown.length - 1) }
           else if (event.key === 'Enter') { event.preventDefault(); go(shown[activeIndex]) }
         }}
-        placeholder="Find a view, action, conversation or agent…"
+        placeholder="Search Harness…"
         role="combobox"
         spellCheck={false}
         type="text"
         value={query}
       />
-      <div aria-label="Destinations" className="command-palette-list" id={listId} role="listbox">
+      <div aria-label="Destinations" className="command-palette-list" id={listId} ref={list} role="listbox">
         {sections.map((section) => (
           <div aria-label={section.group} key={section.group} role="group">
             <p aria-hidden="true" className="eyebrow">{section.group}</p>
@@ -95,7 +113,8 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
               return (
                 // The input keeps focus; a press goes to the destination without moving it first.
                 <div aria-selected={index === activeIndex} className="command-palette-option" id={optionId(index)} key={item.id}
-                  onClick={() => go(item)} onMouseDown={(event) => event.preventDefault()} onMouseMove={() => { if (index !== activeIndex) setActive(index) }} role="option">
+                  onClick={() => go(item)} onMouseDown={(event) => event.preventDefault()} onMouseMove={() => { if (index !== activeIndex) setActiveId(item.id) }} role="option">
+                  <Icon name={item.icon ?? groupIcons[item.group]} />
                   <span title={item.label}>{item.label}</span>
                   {item.detail && <small title={item.detail}>{item.detail}</small>}
                 </div>
@@ -104,7 +123,8 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
           </div>
         ))}
       </div>
-      <p className="muted command-palette-empty" role="status">{searching ? 'Searching conversations…' : shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.' : ''}{
+      <p className="muted command-palette-empty" role="status">{searching ? 'Searching conversations…' : shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.'
+        : activeIndex < 0 ? 'Results changed. Choose a destination.' : ''}{
         current?.failed ? `${shown.length === 0 ? ' ' : ''}Other agents’ conversations could not be searched.` : ''}</p>
     </Dialog>
   )

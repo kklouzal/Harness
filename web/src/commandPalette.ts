@@ -1,6 +1,6 @@
 // The "Go to" palette's pure parts: which key opens it and how a query narrows and orders its destinations.
 
-export type PaletteGroup = 'Views' | 'Actions' | 'Settings' | 'Agents' | 'Conversations' | 'Help'
+export type PaletteGroup = 'Views' | 'Actions' | 'Settings' | 'Agents' | 'Conversations' | 'Account' | 'Help'
 
 export type PaletteItem = {
   /** Unique among the items shown together. */
@@ -13,7 +13,7 @@ export type PaletteItem = {
   keywords?: string
 }
 
-export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Actions', 'Conversations', 'Agents', 'Settings', 'Help']
+export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Actions', 'Conversations', 'Agents', 'Settings', 'Account', 'Help']
 
 type ShortcutKey = { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }
 

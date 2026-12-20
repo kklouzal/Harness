@@ -74,7 +74,10 @@ function fixture(editing: string | null = idA) {
   const shared: Record<string, any> = {
     ...refs, decodeProviders, latestRequestGuard, providerSupports, providerDraft, validateProviderDraft,
     providerRequest, jsonRequest, reorderedProviderIds, reservePercentage,
-    acknowledgeContextControlChange: () => { state.contextControlRevision++ },
+    acknowledgeContextControlChange: (edited?: string) => {
+      state.contextControlRevision++
+      state.editedProvider = edited
+    },
     refreshRegistryProviderStatus: (id: string) => { refs.selectedSettingsProviderIdRef.current = id; state.selectedSettingsProviderId = id },
     // Like the real api: resolving is a 2xx, which acknowledges before the body is read.
     api: (path: string, init?: RequestInit, onAcknowledged?: () => void) => new Promise((resolve, reject) => {
@@ -107,6 +110,7 @@ for (const editing of [null, idA]) {
     f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.')))
     await flush()
     assert.equal(f.state.providerFormMode, 'closed')
+    assert.equal(f.state.editedProvider, editing ? idA : undefined, 'only an edit invalidates an existing provider catalog')
     assert.equal(f.state.contextControlRevision, 1)
     assert.match(f.state.providerNotice, /was acknowledged.*response could not be read/)
     assert.equal(f.pending.filter(call => call.init?.method).length, 1)

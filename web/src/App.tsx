@@ -42,9 +42,9 @@ import type { AttentionView } from './ConversationRail.tsx'
 import { settingsPaletteSections } from './settingsSections.ts'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, providerSupportsPurpose, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
-import { openAccountPanel } from './accountPanelLink.ts'
+import { openAccountPanel, visibleAccountPanels } from './accountPanelLink.ts'
 import { createProviderListLoader } from './settingsActions.ts'
-import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
+import { renderWorkspaceView, visibleWorkspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
@@ -105,10 +105,10 @@ import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LeaveGuardContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { Dialog } from './AppPrimitives.tsx'
+import { workspaceViewIcons } from './icons.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { PaletteDestination } from './CommandPalette.tsx'
 import { isApplePlatform, isPaletteShortcut, paletteShortcutLabel } from './commandPalette.ts'
-import { workspaceViews } from './viewArchitecture.ts'
 
 // Views without state that must outlive a view switch load on first use.
 const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({ default: module.CronJobsView })))
@@ -123,8 +123,6 @@ const CommandPalette = lazy(loadCommandPalette)
 
 type SettingsSection = SettingsSectionId
 
-/** Settings destinations in the "Go to" palette: the Settings rail's own list. */
-const paletteSettingsSections = settingsPaletteSections
 const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
 type SettingsRegistry = SettingsRegistryId
 
@@ -236,19 +234,30 @@ export function App({ session }: { session: AccountSession }) {
   // time later: a focused control that is no longer rendered counts as lost too, whichever of the two comes first.
   const leaveQuestionOpen = leaveDialog !== null
   const focusSettledRef = useRef({ view: activeView, asking: false })
-  useEffect(() => {
+  useLayoutEffect(() => {
     const before = focusSettledRef.current
     focusSettledRef.current = { view: activeView, asking: leaveQuestionOpen }
     if (leaveQuestionOpen || (before.view === activeView && !before.asking)) return
-    // A frame, then a task: until then the browser still names a control that the change has hidden as the focused one.
+    // A frame, then a task: until then the browser may still name a hidden
+    // control. Do not override a newer focus request, including an explicit
+    // reset to the start of the page before tabbing through the skip links.
+    let moved = false
+    const noteFocus = () => { moved = true }
+    document.addEventListener('focusin', noteFocus, { once: true })
     let task = 0
     const frame = window.requestAnimationFrame(() => {
       task = window.setTimeout(() => {
+        document.removeEventListener('focusin', noteFocus)
+        if (moved) return
         const focused = document.activeElement
         if (focused === null || focused === document.body || focused.getClientRects().length === 0) document.getElementById('workspace')?.focus()
       }, 0)
     })
-    return () => { window.cancelAnimationFrame(frame); window.clearTimeout(task) }
+    return () => {
+      document.removeEventListener('focusin', noteFocus)
+      window.cancelAnimationFrame(frame)
+      window.clearTimeout(task)
+    }
   }, [activeView, leaveQuestionOpen])
   const viewRouteSyncedRef = useRef(false)
   const [accountVisited, setAccountVisited] = useState(false)
@@ -389,8 +398,6 @@ export function App({ session }: { session: AccountSession }) {
     channel,
     error === null ? null : { message: error, ...(scope ? { scope } : {}) },
   )), [])
-
-  const acknowledgeContextControlChange = useCallback(() => setContextControlRevision((current) => current + 1), [])
 
   useLayoutEffect(() => {
     selectedSettingsProviderIdRef.current = selectedSettingsProviderId
@@ -540,6 +547,16 @@ export function App({ session }: { session: AccountSession }) {
         error instanceof ApiError && error.code === 'no_chat_provider' ? noChatProviderStatus : unavailableProviderStatus))
   }, [])
   useEffect(() => () => providerStatusReadRef.current?.abort(), [])
+  // An endpoint or credential edit can leave the public provider list
+  // byte-for-byte unchanged. Refresh the affected status and catalog on
+  // acknowledgement without waiting for a view switch or reloading history.
+  const acknowledgeContextControlChange = useStableCallback((editedProviderId?: string) => {
+    setContextControlRevision(current => current + 1)
+    if (editedProviderId) {
+      chatRef.current?.providerEdited(editedProviderId)
+      if (!providerStatus?.providerId || providerStatus.providerId === editedProviderId) refreshProviderStatus()
+    }
+  })
   // Each opening of the status menu reads the current provider outages the same way.
   const providerOutagesReadRef = useRef<AbortController | null>(null)
   const refreshProviderOutages = useCallback(() => {
@@ -1009,21 +1026,17 @@ export function App({ session }: { session: AccountSession }) {
   }
 
   /** Settings → Connections, where Managed HTTPS and the companion hostname live. */
-  function openHttpsSettings() {
+  function openConnections() {
     whenLeaveAllowed('settings', () => {
-      setSettingsSection('connections')
       selectView('settings')
+      settingsRef.current?.openSection('connections')
     })
   }
 
   /** Where a setup hint (chatSetup.ts) sends the person. */
   const openSetup = useStableCallback((target: ChatSetupTarget) => {
     if (target === 'connections') {
-      whenLeaveAllowed('settings', () => {
-        setSettingsSection('connections')
-        setSettingsRegistry('providers')
-        selectView('settings')
-      })
+      openConnections()
     } else if (target === 'account') {
       // Providers is where an account chooses its own default or signs in to Codex or Claude Code.
       whenLeaveAllowed('account', () => openAccountPanel('providers'))
@@ -1111,7 +1124,7 @@ export function App({ session }: { session: AccountSession }) {
     setWikiStatusRequest((value) => value + 1)
     setActiveView('memory-wiki')
   }))
-  const stableOpenHttpsSettings = useStableCallback(openHttpsSettings)
+  const stableOpenHttpsSettings = useStableCallback(openConnections)
   // Devices → Used by: a conversation set to a device opens in Chat, as a notification's does.
   const stableOpenDeviceConversation = useStableCallback(openChannelConversation)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
@@ -1129,11 +1142,11 @@ export function App({ session }: { session: AccountSession }) {
   }, [])
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!isPaletteShortcut(event, applePlatform) || (event.target instanceof Element && event.target.closest('.xterm'))) return
+      if (event.defaultPrevented || event.isComposing || !isPaletteShortcut(event, applePlatform) || (event.target instanceof Element && event.target.closest('.xterm'))) return
       const dialog = document.querySelector('dialog[open]')
       if (dialog && !dialog.classList.contains('command-palette')) return
       event.preventDefault()
-      setPaletteOpen((open) => !open)
+      if (!event.repeat) setPaletteOpen((open) => !open)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -1147,10 +1160,10 @@ export function App({ session }: { session: AccountSession }) {
       window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
     })
     return [
-      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, keywords: workspaceViews[view].keywords, run: to(view, () => stableSelectView(view)) })),
-      ...(selectedAgent ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
+      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, keywords: workspaceViews[view].keywords, icon: workspaceViewIcons[view], run: to(view, () => stableSelectView(view)) })),
+      ...(selectedAgent && !chatSetup ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
         run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
-      ...(cronAgent ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
+      ...(cronAgent && chatSetup !== 'provider' ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
         run: to('cron', () => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
@@ -1159,8 +1172,12 @@ export function App({ session }: { session: AccountSession }) {
       })),
       ...agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: agent.id === selectedAgentId ? 'Current agent' : 'Switch Chat to this agent',
         run: to('chat', () => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
-      ...(administrator ? paletteSettingsSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
+      ...(administrator ? settingsPaletteSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
         run: to('settings', () => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
+      ...visibleAccountPanels(administrator).map(({ id, label, keywords }): PaletteDestination => ({
+        id: `account:${id}`, group: 'Account', label, keywords, detail: 'Account',
+        run: to('account', () => openAccountPanel(id)),
+      })),
       { id: 'help:shortcuts', group: 'Help', label: 'Keyboard shortcuts', detail: 'Help', keywords: 'keys hotkeys',
         run: to('help', () => {
           stableSelectView('help')
@@ -1174,7 +1191,7 @@ export function App({ session }: { session: AccountSession }) {
           window.requestAnimationFrame(reveal)
         }) },
     ]
-  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
+  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, chatSetup, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
   // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
   const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
     decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({

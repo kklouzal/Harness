@@ -16,7 +16,7 @@ export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = 
   'memory-wiki': { label: 'Memory Wiki', keywords: 'knowledge notes topics pages search', frame: 'rail-content' },
   'skill-library': { label: 'Skill Library', keywords: 'skills workflows', frame: 'rail-content' },
   usage: { label: 'Usage', keywords: 'statistics costs tokens spending', frame: 'rail-content' },
-  account: { label: 'Account', keywords: 'profile password security sign out logout personal providers', frame: 'rail-content' },
+  account: { label: 'Account', keywords: 'my account', frame: 'rail-content' },
   'channel-bindings': { label: 'Channel Bindings', keywords: 'channels cloak bots forum voice rooms permissions', frame: 'rail-content' },
   settings: { label: 'Settings', keywords: 'configuration preferences administration', frame: 'rail-content' },
   help: { label: 'Help', keywords: 'guide documentation getting started tutorial', frame: 'rail-content' },

@@ -72,8 +72,10 @@ function Axes({ width, ticks, y, format, timeAxis }: {
 
 /** The readout for one bucket: values lead, names follow, each keyed by a short stroke of its colour. */
 function Tooltip({ left, width, title, rows }: { left: number; width: number; title: string; rows: { key: string; color?: string; label: string; value: string }[] }) {
-  const flip = left > width * 0.6
-  return <div role="status" aria-atomic="true" className="usage-chart-tooltip" style={flip ? { right: width - left + 10 } : { left: left + 10 }}>
+  // Keep the readout inside the chart on narrow screens, even near the middle bucket.
+  const inset = `clamp(0px, ${Math.min(left, width - left) + 10}px, 100% - 12rem)`
+  return <div role="status" aria-atomic="true" className="usage-chart-tooltip"
+    style={{ maxWidth: 'min(100%, 12rem)', ...(left > width / 2 ? { right: inset } : { left: inset }) }}>
     <p>{title}</p>
     {rows.map((row) => <div key={row.key}>
       {row.color ? <span className="usage-line-key" style={{ background: row.color }} /> : <span className="usage-line-key empty" />}

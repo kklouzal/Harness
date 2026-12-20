@@ -68,6 +68,12 @@ export const ShellHeader = memo(function ShellHeader({
 }: ShellHeaderProps) {
   // No provider is chosen for new conversations: not an outage, a setup step. The menu names it and where to do it.
   const unconfigured = providerStatus?.notConfigured === true
+  const systemReady = apiStatus === 'ready' && databaseStatus === 'ready'
+  const providerIssue = unconfigured ? null : providerStatus?.status === 'unavailable' ? 'Default unavailable'
+    : providerStatus?.status === 'sign_in_required' ? 'Sign-in required' : null
+  const statusTone = apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable'
+    : !systemReady || unconfigured || !providerStatus ? 'checking'
+    : providerIssue ? 'unavailable' : 'ready'
   const providerSetup = unconfigured && (setup === 'provider' || setup === 'provider-choice') ? chatSetupCopy(setup, administrator) : null
   const [menuOpen, setMenuOpen] = useState(false)
   // An Administrator's untriaged feedback, on the Settings entry that leads to it.
@@ -107,7 +113,7 @@ export const ShellHeader = memo(function ShellHeader({
       <div className="brand">
         <BrandMark />
         <h1>Harness</h1>
-        <span>Local command center</span>
+        <span>Agent workspace</span>
       </div>
       <button
         aria-controls="primary-navigation"
@@ -118,7 +124,7 @@ export const ShellHeader = memo(function ShellHeader({
         ref={menuToggle}
         type="button"
       >
-        <Icon name={workspaceViewIcons[activeView]} />
+        <Icon name="menu" />
         <span>{workspaceViews[activeView].label}</span>
         {attention.count > 0 && <span aria-hidden="true" className="nav-attention-count">{attention.count}</span>}
         <Icon className="nav-menu-chevron" name="chevronDown" />
@@ -167,8 +173,8 @@ export const ShellHeader = memo(function ShellHeader({
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
-          <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' || unconfigured ? 'checking' : 'ready'}`} aria-hidden="true" />
-          <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
+          <span className={`health-dot ${statusTone}`} aria-hidden="true" />
+          {(!systemReady || !unconfigured) && <span>{systemReady && providerIssue ? providerIssue : shellHealthLabel(apiStatus, databaseStatus)}</span>}
           {/* The workspace default chat provider, not the open conversation's. */}
           {unconfigured
             ? <strong className="status-setup">{providerSetup?.statusLabel ?? 'No provider'}</strong>
@@ -177,25 +183,28 @@ export const ShellHeader = memo(function ShellHeader({
               <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
             </>}
         </summary>
-        <dl className="status-list" aria-label="System status">
+        <dl className="status-list" aria-label="System status" tabIndex={0}>
           <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
           <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
           {unconfigured ? <div className="status-setup-row"><dt>Default provider</dt><dd>
             <span>{providerSetup?.description ?? 'No provider is chosen for new conversations yet.'}</span>
             {providerSetup?.actions.map((action) => <button className="link-button" key={action.target} type="button" onClick={(event) => {
               const details = event.currentTarget.closest('details')
-              if (details) details.open = false
+              if (details) {
+                details.open = false
+                details.querySelector('summary')?.focus()
+              }
               openSetup(action.target)
             }}>{action.label}</button>)}
           </dd></div> : <>
-            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatusName(providerStatus, providers)} · ${providerStatus.status}` : 'checking'}</dd></div>
+            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatusName(providerStatus, providers)} · ${providerStatus.status.replaceAll('_', ' ')}` : 'checking'}</dd></div>
             <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
             <div><dt>Context</dt><dd>{providerStatus
             ? providerStatus.contextMaximum === null
               ? providerStatus.contextCapabilityStatus
               : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
             : 'checking'}</dd></div>
-            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
+            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus.replaceAll('_', ' ') ?? 'checking'}</dd></div>
             <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
           </>}
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>

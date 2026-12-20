@@ -4,6 +4,9 @@ import type { WorkspaceViewId } from './viewArchitecture.ts'
 // shows one keeps a text accessible name, so each icon is aria-hidden. Inline SVG
 // keeps them inside the CSP (img-src 'self' forbids data: images) and needs no request.
 const paths = {
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  send: 'M12 20V4M5 11l7-7 7 7',
+  context: 'M4 6l8-3 8 3-8 3-8-3zM4 11l8 3 8-3M4 16l8 3 8-3',
   chat: 'M6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4 3.5V16h-.5A2.5 2.5 0 0 1 4 13.5v-7A2.5 2.5 0 0 1 6.5 4z',
   clock: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM12 7.5V12l3 2',
   agent: 'M7.5 8h9a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-9a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3zM12 8V5M12 4.5h.01M9.5 13.5h.01M14.5 13.5h.01',

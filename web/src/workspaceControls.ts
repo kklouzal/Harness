@@ -50,7 +50,7 @@ export type WorkspaceControls = Readonly<{
   setProviderStatus: Dispatch<SetStateAction<ProviderStatus | null>>
   setRuntimeSettings: Dispatch<SetStateAction<RuntimeSettings | null>>
   setChannelError: (channel: ErrorChannel, error: string | null, scope?: ErrorScope) => void
-  acknowledgeContextControlChange: () => void
+  acknowledgeContextControlChange: (editedProviderId?: string) => void
   tryAcquireAgentMutation: (agentId: string) => boolean
   releaseAgentMutation: (agentId: string) => void
   agentMutationsRef: RefObject<RequestGuard>

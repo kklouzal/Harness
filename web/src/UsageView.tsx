@@ -1,7 +1,9 @@
 // The Usage view: provider calls made for an account, their tokens, speed, failures and estimated cost over time, split
 // into the account's own work and the background work Harness does for it (System). Administrators also see every
 // account's totals and the whole Harness.
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { SettingsDirtyContext, useReportUnsavedChanges } from './settingsDirty.ts'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
@@ -72,6 +74,8 @@ function PricingRow({ row, saved }: { row: ProviderPricingRow; saved: () => void
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   const ids = useId()
+  const baseline = pricingDraft(row.pricing)
+  useReportUnsavedChanges(row.providerId, draft !== null && pricingFields.some(({ key }) => draft[key] !== baseline[key]))
   async function put(pricing: ReturnType<typeof parsePricingDraft> | null, done: string) {
     if (pricing && 'error' in pricing) { setStatus({ failed: true, text: pricing.error }); return }
     setBusy(true)
@@ -93,7 +97,7 @@ function PricingRow({ row, saved }: { row: ProviderPricingRow; saved: () => void
       {row.pricing
         ? <dl className="usage-prices">{pricingFields.map((field) => <div key={field.key}><dt>{field.label}</dt><dd>{formatPrice(row.pricing![field.key])}</dd></div>)}</dl>
         : <span className="muted">No prices</span>}
-      {row.canEdit && !draft && <button onClick={() => { setDraft(pricingDraft(row.pricing)); setStatus(null) }} type="button">Edit prices</button>}
+      {row.canEdit && !draft && <button onClick={() => { setDraft(baseline); setStatus(null) }} type="button">Edit prices</button>}
     </div>
     {!row.canEdit && <small className="muted">{row.shared ? 'An Administrator sets the prices of shared providers.' : 'You cannot change these prices.'}</small>}
     {draft && <form className="usage-pricing-form" onSubmit={(event) => { event.preventDefault(); void put(parsePricingDraft(draft), 'Prices saved. They apply to calls from now on.') }}>
@@ -124,7 +128,7 @@ function PricingPanel({ rows, saved }: { rows: readonly ProviderPricingRow[]; sa
   </Section>
 }
 
-function UsageReportBody({ report, totals, filter, now, pricingSaved }: { report: UsageReport; totals: ReturnType<typeof filteredTotals>; filter: UsageFilter; now: Date; pricingSaved: () => void }) {
+function UsageReportBody({ report, totals, filter, now }: { report: UsageReport; totals: ReturnType<typeof filteredTotals>; filter: UsageFilter; now: Date }) {
   const subject = report.subject.kind
   const points = useMemo(() => foldSeries(report.series, filter), [report, filter])
   const providers = useMemo(() => providerSummaries(report, filter.kind), [report, filter.kind])
@@ -136,11 +140,7 @@ function UsageReportBody({ report, totals, filter, now, pricingSaved }: { report
   const decode = points.flatMap((point) => point.decodeTps ? [{ start: point.start, stat: point.decodeTps }] : [])
   const share = cachedShare(totals)
   const outlives = rangeOutlivesRawRows(report, now)
-  const pricing = subject === 'self' ? report.pricing : undefined
-  if (totals.calls === 0) return <>
-    <WorkspaceEmptyState description={report.totals.calls === 0 ? 'No provider calls were recorded in this range.' : 'No calls match these filters in this range.'} title="No usage" />
-    {pricing && <PricingPanel rows={pricing} saved={pricingSaved} />}
-  </>
+  if (totals.calls === 0) return <WorkspaceEmptyState description={report.totals.calls === 0 ? 'No provider calls were recorded in this range.' : 'No calls match these filters in this range.'} title="No usage" />
   return <>
     <Section description={`${formatDateTime(report.from)} to ${formatDateTime(report.to)}${filter.kind === 'all' ? '' : ` · ${kindName(filter.kind, subject)} only`}`} id="usage-overview" title="Overview">
       <dl className="usage-tiles">
@@ -234,7 +234,6 @@ function UsageReportBody({ report, totals, filter, now, pricingSaved }: { report
         </tr>)}</tbody>
       </table></div>}
     </Section>
-    {pricing && <PricingPanel rows={pricing} saved={pricingSaved} />}
   </>
 }
 
@@ -282,6 +281,13 @@ const sectionLinks = [
 ] as const
 
 export function UsageView({ administrator }: { administrator: boolean }) {
+  const dirtyPrices = useRef(new Set<string>())
+  const trackPrices = useCallback((id: string, dirty: boolean) => {
+    if (dirty) dirtyPrices.current.add(id)
+    else dirtyPrices.current.delete(id)
+  }, [])
+  const { confirmDiscard, dialog, dismiss } = useDiscardConfirmation()
+  useLeaveGuard(() => dirtyPrices.current.size > 0, dismiss)
   const [pane, setPane] = useState<Pane>({ kind: 'self' })
   const [choice, setChoice] = useState<UsageRangeChoice>({ kind: 'preset', preset: '30d' })
   const [custom, setCustom] = useState(() => ({ fromDate: localDate(29), toDate: localDate() }))
@@ -323,16 +329,19 @@ export function UsageView({ administrator }: { administrator: boolean }) {
     return () => controller.abort()
   }, [pane, choice, reload])
 
-  const choose = useCallback((next: Pane) => {
-    setPane(next)
-    setFilter({ providerId: null, kind: 'all' })
-  }, [])
+  const choose = (next: Pane) => {
+    if (paneKey(next) === key) return
+    confirmDiscard(dirtyPrices.current.size > 0, () => {
+      setPane(next)
+      setFilter({ providerId: null, kind: 'all' })
+    })
+  }
   const refresh = useCallback(() => setReload((value) => value + 1), [])
 
   const shownReport = scope && report.key === key ? report.value : null
   const totals = useMemo(() => shownReport && filteredTotals(shownReport.series, filter), [shownReport, filter])
   const hasUsage = totals !== null && totals.calls > 0
-  const hasPricing = shownReport?.subject.kind === 'self' && Boolean(shownReport.pricing)
+  const pricing = shownReport?.subject.kind === 'self' ? shownReport.pricing : undefined
   const providerOptions = shownReport ? reportProviders(shownReport) : []
   const subjectKind = shownReport?.subject.kind ?? (pane.kind === 'harness' ? 'harness' : pane.kind === 'user' ? 'user' : 'self')
   const title = pane.kind === 'users' ? 'All accounts' : pane.kind === 'harness' ? 'Whole Harness'
@@ -352,15 +361,15 @@ export function UsageView({ administrator }: { administrator: boolean }) {
         <button aria-current={pane.kind === 'harness' ? 'true' : undefined} className={workspaceClasses.row} onClick={() => choose({ kind: 'harness' })} type="button">
           <span><strong>Whole Harness</strong><small>Every call, everyone</small></span></button>
       </>}
-      {(hasUsage || hasPricing) && <>
+      {(hasUsage || pricing) && <>
         <p className="eyebrow usage-rail-group">Sections</p>
         {hasUsage && sectionLinks.map((link) => <a className={workspaceClasses.row} href={`#${link.id}`} key={link.id}><span><strong>{link.title}</strong><small>{link.summary}</small></span></a>)}
-        {hasPricing && <a className={workspaceClasses.row} href="#usage-pricing"><span><strong>Pricing</strong><small>USD per million tokens</small></span></a>}
+        {pricing && <a className={workspaceClasses.row} href="#usage-pricing"><span><strong>Pricing</strong><small>USD per million tokens</small></span></a>}
       </>}
     </nav>
   </WorkspaceRail>
 
-  return <WorkspaceFrame labelledBy="usage-title" rail={rail} railLabel="Usage" view="usage">
+  return <>{dialog}<WorkspaceFrame labelledBy="usage-title" rail={rail} railLabel="Usage" view="usage">
     <WorkspaceContent labelledBy="usage-content-title">
       <WorkspaceHeader
         actions={pane.kind === 'user' ? <button onClick={() => choose({ kind: 'users' })} type="button">All accounts</button> : undefined}
@@ -410,7 +419,7 @@ export function UsageView({ administrator }: { administrator: boolean }) {
         <div aria-busy={loading} className={`usage-content${loading ? ' usage-refreshing' : ''}`}>
           {scope
             ? shownReport && totals
-              ? <UsageReportBody totals={totals} filter={filter} now={now} pricingSaved={refresh} report={shownReport} />
+              ? <UsageReportBody totals={totals} filter={filter} now={now} report={shownReport} />
               : !error && !rangeError && <p className="muted" role="status">Loading usage…</p>
             : users.value
               ? users.value.length === 0 ? <WorkspaceEmptyState title="No accounts" /> : <section aria-labelledby="usage-users-title" className={workspaceClasses.surface}>
@@ -418,8 +427,9 @@ export function UsageView({ administrator }: { administrator: boolean }) {
                 <UsersTable open={(userId) => choose({ kind: 'user', userId })} users={users.value} />
               </section>
               : !error && !rangeError && <p className="muted" role="status">Loading accounts…</p>}
+          {pricing && <SettingsDirtyContext value={trackPrices}><PricingPanel rows={pricing} saved={refresh} /></SettingsDirtyContext>}
         </div>
       </WorkspaceBody>
     </WorkspaceContent>
-  </WorkspaceFrame>
+  </WorkspaceFrame></>
 }

@@ -1531,6 +1531,7 @@ try {
         cronRuns.posts.length = 0
         await page.getByRole('button', { name: 'Save job', exact: true }).click()
         await page.getByRole('alert').filter({ hasText: 'Choose at least one day.' }).waitFor()
+        await page.waitForFunction(() => document.activeElement?.closest('.cron-weekdays[aria-invalid="true"]') !== null)
         assert.deepEqual(cronRuns.posts, [])
         await days.getByRole('button', { name: 'Every day', exact: true }).click()
         await page.locator('#cron-local-time').fill('18:30')

@@ -325,6 +325,17 @@ try {
     assert.equal(await page.getByRole('alert').count(), 0)
   })
 
+  await scenario('creating an agent preserves an already dirty editor', async ({ page, cache }) => {
+    await page.locator('#edit-agent-prompt').fill('Do not lose this draft.')
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Assistant B')
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.getByText(/Created “Assistant B”/).waitFor()
+    assert.equal((await cache()).some(agent => agent.name === 'Assistant B'), true)
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Do not lose this draft.')
+  })
+
   await scenario('accepted creation cannot select over another agent editor', async ({ page, select, holdNext, waitForWrite, releaseAndSettle }) => {
     await page.locator('#agent-create-toggle').click()
     await page.locator('#new-agent-name').fill('Submitted new agent')

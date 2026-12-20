@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type FocusEvent, type FormEvent } f
 import { AcknowledgedResponseError, api, failureText, jsonRequest } from './appApi.ts'
 import type { Attachment } from './appTypes.ts'
 import { latestRequestGuard } from './appState.ts'
+import { useDialogDraft } from './useDialogDraft.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { keyOf, McpSuggestionList, useMcpCompletion, useSuggestionCursor } from './McpCompletion.tsx'
@@ -45,6 +46,8 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   const shownId = server.serverId
   const [listing, setListing] = useState<Listing | null>(null)
   const [template, setTemplate] = useState<TemplateDraft | null>(null)
+  const dirty = template !== null && Object.values(template.values).some(value => value !== '')
+  const { leave, dialog, dismiss } = useDialogDraft(() => dirty)
   const [attaching, setAttaching] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
@@ -75,7 +78,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   }
 
   useEffect(() => {
-    setTemplate(null); setError(null)
+    dismiss(); setTemplate(null); setError(null)
     void load(shownId, null)
     // A chosen server lists from its first page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -101,12 +104,15 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   const busy = attaching !== null
   const empty = current !== null && !current.loading && current.error === null && current.resources.length === 0 && current.templates.length === 0
     && current.nextCursor === null
-  return <Dialog busy={busy} className="mcp-resource-dialog" onClose={onClose} size="large" title="Attach MCP resource"
+  return <><Dialog busy={busy} className="mcp-resource-dialog" onClose={() => leave(onClose)} size="large" title="Attach MCP resource"
     description="Harness reads the resource from the server and stages it as a file for your next message. Its content is third-party data."
     footer={<button disabled={busy} onClick={onClose} type="button">Cancel</button>}>
     {servers.length > 1 && <div className="mcp-field mcp-resource-server">
       <label htmlFor={`${id}-server`}>Server</label>
-      <select disabled={busy} id={`${id}-server`} value={shownId} onChange={event => setServerId(event.target.value)}>
+      <select disabled={busy} id={`${id}-server`} value={shownId} onChange={event => {
+        const next = event.target.value
+        leave(() => setServerId(next))
+      }}>
         {servers.map(item => <option key={item.serverId} value={item.serverId}>{item.name}</option>)}
       </select>
     </div>}
@@ -130,7 +136,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
             {resource.description && <p>{resource.description}</p>}
           </div>
           <button aria-label={`Attach ${resource.title ?? resource.name}`} className="secondary-button" disabled={busy} type="button"
-            onClick={() => void attach({ serverId: server.serverId, uri: resource.uri }, `uri:${resource.uri}`)}>
+            onClick={() => leave(() => void attach({ serverId: server.serverId, uri: resource.uri }, `uri:${resource.uri}`))}>
             {attaching === `uri:${resource.uri}` ? 'Attaching…' : 'Attach'}</button>
         </li>)}
       </ul>
@@ -150,7 +156,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
               onSubmit={values => void attach({ serverId: server.serverId, template: item.uriTemplate, arguments: values }, `template:${item.uriTemplate}`)}
               request={request} server={server} template={item} />
             : <button aria-label={`Fill in ${item.title ?? item.name}`} className="secondary-button" disabled={busy} type="button"
-              onClick={() => setTemplate({ uriTemplate: item.uriTemplate, values: {} })}>Fill in</button>}
+              onClick={() => leave(() => setTemplate({ uriTemplate: item.uriTemplate, values: {} }))}>Fill in</button>}
         </li>)}
       </ul>
     </section>}
@@ -158,7 +164,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
       <button disabled={current.loading || busy} onClick={() => void load(shownId, current.nextCursor)} type="button">
         {current.loading ? 'Loading…' : 'Load more'}</button>
     </div>}
-  </Dialog>
+  </Dialog>{dialog}</>
 }
 
 function TemplateForm({ conversationId, server, template, draft, busy, request, onChange, onSubmit, onCancel }: {

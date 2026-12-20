@@ -215,6 +215,13 @@ async function open(browser, origin, width, height, s) {
     // Device protections: the details pane reads the device's approved folders (scripts/test-device-confirmations.mjs edits them).
     if (/^\/api\/devices\/[^/]+\/approved-folders$/.test(pathname) && method === 'GET') return json({ deviceId: pathname.split('/')[3], os: 'linux', home: '/home/me',
       folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64, revision: 1 })
+    const discard = /^\/api\/devices\/([^/]+)\/enrollments\/([^/]+)$/.exec(pathname)
+    if (discard && method === 'DELETE') {
+      const pending = s.list.pending.find(row => row.deviceId === discard[1] && row.enrollmentId === discard[2])
+      if (!pending) return json({ error: 'This setup is no longer pending.' }, 404)
+      s.list = { ...s.list, pending: s.list.pending.filter(row => row !== pending) }
+      return route.fulfill({ status: 204 })
+    }
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const id = pathname.split('/').at(-1)
       s.list = { devices: s.list.devices.filter((row) => row.id !== id), pending: s.list.pending.filter((row) => row.deviceId !== id) }
@@ -421,7 +428,16 @@ try {
       for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
         assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
       await shot(page, `${label}-devices-add`)
-      await page.getByRole('button', { name: 'Generate installer' }).click()
+      const delayedList = Promise.withResolvers()
+      await page.route('**/api/devices', async route => {
+        await delayedList.promise
+        await route.fallback()
+      })
+      try {
+        await page.getByRole('button', { name: 'Generate installer' }).click()
+        await page.getByText('Checking the new setup…').waitFor()
+        assert.equal(await page.getByText(/no longer pending|used or discarded/).count(), 0)
+      } finally { delayedList.resolve() }
       const download = page.getByRole('link', { name: /Download HarnessCompanionSetup/ })
       await download.waitFor()
       assert.equal(await download.getAttribute('href'), withContext(`/api/devices/enrollments/${enrollmentId}/setup`))
@@ -435,6 +451,17 @@ try {
       await page.getByText(digest).waitFor({ timeout: AFTER_NEXT_POLL_MS })
       await page.getByRole('link', { name: /Download again/ }).waitFor()
       await shot(page, `${label}-devices-created`)
+      // The setup became a registered computer since the last list. Never fall back to device removal.
+      await page.route(`**/api/devices/${pendingDeviceId}/enrollments/${enrollmentId}`, async route => {
+        s.list = { devices: [devRow({ id: pendingDeviceId })], pending: [] }
+        await route.fallback()
+      })
+      await page.getByRole('button', { name: 'Discard Windows x64 setup' }).click()
+      await page.getByRole('button', { name: 'Confirm discard' }).click({ delay: 550 })
+      await page.getByRole('alert').filter({ hasText: 'This setup is no longer pending.' }).waitFor()
+      assert.deepEqual(s.writes.filter(write => write.method === 'DELETE').map(write => write.pathname),
+        [`/api/devices/${pendingDeviceId}/enrollments/${enrollmentId}`])
+      assert.equal(s.list.devices.length, 1)
       await context.close()
       assert.deepEqual(s.errors, [])
     })
@@ -477,6 +504,23 @@ try {
       await context.close()
     })
 
+    await check(`${label}: an unsupported deployment explains the restriction without prompting setup`, async () => {
+      const s = state()
+      s.list.devices = []
+      s.support = { ...supportOk, available: false, code: 'kubernetes_required', reason: 'Devices require the Kubernetes deployment.' }
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByText('Devices require the Kubernetes deployment.').waitFor()
+      assert.equal(await page.getByText('No devices registered').count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Add device', exact: true }).count(), 0)
+      await openRail(page)
+      await page.getByRole('button', { name: /Add device.*Setup unavailable/ }).click()
+      await page.getByRole('table', { name: 'Supported platforms' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Generate installer' }).isDisabled(), true)
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
     await check(`${label}: no companion hostname: unavailable, devices unreachable, and a way to Settings`, async () => {
       const s = state()
       s.support = { ...supportOk, available: false, code: 'companion_hostname_missing', reason: 'Save a companion hostname in Settings > HTTPS first.', targets: [] }
@@ -498,13 +542,12 @@ try {
       const { page, context } = await open(browser, origin, width, height, s)
       await go(page, origin, 'devices')
       await page.getByText('No devices registered').waitFor()
-      await openRail(page)
-      await page.getByRole('button', { name: /Add device/ }).click()
+      await page.getByRole('button', { name: 'Add device', exact: true }).click()
       await page.getByRole('heading', { name: 'Unused setups' }).waitFor()
       await page.getByRole('button', { name: 'Discard Windows x64 setup' }).click()
-      await page.getByRole('button', { name: 'Confirm discard' }).click()
+      await page.getByRole('button', { name: 'Confirm discard' }).click({ delay: 550 })
       await page.waitForFunction(() => !document.body.innerText.includes('Unused setups'))
-      assert.ok(s.writes.some((write) => write.method === 'DELETE' && write.pathname === `/api/devices/${pendingDeviceId}`))
+      assert.ok(s.writes.some((write) => write.method === 'DELETE' && write.pathname === `/api/devices/${pendingDeviceId}/enrollments/${enrollmentId}`))
       await context.close()
     })
 
@@ -666,6 +709,44 @@ try {
       assert.deepEqual(withKey.errors, [])
     })
 
+    if (!phone) await check(`${label}: a late SSH add updates the list without displacing a new unsaved host edit`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      s.ssh.hosts = [sshHostRow()]
+      const { page, context } = await open(browser, origin, width, height, s)
+      const gate = Promise.withResolvers()
+      await page.route('**/api/devices/ssh/hosts', async route => {
+        await gate.promise
+        await route.fallback()
+      })
+      try {
+        await go(page, origin, 'devices')
+        const rail = page.getByRole('group', { name: 'SSH', exact: true })
+        await rail.getByRole('button', { name: /Add SSH host/ }).click()
+        const form = page.locator('.ssh-host-form')
+        await form.getByLabel('Name', { exact: true }).fill('spare')
+        await form.getByLabel('Address').fill('spare.lan')
+        await form.getByLabel('User name').fill('admin')
+        await form.getByRole('button', { name: 'Add host' }).click()
+        await form.getByRole('button', { name: 'Saving…' }).waitFor()
+        assert.equal(await form.getByLabel('Address').isDisabled(), true)
+        await rail.getByRole('button', { name: /^core/ }).click()
+        const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+        await discard.getByRole('button', { name: 'Discard' }).click()
+        await page.getByRole('button', { name: 'Save host' }).waitFor()
+        await form.getByLabel('Notes').fill('New host draft')
+        gate.resolve()
+        await rail.getByRole('button', { name: /^spare/ }).waitFor()
+        await rail.getByRole('button', { name: /^SSH keys/ }).click()
+        await discard.getByRole('button', { name: 'Keep editing' }).click()
+        assert.equal(await form.getByLabel('Notes').inputValue(), 'New host draft')
+      } finally {
+        gate.resolve()
+        await context.close()
+      }
+      assert.deepEqual(s.errors, [])
+    })
+
     if (!phone) await check(`${label}: Test asks to confirm the host key, trusts it on request, then reports the sign-in`, async () => {
       const s = state()
       s.ssh.keys = [sshKeyRow()]
@@ -698,6 +779,8 @@ try {
       assert.deepEqual(s.sshTests, [null, hostPrint, null])
       // Unsaved edits to the host are asked about before another pane replaces them; Keep editing leaves both as they were.
       await page.locator('.ssh-host-form').getByLabel('Notes').fill('Half-written note')
+      await sshRailRow.click()
+      assert.equal(await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).count(), 0)
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
       await discard.getByRole('button', { name: 'Keep editing' }).click()
@@ -773,7 +856,15 @@ try {
       await page.getByRole('button', { name: 'Save host' }).click()
       const conflict = page.getByRole('alert').filter({ hasText: 'This host changed since you opened it.' })
       await conflict.waitFor()
+      const failInventory = route => route.fulfill({ status: 503, json: { error: 'Inventory unavailable' } })
+      await page.route('**/api/devices/ssh', failInventory)
       await conflict.getByRole('button', { name: 'Reload' }).click()
+      await conflict.getByRole('button', { name: 'Confirm host reload' }).click({ delay: 550 })
+      await page.getByRole('alert').filter({ hasText: 'Inventory unavailable' }).waitFor()
+      assert.equal(await form.getByLabel('Tags').inputValue(), 'lab edge')
+      await page.unroute('**/api/devices/ssh', failInventory)
+      await conflict.getByRole('button', { name: 'Reload' }).click()
+      await conflict.getByRole('button', { name: 'Confirm host reload' }).click({ delay: 550 })
       await page.waitForFunction(() => document.querySelector('.ssh-host-form textarea')?.value === 'Changed elsewhere')
       assert.equal(await form.getByLabel('Tags').inputValue(), 'lab')
       await page.getByRole('button', { name: 'Delete core', exact: true }).click()

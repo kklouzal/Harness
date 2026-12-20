@@ -1,4 +1,4 @@
-// Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
+// Spec 17.1: one's own account. The rail and command palette share panel definitions.
 // Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
@@ -16,7 +16,7 @@ import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { McpAccountPanel } from './McpAccountPanel.tsx'
-import { useAccountPanelRequest } from './accountPanelLink.ts'
+import { useAccountPanelRequest, visibleAccountPanels, type LinkedAccountPanel } from './accountPanelLink.ts'
 import { RulesSettings } from './RulesSettings.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
@@ -27,27 +27,15 @@ import { formatDateTime } from './dateTime.ts'
 import { sessionTransport } from './sessionTransport.ts'
 import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
 
-const accountPanels = [
-  { id: 'profile', label: 'Profile and security', detail: 'Name, appearance and password' },
-  { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
-  { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
-  { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens' },
-  { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents' },
-  { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
-  { id: 'usage', label: 'Usage', detail: 'What your work stores' },
-  { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status' },
-] as const
-
-type AccountPanelId = typeof accountPanels[number]['id']
-
 /** `onProvidersChanged`: a change in Providers (a default, a configuration, a sign-in) that the rest of the app shows (the
  * provider pickers, the system status), so the shell reads them again. */
 export function AccountView({ active, onProvidersChanged }: { active: boolean; onProvidersChanged: () => void }) {
   const { session } = useAccountSession()
-  const [panel, setPanel] = useState<AccountPanelId>('profile')
+  const [panel, setPanel] = useState<LinkedAccountPanel>('profile')
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
   const [providersMounted, setProvidersMounted] = useState(false)
-  const shown = accountPanels.find((item) => item.id === panel)!
+  const panels = visibleAccountPanels(session.user.role === 'Administrator')
+  const shown = panels.find((item) => item.id === panel)!
   // A typed display name, password or recovery address is asked about before another panel replaces the forms, and
   // (useLeaveGuard below) before another view does.
   const unsaved = useRef(new Set<string>())
@@ -57,20 +45,22 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
   // place of one still open here. So no question outlives the visit it was asked in: this view stays mounted while
   // another is shown, and a modal dialog left open in it would keep the whole page inert.
   useLeaveGuard(() => unsaved.current.size > 0, dismissDiscard)
-  // An Administrator's rules, the Global ones included, are in Settings → Rules: one editor in one place.
-  const panels = accountPanels.filter((item) => item.id !== 'rules' || session.user.role !== 'Administrator')
-  const select = (id: AccountPanelId) => {
-    if (id === panel) return
+  // A shortcut can target the very panel hidden behind the phone's rail.
+  const [panelRevision, setPanelRevision] = useState(0)
+  const select = (id: LinkedAccountPanel) => {
+    if (!panels.some(item => item.id === id)) return
+    if (id === panel) { setPanelRevision(value => value + 1); return }
     if (unsaved.current.size > 0) keepFocusAfterDialog()
     confirmDiscard(unsaved.current.size > 0, () => {
       unsaved.current.clear()
+      setPanelRevision(value => value + 1)
       setPanel(id)
       if (id === 'providers') setProvidersMounted(true)
     })
   }
-  const showing = (id: AccountPanelId) => active && panel === id
+  const showing = (id: LinkedAccountPanel) => active && panel === id
   useAccountPanelRequest(select)
-  return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
+  return <WorkspaceFrame contentRevision={panelRevision} labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>

@@ -71,7 +71,7 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
   const ownNoun = needsOwn ? mcpOwnCredentialNoun(needsOwn) : 'sign-in'
   const summary = selection ? mcpHeaderSummary(selection) : current.error ? 'Unavailable' : 'Loading…'
   return <>
-    <button aria-haspopup="dialog" className="conversation-mcp-button" data-attention={attention ? 'true' : undefined}
+    <button aria-haspopup="dialog" className="conversation-mcp-button" data-empty={selection?.servers.length === 0 || undefined} data-attention={attention ? 'true' : undefined}
       onClick={() => { setOpen(true); setOpenings(count => count + 1) }} type="button"
       title={ownSignIn ? `An enabled MCP server needs your own ${ownNoun} (Account → MCP servers)` : signIn ? 'An enabled MCP server needs sign-in' : attention ? 'An enabled MCP server needs attention' : undefined}>
       <span className="conversation-mcp-label">MCP</span>{' '}

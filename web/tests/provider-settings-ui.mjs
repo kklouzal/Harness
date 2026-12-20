@@ -72,6 +72,7 @@ try {
         compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
         deviceCaptureRetentionDays: 7, revision: 7 },
       outages: [], windows: { [id(1)]: 131072, [id(2)]: 32768 },
+      models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }],
       configurations: [{ id: id(21), name: 'Codex main', model: 'gpt-codex', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isPersonalDefaultChat: false }],
     }
     page.on('pageerror', (error) => state.errors.push(error.message))
@@ -81,11 +82,13 @@ try {
       if (url.origin !== origin) { state.errors.push('External request: ' + url.origin); return route.abort() }
       if (!path.startsWith('/api/')) return route.continue()
       const json = (value, status = 200) => route.fulfill({ status, json: value })
+      if (path === state.pausePath) await state.pause
       if (method !== 'GET') state.writes.push({ method, path, body: request.postData() ? request.postDataJSON() : null })
       if (method === 'GET') state.reads.push(path)
       // The account's own preference (Account → Providers), not the instance's Chat default.
       const personal = /^\/api\/providers\/default-chat(?:\/([0-9a-f-]{36}))?$/.exec(path)
       if (personal && method !== 'GET') {
+        if (state.rejectDefault) return json({ error: 'Preference service unavailable.' }, 503)
         state.personalDefault = method === 'PUT' ? personal[1] : null
         return route.fulfill({ status: 204 })
       }
@@ -132,9 +135,10 @@ try {
         return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
       if (path === '/api/provider/status') return json({ provider: 'Main chat', model: 'qwen', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available',
         compatibilityStatus: 'compatible', reservedCompletionTokens: state.settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' })
+      if (path === '/api/account/providers/codex/refresh') return route.fulfill({ status: 204 })
       if (path === '/api/account/providers') return json({ kinds: [{ kind: 'codex', displayName: 'Codex',
         status: { state: 'signed_in', accountType: 'chatgpt', displayIdentifier: 'owner@example.net', planType: 'pro', refreshFailed: false, verifiedAt: '2026-11-01T00:00:00Z' },
-        models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }], configurations: state.configurations }],
+        models: state.models, configurations: state.configurations }],
         defaultChat: { personalProviderId: state.personalDefault, instanceDefault: state.noChatProvider ? null : { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' },
           options: state.configurations.map((item) => ({ id: item.id, name: item.name, model: item.model, type: 'codex', scope: 'personal' })) } })
       if (path === '/api/rules') return json({ rules: [{ id: id(31), scope: 'project', projectId: id(41), agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'web_fetch', note: '',
@@ -159,6 +163,13 @@ try {
     await page.goto(origin)
     currentPage = page
     return { context, page, state }
+  }
+  async function whilePending(state, path, run) {
+    const { promise, resolve } = Promise.withResolvers()
+    state.pause = promise
+    state.pausePath = path
+    try { await run() }
+    finally { state.pausePath = null; resolve() }
   }
   let currentPage = null
   const check = async (name, run) => {
@@ -267,6 +278,17 @@ try {
       await page.getByText('This type cannot list its models.', { exact: false }).waitFor()
       // Removing a provider that serves no conversations does not promise to move conversations.
       assert.equal(await page.getByText('Its conversations move to the chat default', { exact: false }).count(), 0)
+    })
+    await check('provider defaults are pristine and a timeout edit alone requires confirmation', async () => {
+      const add = page.getByRole('button', { name: /^Add provider/ })
+      const form = page.getByRole('form', { name: 'Add provider' })
+      await add.click()
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await form.waitFor({ state: 'hidden' })
+      await add.click()
+      await form.locator('#provider-timeout').fill('200')
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
     })
     await check('a provider just added stays open with its status and role buttons', async () => {
       await page.getByRole('button', { name: /^Add provider/ }).click()
@@ -403,10 +425,32 @@ try {
       assert.equal(await editor.getByRole('button', { name: 'Save configuration' }).isDisabled(), true)
       await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('600')
       await editor.getByLabel('Enabled', { exact: true }).uncheck()
-      await editor.getByRole('button', { name: 'Save configuration' }).click()
+      await whilePending(state, `/api/providers/${id(21)}`, async () => {
+        await editor.getByRole('button', { name: 'Save configuration' }).click()
+        assert.equal(await editor.getByLabel('Name', { exact: true }).isDisabled(), true)
+        assert.equal(await editor.getByRole('button', { name: 'Cancel' }).isDisabled(), true)
+      })
       await card.locator('.provider-list li', { hasText: 'Codex deep' }).getByText('gpt-mini · timeout 600 s · disabled', { exact: false }).waitFor()
       assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/${id(21)}`, body: { name: 'Codex deep', type: 'codex', model: 'gpt-mini',
         requestTimeoutSeconds: 600, enabled: false, displayOrder: 0, configuration: {} } })
+    })
+    await check('a new configuration never submits a model that disappeared on refresh', async () => {
+      const form = card.getByRole('form', { name: 'Add a Codex configuration' })
+      await form.getByLabel('Model').selectOption('gpt-mini')
+      await form.getByLabel('Name').fill('Extra')
+      state.models = state.models.filter(model => model.id !== 'gpt-mini')
+      await card.getByRole('button', { name: 'Check now' }).click()
+      await form.getByRole('alert').filter({ hasText: 'no longer available' }).waitFor()
+      const submit = form.getByRole('button', { name: 'Add configuration' })
+      assert.equal(await submit.isDisabled(), true)
+      assert.equal(await form.getByLabel('Model').inputValue(), 'gpt-mini')
+      await form.getByLabel('Model').selectOption('gpt-codex')
+      await whilePending(state, '/api/providers', async () => {
+        await submit.click()
+        assert.equal(await form.getByLabel('Name').isDisabled(), true)
+      })
+      await card.getByRole('button', { name: 'Edit Extra' }).waitFor()
+      assert.equal(state.writes.at(-1).body.model, 'gpt-codex')
     })
     await check('signing in comes before erasing the account on the card', async () => {
       const order = await card.evaluate((element) => {
@@ -434,8 +478,22 @@ try {
       const summary = page.locator('.system-status summary')
       assert.match(await summary.innerText(), /No provider/)
       const listReads = state.reads.filter((path) => path === '/api/providers').length
-      await page.locator('section[aria-labelledby="account-default-chat-title"] select').selectOption(id(21))
+      const picker = page.locator('section[aria-labelledby="account-default-chat-title"] select')
+      state.rejectDefault = true
+      await picker.selectOption(id(21))
+      await page.getByRole('alert').filter({ hasText: 'Preference service unavailable.' }).waitFor()
+      assert.equal(await picker.inputValue(), '')
+      assert.equal(await picker.isEnabled(), true)
+      assert.equal(state.personalDefault, null)
+      state.rejectDefault = false
+      await whilePending(state, `/api/providers/default-chat/${id(21)}`, async () => {
+        await picker.selectOption(id(21))
+        assert.equal(await picker.isDisabled(), true)
+        assert.equal(await picker.inputValue(), id(21))
+      })
       await page.waitForFunction(() => !/No provider/.test(document.querySelector('.system-status summary')?.textContent ?? ''))
+      assert.equal(await page.getByText('Choose a default provider below to start new conversations.').count(), 0)
+      assert.equal(await picker.inputValue(), id(21))
       assert.ok(state.reads.filter((path) => path === '/api/providers').length > listReads, 'the visible provider list is read again')
       assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/default-chat/${id(21)}`, body: null })
     })

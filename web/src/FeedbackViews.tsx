@@ -24,31 +24,48 @@ function useFeedbackList(path: (before: string | null) => string) {
   const [items, setItems] = useState<FeedbackSummary[] | null>(null)
   const [next, setNext] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const load = useCallback(async (before: string | null, signal?: AbortSignal) => {
+  const [pending, setPending] = useState(false)
+  const failedCursor = useRef<string | null>(null)
+  const active = useRef<AbortController | null>(null)
+  const load = useCallback(async (before: string | null) => {
+    // A fresh first page supersedes a pending read, including a manual "Show older".
+    // An append must never race a refresh or a second press on the same cursor.
+    if (active.current && before !== null) return
+    active.current?.abort()
+    const controller = new AbortController()
+    active.current = controller
+    setPending(true)
+    setError(null)
     try {
-      const page = decodeFeedbackPage(await api<unknown>(path(before), signal ? { signal } : {}))
-      if (signal?.aborted) return
+      const page = decodeFeedbackPage(await api<unknown>(path(before), { signal: controller.signal }))
+      if (controller.signal.aborted) return
+      if (before !== null && before === page.nextBefore)
+        throw new Error('The feedback list did not advance. Refresh to load the latest feedback.')
       setItems((current) => before === null ? [...page.items] : [...(current ?? []), ...page.items])
       setNext(page.nextBefore)
-      setError(null)
     } catch (failure) {
-      if (!signal?.aborted) setError(failureText(failure, 'Feedback could not be read.'))
+      if (controller.signal.aborted) return
+      failedCursor.current = before
+      setError(failureText(failure, 'Feedback could not be read.'))
+    } finally {
+      if (active.current === controller) { active.current = null; setPending(false) }
     }
   }, [path])
-  useEffect(() => {
-    const controller = new AbortController()
-    setItems(null)
-    void load(null, controller.signal)
-    return () => controller.abort()
-  }, [load])
   const reload = useCallback(() => void load(null), [load])
+  useEffect(() => {
+    setItems(null)
+    setNext(null)
+    reload()
+    return () => { active.current?.abort(); active.current = null }
+  }, [reload])
   // The last page takes "Show older" away: focus then goes to the first row that page added.
   const more = () => {
+    if (!next || active.current) return
     const section = document.activeElement?.closest('section'), shown = items?.length ?? 0
     const restoreFocus = rememberFocus(() => section?.querySelectorAll<HTMLElement>('.feedback-row, [data-feedback-open]')[shown])
     void load(next).finally(restoreFocus)
   }
-  return { items, next, error, more, reload, retry: keepFocusInSection(() => load(null)) }
+  return { items, next, error, pending, more, reload, retry: keepFocusInSection(() => load(failedCursor.current)) }
 }
 
 function StatusChip({ status }: { status: FeedbackStatus }) {
@@ -108,7 +125,7 @@ export function MyFeedbackPanel() {
         </div>}
       </li>)}
     </ul>}
-    {list.next && <button onClick={list.more} type="button">Show older</button>}
+    {list.next && <button disabled={list.pending} onClick={list.more} type="button">{list.pending ? 'Loading…' : 'Show older'}</button>}
   </section>
 }
 
@@ -244,7 +261,7 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
           {FEEDBACK_CATEGORIES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select></div>
     </div>
-    {list.error && <p className="error" role="alert">{list.error}</p>}
+    {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.retry} type="button">Retry</button></div>}
     {list.items === null && !list.error && <p className="muted">Loading…</p>}
     {list.items?.length === 0 && <p className="muted" role="status">{category
       ? 'No feedback in this category. Choose All categories to see the rest of this tab.'
@@ -261,6 +278,6 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
           {item.curation?.jobState && <small> {item.curation.jobKind} {JOB_STATE_LABELS[item.curation.jobState] ?? item.curation.jobState}</small>}</td>
       </tr>)}</tbody>
     </table>}
-    {list.next && <button onClick={list.more} type="button">Show older</button>}
+    {list.next && <button disabled={list.pending} onClick={list.more} type="button">{list.pending ? 'Loading…' : 'Show older'}</button>}
   </>
 }

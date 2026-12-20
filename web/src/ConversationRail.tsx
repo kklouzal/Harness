@@ -109,6 +109,7 @@ export const ConversationRail = memo(function ConversationRail({
       {selectedAgent && !providerNeeded && <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={creatingConversation || selectedAgentMutating}
         onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
         <Icon name="plus" /><span>Start a conversation</span></button>}
+      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {approvalTotal > 0 && <>
         <p className="context-label">Needs approval ({approvalTotal})</p>
         <div aria-label="Conversations with device actions waiting for approval" className={workspaceClasses.list}>
@@ -184,7 +185,6 @@ export const ConversationRail = memo(function ConversationRail({
               <button onClick={() => attention.showPage(page.nextCursor)} type="button">Next</button>}
           </div>}
       </>}
-      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {!selectedAgent && (loadingAgents
         ? <p className="muted" role="status">Loading agents…</p>
         : agentsLoadFailed
@@ -257,7 +257,10 @@ export function ChatSetupNotice({ need, administrator, open, headingLevel = 'h2'
   need: ChatSetupNeed; administrator: boolean; open: (target: ChatSetupTarget) => void; headingLevel?: 'h2' | 'h3'
 }) {
   const copy = chatSetupCopy(need, administrator)
-  return <WorkspaceEmptyState description={copy.description} headingLevel={headingLevel} title={copy.title}>
+  return <WorkspaceEmptyState description={copy.description} headingLevel={headingLevel} title={<>
+    <span className="setup-symbol"><Icon name={need === 'agent' ? 'agent' : 'link'} /></span>
+    {copy.title}
+  </>}>
     <div className="chat-setup-actions">
       {copy.actions.map((action, index) => <button className={index === 0 ? undefined : 'secondary-button'} key={action.target}
         onClick={() => open(action.target)} type="button">{action.label}</button>)}
@@ -321,6 +324,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
     <input aria-label="Search titles and messages of all agents' conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
       placeholder="Search titles and messages" ref={search} type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
+      <p className="context-label">Results across all agents</p>
       {!current && <p className="muted" role="status">Searching…</p>}
       {current?.error && <p className="muted" role="alert">{current.error}</p>}
       {nothing && <p className="muted" role="status">No title or message contains “{text}”.</p>}

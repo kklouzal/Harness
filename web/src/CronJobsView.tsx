@@ -333,9 +333,9 @@ export function CronJobsView({
   // Every job carries the instance's zone; a new job borrows it from any listed one.
   const instanceZone = selectedJob?.instanceTimeZone ?? jobs.find((job) => job.instanceTimeZone)?.instanceTimeZone ?? null
   const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  const calendarError = !calendar ? null
-    : !/^([01]\d|2[0-3]):[0-5]\d$/.test(localTime) ? 'Enter a time of day.'
-      : weekdays === 0 ? 'Choose at least one day.' : null
+  const invalidTime = calendar && !/^([01]\d|2[0-3]):[0-5]\d$/.test(localTime)
+  const noWeekdays = calendar && weekdays === 0
+  const calendarError = invalidTime ? 'Enter a time of day.' : noWeekdays ? 'Choose at least one day.' : null
   // A calendar schedule sets its own next run.
   const nextRunError = nextRunEdited && !calendar ? validateCronNextRun(nextRun, Date.now()).error : null
   // Until the user edits it, the field follows the saved job (a run while the editor is open moves its next run).
@@ -699,7 +699,7 @@ export function CronJobsView({
         : cadenceError
           ? 'cron-cadence-days'
           : calendarError
-            ? 'cron-local-time'
+            ? invalidTime ? 'cron-local-time' : 'cron-day-0'
           : nextRunError
             ? 'cron-next-run'
           : maximumDurationError
@@ -1111,15 +1111,15 @@ export function CronJobsView({
                 </fieldset>
                 {calendar && <>
                   <label className="cron-next-run" htmlFor="cron-local-time">Time
-                    <input aria-describedby={calendarError ? 'cron-calendar-error cron-local-time-help' : 'cron-local-time-help'} aria-invalid={Boolean(calendarError) && weekdays !== 0} disabled={saving} id="cron-local-time" required type="time" value={localTime}
+                    <input aria-describedby={invalidTime ? 'cron-calendar-error cron-local-time-help' : 'cron-local-time-help'} aria-invalid={invalidTime} disabled={saving} id="cron-local-time" required type="time" value={localTime}
                       onChange={(event) => { setLocalTime(event.target.value); setError(null) }} />
                     <small id="cron-local-time-help">{instanceZone ? `The instance’s time zone (${instanceZone})` : 'The instance’s time zone'}, where the agent reads its clock{instanceZone && browserZone !== instanceZone ? `; your browser is in ${browserZone}` : ''}.</small>
                   </label>
-                  <fieldset aria-describedby={calendarError && weekdays === 0 ? 'cron-calendar-error' : undefined} aria-invalid={weekdays === 0} className="cron-weekdays">
+                  <fieldset aria-describedby={noWeekdays && !invalidTime ? 'cron-calendar-error' : undefined} aria-invalid={noWeekdays} className="cron-weekdays">
                     <legend>Days</legend>
                     <div className="cron-weekday-toggles">
                       {CRON_DAY_NAMES.map((name, index) => (
-                        <label key={name}><input aria-label={FULL_DAY_NAMES[index]} checked={(weekdays & (1 << index)) !== 0} disabled={saving} onChange={(event) => { setWeekdays(event.target.checked ? weekdays | (1 << index) : weekdays & ~(1 << index)); setError(null) }} type="checkbox" /><span aria-hidden="true">{name}</span></label>
+                        <label key={name}><input id={`cron-day-${index}`} aria-label={FULL_DAY_NAMES[index]} checked={(weekdays & (1 << index)) !== 0} disabled={saving} onChange={(event) => { setWeekdays(event.target.checked ? weekdays | (1 << index) : weekdays & ~(1 << index)); setError(null) }} type="checkbox" /><span aria-hidden="true">{name}</span></label>
                       ))}
                     </div>
                     <div className="cron-weekday-shortcuts">

@@ -55,6 +55,7 @@ const analysis = (summary) => ({ summary, verdict: 'actionable', verdictReason: 
  * would), Mark ready into a topic, topic decisions, and the admin routes.
  */
 function feedbackServer(role) {
+  let failNextList = false
   const items = [], requests = [], topics = []
   const stamp = () => new Date().toISOString()
   const status = (item) => item.reviewState === 'declined' ? 'declined' : item.resolution ?? (item.reviewState === 'awaiting_review' ? 'received' : 'under_review')
@@ -128,6 +129,10 @@ function feedbackServer(role) {
     }
     if (p === '/api/admin/feedback/summary') return { json: counts() }
     if (p === '/api/admin/feedback') {
+      if (failNextList) {
+        failNextList = false
+        return { status: 503, json: { error: 'Feedback temporarily unavailable' } }
+      }
       const category = url.searchParams.get('category'), state = url.searchParams.get('state')
       return { json: { items: items.filter((item) => (!category || item.category === category) && (!state || item.reviewState === state)).map((item) => summary(item, true)),
         nextBefore: null } }
@@ -178,7 +183,7 @@ function feedbackServer(role) {
     }
     return null
   }
-  return { items, requests, topics, add, handle }
+  return { items, requests, topics, add, handle, failNextList: () => { failNextList = true } }
 }
 
 async function check(name, action) {
@@ -500,7 +505,9 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await page.keyboard.press('Home')
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 2)
+    admin.server.failNextList()
     await page.locator('.feedback-filters').getByLabel('Category').selectOption('bug')
+    await page.getByRole('alert').filter({ hasText: 'Feedback temporarily unavailable' }).getByRole('button', { name: 'Retry' }).click()
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await table.getByRole('button', { name: /The send button hides/ }).click()
     const review = page.getByRole('region', { name: /^Bug from Fixture user/ })

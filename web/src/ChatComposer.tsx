@@ -272,7 +272,7 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       <textarea
         {...slashMenu.inputProps}
-        {...argumentMenu.comboboxProps}
+        {...argumentMenu.suggestionProps}
         onFocus={() => { slashMenu.inputProps.onFocus(); argumentMenu.onFocus() }}
         onBlur={(event) => { slashMenu.inputProps.onBlur(event); argumentMenu.onBlur(event) }}
         onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
@@ -280,7 +280,7 @@ export const ChatComposer = memo(function ChatComposer({
         aria-keyshortcuts="Enter"
         id="message"
         maxLength={COMPOSER_MAX_LENGTH}
-        placeholder={editedTurn || editedQueuedTurn ? 'Edit your message' : 'Write a message or type / for commands'}
+        placeholder={editedTurn || editedQueuedTurn ? 'Edit your message' : 'Message or / for commands'}
         rows={2}
         value={messageContent}
         onChange={(event) => {
@@ -381,13 +381,6 @@ export const ChatComposer = memo(function ChatComposer({
             {providerMetricsLabel(latestRun.providerMetrics)}
           </span>
         )}
-        {failedQueuedTurn && (
-          <span className="queue-actions">
-            <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
-              Retry
-            </button>
-          </span>
-        )}
       </div>
       {queuedTurns.length > 0 && activeRun && (
         <p className="queue-explanation" id="queue-explanation">
@@ -419,6 +412,11 @@ export const ChatComposer = memo(function ChatComposer({
               </span>
               {turn.phase !== 'dispatching' && !turn.busyLabel && (
                 <span className="queued-turn-actions">
+                  {turn.id === failedQueuedTurn?.id && (
+                    <button aria-label={`Retry queued turn ${index + 1}`} className="queue-retry"
+                      disabled={steeringQueuedTurnId === turn.id}
+                      onClick={retryFailedQueuedTurn} type="button">Retry</button>
+                  )}
                   {index === 0 && activeRun?.status === 'running'
                     && turn.phase !== 'editing' && !turn.steerRunId && !turn.answerToQuestionId && !turn.resumeRunId && (
                       <button
@@ -451,6 +449,9 @@ export const ChatComposer = memo(function ChatComposer({
                   >Delete</button>
                 </span>
               )}
+              {turn.id === failedQueuedTurn?.id && turn.error && (
+                <span className="queued-turn-error" role="alert">{turn.error}</span>
+              )}
             </li>
           ))}
         </ol>
@@ -466,26 +467,14 @@ export const ChatComposer = memo(function ChatComposer({
           <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
           Show channel chatter
         </label></div>}
-        <ConfirmButton
-          key={selectedConversationId}
-          className="manual-compaction"
-          confirmLabel="Confirm clear"
-          disabled={contextEmpty || clearingContext || idleActionBlocked !== null}
-          message={`Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.${
-            queueHold && queuedTurns.length > 0 ? ' The queued messages stay queued and are sent after your next message.' : ''}`}
-          onConfirm={clearConversationContext}
-          title={idleActionBlocked ?? 'Keep the transcript but remove all earlier context from the next model turn.'}
-        >{clearingContext ? 'Clearing…' : 'Clear context'}</ConfirmButton>
-        <button
-          className="manual-compaction"
-          disabled={contextEmpty || clearingContext || idleActionBlocked !== null}
-          onClick={compactConversation}
-          title={idleActionBlocked ?? 'Summarize older conversation history using the current provider settings.'}
-          type="button"
-        >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
+        <ContextActions key={selectedConversationId}
+          clear={clearConversationContext} compact={compactConversation} clearing={clearingContext} compacting={manualCompacting}
+          blocked={idleActionBlocked ?? (contextEmpty ? 'Available once the conversation has loaded messages.' : null)}
+          held={Boolean(queueHold && queuedTurns.length)} status={contextStatus} />
         <button className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
           : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+          <Icon name="send" />
           {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
             // Behind a stopped run the next message is sent at once (and the held queue follows it).
             queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}
@@ -522,4 +511,50 @@ export function TranscriptViewToggles({ expandReasoningBlocks, expandTools, show
       Expand Tools
     </label>
   </div>
+}
+
+/** Phones group the infrequent context operations behind one control. The
+ * same actions and confirmation apply at either width, scoped to this chat. */
+function ContextActions({ clear, compact, clearing, compacting, blocked, held, status }: {
+  clear: () => void
+  compact: () => void
+  clearing: boolean
+  compacting: boolean
+  blocked: string | null
+  held: boolean
+  status: string
+}) {
+  const [open, setOpen] = useState(false)
+  const disabled = blocked !== null || clearing || compacting
+  const clearNote = 'The transcript stays visible, but the next message starts with no prior conversation context.'
+  const compactNote = 'Summarize older conversation history using the current provider settings.'
+  const heldNote = held ? ' Queued messages stay queued.' : ''
+  const clearButton = <ConfirmButton className="manual-compaction" confirmLabel="Confirm clear" disabled={disabled}
+    message={`Clear the model context for this conversation? ${clearNote}${heldNote}`}
+    title={blocked ?? clearNote} onConfirm={() => { setOpen(false); clear() }}>
+    {clearing ? 'Clearing…' : 'Clear context'}
+  </ConfirmButton>
+  const compactButton = <button className="manual-compaction" disabled={disabled}
+    onClick={() => { setOpen(false); compact() }} title={blocked ?? compactNote} type="button">
+    {compacting ? 'Compacting…' : 'Compact'}
+  </button>
+  return <>
+    <button aria-haspopup="dialog" className="context-toggle" type="button" onClick={() => setOpen(true)}>
+      <Icon name="context" />Context
+    </button>
+    {open
+      ? <Dialog className="context-dialog" title="Conversation context" description={status} size="small" onClose={() => setOpen(false)}>
+          {blocked && <p className="storage-warning" role="status">{blocked}</p>}
+          {held && <p>{heldNote}</p>}
+          <div className="context-operation">
+            <p>{compactNote}</p>
+            {compactButton}
+          </div>
+          <div className="context-operation">
+            <p>{clearNote}</p>
+            {clearButton}
+          </div>
+        </Dialog>
+      : <div className="context-inline">{clearButton}{compactButton}</div>}
+  </>
 }

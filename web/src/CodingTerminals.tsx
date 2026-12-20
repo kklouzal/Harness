@@ -53,18 +53,31 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const [selected, setSelected] = useState<string | null>(null)
   const [busy, setBusy] = useState<'opening' | 'closing' | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [readError, setReadError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   /** Counts refused opens: the quarantine notice reads the environment again after each. */
   const [refusals, setRefusals] = useState(0)
   const membership = terminals.map(entry => entry.id).join(',')
 
+  // Invalidate a read that overlaps a mutation. Only re-read for an interrupted
+  // or failed list, a changed membership, or a requested retry.
+  const lastRead = useRef<string | null>(null)
+  const listKey = JSON.stringify([conversationId, membership, attempt])
   useEffect(() => {
+    if (lastRead.current === listKey) return
+    lastRead.current = null
+    if (busy !== null) return
     const controller = new AbortController()
     api<unknown>(codingPaths.terminals(conversationId), { signal: controller.signal })
-      .then(value => { setViews(decodeCodingTerminals(value)); setError(null) })
-      .catch(failure => { if (!controller.signal.aborted) setError(failureText(failure, 'The terminals could not be read.')) })
+      .then(value => {
+        if (controller.signal.aborted) return
+        setViews(decodeCodingTerminals(value))
+        lastRead.current = listKey
+        setReadError(null)
+      })
+      .catch(failure => { if (!controller.signal.aborted) setReadError(failureText(failure, 'The terminals could not be read.')) })
     return () => controller.abort()
-  }, [conversationId, membership, attempt])
+  }, [conversationId, listKey, busy])
 
   // Shown: open terminals in opening order, then ended ones already closed, kept for their output.
   const shown = useMemo(() => [...(views ?? []),
@@ -159,8 +172,11 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       Limit of {MAX_CODING_TERMINALS} open terminals reached. Close one to start another.
     </p>}
     <ExecutionQuarantineNotice after={refusals} />
-    {error && <PaneError message={error} retry={() => { setError(null); setAttempt(value => value + 1) }} />}
-    {views === null && !error && <p className="muted pane-status" role="status">Reading terminals…</p>}
+    {error && <div className="pane-error" role="alert"><p>{error}</p>
+      <button className="secondary-button" onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">
+        Refresh terminals</button></div>}
+    {readError && <PaneError message={readError} retry={() => { setReadError(null); setAttempt(value => value + 1) }} />}
+    {views === null && !readError && <p className="muted pane-status" role="status">Reading terminals…</p>}
     {views !== null && shown.length === 0 && <div className="coding-terminal-empty">
       <p>No terminal is open. A terminal runs Bash in this conversation's worktree with the agent's command environment.</p>
       {mode === 'plan' && <p className="muted">Plan mode: new terminals have a read-only worktree.</p>}

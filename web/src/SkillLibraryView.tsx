@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -104,7 +105,7 @@ const tabId = (tab: SkillOrigin) => `skill-library-tab-${tab}`
 const fieldId = (key: string) => `skill-form-${key}`
 
 /** A skill being written (id null) or edited from `revision`. */
-type Editor = { id: string | null; revision: number | null; form: SkillForm; submitted: boolean }
+type Editor = { id: string | null; revision: number | null; form: SkillForm; initial: SkillForm; submitted: boolean }
 
 /** The form for one of your own skills: one box per part, its purpose under it, and the size of the text agents receive. */
 function SkillEditor({ editor, busy, onChange, onSave, onCancel }: {
@@ -133,7 +134,7 @@ function SkillEditor({ editor, busy, onChange, onSave, onCancel }: {
         {error && <p className="error" id={`${id}-error`}>{error}</p>}
       </div>
     })}
-    <p aria-live="polite" className={`skill-editor-size${tooLarge ? ' error' : ''}`} id="skill-editor-size">
+    <p aria-live="polite" className={`skill-editor-size${tooLarge ? ' error' : ''}`} id="skill-editor-size" tabIndex={-1}>
       {bytes.toLocaleString()} of {SKILL_BODY_MAX_BYTES.toLocaleString()} bytes{tooLarge ? ': shorten it to save.' : ''}
     </p>
     <div className={workspaceClasses.toolbar}>
@@ -165,6 +166,9 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
   const [tab, setTab] = useState<SkillOrigin>(rememberedTab)
   const [originCounts, setOriginCounts] = useState<Record<SkillOrigin, number> | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
+  const { confirmDiscard, dialog, dismiss } = useDiscardConfirmation()
+  const dirty = editor !== null && skillParts.some(({ key }) => editor.initial[key] !== editor.form[key])
+  useLeaveGuard(() => dirty, dismiss)
   const current = useRef<AbortController | null>(null)
   const completedMining = useRef<number | null>(null)
   const requestedQuery = useRef('')
@@ -282,28 +286,39 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
   }, [moving, send])
 
   const chooseTab = (next: SkillOrigin) => {
-    if (next === tab && !editor) return
-    rememberTab(next); setTab(next); setQueryText(''); setEditor(null)
-    requestedQuery.current = ''
-    void perform(signal => load(signal, null, noSkillFilter, [], next), 'content', [tabId(next)])
+    if (busy || next === tab) return
+    confirmDiscard(dirty, () => {
+      // Keep the old tab, its rows and any editor together until the new page is ready.
+      void perform(async signal => {
+        try { await load(signal, null, noSkillFilter, [], next) }
+        catch (failure) {
+          focusAfter.current = { element: null, fallbackIds: [tabId(tab)] }
+          throw failure
+        }
+        if (signal.aborted) return
+        rememberTab(next); setTab(next); setQueryText(''); setEditor(null)
+        focusAfter.current = { element: null, fallbackIds: [tabId(next)] }
+      })
+    })
   }
   const own = tab === 'user'
 
   // Opens the form for a new skill, or for a skill of your own at its latest revision.
   const openEditor = (skill: SkillSummary | null) => {
     if (skill === null) {
-      setEditor({ id: null, revision: null, form: emptySkillForm, submitted: false }); setDetail(null); setNotice(null); setError(null)
+      setEditor({ id: null, revision: null, form: emptySkillForm, initial: emptySkillForm, submitted: false }); setDetail(null); setNotice(null); setError(null)
       return
     }
     void perform(signal => onSkill(signal, async () => {
       const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
       if (signal.aborted) return
       if (!value.document) throw new Error('This skill has no parts to edit.')
-      setEditor({ id: skill.id, revision: value.revision, form: formFromDocument(value.document), submitted: false }); setDetail(null)
+      const form = formFromDocument(value.document)
+      setEditor({ id: skill.id, revision: value.revision, form, initial: form, submitted: false }); setDetail(null)
     }), 'content', [readButtonId(skill.id)])
   }
   const saveEditor = () => {
-    if (!editor) return
+    if (busy || !editor) return
     const checked = validateSkillForm(editor.form)
     if (Object.keys(checked.errors).length > 0 || checked.tooLarge) {
       setEditor({ ...editor, submitted: true })
@@ -346,7 +361,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
       <WorkspaceBody>
         {own ? <>
           <p>Skills you write yourself, part by part, in the same shape as learned ones. Every agent of yours can use them; nothing removes them but you.</p>
-          <p className="muted">Attach one to a message with the skill button beside the message box&rsquo;s token count: the agent receives it with that message, whatever the skill use setting. While skill use is Active (Learned tab), agents also pick your skills by themselves when they fit the task.</p>
+          <p className="muted">Use Skills above the message box to attach a skill in any mode. While skill use is Active (Learned tab), agents also pick your skills by themselves when they fit the task.</p>
           <p className="muted">To keep a learned skill for good, open the Learned tab and choose Keep: a copy becomes yours.</p>
           {messages('rail')}
         </> : <>
@@ -419,6 +434,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
     </WorkspaceRail>
   }>
     <WorkspaceContent label="Shared procedures">
+      {dialog}
       <WorkspaceHeader title="Reusable procedures" eyebrow="For all your agents"
         meta={total === null ? undefined : `${plural(total, own ? 'skill of yours' : 'learned skill', own ? 'skills of yours' : 'learned skills')}${counts && counts.shadow > 0 ? ` · ${counts.shadow.toLocaleString()} waiting for activation` : ''}`}
         actions={<>
@@ -431,22 +447,21 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
             event.preventDefault()
             const next: SkillOrigin = event.key === 'Home' ? 'user' : event.key === 'End' ? 'learned' : tab === 'user' ? 'learned' : 'user'
-            document.getElementById(tabId(next))?.focus()
             chooseTab(next)
           }}>
             {(['user', 'learned'] as const).map(value => <button aria-controls="skill-library-panel" aria-selected={tab === value} id={tabId(value)} key={value}
-              disabled={busy && tab !== value} role="tab" tabIndex={tab === value ? 0 : -1} type="button" onClick={() => chooseTab(value)}>
+              disabled={busy} role="tab" tabIndex={tab === value ? 0 : -1} type="button" onClick={() => chooseTab(value)}>
               {tabLabels[value]}{originCounts && <span className="count-badge">{originCounts[value].toLocaleString()}</span>}
             </button>)}
           </div>
           <div aria-labelledby={tabId(tab)} id="skill-library-panel" role="tabpanel">
           {editor ? <>
             {messages('content')}
-            <SkillEditor busy={busy} editor={editor} onCancel={() => {
+            <SkillEditor busy={busy} editor={editor} onCancel={() => confirmDiscard(dirty, () => {
               const id = editor.id
               setEditor(null)
               window.setTimeout(() => document.getElementById(id ? readButtonId(id) : NEW_SKILL_ID)?.focus())
-            }} onChange={form => setEditor(current => current && { ...current, form })} onSave={saveEditor} />
+            })} onChange={form => setEditor(current => current && { ...current, form })} onSave={saveEditor} />
           </> : <>
           <form className="skill-library-filter" role="search" onSubmit={event => {
             event.preventDefault()

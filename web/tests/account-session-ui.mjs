@@ -436,6 +436,10 @@ try {
     await first.reload()
     await first.getByText('This Harness has no accounts yet.', { exact: false }).waitFor()
     assert.equal(await first.getByText('Forgot your password?', { exact: false }).count(), 0)
+    assert.equal(await first.locator('input').count(), 0, 'No credentials are requested before setup')
+    assert.equal(await first.getByRole('button', { name: 'Sign in', exact: true }).count(), 0)
+    await first.getByRole('button', { name: 'Check setup status' }).click()
+    await first.getByText('Still waiting for the first account.').waitFor()
     // At the narrowest phone width each option stays on one line (a real empty instance at 390 px broke "--" from "bootstrap-admin").
     const wide = first.viewportSize()
     await first.setViewportSize({ width: 320, height: 700 })
@@ -447,7 +451,8 @@ try {
       await first.setViewportSize(wide)
       server.setupRequired = false
     }
-    await first.reload()
+    await first.getByRole('button', { name: 'Check setup status' }).click()
+    await signInForm(first).waitFor()
     // Without mail there is no self-service way back, and the page says who can help instead of offering nothing.
     await first.getByText('Forgot your password? Ask the person who operates this Harness for a recovery link.').waitFor()
     assert.equal(await first.getByRole('button', { name: 'Forgot password?' }).count(), 0)

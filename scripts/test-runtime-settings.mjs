@@ -30,6 +30,13 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   let saveFailure = 0, failStatus = false
+  const https = {
+    supported: true, configured: true, state: 'ready', hostname: 'harness.example.test', httpsUrl: 'https://harness.example.test',
+    message: null, externalAddress: null, notBefore: null, notAfter: null, renewAt: null, caNotAfter: null,
+    caCertificateAvailable: false, certificateDurationDays: 825, certificateRenewBeforeDays: 95,
+    companion: { hostname: 'devices.example.test', previousHostname: null, state: 'ready', url: null, message: null,
+      externalAddress: null, notAfter: null, deviceCaNotAfter: null, deviceCaReady: true, proxyCertificateStale: false },
+  }
   let skillMode = 'shadow', skillGets = 0, holdSkillPut = false, releaseSkillPut = null
   const skillPuts = [], failedRequests = []
   let subagentSettings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
@@ -71,7 +78,7 @@ try {
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })
     if (pathname === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
-    if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
+    if (pathname === '/api/https' && request.method() === 'GET') return route.fulfill({ json: https })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
     if (pathname === '/api/skills/settings') {
       if (request.method() === 'PUT') {
@@ -87,6 +94,29 @@ try {
   await installSessionRoutes(page)
   await page.goto(origin)
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  const managed = page.getByRole('form', { name: 'Managed HTTPS' })
+  const hostname = managed.getByLabel('Hostname', { exact: true })
+  const companion = managed.getByLabel('Companion hostname', { exact: true })
+  const refresh = managed.getByRole('button', { name: 'Refresh status' })
+  await hostname.fill('draft.example.test')
+  await companion.fill('draft-devices.example.test')
+  Object.assign(https, { configured: false, state: 'disabled', hostname: null, httpsUrl: null, companion: null })
+  await refresh.click()
+  await managed.getByText('HTTPS disabled', { exact: true }).waitFor()
+  assert.equal(await hostname.inputValue(), 'draft.example.test')
+  assert.equal(await companion.inputValue(), 'draft-devices.example.test')
+  await managed.getByRole('button', { name: 'Discard hostname changes' }).click()
+  assert.equal(await hostname.inputValue(), '')
+  assert.equal(await companion.inputValue(), '')
+  Object.assign(https, { configured: true, state: 'ready', hostname: 'new.example.test', httpsUrl: 'https://new.example.test' })
+  await refresh.click()
+  await managed.getByText('HTTPS ready', { exact: true }).waitFor()
+  assert.equal(await hostname.inputValue(), 'new.example.test')
+  Object.assign(https, { configured: false, state: 'disabled', hostname: null, httpsUrl: null })
+  await refresh.click()
+  await managed.getByText('HTTPS disabled', { exact: true }).waitFor()
+  assert.equal(await hostname.inputValue(), '')
+  checks.push('HTTPS status refresh preserves edits, discard uses the latest values and a removed hostname clears when pristine')
   await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
   const mode = page.locator('#settings-goal-ledger-mode')
   const goalThinking = page.getByRole('checkbox', { name: 'Request thinking for goal-ledger analysis', exact: true })

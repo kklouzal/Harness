@@ -1,5 +1,6 @@
 // The Memory Wiki's status page: what Dreaming, the request queue, consolidation and the
 // conversation index are doing for one agent, when each runs next and what needs the owner.
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { formatDateTime } from './dateTime.ts'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { WorkspaceBody, WorkspaceEmptyState, WorkspaceHeader, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -34,6 +35,7 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
   const id = useId()
   const [action, setAction] = useState<MemoryEditAction>(initialAction)
   const [text, setText] = useState('')
+  useReportUnsavedChanges('memory-request', text.trim().length > 0)
   const [sending, setSending] = useState(false)
   const sendingRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
