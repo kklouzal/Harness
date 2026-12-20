@@ -330,7 +330,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   if (!active) return null
   return (
-      <WorkspaceFrame
+      <>{discardDialog}<WorkspaceFrame
+      feedback={agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
       labelledBy="agents-title"
       railLabel="Agents"
       selectionEmpty={!editingAgent && !loadingAgents}
@@ -417,8 +418,6 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       )}
     >
       <WorkspaceContent label="Agent editor">
-        {discardDialog}
-        {agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
         {editingAgent ? (
           <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
             <WorkspaceHeader
@@ -490,6 +489,6 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           />
         )}
       </WorkspaceContent>
-    </WorkspaceFrame>
+    </WorkspaceFrame></>
   )
 })

@@ -13,7 +13,7 @@ import { rememberFocus } from './focusRestore.ts'
  * application by that session's identity, so a different user or context is a new mount rather than a cleanup.
  */
 export function AccountSessionBoundary({ controller }: { controller: AccountSessionController }) {
-  const { view, capability, reauthentication, suggestedUsername } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  const { view, capability, capabilityRevision, reauthentication, suggestedUsername } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   if (view.phase === 'loading') {
     return <AuthScreenFrame title="Harness"><p className="muted" role="status">Checking your session…</p></AuthScreenFrame>
   }
@@ -23,7 +23,7 @@ export function AccountSessionBoundary({ controller }: { controller: AccountSess
       <div className="form-actions"><button onClick={() => void controller.revalidate()} type="button">Try again</button></div>
     </AuthScreenFrame>
   }
-  if (capability) return <CapabilityScreen controller={controller} link={capability} />
+  if (capability) return <CapabilityScreen controller={controller} key={capabilityRevision} link={capability} />
   if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} setupRequired={view.setupRequired === true} username={suggestedUsername} />
   return <div className="account-session" hidden={view.suspended}>
     <SignedInApplication controller={controller} key={sessionKey(view.session)} session={view.session} suspended={view.suspended} />

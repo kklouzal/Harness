@@ -270,6 +270,11 @@ export function providerSupportsPurpose(
   return true
 }
 
+/** A visible provider can be offered to Chat, scheduled jobs and channel bindings on the same terms. */
+export function isEnabledChatProvider(provider: ProviderRecord, plugins: readonly ProviderPluginDescriptor[]): boolean {
+  return provider.enabled && providerSupportsPurpose(plugins.find(plugin => plugin.type === provider.type), 'chat', provider.useFor)
+}
+
 /**
  * Whether a provider takes chat prompts (the server's ProviderUsage.ServesConversations): one for Embeddings or Reranking
  * only runs no chat template, so its prompt-template compatibility and prompt metrics mean nothing and are not probed.

@@ -14,6 +14,7 @@ import {
   providerSupports,
   initialProviderConfiguration,
   providerServesConversations,
+  isEnabledChatProvider,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
@@ -968,6 +969,10 @@ test('a provider is offered for a role only when enabled, serving its purpose an
   const llama = plugins.find((plugin) => plugin.type === 'llama.cpp')!
   const role = (name: string) => providerDefaultRoles.find((definition) => definition.role === name)!
   const record = (values: Partial<ProviderRecord>) => ({ enabled: true, useFor: null, embeddingDimensions: null, ...values }) as ProviderRecord
+  assert.equal(isEnabledChatProvider(record({ type: llama.type }), plugins), true)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type, enabled: false }), plugins), false)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type, useFor: 'embeddings' }), plugins), false)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type }), []), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('chat')), true)
   assert.equal(providerEligibleForRole(record({ enabled: false }), llama, role('chat')), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('speech-to-text')), false)

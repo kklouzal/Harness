@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ChangeEventHandler, type FormEvent, type ReactNode } from 'react'
 import type { AccountSessionController } from './accountSession.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
@@ -67,6 +67,39 @@ function InitialSetup({ controller, notice }: { controller: AccountSessionContro
   </AuthScreenFrame>
 }
 
+/** The field starts masked. Revealing one entry never reveals its confirmation. */
+function PasswordField({ label, ...input }: {
+  label: string
+  name: 'password' | 'confirmation'
+  autoComplete: 'new-password' | 'current-password'
+  autoFocus?: boolean
+  disabled: boolean
+  value: string
+  onChange: ChangeEventHandler<HTMLInputElement>
+  'aria-describedby'?: string
+}) {
+  const id = useId()
+  const [visible, setVisible] = useState(false)
+  if (visible && input.disabled) setVisible(false)
+  useEffect(() => {
+    if (!visible) return
+    const hide = () => setVisible(false)
+    window.addEventListener('pagehide', hide)
+    document.addEventListener('visibilitychange', hide)
+    return () => {
+      window.removeEventListener('pagehide', hide)
+      document.removeEventListener('visibilitychange', hide)
+    }
+  }, [visible])
+  return <div className="auth-password-field">
+    <label htmlFor={id}>{label}</label>
+    <input {...input} autoCapitalize="none" autoCorrect="off" id={id} required spellCheck={false} type={visible ? 'text' : 'password'} />
+    <button aria-controls={id} className="link-button" disabled={input.disabled} onClick={() => setVisible(value => !value)} type="button">
+      {visible ? 'Hide' : 'Show'}<span className="visually-hidden">{input.name === 'confirmation' ? ' repeated password' : ' password'}</span>
+    </button>
+  </div>
+}
+
 function LoginForm({ controller, forgot, notice, username, setUsername }: {
   controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void
 }) {
@@ -92,7 +125,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
     {notice && <p className="storage-warning" role="status">{notice}</p>}
     <form onSubmit={(event) => void submit(event)}>
       <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
-      <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
+      <PasswordField label="Password" autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} value={password} />
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions auth-actions">
         <button disabled={busy} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
@@ -220,8 +253,8 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>
       {needsPassword && <>
-        <label>New password<input aria-describedby="activation-password-help" name="password" autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
-        <label>Repeat it<input name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label>
+        <PasswordField label="New password" aria-describedby="activation-password-help" name="password" autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} value={password} />
+        <PasswordField label="Repeat it" name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} value={confirmation} />
         <p id="activation-password-help" className="muted">{PASSWORD_HINT}</p>
       </>}
       {error && <p className="error" role="alert">{error}</p>}

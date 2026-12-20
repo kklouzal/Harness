@@ -54,7 +54,7 @@ import {
   type ProviderModelCatalog,
 } from './providerSelection.ts'
 import {
-  providerSupportsPurpose,
+  isEnabledChatProvider,
   type ProviderPluginDescriptor,
   type ProviderRecord,
 } from './providerRegistry.ts'
@@ -127,14 +127,8 @@ type BindingDraft = {
 const defaultProvider = (
   providers: ProviderRecord[],
   providerPlugins: ProviderPluginDescriptor[],
-): ProviderRecord | undefined => providers.find((provider) => {
-  const plugin = providerPlugins.find((item) => item.type === provider.type)
-  return provider.enabled && provider.isDefaultChat
-    && providerSupportsPurpose(plugin, 'chat', provider.useFor)
-}) ?? providers.find((provider) => {
-  const plugin = providerPlugins.find((item) => item.type === provider.type)
-  return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
-})
+): ProviderRecord | undefined => providers.find(provider => provider.isDefaultChat && isEnabledChatProvider(provider, providerPlugins))
+  ?? providers.find(provider => isEnabledChatProvider(provider, providerPlugins))
 
 const emptyBinding = (
   agents: AgentOption[],
@@ -281,6 +275,7 @@ function ConfigurationFields({
 export type ChannelSettingsView = {
   accountCount: number
   bindingCount: number
+  feedback: ReactNode
   actions: ReactNode
   detail: ReactNode
   description: string
@@ -541,10 +536,8 @@ export function ChannelSettings({
   const supportsVoice = selectedPlugin?.capabilityNames.includes('voiceControl') === true
   const supportsRichResponses = selectedPlugin?.capabilityNames
     .includes('outboundRichMessages') === true
-  const eligibleProviders = useMemo(() => providers.filter((provider) => {
-    const plugin = providerPlugins.find((item) => item.type === provider.type)
-    return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
-  }), [providerPlugins, providers])
+  const eligibleProviders = useMemo(() => providers.filter(provider => isEnabledChatProvider(provider, providerPlugins)),
+    [providerPlugins, providers])
   const selectedProviderModel = providerCatalog?.providerId === bindingDraft.providerId
     && providerCatalog.availability === 'available'
     ? providerCatalog.models.find((model) => model.id === bindingDraft.model) ?? null
@@ -1333,9 +1326,11 @@ export function ChannelSettings({
       onConfirm={deleteAccount}>Delete</ConfirmButton>
   </> : null
 
-  const detail = <>
+  const feedback = (error || notice) && <>
     {error && <p className="error workspace-feedback" role="alert">{error}</p>}
     {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
+  </>
+  const detail = <>
     {loading && !selectedAccount && <WorkspaceEmptyState description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
     {!selectedAccount && !loading && !error && <WorkspaceEmptyState
       description={bindingsActive ? bindingPrerequisite ?? 'Choose a binding or select Add binding from the list.'
@@ -1511,6 +1506,7 @@ export function ChannelSettings({
   return <>{children({
     accountCount: accounts.length,
     bindingCount: bindings.length,
+    feedback,
     actions,
     detail,
     description: selectedAccount

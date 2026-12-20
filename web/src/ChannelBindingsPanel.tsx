@@ -4,6 +4,7 @@ import { CountBadge, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceH
 /** Binding presentation; requests, drafts and mutation ownership stay shared. */
 export function ChannelBindingsPanel({ channels }: { channels: ChannelSettingsView }) {
   return <WorkspaceFrame
+    feedback={channels.feedback}
     labelledBy="channel-bindings-workspace-title"
     railLabel="Bindings"
     view="channel-bindings"

@@ -24,7 +24,7 @@ export function pollWhileVisible(
   nextDelay: () => number,
   signal: AbortSignal,
   environment: PollingEnvironment = browserEnvironment(),
-): { reschedule(): void } {
+): { reschedule(): void; refreshNow(): Promise<void> } {
   let timer: number | null = null
   let running = false
   const schedule = () => {
@@ -60,7 +60,15 @@ export function pollWhileVisible(
     timer = null
     schedule()
   }
-  if (signal.aborted) return { reschedule }
+  // User-initiated Retry replaces a waiting timer. Hidden, stopped and in-flight
+  // polls already have a next step and must not get a second read.
+  const refreshNow = async () => {
+    if (signal.aborted || running || timer === null || environment.document.hidden) return
+    environment.clearTimeout(timer)
+    timer = null
+    await run()
+  }
+  if (signal.aborted) return { reschedule, refreshNow }
   environment.document.addEventListener('visibilitychange', visibilityChanged)
   signal.addEventListener('abort', () => {
     environment.document.removeEventListener('visibilitychange', visibilityChanged)
@@ -68,7 +76,7 @@ export function pollWhileVisible(
     timer = null
   }, { once: true })
   if (!environment.document.hidden) void run()
-  return { reschedule }
+  return { reschedule, refreshNow }
 }
 
 /**

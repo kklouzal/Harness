@@ -64,7 +64,7 @@ function Channels() {
       request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
         h('h2', { id: 'channel-title' }, view.title), h('p', { id: 'channel-description' }, view.description),
         h('aside', { 'aria-label': bindingsActive ? 'Channel bindings' : 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
-        h('section', { 'aria-label': 'Channel detail' }, view.detail))))
+        h('section', { 'aria-label': 'Channel detail' }, view.feedback, view.detail))))
 }
 // Show Injections' record of a conversation with an active run, as ChatWorkspace reads it.
 function Injections() {
@@ -74,12 +74,15 @@ function Injections() {
 // Cron as the App hosts it: the view unmounts when the user goes to another workspace, and its agent can change.
 function CronHost() {
   const [shown, setShown] = useState(true)
+  const [creating, setCreating] = useState(false)
   const [agent, setAgent] = useState(fixture.agent)
-  return h('div', null,
+  // Like the real shell, let the workspace flex into the space below the navigation.
+  return h('div', { style: { display: 'contents' } },
     h('nav', { 'aria-label': 'Fixture shell' },
       h('button', { type: 'button', onClick: () => setShown((value) => !value) }, shown ? 'Leave Cron' : 'Return to Cron'),
+      !shown && h('button', { type: 'button', onClick: () => { setShown(true); setCreating(true) } }, 'Return to add a job'),
       h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
-    shown && h(CronJobsView, { administrator: true, agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
+    shown && h(CronJobsView, { administrator: true, agent, createRequested: creating, onCreateHandled: () => setCreating(false), providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
 }
 const views = {
   'cron-host': () => h(CronHost),
@@ -1590,6 +1593,38 @@ try {
   // Unsaved edits: a switch inside the view asks first; leaving the view or the agent keeps the draft for the return.
   const otherAgentId = '11111111-1111-4111-8111-111111111112'
   cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2)]
+  for (const discard of [false, true]) {
+    let heldList = null
+    await scenario(`Cron phone pending restore ${discard ? 'discard' : 'keep'}`, 'cron-host',
+      { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] },
+      async (request, raw) => {
+        if (heldList && request.path.endsWith('/cron-jobs')) await heldList.promise
+        return cronRunsRoutes(request, raw)
+      }, async ({ page, check }) => {
+        await check('a direct Add while checking an edit asks before replacing it and respects the choice', async () => {
+          await page.getByRole('button', { name: /Scheduled prompt 1/ }).click()
+          const prompt = page.locator('#cron-prompt')
+          await prompt.fill('Existing changes')
+          await page.getByRole('button', { name: 'Leave Cron' }).click()
+          heldList = hold()
+          await page.getByRole('button', { name: 'Return to add a job' }).click()
+          const modal = page.locator('dialog[open]')
+          await modal.waitFor({ state: 'attached' })
+          assert.deepEqual(await modal.evaluate(element => ({
+            modal: element.matches(':modal'), visible: element.getClientRects().length > 0,
+            hiddenPane: element.closest('.workspace-pane')?.checkVisibility() === false,
+          })), { modal: true, visible: true, hiddenPane: false })
+          const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+          await dialog.getByRole('button', { name: discard ? 'Discard' : 'Keep editing', exact: true }).click()
+          if (discard) await prompt.fill('New schedule')
+          heldList.release()
+          await page.waitForFunction(() => document.querySelector('[data-view="cron"] .cron-job-row') !== null)
+          await prompt.waitFor()
+          assert.equal(await prompt.inputValue(), discard ? 'New schedule' : 'Existing changes')
+          assert.equal(await page.locator('[data-view="cron"]').getAttribute('data-pane'), 'content')
+        })
+      }, { viewport: { width: 390, height: 844 } })
+  }
   await scenario('Cron unsaved edits', 'cron-host', { agent: { id: agentId, name: 'Fixture agent' }, otherAgent: { id: otherAgentId, name: 'Other agent' },
     providers: [provider], providerPlugins: [providerPlugin] }, async (request, raw) => request.path === `/api/agents/${otherAgentId}/cron-jobs` ? { json: [] } : cronRunsRoutes(request, raw),
     async ({ page, check }) => {
@@ -2330,6 +2365,27 @@ try {
   })
 
   const cronRead = (request) => request.path === `/api/agents/${agentId}/cron-jobs`
+  let schedulesOffline = true
+  await scenario('Cron phone retry', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, request => {
+    if (cronRead(request)) return schedulesOffline ? { status: 503, json: { error: 'Schedules temporarily unavailable' } } : { json: [] }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
+    return null
+  }, async ({ page, requests, check }) => {
+    await check('a failed read is visible above the phone list and retries only the list', async () => {
+      const retry = page.getByRole('button', { name: 'Retry loading jobs' })
+      await page.getByRole('alert').filter({ hasText: 'Schedules temporarily unavailable' }).waitFor()
+      assert.equal(await page.locator('[data-view="cron"]').getAttribute('data-pane'), 'rail')
+      const before = requests.filter(cronRead).length
+      schedulesOffline = false
+      await retry.click()
+      await page.getByText('No cron jobs yet.').waitFor()
+      assert.deepEqual(requests.filter(cronRead).slice(before).map(r => r.method), ['GET'])
+      assert.equal(await page.getByRole('alert').count(), 0)
+      await page.getByRole('button', { name: 'Hide Cron jobs' }).click()
+      await page.getByRole('button', { name: 'Schedule a prompt' }).click()
+      await page.locator('#cron-prompt').waitFor()
+    })
+  }, { viewport: { width: 320, height: 568 } })
   await scenario('Cron polling', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (cronRead(request)) return { json: [] }
     return null

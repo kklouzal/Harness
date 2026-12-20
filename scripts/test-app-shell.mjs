@@ -3373,7 +3373,7 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state } = await open()
+    const { context, page, state } = await open({ providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     await page.goto(origin)
     const palette = page.getByRole('dialog', { name: 'Go to' })
     const search = palette.getByRole('combobox')
@@ -3746,7 +3746,10 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 },
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    await page.route('**/api/agents/*/cron-jobs', route => route.fulfill({ json: [] }))
+    await page.route('**/api/agents/*/cron-delivery-channels', route => route.fulfill({ json: { items: [] } }))
     // Presses the pane switch in the same frame the Cron view first shows it: sooner than any person, and than any
     // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
     await page.addInitScript(() => {
@@ -3793,6 +3796,15 @@ try {
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Go to opens Add cron job directly on a phone', async () => {
+      await page.getByRole('button', { name: 'Go to', exact: true }).click()
+      const palette = page.getByRole('dialog', { name: 'Go to' })
+      await palette.getByRole('combobox').fill('add cron')
+      await palette.getByRole('option', { name: /^Add cron job/ }).click()
+      await page.locator('#cron-prompt').waitFor()
+      assert.equal(await page.locator('[data-view="cron"]').getAttribute('data-pane'), 'content')
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -4196,6 +4208,10 @@ try {
       await page.getByRole('searchbox', { name: 'Find settings and providers' }).waitFor()
       await page.getByRole('button', { name: 'Go to', exact: true }).click()
       const input = page.getByRole('dialog', { name: 'Go to' }).getByRole('combobox')
+      // The health endpoint can still be reachable with no eligible providers in this account's catalog.
+      await input.fill('add cron')
+      await page.getByRole('dialog', { name: 'Go to' }).getByRole('status').filter({ hasText: 'Nothing matches' }).waitFor()
+      assert.equal(await page.getByRole('option', { name: /^Add cron job/ }).count(), 0)
       await input.fill('connections')
       await input.press('Enter')
       await page.getByRole('heading', { name: 'Default providers', exact: true }).waitFor()

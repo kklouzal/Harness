@@ -90,6 +90,7 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
         active={settingsRegistry === 'mcp'} onSelect={() => openSettingsSection('mcp')}>
         {(mcp) => <WorkspaceFrame
           contentRevision={settings.sectionRevision}
+          feedback={settings.settingsSection === 'channels' && settings.providerFormMode === 'closed' && !settings.selectedRegistryProvider && channelSettings.feedback}
           labelledBy="settings-title"
           railLabel="Settings"
           view="settings"

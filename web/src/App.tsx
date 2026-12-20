@@ -40,7 +40,7 @@ import {
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { settingsPaletteSections } from './settingsSections.ts'
-import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, providerSupportsPurpose, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, isEnabledChatProvider, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 import { openAccountPanel, visibleAccountPanels } from './accountPanelLink.ts'
 import { createProviderListLoader } from './settingsActions.ts'
@@ -1055,14 +1055,15 @@ export function App({ session }: { session: AccountSession }) {
     refreshProviderStatus()
   })
   // What a conversation still needs before it can start (no provider, none chosen, no agent); null once it can.
-  const chatSetup = useMemo(() => chatSetupNeed({
+  const chatProviderCount = useMemo(() => providers.filter(provider => isEnabledChatProvider(provider, providerPlugins)).length,
+    [providers, providerPlugins])
+  const chatSetup = chatSetupNeed({
     noChatProvider: providerStatus === null ? null : providerStatus.notConfigured === true,
     providersLoaded,
-    chatProviderCount: providers.filter((provider) => provider.enabled
-      && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat', provider.useFor)).length,
+    chatProviderCount,
     agentsLoaded: !loadingAgents && !agentsLoadFailed,
     agentCount: agents.length,
-  }), [agents.length, agentsLoadFailed, loadingAgents, providerPlugins, providerStatus, providers, providersLoaded])
+  })
   // The provider may have been added, chosen or signed in to in another view (Settings, Account) or by someone else:
   // each return to Chat while a provider hint shows reads again, so the hint leaves without a reload. A change of the
   // provider list rereads the status too, in either direction (the default was removed, or the first one was added).
@@ -1168,7 +1169,7 @@ export function App({ session }: { session: AccountSession }) {
       ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, keywords: workspaceViews[view].keywords, icon: workspaceViewIcons[view], run: to(view, () => stableSelectView(view)) })),
       ...(selectedAgent && !chatSetup ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
         run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
-      ...(cronAgent && chatSetup !== 'provider' ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
+      ...(cronAgent && chatProviderCount > 0 ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
         run: to('cron', () => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
@@ -1196,7 +1197,7 @@ export function App({ session }: { session: AccountSession }) {
           window.requestAnimationFrame(reveal)
         }) },
     ]
-  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, chatSetup, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
+  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, chatProviderCount, chatSetup, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
   // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
   const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
     decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({

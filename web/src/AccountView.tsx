@@ -60,7 +60,7 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
   }
   const showing = (id: LinkedAccountPanel) => active && panel === id
   useAccountPanelRequest(select)
-  return <WorkspaceFrame contentRevision={panelRevision} labelledBy="account-title" railLabel="Account" view="account"
+  return <>{discardDialog}<WorkspaceFrame contentRevision={panelRevision} labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>
@@ -85,8 +85,7 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
         {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {discardDialog}
-  </WorkspaceFrame>
+  </WorkspaceFrame></>
 }
 
 type SetUnsaved = (form: string, dirty: boolean) => void

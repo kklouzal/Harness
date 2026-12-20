@@ -114,3 +114,31 @@ test('reschedule rearms the waiting timer with the delay wanted now, and does no
   poll.reschedule()
   assert.equal(fake.timers.size, 0)
 })
+
+test('Retry reads immediately once, replaces the timer and respects in-flight, hidden and stopped polls', async () => {
+  const fake = fakeEnvironment()
+  const controller = new AbortController()
+  let reads = 0
+  let release!: () => void
+  const poll = pollWhileVisible(async () => {
+    if (++reads === 2) await new Promise<void>(resolve => { release = resolve })
+  }, () => 5000, controller.signal, fake.environment)
+  await settle()
+  const retry = poll.refreshNow()
+  await poll.refreshNow()
+  assert.equal(reads, 2)
+  assert.equal(fake.timers.size, 0)
+  release()
+  await retry
+  assert.equal(fake.timers.size, 1)
+  fake.setHidden(true)
+  await poll.refreshNow()
+  assert.equal(reads, 2)
+  fake.setHidden(false)
+  await settle()
+  assert.equal(reads, 3)
+  controller.abort()
+  await poll.refreshNow()
+  assert.equal(reads, 3)
+  assert.equal(fake.timers.size, 0)
+})

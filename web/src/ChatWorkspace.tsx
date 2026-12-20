@@ -119,7 +119,7 @@ import {
   type ExecJobDetailRequest,
   type InteractiveSession,
 } from './execJobs.ts'
-import { providerSupportsPurpose, type ProviderPluginDescriptor, type ProviderRecord } from './providerRegistry.ts'
+import { isEnabledChatProvider, type ProviderPluginDescriptor, type ProviderRecord } from './providerRegistry.ts'
 import {
   canonicalReasoningEffort,
   conversationSelectionLockedNote,
@@ -667,8 +667,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     : EMPTY_EXEC_JOBS
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
-  const enabledProviders = providers.filter((provider) => provider.enabled
-    && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat', provider.useFor))
+  const enabledProviders = providers.filter(provider => isEnabledChatProvider(provider, providerPlugins))
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
   const successfulCompactions = useMemo(() => {

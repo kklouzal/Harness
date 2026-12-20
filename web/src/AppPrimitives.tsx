@@ -195,6 +195,7 @@ export function WorkspaceFrame({
   labelledBy,
   rail,
   railLabel,
+  feedback,
   contentRevision = 0,
   selectionEmpty = false,
   children,
@@ -204,6 +205,8 @@ export function WorkspaceFrame({
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
+  /** A result of working in either pane stays visible when a narrow screen hides the other pane. */
+  feedback?: ReactNode
   /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
   contentRevision?: number
   /**
@@ -214,28 +217,31 @@ export function WorkspaceFrame({
   selectionEmpty?: boolean
   children: ReactNode
 }) {
-  const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  // An explicit destination supersedes even a list switch queued by an earlier render.
+  // Keep the choice with the revision it belongs to, so both change together.
+  const [choice, setChoice] = useState<{ pane: 'rail' | 'content'; revision: number }>(
+    () => ({ pane: selectionEmpty ? 'rail' : 'content', revision: contentRevision }))
+  const pane = choice.revision === contentRevision ? choice.pane : 'content'
+  const setPane = (next: 'rail' | 'content') => setChoice({ pane: next, revision: contentRevision })
   // Only a selection that goes away after the frame is shown moves the pane, once it has stayed away; the first
   // render already chose the pane, and a pane the user chooses meanwhile (the pane switch, a rail item) is their
   // choice, which a pending move must not undo.
-  const mounted = useRef(false)
+  const wasEmpty = useRef(selectionEmpty)
   const settling = useRef<number | null>(null)
   const cancelSettling = () => {
     if (settling.current !== null) window.clearTimeout(settling.current)
     settling.current = null
   }
   useEffect(() => {
-    const first = !mounted.current
-    mounted.current = true
-    if (first || !selectionEmpty) return
-    settling.current = window.setTimeout(() => { settling.current = null; setPane('rail') }, SELECTION_EMPTY_SETTLE_MS)
+    const lostSelection = !wasEmpty.current && selectionEmpty
+    wasEmpty.current = selectionEmpty
+    if (!lostSelection) return
+    settling.current = window.setTimeout(() => {
+      settling.current = null
+      setChoice({ pane: 'rail', revision: contentRevision })
+    }, SELECTION_EMPTY_SETTLE_MS)
     return cancelSettling
-  }, [selectionEmpty])
-  const [shownRevision, setShownRevision] = useState(contentRevision)
-  if (shownRevision !== contentRevision) {
-    setShownRevision(contentRevision)
-    setPane('content')
-  }
+  }, [selectionEmpty, contentRevision])
   const back = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
@@ -285,6 +291,7 @@ export function WorkspaceFrame({
             : <><Icon name="back" /><span>{railLabel}</span></>}
         </button>
       </div>
+      {feedback && <KeyboardScrollable as="div" className="workspace-notices" label="Workspace messages">{feedback}</KeyboardScrollable>}
       {rail}
       {children}
     </section>

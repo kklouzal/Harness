@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons.tsx'
+import { keepFocusInSection } from './focusRestore.ts'
 import { NodeSelectField } from './NodeControls.tsx'
 import { nodeOptionLabel, nodeWriteField } from './nodes.ts'
 import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
@@ -47,7 +48,7 @@ import {
   type ProviderModelCatalog,
 } from './providerSelection.ts'
 import {
-  providerSupportsPurpose,
+  isEnabledChatProvider,
   type ProviderPluginDescriptor,
   type ProviderRecord,
 } from './providerRegistry.ts'
@@ -132,11 +133,10 @@ type Props = {
   request: ApiRequest
   onOpenAgents: () => void
   openSetup: (target: 'account' | 'connections') => void
-  /** Shows this job's run history (a notification or Needs input entry named its conversation); `token` distinguishes
-   * repeated requests for the same job. */
   /** Opens the Add cron job form once (the "Go to" action); `onCreateHandled` then clears the request. */
   createRequested?: boolean
   onCreateHandled?: () => void
+  /** Shows this job's run history. The token distinguishes repeated requests for the same job. */
   showHistory?: { jobId: string; token: number } | null
   /** The request was honoured, so the owner can drop it (a later visit to Cron then opens as usual). */
   onHistoryShown?: () => void
@@ -252,6 +252,7 @@ export function CronJobsView({
   const [deliveryChannels, setDeliveryChannels] = useState<CronDeliveryChannel[] | null>(null)
   const [deliveryChannelsError, setDeliveryChannelsError] = useState<string | null>(null)
   // The job whose run history is shown in the editor's place (the editor's own state, a draft included, stays as it is).
+  const [contentRevision, setContentRevision] = useState(0)
   const [historyJobId, setHistoryJobId] = useState<string | null>(null)
   // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
   const [dirty, setDirty] = useState(false)
@@ -290,10 +291,8 @@ export function CronJobsView({
     prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
     scheduleKind, localTime, weekdays, destination,
   } : null
-  const eligibleProviders = useMemo(() => providers.filter((provider) => {
-    const plugin = providerPlugins.find((item) => item.type === provider.type)
-    return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
-  }), [providerPlugins, providers])
+  const eligibleProviders = useMemo(() => providers.filter(provider => isEnabledChatProvider(provider, providerPlugins)),
+    [providerPlugins, providers])
   const selectedModel = catalog?.availability === 'available'
     ? catalog.models.find((model) => model.id === selection?.model) ?? null
     : null
@@ -353,7 +352,7 @@ export function CronJobsView({
   }, [jobs])
   // A run the user asked for (Run now), seen by the read after that request and not by a poll: the armed poll would keep
   // its idle delay (up to a minute) while the row says a run is waiting or queued, so it is rearmed with the short one.
-  const pollRef = useRef<{ reschedule(): void } | null>(null)
+  const pollRef = useRef<ReturnType<typeof pollWhileVisible> | null>(null)
   const settling = jobs.some(cronJobIsSettling)
   useEffect(() => {
     if (settling) pollRef.current?.reschedule()
@@ -421,6 +420,7 @@ export function CronJobsView({
         }
       } catch (reason) {
         if (isCurrent()) {
+          announceLoading = true
           setLoadError(reason instanceof Error ? reason.message : 'Scheduled jobs could not be loaded.')
         }
       } finally {
@@ -499,6 +499,7 @@ export function CronJobsView({
   }, [dirty])
 
   function restoreDraft(draft: KeptCronDraft) {
+    setContentRevision(value => value + 1)
     editorGenerationRef.current += 1
     setUnconfirmedWrite(false)
     setEditRevision(draft.mode === 'edit' ? { id: draft.jobId!, revision: draft.revision! } : null)
@@ -527,13 +528,12 @@ export function CronJobsView({
 
   // A requested run history opens once its job is listed (the first load after the request, or at once).
   const shownHistoryToken = useRef<number | null>(null)
-  const [requestedHistories, setRequestedHistories] = useState(0)
   useEffect(() => {
     if (!showHistory || shownHistoryToken.current === showHistory.token || !jobs.some((job) => job.id === showHistory.jobId)) return
     shownHistoryToken.current = showHistory.token
     setHistoryJobId(showHistory.jobId)
     // On a phone the frame may be showing the job list (nothing was selected): the history is the content to show.
-    setRequestedHistories((count) => count + 1)
+    setContentRevision((count) => count + 1)
     onHistoryShown?.()
   }, [jobs, onHistoryShown, showHistory])
 
@@ -552,14 +552,22 @@ export function CronJobsView({
     document.getElementById('cron-run-history')?.focus()
   }, [historyJobId])
 
+  // A saved-away edit still needs protection while we check its job revision.
+  // A confirmed New job takes its place even if that read returns much later.
+  function chooseCreate() {
+    confirmDiscard(draftAtRisk || pendingRestoreRef.current !== null, openCreate)
+  }
+
   const requestCreate = useStableCallback(() => {
     // Without an agent or a provider the rail's disabled button and its note explain why nothing opened.
-    if (agent && eligibleProviders.length > 0) confirmDiscard(draftAtRisk, openCreate)
+    if (agent && eligibleProviders.length > 0) chooseCreate()
     onCreateHandled?.()
   })
   useEffect(() => { if (createRequested) requestCreate() }, [createRequested, requestCreate])
 
   function openCreate() {
+    pendingRestoreRef.current = null
+    setContentRevision(value => value + 1)
     setJobQuery('')
     editorGenerationRef.current += 1
     setUnconfirmedWrite(false)
@@ -983,10 +991,20 @@ export function CronJobsView({
   }
 
   return (
-    <WorkspaceFrame
+    <>{discardDialog}<WorkspaceFrame
       labelledBy="cron-title"
       railLabel="Cron jobs"
-      contentRevision={requestedHistories}
+      contentRevision={contentRevision}
+      feedback={(loadError || error || notice) && <>
+        {loadError && <div className="error workspace-feedback" role="alert">
+          <span>{loadError}</span>
+          <button disabled={loading} onClick={keepFocusInSection(async () => { await pollRef.current?.refreshNow() })} type="button">
+            {loading ? 'Refreshing…' : 'Retry loading jobs'}
+          </button>
+        </div>}
+        {error && <p className="error workspace-feedback" role="alert">{error}</p>}
+        {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
+      </>}
       selectionEmpty={formMode === 'closed' && historyJobId === null}
       view="cron"
       rail={(
@@ -998,7 +1016,7 @@ export function CronJobsView({
           titleId="cron-title"
         />
         {agents && onSelectAgent && <AgentSelector agents={agents} id="cron-agent" loading={loadingAgents} onSelect={onSelectAgent} selectedAgentId={agent?.id ?? null} />}
-        <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={() => confirmDiscard(draftAtRisk, openCreate)} type="button">
+        <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={chooseCreate} type="button">
           <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
           <span className="row-arrow" aria-hidden="true">›</span>
@@ -1031,10 +1049,6 @@ export function CronJobsView({
       )}
     >
       <WorkspaceContent label="Cron job editor">
-        {loadError && <p className="error workspace-feedback" role="alert">{loadError}</p>}
-        {error && <p className="error workspace-feedback" role="alert">{error}</p>}
-        {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
-        {discardDialog}
         {historyJob?.conversationId ? (
           <div className="cron-history">
             <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
@@ -1045,6 +1059,10 @@ export function CronJobsView({
           </div>
         ) : loading && jobs.length === 0 && formMode === 'closed' ? (
           <WorkspaceEmptyState description="Getting the schedules for this agent." title="Loading cron jobs…" />
+        ) : formMode === 'closed' && agent && !jobs.length && !loadError && eligibleProviders.length > 0 ? (
+          <WorkspaceEmptyState title="No cron job selected" description="Have this agent run a prompt once or repeat it at a time you choose.">
+            <button onClick={chooseCreate} type="button"><Icon name="clock" />Schedule a prompt</button>
+          </WorkspaceEmptyState>
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
             description={agent ? 'Choose a job or add one from the list.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Create an agent in Agents first.'}
@@ -1204,6 +1222,6 @@ export function CronJobsView({
           </form>
         )}
       </WorkspaceContent>
-    </WorkspaceFrame>
+    </WorkspaceFrame></>
   )
 }

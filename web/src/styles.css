@@ -751,6 +751,19 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 @media (min-width: 721px) { .chat-setup-rail:not([data-shown="always"]) { display: none; } }
 .workspace-success { margin-block: 0; padding: 0.625rem var(--space-3); border: 1px solid var(--color-success-border); border-radius: var(--radius-control); color: var(--color-success); background: var(--color-positive-bg); font-size: var(--text-sm); }
 .workspace-feedback { margin: var(--space-3) var(--space-4) 0; }
+.workspace-frame:has(> .workspace-notices) { grid-template-rows: auto minmax(0, 1fr); }
+.workspace-notices {
+  display: grid;
+  min-width: 0;
+  max-height: min(12rem, 30dvh);
+  grid-column: 1 / -1;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--color-divider);
+}
+.workspace-notices .workspace-feedback { margin: 0; }
 .field-error { display: block; margin-top: 0.25rem; color: var(--color-error-text); font-size: var(--text-xs); font-weight: 550; }
 /* A view rail's own agent choice (AppPrimitives AgentSelector). */
 .agent-selector { display: grid; gap: 0; padding: var(--space-1) var(--space-3) var(--space-3); border-bottom: 1px solid var(--color-divider); }
@@ -2802,7 +2815,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .workspace-frame > * { flex: none; }
   .workspace-frame > .workspace-pane { min-height: 0; flex: 1 1 0; border-right: 0; }
   .workspace-frame:not([data-pane="rail"]) > .workspace-rail { display: none; }
-  .workspace-frame[data-pane="rail"] > :not(.workspace-rail, .workspace-pane-switch) { display: none; }
+  .workspace-frame[data-pane="rail"] > :not(.workspace-rail, .workspace-pane-switch, .workspace-notices) { display: none; }
   .workspace-frame > .workspace-pane-switch { display: flex; align-items: center; min-height: 2.75rem; padding: 0.25rem var(--space-2); border-bottom: 1px solid var(--color-divider); background: var(--color-surface); }
   .workspace-pane-switch button { min-height: 2.25rem; padding: 0 var(--space-2) 0 var(--space-1); border-color: transparent; color: var(--color-accent-soft); background: transparent; box-shadow: none; font-size: var(--text-sm); }
   .workspace-pane-switch button .icon { font-size: 1.125rem; }
@@ -3108,6 +3121,15 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .auth-brand .brand-mark { width: 2rem; height: 2rem; }
 .auth-card label { font-size: var(--text-sm); color: var(--color-text-soft); margin-bottom: var(--space-4); }
 .auth-card input { min-height: 2.75rem; margin-top: 0.4rem; font-size: var(--text-lg); }
+.auth-password-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  margin-bottom: var(--space-4);
+}
+.auth-password-field label { margin: 0; }
+.auth-password-field input { grid-column: 1 / -1; grid-row: 2; min-width: 0; margin-top: 0.125rem; }
+.auth-password-field .link-button { grid-column: 2; grid-row: 1; min-width: 3rem; min-height: 2rem; font-size: var(--text-sm); }
 .auth-card .form-actions { margin-top: var(--space-5); }
 .auth-card .form-actions > button { width: 100%; min-height: 2.75rem; font-size: var(--text-md); }
 .auth-card .auth-actions > .secondary-button { min-height: 2.25rem; color: var(--color-accent-soft); background: transparent; border-color: transparent; box-shadow: none; }
@@ -3117,6 +3139,23 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 /* An option is copied whole: a line may break between options, never inside one ("--" then "bootstrap-admin"). */
 .auth-command { white-space: nowrap; color: var(--color-text-item); }
 .auth-card .error { margin-block: var(--space-2); }
+/* A landscape phone can fit the sign-in action without scrolling past the brand. */
+@media (max-height: 500px) {
+  .auth-screen { padding-block: var(--space-2); }
+  .auth-card { padding: var(--space-3) var(--space-4); }
+  .auth-card:has(input[autocomplete="current-password"]) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: var(--space-2);
+  }
+  .auth-card:has(input[autocomplete="current-password"]) h1 { margin: 0; font-size: 1.25rem; text-align: right; }
+  .auth-card > :not(.auth-brand, h1) { grid-column: 1 / -1; }
+  .auth-card form { margin-top: var(--space-2); }
+  .auth-card form > label, .auth-password-field { margin-bottom: var(--space-2); }
+  .auth-card .form-actions, .auth-hint { margin-top: var(--space-2); }
+}
+
 
 /* Settings → Accounts */
 .accounts-list { display: grid; gap: var(--space-2); margin: var(--space-3) 0 0; padding: 0; list-style: none; }
@@ -3269,8 +3308,22 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .command-palette { margin-top: min(12dvh, 6rem); }
   .command-palette-list { max-height: min(26rem, 55dvh); }
 }
-/* The status pill gives up its provider, then its model, before anything in the bar overlaps; below 1024px, where
-   the bar also holds ten view icons, it is its dot alone (the label stays its accessible name). */
+/* At compact widths, where the label is read only by assistive technology, use
+   different shapes too so a provider issue is visible without distinguishing colors. */
+.health-dot .icon { display: none; }
+@media (max-width: 1023px) {
+  .system-status .health-dot:has(.icon) {
+    width: 1.125rem;
+    height: 1.125rem;
+    color: var(--color-attention);
+    background: transparent;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+  .system-status .health-dot.ready:has(.icon) { color: var(--color-ready); }
+  .system-status .health-dot.unavailable:has(.icon) { color: var(--color-failure); }
+  .health-dot .icon { display: block; width: 100%; height: 100%; stroke-width: 2; }
+}
 .system-status > summary > :is(.health-dot, span:not(.status-provider)) { flex: none; }
 .system-status > summary > :is(.status-provider, strong) { min-width: 0; }
 .system-status > summary > .status-provider { flex: 0 1000 auto; }

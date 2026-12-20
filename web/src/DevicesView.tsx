@@ -175,7 +175,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
     void loadSupport()
   }
   const setupUnavailable = support && (!support.available || support.targets.length === 0)
-  return <WorkspaceFrame
+  return <>{discardDialog}<WorkspaceFrame
     labelledBy="devices-title"
     railLabel="Devices"
     view="devices"
@@ -240,8 +240,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {discardDialog}
-  </WorkspaceFrame>
+  </WorkspaceFrame></>
 }
 
 function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupport | null; openHttpsSettings: (() => void) | null }) {

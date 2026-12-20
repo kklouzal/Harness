@@ -173,7 +173,9 @@ export const ShellHeader = memo(function ShellHeader({
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
-          <span className={`health-dot ${statusTone}`} aria-hidden="true" />
+          <span className={`health-dot ${statusTone}`} aria-hidden="true">
+            <Icon name={statusTone === 'ready' ? 'checkCircle' : statusTone === 'unavailable' ? 'warning' : unconfigured ? 'sliders' : 'clock'} />
+          </span>
           {(!systemReady || !unconfigured) && <span>{systemReady && providerIssue ? providerIssue : shellHealthLabel(apiStatus, databaseStatus)}</span>}
           {/* The workspace default chat provider, not the open conversation's. */}
           {unconfigured
