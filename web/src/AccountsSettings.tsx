@@ -27,6 +27,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
+import { Icon } from './icons.tsx'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
@@ -206,6 +207,7 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
   const [opened, setOpened] = useState(false)
   return <details className="accounts-row" data-username={account.username} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }} ref={row}>
     <summary>
+      <Icon className="account-row-chevron" name="chevronRight" />
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
       <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatDateTime(account.activatedAt)}` : ` · created ${formatDateTime(account.createdAt)}`}

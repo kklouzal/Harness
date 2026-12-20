@@ -201,15 +201,15 @@ function LanguagePackCard({ pack, busy, installable, defaultIdleSeconds, onChang
       <summary>Components and licences ({pack.components.length})</summary>
       {pack.components.length === 0 ? <p className="muted">No downloaded components.</p> : <KeyboardScrollable as="div" className="language-pack-table"
         label={`${pack.language} components`}>
-        <table>
+        <table className="devices-table">
           <thead><tr><th scope="col">Component</th><th scope="col">Version</th><th scope="col">Licence</th><th scope="col">Size</th><th scope="col">SHA-256</th></tr></thead>
           <tbody>{pack.components.map(component => <tr key={component.id}>
-            <td><a href={component.sourceUrl} rel="noopener noreferrer" target="_blank">{component.name}</a></td>
-            <td>{component.version}</td>
-            <td><a href={component.licenceUrl} rel="noopener noreferrer" target="_blank">{component.licence}</a></td>
-            <td>{compactByteCount(component.bytes)}</td>
-            <td><details className="language-pack-digest">
-              <summary><code title={component.sha256}>{shortDigest(component.sha256)}</code></summary>
+            <td data-label="Component"><a href={component.sourceUrl} rel="noopener noreferrer" target="_blank">{component.name}</a></td>
+            <td data-label="Version">{component.version}</td>
+            <td data-label="Licence"><a href={component.licenceUrl} rel="noopener noreferrer" target="_blank">{component.licence}</a></td>
+            <td data-label="Size">{compactByteCount(component.bytes)}</td>
+            <td data-label="SHA-256"><details className="language-pack-digest">
+              <summary><span className="visually-hidden">{component.name} SHA-256 </span><code title={component.sha256}>{shortDigest(component.sha256)}</code></summary>
               <code>{component.sha256}</code>
             </details></td>
           </tr>)}</tbody>
@@ -234,18 +234,18 @@ function LanguagePackRuntimeStatus({ runtime, agents }: { runtime: LanguagePackR
       {' '}(default {idleDuration(runtime.limits.idleSeconds)}).</p>}
     {runtime.sessions.length === 0 ? <p className="muted">No language server sessions are running.</p> : <KeyboardScrollable as="div"
       className="language-pack-table" label="Language server sessions" contentKey={runtime.sessions.length}>
-      <table>
+      <table className="devices-table">
         <thead><tr><th scope="col">Pack</th><th scope="col">Agent</th><th scope="col">State</th><th scope="col">Memory</th>
           <th scope="col">Open documents</th><th scope="col">Restarts</th><th scope="col">Started</th><th scope="col">Last used</th></tr></thead>
         <tbody>{runtime.sessions.map(session => <tr key={`${session.agentId}\n${session.root}\n${session.packId}\n${session.startedAt}`}>
-          <td>{session.packId} v{session.packVersion}</td>
-          <td>{languagePackSessionAgent(session, agents)}</td>
-          <td>{session.state}{session.error && <small className="language-pack-session-error">{session.error}</small>}</td>
-          <td>{session.rssBytes === null ? 'Unknown' : compactByteCount(session.rssBytes)}</td>
-          <td>{session.openDocuments.toLocaleString()}</td>
-          <td>{session.restarts.toLocaleString()}</td>
-          <td>{when(session.startedAt)}</td>
-          <td>{when(session.lastUsedAt)}</td>
+          <td data-label="Pack">{session.packId} v{session.packVersion}</td>
+          <td data-label="Agent">{languagePackSessionAgent(session, agents)}</td>
+          <td data-label="State">{session.state}{session.error && <small className="language-pack-session-error">{session.error}</small>}</td>
+          <td data-label="Memory">{session.rssBytes === null ? 'Unknown' : compactByteCount(session.rssBytes)}</td>
+          <td data-label="Open documents">{session.openDocuments.toLocaleString()}</td>
+          <td data-label="Restarts">{session.restarts.toLocaleString()}</td>
+          <td data-label="Started">{when(session.startedAt)}</td>
+          <td data-label="Last used">{when(session.lastUsedAt)}</td>
         </tr>)}</tbody>
       </table>
     </KeyboardScrollable>}

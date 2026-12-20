@@ -176,6 +176,20 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   }
   const setupUnavailable = support && (!support.available || support.targets.length === 0)
   return <>{discardDialog}<WorkspaceFrame
+    feedback={!sshPane && !voicePane && (listError || supportError || actionError) && <>
+      {actionError && <div className="error workspace-feedback" role="alert">
+        <span>{actionError}</span>
+        <button type="button" onClick={keepFocusInSection(async () => setActionError(null))}>Dismiss</button>
+      </div>}
+      {listError && <div className="error workspace-feedback" role="alert">
+        <span>{listError}</span>
+        <button onClick={keepFocusInSection(loadList)} type="button">Retry device list</button>
+      </div>}
+      {supportError && <div className="error workspace-feedback" role="alert">
+        <span>{supportError}</span>
+        <button onClick={keepFocusInSection(loadSupport)} type="button">Retry setup check</button>
+      </div>}
+    </>}
     labelledBy="devices-title"
     railLabel="Devices"
     view="devices"
@@ -211,9 +225,6 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
           openConversation={openConversation} pane={voicePane} request={request}
           saved={(next) => setPaneNow((current) => current === voicePane ? next : current)}
           select={setPane} setDirty={setFormDirty} state={voice} />}
-        {!sshPane && !voicePane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}
-        {!sshPane && !voicePane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={keepFocusInSection(loadSupport)} type="button">Retry</button></div>}
-        {!sshPane && !voicePane && actionError && <p className="error" role="alert">{actionError}</p>}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
           {!list && !listError && <p className="muted" role="status">Loading devices…</p>}
@@ -630,7 +641,7 @@ function AddDevice({ support, list, listError, now, request, refresh, discardSet
         <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
       </div>
       <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options create the same kind of setup, and nothing is registered until the file is used.</p>
-      {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
+      {support.https && target !== null && <p className="muted devices-generic-installer devices-digest">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
     </section>
 
     {created && <div ref={createdPanel} tabIndex={-1}>

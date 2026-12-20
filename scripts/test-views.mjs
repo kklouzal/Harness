@@ -2014,6 +2014,26 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
     })
+    await check('component details, the full checksum and active language sessions fit at phone widths', async () => {
+      const python = page.getByRole('article', { name: 'Python' })
+      await python.locator('summary').filter({ hasText: 'Components and licences' }).press('Enter')
+      const digest = python.locator('.language-pack-digest')
+      await digest.locator('summary').press('Enter')
+      assert.equal(await digest.locator(':scope > code').innerText(), 'a'.repeat(64))
+      for (const width of [390, 320]) {
+        await page.setViewportSize({ width, height: 680 })
+        const tables = await page.locator('.language-pack-table:visible').evaluateAll(regions => regions.map(region => ({
+          fits: region.scrollWidth <= region.clientWidth,
+          labels: [...region.querySelectorAll('th')].map(th => th.textContent),
+          cells: [...region.querySelectorAll('tbody tr:first-child td')].map(td => td.dataset.label),
+        })))
+        assert.equal(tables.length, 2)
+        for (const table of tables) {
+          assert.equal(table.fits, true, `table at ${width}px: ${table.labels.join(', ')}`)
+          assert.deepEqual(table.cells, table.labels)
+        }
+      }
+    })
   })
 
   const ruleBase = { projectId: null, agentId: null, access: null, enabled: true, defaultKey: null, source: 'settings', revision: 1,

@@ -427,6 +427,8 @@ try {
       await page.getByRole('heading', { name: 'What adding a computer means' }).waitFor()
       for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
         assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
+      assert.equal(await page.locator('.devices-generic-installer').evaluate(element => element.scrollWidth <= element.clientWidth), true,
+        'the installer name and checksum fit the setup panel')
       await shot(page, `${label}-devices-add`)
       const delayedList = Promise.withResolvers()
       await page.route('**/api/devices', async route => {
@@ -458,7 +460,14 @@ try {
       })
       await page.getByRole('button', { name: 'Discard Windows x64 setup' }).click()
       await page.getByRole('button', { name: 'Confirm discard' }).click({ delay: 550 })
-      await page.getByRole('alert').filter({ hasText: 'This setup is no longer pending.' }).waitFor()
+      const refused = page.getByRole('alert').filter({ hasText: 'This setup is no longer pending.' })
+      await refused.waitFor()
+      assert.equal(await refused.evaluate(element => {
+        const rect = element.getBoundingClientRect()
+        return rect.top >= 0 && rect.bottom <= innerHeight && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      }), true, 'the refusal is visible without scrolling back up through setup')
+      await refused.getByRole('button', { name: 'Dismiss' }).click()
+      await refused.waitFor({ state: 'detached' })
       assert.deepEqual(s.writes.filter(write => write.method === 'DELETE').map(write => write.pathname),
         [`/api/devices/${pendingDeviceId}/enrollments/${enrollmentId}`])
       assert.equal(s.list.devices.length, 1)
