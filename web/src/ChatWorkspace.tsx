@@ -1009,6 +1009,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? summarizeConversationUnsentWork(composerSession, selectedConversationId, pendingUploadView)
     : null
   const conversationDeletionLabel = selectedConversation ? `Delete conversation ${selectedConversation.title}` : undefined
+  // A changed queue or a new run changes what this button would discard.
+  // Retire only the confirmation, leaving the title field and its draft alone.
+  const deletionKey = useMemo(() => JSON.stringify([selectedConversationId, activeRun?.id, serverQueuedTurns.map(turn => turn.queueVersion)]),
+    [selectedConversationId, activeRun?.id, serverQueuedTurns])
   // Read when arming: the local unsent work changes with every keystroke, and the rail must not.
   const conversationDeletionMessage = useStableCallback(() => selectedConversation
     ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${conversationQueueDeletionNote(serverQueuedTurns.length, Boolean(activeRun))}${
@@ -2250,8 +2254,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       localQueuedTurnCount: queuedTurns.length,
       serverQueuedTurnCount: serverQueuedTurns.length,
     })) return
-    // Messages queued on the server go with the conversation, as the confirmation said: the server stops the run and
-    // discards them in one commit before it deletes (docs/api.md, "The message queue").
+    // The server first stops the run and holds its queue. Only a completed deletion
+    // discards the messages. A cleanup refusal needs a new user confirmation.
     const discardQueue = serverQueuedTurns.length > 0
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
@@ -3792,7 +3796,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     pullRequest: codingSession.pullRequest?.value ?? null, running: codingRunning, needsInput: codingNeedsInput,
   } : null, [codingNeedsInput, codingRunning, codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
   const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
-    conversationId={selectedConversation.id}
+    deletionKey={deletionKey}
     savedTitle={selectedConversation.title}
     conversationDeletionAllowed={conversationDeletionAllowed}
     conversationDeletionLabel={conversationDeletionLabel}
@@ -3805,7 +3809,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     saving={savingConversationId === selectedConversation.id}
     setEditConversationTitle={stableEditConversationTitle}
     updateConversation={stableUpdateConversation}
-  /> : null, [conversationDeletionAllowed, conversationDeletionLabel, conversationDeletionMessage, conversationEditStatus,
+  /> : null, [conversationDeletionAllowed, conversationDeletionLabel, conversationDeletionMessage, conversationEditStatus, deletionKey,
     deletingConversationId, editConversationTitle, savingConversationId, selectedAgentMutating, selectedCoding, selectedConversation,
     selectedConversationMutating, stableDeleteConversation, stableEditConversationTitle, stableUpdateConversation])
   const codingRailNotice = useMemo(() => codingNotice ? <div className={`coding-notice ${codingNotice.tone} rail-notice`} role="status">
@@ -3999,6 +4003,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedAgentMutating={selectedAgentMutating}
         conversationDeletionAllowed={conversationDeletionAllowed}
         conversationDeletionLabel={conversationDeletionLabel}
+        deletionKey={deletionKey}
         conversationDeletionMessage={conversationDeletionMessage}
         conversationTitle={conversationTitle}
         newConversationAgentId={newConversationAgentId}

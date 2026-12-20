@@ -737,6 +737,8 @@ Consequences worth knowing: the promoted turn is admitted directly, so it preced
 
 ### The message queue
 
+If deletion is blocked by cleanup for an agent or conversation, `409 deletion_cleanup_pending` includes `stoppedForDeletion`. A true value confirms this request stopped a run and held its waiting messages. Review the retained queue before confirming deletion again. A false value means this request did not stop a run. No deletion is scheduled in the background.
+
 Steering puts a message into the work that is running now. The queue is the other choice: `POST /api/conversations/{conversationId}/queue` keeps the message until that work has finished and then sends it as a turn of its own. The server holds the queue, so a queued message is sent whether or not any client is connected, and every tab and device sees and changes the same queue.
 
 - **Storage.** A queued message is a pending row of the steering store (`run_steering_requests`, disposition `queued`, with the IDs of its staged files and of its attached skills) attached to the conversation's active run. When a row's text reaches a message (promoted to the next turn, delivered at a tool boundary or by native steering) a trigger attaches its skills to that message, after those it has; one retired or deleted meanwhile is left out. With no run active and nothing waiting the request is admitted as a turn at once. Queued rows stay attached to an ended run only while the queue is held (below).

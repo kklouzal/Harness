@@ -576,6 +576,37 @@ public sealed class ConversationTurnQueuePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ADeletionThatStopsTheRunExplainsTheHeldQueueUntilCleanupFinishes()
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-cleanup");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var first = await EnqueueAsync(client, conversation.Id, "First turn", "first");
+        var run = first.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+        var settlement = fixture.Factory.Services.GetRequiredService<RunExecutionSettlement>();
+        var path = $"/api/conversations/{conversation.Id}?discardQueue=true";
+        using (var lease = Assert.IsType<RunExecutionSettlement.Execution>(await settlement.ClaimAsync(cs, () => { })))
+        {
+            Assert.Equal(run, lease.Claim.Id);
+            await EnqueueAsync(client, conversation.Id, "Review this", "next");
+            foreach (var stopped in new[] { true, false })
+            {
+                using var refused = await client.DeleteAsync(path);
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                var answer = await refused.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal("deletion_cleanup_pending", answer.GetProperty("code").GetString());
+                Assert.Equal(stopped, answer.GetProperty("stoppedForDeletion").GetBoolean());
+                Assert.Contains(stopped ? "queued messages on hold" : "Nothing was deleted", answer.GetProperty("error").GetString(), StringComparison.Ordinal);
+                var state = await fixture.LiveStateAsync();
+                Assert.Equal("stopped", state.GetProperty("queueHold").GetString());
+                Assert.Equal("Review this", Assert.Single(state.GetProperty("queuedTurns").EnumerateArray()).GetProperty("content").GetString());
+            }
+        }
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+        using var deleted = await client.DeleteAsync(path);
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+    }
+
+    [PostgreSqlFact]
     public async Task AConversationDeletedWithItsRunTakesItsQueueAlong()
     {
         await using var fixture = await Fixture.CreateAsync("queue-delete");

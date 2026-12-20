@@ -2546,12 +2546,13 @@ internal static class FeatureEndpoints
         // deletion's own commit discards the queue, with the conversation. When the deletion is refused after the stop
         // (the stopped run's cleanup is not confirmed yet), the queue is still there, held, and the same request
         // finishes the deletion.
+        var stoppedForDeletion = false;
         if (discardQueue)
         {
             if (await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity, deletion, null,
                     DeletionPhase.BeforeStop, cancellationToken) is { } early)
                 return early;
-            await turnQueue.StopAndHoldAsync(currentIdentity.User.Id, conversationId, cancellationCoordinator, cancellationToken);
+            stoppedForDeletion = await turnQueue.StopAndHoldAsync(currentIdentity.User.Id, conversationId, cancellationCoordinator, cancellationToken);
         }
         IResult? refusal = null;
         var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
@@ -2565,7 +2566,7 @@ internal static class FeatureEndpoints
                     refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
-        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome, "conversation");
+        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome, "conversation", stoppedForDeletion);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -2678,10 +2679,18 @@ internal static class FeatureEndpoints
         return null;
     }
 
-    private static IResult DeletionFailure(ConversationDeletionStatus status, string what) => status switch
+    private static IResult DeletionFailure(ConversationDeletionStatus status, string what, bool stoppedForDeletion = false) => status switch
     {
         ConversationDeletionStatus.NotFound => ApiErrors.NotFound(what),
-        ConversationDeletionStatus.Active => Results.Conflict(new { error = "Cannot delete while foreground execution cleanup remains owned. Wait for confirmed cleanup or recover the execution runtime." }),
+        ConversationDeletionStatus.Active => Results.Conflict(new
+        {
+            code = "deletion_cleanup_pending",
+            stoppedForDeletion,
+            error = stoppedForDeletion
+                ? "The run stopped. Harness kept the conversation and put the queued messages on hold. Wait for cleanup, then review the queue before choosing Delete conversation again."
+                : $"Harness is still finishing work for this {what}. Nothing was deleted. Wait a moment before trying again. If this persists, contact an Administrator.",
+            detail = "Cannot delete while foreground execution cleanup remains owned. Wait for confirmed cleanup or recover the execution runtime."
+        }),
         ConversationDeletionStatus.Conflict => Results.Conflict(new { error = "The deletion target changed. Refresh before retrying." }),
         _ => BrowserDeletionUnavailable()
     };

@@ -47,6 +47,7 @@ type ConversationRailProps = {
   selectedAgentMutating: boolean
   conversationDeletionAllowed: boolean
   conversationDeletionLabel: string | undefined
+  deletionKey: string
   conversationDeletionMessage: () => string
   conversationTitle: string
   newConversationAgentId: string
@@ -77,7 +78,7 @@ export const ConversationRail = memo(function ConversationRail({
   agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
   loadingAgents, agentsLoadFailed, loadingConversations, directoryStatus, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
-  conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
+  conversationDeletionLabel, conversationDeletionMessage, deletionKey, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
   selectConversation, selectAgent, openChannelConversation, openMemoryStatus, openMessageHit, modeSwitch,
@@ -252,7 +253,7 @@ export const ConversationRail = memo(function ConversationRail({
             ))}
           </div>
           {selectedConversation && <ConversationManageControls
-            conversationId={selectedConversation.id}
+            deletionKey={deletionKey}
             savedTitle={selectedConversation.title}
             conversationDeletionAllowed={conversationDeletionAllowed}
             conversationDeletionLabel={conversationDeletionLabel}
@@ -382,10 +383,10 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
 
 /** Rename and delete for the selected conversation; shared by the conversation and project rails. */
 export function ConversationManageControls({
-  conversationId, savedTitle, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
+  deletionKey, savedTitle, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, setEditConversationTitle, updateConversation, deleteConversation,
 }: {
-  conversationId: string
+  deletionKey: string
   savedTitle: string
   editConversationTitle: string
   conversationEditStatus: string | null
@@ -417,7 +418,7 @@ export function ConversationManageControls({
           className="danger-button"
           confirmLabel="Confirm delete"
           disabled={!conversationDeletionAllowed}
-          key={conversationId}
+          key={deletionKey}
           label={conversationDeletionLabel}
           message={conversationDeletionMessage}
           onConfirm={deleteConversation}

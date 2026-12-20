@@ -4381,6 +4381,14 @@ try {
       await rows(first).filter({ hasText: '1. Never sent' }).waitFor()
       await remove.click()
       await first.page.getByText('Delete conversation Alpha conversation? This cannot be undone. The work in progress will be stopped and its 1 queued message discarded without being sent.').waitFor()
+      // Replacing the reviewed content still changes the consequences even with the same count.
+      server.entries = [{ ...server.entries[0], content: 'Revised in another tab', queueVersion: 'd'.repeat(64) }]
+      await server.publish()
+      await rows(first).filter({ hasText: 'Revised in another tab' }).waitFor()
+      await remove.waitFor()
+      assert.equal(await first.page.getByRole('button', { name: 'Confirm delete', exact: true }).count(), 0)
+      assert.equal(first.state.requests.filter(r => r.method === 'DELETE' && r.path === `/api/conversations/${alpha}`).length, 0)
+      await remove.click()
       await first.page.route((url) => url.pathname === `/api/conversations/${alpha}`,
         (route, request) => request.method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fallback())
       const deleting = first.page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === `/api/conversations/${alpha}`)
