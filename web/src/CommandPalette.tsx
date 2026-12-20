@@ -108,7 +108,7 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
       />
       <div aria-label="Destinations" className="command-palette-list" id={listId} ref={list} role="listbox">
         {sections.map((section) => (
-          <div aria-label={section.group} key={section.group} role="group">
+          <div aria-label={section.group} className={section.group === 'Help' ? 'palette-help' : undefined} key={section.group} role="group">
             <p aria-hidden="true" className="eyebrow">{section.group}</p>
             {section.items.map((item) => {
               const index = position++

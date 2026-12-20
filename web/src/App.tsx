@@ -1192,8 +1192,8 @@ export function App({ session }: { session: AccountSession }) {
       ...helpTopics.map((topic): PaletteDestination => ({
         id: `help:${topic.id}`, group: 'Help',
         label: topic.id === 'help-keyboard' ? 'Keyboard shortcuts' : topic.title,
-        detail: 'Help', searchOnly: topic.id !== 'help-keyboard',
-        keywords: `${topic.summary} ${'keywords' in topic ? topic.keywords : ''}`,
+        detail: topic.summary, searchOnly: topic.id !== 'help-keyboard',
+        keywords: `help ${'keywords' in topic ? topic.keywords : ''}`,
         run: () => stableSelectView('help', topic.id),
       })),
     ]

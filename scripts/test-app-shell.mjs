@@ -642,6 +642,16 @@ try {
       assert.equal(await badge.locator('[aria-hidden="true"]').textContent(), '2')
     })
 
+    await check('speaker headings give each message a keyboard navigation point below the conversation title', async () => {
+      for (const role of ['assistant', 'user']) {
+        const article = page.locator(`article[data-role="${role}"]`).first()
+        const heading = article.getByRole('heading', { level: 3 }).first()
+        await heading.waitFor()
+        const name = (await heading.textContent()).trim()
+        assert.equal(await heading.getAttribute('aria-label'), `${name}, ${await article.locator('time').innerText()}`)
+      }
+    })
+
     await check('historical run failures are rendered without live alert roles', async () => {
       await page.locator('.run-failure').first().waitFor()
       assert.equal(await page.locator('[data-transcript-history] [role="alert"]').count(), 0)
@@ -4122,7 +4132,10 @@ try {
         from: query.get('from'), to: query.get('to'), bucket: query.get('bucket'), timeZone: query.get('tz'), rawRetentionDays: 90,
         subject: { kind: 'self', userId: 'fixture-user', displayName: 'Fixture user' }, totals,
         byProvider: [{ ...totals, ...rates, ...provider }], byPurpose: [{ ...totals, kind: 'user', purpose: 'chat' }],
-        series: [{ ...totals, ...rates, bucketStart, providerId: provider.providerId, kind: 'user' }], recentCalls: [],
+        series: [{ ...totals, ...rates, bucketStart, providerId: provider.providerId, kind: 'user' }],
+        recentCalls: [{ ...provider, completedAt: stamp(0), purpose: 'chat', kind: 'user', outcome: 'succeeded',
+          durationMs: 100, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 2,
+          queueMs: null, ttftMs: null, prefillMs: null, decodeMs: null, prefillTps: null, decodeTps: null, costUsd: null }],
         pricing: [{ ...provider, shared: false, canEdit: true, pricing: null }],
       } })
     })
@@ -4144,6 +4157,58 @@ try {
       await nav.getByRole('button', { name: 'Help', exact: true }).click()
       await page.getByRole('button', { name: 'Discard', exact: true }).click()
       await page.locator('#help-start').waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Usage keeps chart and call labels, distinguishes unpriced calls and shares sorting across widths', async () => {
+      await page.route(url => url.pathname === '/api/admin/usage/users', route => {
+        const row = { calls: 1, failedCalls: 0, cancelledCalls: 0, systemCalls: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+          inputTokens: 0, outputTokens: 0, uncountedCalls: 0, costUsd: 0, unpricedCalls: 0, lastCallAt: null }
+        return route.fulfill({ json: { users: [
+          { ...row, userId: uuid(701), displayName: 'Zoe', inputTokens: 120, lastCallAt: stamp(1) },
+          { ...row, userId: uuid(702), displayName: 'Bea', uncountedCalls: 1, unpricedCalls: 1, lastCallAt: stamp(2) },
+          { ...row, userId: uuid(703), displayName: 'Al', lastCallAt: stamp(3) },
+        ] } })
+      })
+      await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'Usage', exact: true }).click()
+      await page.locator('#usage-tokens summary').click()
+      await page.setViewportSize({ width: 390, height: 844 })
+      for (const selector of ['#usage-tokens', '#usage-providers', '#usage-purposes', '#usage-recent']) {
+        const table = page.locator(selector + ' table').first()
+        await table.waitFor()
+        const labels = await table.evaluate(element => ({
+          columns: [...element.querySelectorAll('thead th')].slice(1).map(th => th.firstChild.textContent),
+          visible: [...element.querySelectorAll('tbody tr:first-child td')].map(td => getComputedStyle(td, '::before').content.replaceAll('"', '')),
+          fits: element.parentElement.scrollWidth <= element.parentElement.clientWidth,
+        }))
+        assert.ok(labels.visible.length > 0 && labels.fits, selector)
+        assert.deepEqual(labels.visible, labels.columns, selector)
+      }
+      await page.locator('#usage-cost').getByText(/No calls in this range have a price/).waitFor()
+      assert.equal(await page.locator('#usage-recent td[data-label="Est. cost"]').innerText(), 'Unpriced')
+      await page.getByRole('button', { name: 'Usage', exact: true }).click()
+      await page.getByRole('button', { name: /^All accounts/ }).click()
+      const sort = page.getByRole('combobox', { name: 'Sort by', exact: true })
+      await sort.waitFor()
+      const rows = page.locator('section[aria-labelledby="usage-users-title"] tbody tr')
+      const order = () => rows.locator('th button').allTextContents()
+      assert.deepEqual(await order(), ['Zoe', 'Al', 'Bea'])
+      await sort.selectOption('name')
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      assert.equal(await rows.nth(0).locator('td[data-label="Total tokens"]').innerText(), '0')
+      assert.equal(await rows.nth(1).locator('td[data-label="Total tokens"]').innerText(), '—')
+      assert.equal(await rows.nth(0).locator('td[data-label="Est. cost"]').innerText(), '$0.00')
+      assert.equal(await rows.nth(1).locator('td[data-label="Est. cost"]').innerText(), 'Unpriced')
+      await page.getByRole('combobox', { name: 'Order', exact: true }).selectOption('desc')
+      assert.deepEqual(await order(), ['Zoe', 'Bea', 'Al'])
+      await page.setViewportSize({ width: 1440, height: 900 })
+      const header = page.getByRole('columnheader', { name: 'Account', exact: true })
+      assert.equal(await header.getAttribute('aria-sort'), 'descending')
+      await header.getByRole('button').click()
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      await page.setViewportSize({ width: 320, height: 680 })
+      assert.equal(await sort.inputValue(), 'name')
+      assert.equal(await page.getByRole('combobox', { name: 'Order', exact: true }).inputValue(), 'asc')
+      assert.equal(await page.locator('.usage-mobile-sort').evaluate(el => el.scrollWidth <= el.clientWidth), true)
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -4313,6 +4378,10 @@ try {
       await go.getByRole('combobox').fill('keyboard')
       await go.getByRole('option', { name: /Keyboard shortcuts/ }).click()
       await expectTopic('help-keyboard')
+      await page.locator('.palette-button').click()
+      await go.getByRole('combobox').fill('help shadow')
+      await go.getByRole('group', { name: 'Help' }).getByRole('option', { name: /Skill Library.*Write, attach and manage skills/ }).click()
+      await expectTopic('help-skills')
       await page.locator('.palette-button').click()
       await go.getByRole('combobox').fill('cloak voice')
       await go.getByRole('group', { name: 'Help' }).getByRole('option', { name: /^Channels/ }).click()

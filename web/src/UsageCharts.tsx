@@ -2,6 +2,7 @@
 // hover or arrow keys show every series of a bucket; a table view carries every value without hovering. Colours are the
 // --usage-series-* tokens (styles.css), validated for both themes' card surfaces.
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
+import { KeyboardScrollable } from './messageBody.ts'
 import {
   axisDateFormat, bucketLabel, bucketMs, contiguousRuns, niceTicks, stackExtents, timeTicks,
   type StackSegment, type UsageBucket, type UsageStat,
@@ -130,8 +131,10 @@ function Legend({ series, mark = 'rect' }: { series: readonly ChartSeries[]; mar
 
 function TableView({ caption, children }: { caption: string; children: ReactNode }) {
   return <details className="usage-table-view">
-    <summary>Show as table</summary>
-    <div className="usage-table-scroll"><table className="devices-table usage-table"><caption className="visually-hidden">{caption}</caption>{children}</table></div>
+    <summary>Show as table<span className="visually-hidden"> · {caption}</span></summary>
+    <KeyboardScrollable as="div" className="usage-table-scroll" label={caption}>
+      <table className="devices-table usage-table"><caption className="visually-hidden">{caption}</caption>{children}</table>
+    </KeyboardScrollable>
   </details>
 }
 
@@ -198,8 +201,8 @@ export function StackedColumnChart({ label, series, points, domain, format, form
       <thead><tr><th scope="col">Period</th>{series.map((item) => <th key={item.key} scope="col">{item.label}</th>)}{series.length > 1 && <th scope="col">{totalLabel}</th>}</tr></thead>
       <tbody>{points.map((point, index) => <tr key={point.start}>
         <th scope="row">{bucketLabel(point.start, domain.bucket, domain.timeZone)}</th>
-        {series.map((item) => <td key={item.key}>{format(point.segments.find((segment) => segment.key === item.key)?.value ?? 0)}</td>)}
-        {series.length > 1 && <td>{format(stacks[index]?.at(-1)?.top ?? 0)}</td>}
+        {series.map((item) => <td data-label={item.label} key={item.key}>{format(point.segments.find((segment) => segment.key === item.key)?.value ?? 0)}</td>)}
+        {series.length > 1 && <td data-label={totalLabel}>{format(stacks[index]?.at(-1)?.top ?? 0)}</td>}
       </tr>)}</tbody>
     </TableView>
   </div>
@@ -271,7 +274,7 @@ export function RangeBandChart({ label, color, points, domain, format, unit }: {
       <thead><tr><th scope="col">Period</th><th scope="col">Lowest</th><th scope="col">Mean</th><th scope="col">Highest</th><th scope="col">Calls measured</th></tr></thead>
       <tbody>{points.map((point) => <tr key={point.start}>
         <th scope="row">{bucketLabel(point.start, domain.bucket, domain.timeZone)}</th>
-        <td>{format(point.stat.min)}</td><td>{format(point.stat.mean)}</td><td>{format(point.stat.max)}</td><td>{point.stat.count.toLocaleString()}</td>
+        <td data-label="Lowest">{format(point.stat.min)}</td><td data-label="Mean">{format(point.stat.mean)}</td><td data-label="Highest">{format(point.stat.max)}</td><td data-label="Calls measured">{point.stat.count.toLocaleString()}</td>
       </tr>)}</tbody>
     </TableView>
   </div>

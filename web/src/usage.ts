@@ -194,6 +194,11 @@ function addTotals(into: UsageTotals, from: UsageTotals): void {
   for (const key of totalKeys) into[key] += from[key]
 }
 
+/** Hourly sums are zero even when no call supplied the measurement. A real zero
+ * remains a measurement, including when only some calls contributed to it. */
+export const hasTokenCounts = (row: UsageTotals): boolean => row.uncountedCalls < row.calls
+export const hasPricedCalls = (row: UsageTotals): boolean => row.unpricedCalls < row.calls
+
 /** Input plus output: every token a call moved. */
 export const totalTokens = (totals: UsageTotals): number => totals.inputTokens + totals.outputTokens
 
@@ -389,8 +394,10 @@ export function sortUsers(rows: readonly UsageUserRow[], key: UserSortKey, desce
   const byName = (left: UsageUserRow, right: UsageUserRow) => left.displayName.localeCompare(right.displayName) || left.userId.localeCompare(right.userId)
   const direction = descending ? -1 : 1
   return [...rows].sort((left, right) => {
-    const order = key === 'name' ? byName(left, right) : userSortValue(left, key) - userSortValue(right, key)
-    return order !== 0 ? order * direction : byName(left, right)
+    if (key === 'name') return byName(left, right) * direction
+    const a = userSortValue(left, key), b = userSortValue(right, key)
+    // Two missing dates share the -Infinity sentinel. Subtracting them would lose the tie-breaker.
+    return a === b ? byName(left, right) : (a < b ? -1 : 1) * direction
   })
 }
 

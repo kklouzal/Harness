@@ -10,15 +10,16 @@ import {
   WorkspaceSurfaceHeader, type FormStatusValue,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { KeyboardScrollable } from './messageBody.ts'
 import { formatDateTime } from './dateTime.ts'
 import { RangeBandChart, StackedColumnChart, type ChartSeries } from './UsageCharts.tsx'
 import {
   cachedShare, callStack, chooseBucket, filterCalls, filteredTotals, foldSeries, formatCount, formatDuration, formatPrice, formatRate,
   formatShare, formatTokens, formatUsd, parsePricingDraft, pricingDraft, pricingFields, providerPricingPath, providerSummaries,
   purposeLabel, purposeRows, rangeOutlivesRawRows, rangePresets, reportProviders, resolveRange, sortUsers, tokenStack, totalTokens,
-  uncachedInputTokens, usageReportPath, usageReportQuery, usageUsersPath,
+  hasPricedCalls, hasTokenCounts, uncachedInputTokens, usageReportPath, usageReportQuery, usageUsersPath,
   type KindFilter, type PricingDraft, type ProviderPricingRow, type RangePresetId, type UsageFilter, type UsageRangeChoice, type UsageReport,
-  type UsageScope, type UsageStat, type UsageSubject, type UsageUserRow, type UserSortKey,
+  type UsageScope, type UsageStat, type UsageTotals, type UsageSubject, type UsageUserRow, type UserSortKey,
 } from './usage.ts'
 
 type Pane = { kind: 'self' } | { kind: 'users' } | { kind: 'user'; userId: string } | { kind: 'harness' }
@@ -54,8 +55,15 @@ const kindName = (kind: 'user' | 'system', subject: UsageSubject['kind']): strin
 
 const known = <T,>(value: T | null, format: (value: T) => string): string => value === null ? '—' : format(value)
 
-function StatCells({ stat, format }: { stat: UsageStat | null; format: (value: number) => string }) {
-  return <td className="usage-stat-cell">{stat ? <><span>{format(stat.min)}</span><span>{format(stat.mean)}</span><strong>{format(stat.max)}</strong></> : '—'}</td>
+const tokenAmount = (totals: UsageTotals, count: number) => totals.calls === 0 || hasTokenCounts(totals) ? formatTokens(count) : '—'
+const costAmount = (totals: UsageTotals) => totals.calls === 0 || hasPricedCalls(totals) ? formatUsd(totals.costUsd) : 'Unpriced'
+const unpricedNote = (totals: UsageTotals) => totals.unpricedCalls > 0 && hasPricedCalls(totals)
+  ? <small>{formatCount(totals.unpricedCalls)} unpriced</small> : null
+
+function StatCells({ label, stat, format }: { label: string; stat: UsageStat | null; format: (value: number) => string }) {
+  return <td data-label={label}>{stat
+    ? <span>{format(stat.min)} · {format(stat.mean)} · <strong>{format(stat.max)}</strong></span>
+    : '—'}</td>
 }
 
 function Tile({ label, value, detail }: { label: string; value: string; detail?: ReactNode }) {
@@ -144,17 +152,19 @@ function UsageReportBody({ report, totals, filter, now }: { report: UsageReport;
   return <>
     <Section description={`${formatDateTime(report.from)} to ${formatDateTime(report.to)}${filter.kind === 'all' ? '' : ` · ${kindName(filter.kind, subject)} only`}`} id="usage-overview" title="Overview">
       <dl className="usage-tiles">
-        <Tile label="Total tokens" value={formatTokens(totalTokens(totals))} detail={totals.uncountedCalls > 0 ? `${formatCount(totals.uncountedCalls)} calls with unknown counts not included` : undefined} />
-        <Tile label="Input" value={formatTokens(totals.inputTokens)} detail={`${formatTokens(uncachedInputTokens(totals))} uncached · ${formatTokens(totals.cacheWriteInputTokens)} cache write`} />
-        <Tile label="Cached share" value={formatShare(share)} detail={`${formatTokens(totals.cachedInputTokens)} cached input`} />
-        <Tile label="Output" value={formatTokens(totals.outputTokens)} />
+        <Tile label="Total tokens" value={tokenAmount(totals, totalTokens(totals))} detail={totals.uncountedCalls > 0 ? `${formatCount(totals.uncountedCalls)} ${totals.uncountedCalls === 1 ? 'call' : 'calls'} without counts` : undefined} />
+        <Tile label="Input" value={tokenAmount(totals, totals.inputTokens)} detail={hasTokenCounts(totals) ? `${formatTokens(uncachedInputTokens(totals))} uncached · ${formatTokens(totals.cacheWriteInputTokens)} cache write` : undefined} />
+        <Tile label="Cached share" value={formatShare(share)} detail={hasTokenCounts(totals) ? `${formatTokens(totals.cachedInputTokens)} cached input` : undefined} />
+        <Tile label="Output" value={tokenAmount(totals, totals.outputTokens)} />
         <Tile label="Calls" value={formatCount(totals.calls)} detail={`${formatCount(totals.failedCalls)} failed · ${formatCount(totals.cancelledCalls)} cancelled`} />
-        <Tile label="Estimated cost" value={formatUsd(totals.costUsd)} detail={totals.unpricedCalls > 0 ? `${formatCount(totals.unpricedCalls)} unpriced calls not included` : 'Every call priced'} />
+        <Tile label="Estimated cost" value={costAmount(totals)} detail={totals.unpricedCalls > 0
+          ? `${formatCount(totals.unpricedCalls)} ${totals.unpricedCalls === 1 ? 'call' : 'calls'} without a price` : 'Every call priced'} />
       </dl>
     </Section>
     <Section description="Input is split into the part read from a prompt cache, the part written to one, and the rest." id="usage-tokens" title="Tokens over time">
-      <StackedColumnChart domain={domain} format={formatTokens} label="Tokens per period by type"
-        points={points.map((point) => ({ start: point.start, segments: tokenStack(point) }))} series={tokenSeries} />
+      {hasTokenCounts(totals) ? <StackedColumnChart domain={domain} format={formatTokens} label="Tokens per period by type"
+        points={points.filter(hasTokenCounts).map(point => ({ start: point.start, segments: tokenStack(point) }))} series={tokenSeries} />
+        : <p className="muted">No call in this range reported token counts.</p>}
     </Section>
     <Section description="Prefill reads the prompt; decode writes the reply. Each period shows its slowest and fastest call and the mean, from calls that reported timing." id="usage-speed" title="Speed">
       <h4 className="usage-chart-title">Prefill tokens per second</h4>
@@ -168,13 +178,14 @@ function UsageReportBody({ report, totals, filter, now }: { report: UsageReport;
       <StackedColumnChart domain={domain} format={formatCount} label="Calls per period by outcome" totalLabel="Calls"
         points={points.map((point) => ({ start: point.start, segments: callStack(point) }))} series={callSeries} />
     </Section>
-    <Section description={totals.unpricedCalls > 0 ? `${formatCount(totals.unpricedCalls)} calls had no price and are not included.` : 'From the prices in force when each call was recorded.'}
+    <Section description="Estimates include only priced calls, using the prices in effect when each call was recorded."
       id="usage-cost" title="Estimated cost">
-      <StackedColumnChart domain={domain} format={formatUsd} label="Estimated cost per period"
-        points={points.map((point) => ({ start: point.start, segments: [{ key: 'cost', value: point.costUsd }] }))} series={costSeries} />
+      {hasPricedCalls(totals) ? <StackedColumnChart domain={domain} format={formatUsd} label="Estimated cost per period"
+        points={points.filter(hasPricedCalls).map(point => ({ start: point.start, segments: [{ key: 'cost', value: point.costUsd }] }))} series={costSeries} />
+        : <p className="muted">No calls in this range have a price. Changes to pricing apply to future calls.</p>}
     </Section>
-    <Section description="Rates show lowest, mean and highest over the calls that reported them." id="usage-providers" title="By provider">
-      <div className="usage-table-scroll"><table className="devices-table usage-table">
+    <Section description="Rates and times show the lowest, mean and highest values reported. A dash means no measurement was available." id="usage-providers" title="By provider">
+      <KeyboardScrollable as="div" className="usage-table-scroll" contentKey={shownProviders} label="Usage by provider"><table className="devices-table usage-table">
         <thead><tr>
           <th scope="col">Provider</th><th scope="col">Calls</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Cache write</th>
           <th scope="col">Output</th><th scope="col">Est. cost</th>
@@ -183,36 +194,36 @@ function UsageReportBody({ report, totals, filter, now }: { report: UsageReport;
         </tr></thead>
         <tbody>{shownProviders.map((row) => <tr key={row.providerId}>
           <th scope="row">{row.providerName}{row.models.length > 0 && <small>{row.models.join(', ')}</small>}</th>
-          <td>{formatCount(row.calls)}{row.failedCalls > 0 && <small>{formatCount(row.failedCalls)} failed</small>}</td>
-          <td>{formatTokens(row.inputTokens)}</td>
-          <td>{formatTokens(row.cachedInputTokens)}<small>{formatShare(cachedShare(row))}</small></td>
-          <td>{formatTokens(row.cacheWriteInputTokens)}</td>
-          <td>{formatTokens(row.outputTokens)}</td>
-          <td>{formatUsd(row.costUsd)}{row.unpricedCalls > 0 && <small>{formatCount(row.unpricedCalls)} unpriced</small>}</td>
-          <StatCells format={formatRate} stat={row.prefillTps} />
-          <StatCells format={formatRate} stat={row.decodeTps} />
-          <StatCells format={formatDuration} stat={row.ttftMs} />
+          <td data-label="Calls">{formatCount(row.calls)}{row.failedCalls > 0 && <small>{formatCount(row.failedCalls)} failed</small>}</td>
+          <td data-label="Input">{tokenAmount(row, row.inputTokens)}</td>
+          <td data-label="Cached">{tokenAmount(row, row.cachedInputTokens)}<small>{formatShare(cachedShare(row))}</small></td>
+          <td data-label="Cache write">{tokenAmount(row, row.cacheWriteInputTokens)}</td>
+          <td data-label="Output">{tokenAmount(row, row.outputTokens)}</td>
+          <td data-label="Est. cost">{costAmount(row)}{unpricedNote(row)}</td>
+          <StatCells label="Prefill tok/s" format={formatRate} stat={row.prefillTps} />
+          <StatCells label="Decode tok/s" format={formatRate} stat={row.decodeTps} />
+          <StatCells label="Time to first token" format={formatDuration} stat={row.ttftMs} />
         </tr>)}</tbody>
-      </table></div>
+      </table></KeyboardScrollable>
     </Section>
     <Section description={`${ownWorkLabel(subject)}: chats, subagents, cron jobs and side questions. System: background work Harness does for ${subject === 'self' ? 'you' : 'the account'}, such as compaction, memory and Dreaming.${filter.providerId === null ? '' : ' This table covers every provider.'}`}
       id="usage-purposes" title="By purpose">
-      <div className="usage-table-scroll"><table className="devices-table usage-table">
+      <KeyboardScrollable as="div" className="usage-table-scroll" contentKey={purposes} label="Usage by purpose"><table className="devices-table usage-table">
         <thead><tr><th scope="col">Purpose</th><th scope="col">Kind</th><th scope="col">Calls</th><th scope="col">Input</th><th scope="col">Cached</th><th scope="col">Output</th><th scope="col">Est. cost</th></tr></thead>
         <tbody>{purposes.map((row) => <tr key={row.purpose}>
           <th scope="row">{purposeLabel(row.purpose)}</th>
-          <td><span className={`tone-badge usage-kind-${row.kind}`}>{kindName(row.kind, subject)}</span></td>
-          <td>{formatCount(row.calls)}{row.failedCalls > 0 && <small>{formatCount(row.failedCalls)} failed</small>}</td>
-          <td>{formatTokens(row.inputTokens)}</td>
-          <td>{formatTokens(row.cachedInputTokens)}<small>{formatShare(cachedShare(row))}</small></td>
-          <td>{formatTokens(row.outputTokens)}</td>
-          <td>{formatUsd(row.costUsd)}</td>
+          <td data-label="Kind"><span className={`tone-badge usage-kind-${row.kind}`}>{kindName(row.kind, subject)}</span></td>
+          <td data-label="Calls">{formatCount(row.calls)}{row.failedCalls > 0 && <small>{formatCount(row.failedCalls)} failed</small>}</td>
+          <td data-label="Input">{tokenAmount(row, row.inputTokens)}</td>
+          <td data-label="Cached">{tokenAmount(row, row.cachedInputTokens)}<small>{formatShare(cachedShare(row))}</small></td>
+          <td data-label="Output">{tokenAmount(row, row.outputTokens)}</td>
+          <td data-label="Est. cost">{costAmount(row)}{unpricedNote(row)}</td>
         </tr>)}</tbody>
-      </table></div>
+      </table></KeyboardScrollable>
     </Section>
-    <Section description={`The newest ${report.recentCalls.length >= 100 ? '100 ' : ''}calls in this range. Harness keeps each call for ${report.rawRetentionDays} days and its totals for good, so ${outlives ? 'the older part of this range appears only in the totals and charts above' : 'older ranges appear only in the totals and charts'}.`}
+    <Section description={`The newest ${report.recentCalls.length >= 100 ? '100 ' : ''}calls in this range. Harness keeps each call for ${report.rawRetentionDays} days and totals for the lifetime of the account, so ${outlives ? 'the older part of this range appears only in the totals and charts above' : 'older ranges appear only in the totals and charts'}.`}
       id="usage-recent" title="Recent calls">
-      {calls.length === 0 ? <p className="muted">No recent calls match these filters.</p> : <div className="usage-table-scroll"><table className="devices-table usage-table">
+      {calls.length === 0 ? <p className="muted">No recent calls match these filters.</p> : <KeyboardScrollable as="div" className="usage-table-scroll" contentKey={calls} label="Recent calls"><table className="devices-table usage-table">
         <thead><tr>
           <th scope="col">Completed</th><th scope="col">Purpose</th><th scope="col">Provider</th><th scope="col">Outcome</th><th scope="col">Input</th>
           <th scope="col">Cached</th><th scope="col">Output</th><th scope="col">First token</th><th scope="col">Prefill tok/s</th><th scope="col">Decode tok/s</th>
@@ -220,47 +231,73 @@ function UsageReportBody({ report, totals, filter, now }: { report: UsageReport;
         </tr></thead>
         <tbody>{calls.map((call, index) => <tr key={`${call.completedAt}:${index}`}>
           <th scope="row">{formatDateTime(call.completedAt)}</th>
-          <td>{purposeLabel(call.purpose)}<small>{kindName(call.kind, subject)}</small></td>
-          <td>{call.providerName}<small>{call.model}</small></td>
-          <td><span className={`tone-badge usage-outcome-${call.outcome}`}>{call.outcome === 'succeeded' ? 'Succeeded' : call.outcome === 'failed' ? 'Failed' : 'Cancelled'}</span></td>
-          <td>{known(call.inputTokens, formatTokens)}</td>
-          <td>{known(call.cachedInputTokens, formatTokens)}{call.cacheWriteInputTokens ? <small>{formatTokens(call.cacheWriteInputTokens)} written</small> : null}</td>
-          <td>{known(call.outputTokens, formatTokens)}</td>
-          <td>{known(call.ttftMs, formatDuration)}</td>
-          <td>{known(call.prefillTps, formatRate)}</td>
-          <td>{known(call.decodeTps, formatRate)}</td>
-          <td>{formatDuration(call.durationMs)}</td>
-          <td>{known(call.costUsd, formatUsd)}</td>
+          <td data-label="Purpose">{purposeLabel(call.purpose)}<small>{kindName(call.kind, subject)}</small></td>
+          <td data-label="Provider">{call.providerName}<small>{call.model}</small></td>
+          <td data-label="Outcome"><span className={`tone-badge usage-outcome-${call.outcome}`}>{call.outcome === 'succeeded' ? 'Succeeded' : call.outcome === 'failed' ? 'Failed' : 'Cancelled'}</span></td>
+          <td data-label="Input">{known(call.inputTokens, formatTokens)}</td>
+          <td data-label="Cached">{known(call.cachedInputTokens, formatTokens)}{call.cacheWriteInputTokens ? <small>{formatTokens(call.cacheWriteInputTokens)} written</small> : null}</td>
+          <td data-label="Output">{known(call.outputTokens, formatTokens)}</td>
+          <td data-label="First token">{known(call.ttftMs, formatDuration)}</td>
+          <td data-label="Prefill tok/s">{known(call.prefillTps, formatRate)}</td>
+          <td data-label="Decode tok/s">{known(call.decodeTps, formatRate)}</td>
+          <td data-label="Duration">{formatDuration(call.durationMs)}</td>
+          <td data-label="Est. cost">{call.costUsd === null ? 'Unpriced' : formatUsd(call.costUsd)}</td>
         </tr>)}</tbody>
-      </table></div>}
+      </table></KeyboardScrollable>}
     </Section>
   </>
 }
 
-const userColumns: { key: UserSortKey; label: string }[] = [
-  { key: 'name', label: 'Account' }, { key: 'tokens', label: 'Total tokens' }, { key: 'input', label: 'Input' }, { key: 'cached', label: 'Cached' },
-  { key: 'output', label: 'Output' }, { key: 'calls', label: 'Calls' }, { key: 'failed', label: 'Failed' }, { key: 'system', label: 'System calls' },
-  { key: 'cost', label: 'Est. cost' }, { key: 'last', label: 'Last call' },
-]
+const userLabels: Record<UserSortKey, string> = {
+  name: 'Account', tokens: 'Total tokens', input: 'Input', cached: 'Cached', output: 'Output',
+  calls: 'Calls', failed: 'Failed', system: 'System calls', cost: 'Est. cost', last: 'Last call',
+}
+const userColumns = Object.keys(userLabels) as UserSortKey[]
 
 function UsersTable({ users, open }: { users: readonly UsageUserRow[]; open: (userId: string) => void }) {
   const [sort, setSort] = useState<{ key: UserSortKey; descending: boolean }>({ key: 'tokens', descending: true })
   const rows = useMemo(() => sortUsers(users, sort.key, sort.descending), [users, sort])
-  return <div className="usage-table-scroll"><table className="devices-table usage-table">
-    <caption className="visually-hidden">Usage by account; choose a column to sort, an account to open its report.</caption>
-    <thead><tr>{userColumns.map((column) => <th aria-sort={sort.key === column.key ? (sort.descending ? 'descending' : 'ascending') : undefined} key={column.key} scope="col">
-      <button className="usage-sort" onClick={() => setSort((current) => ({ key: column.key, descending: current.key === column.key ? !current.descending : column.key !== 'name' }))} type="button">
-        {column.label}<span aria-hidden="true">{sort.key === column.key ? (sort.descending ? ' ↓' : ' ↑') : ''}</span>
-      </button>
-    </th>)}</tr></thead>
-    <tbody>{rows.map((row) => <tr key={row.userId}>
-      <th scope="row"><button className="link-button" onClick={() => open(row.userId)} type="button">{row.displayName}</button></th>
-      <td>{formatTokens(totalTokens(row))}</td><td>{formatTokens(row.inputTokens)}</td><td>{formatTokens(row.cachedInputTokens)}</td>
-      <td>{formatTokens(row.outputTokens)}</td><td>{formatCount(row.calls)}</td><td>{formatCount(row.failedCalls)}</td><td>{formatCount(row.systemCalls)}</td>
-      <td>{formatUsd(row.costUsd)}{row.unpricedCalls > 0 && <small>{formatCount(row.unpricedCalls)} unpriced</small>}</td>
-      <td>{row.lastCallAt ? formatDateTime(row.lastCallAt) : 'Never'}</td>
-    </tr>)}</tbody>
-  </table></div>
+  const sortBy = (key: UserSortKey) => setSort(current => ({
+    key, descending: current.key === key ? !current.descending : key !== 'name',
+  }))
+  return <>
+    {/* Stacked rows hide the column headings. Both sets of controls use the same order. */}
+    <div className="usage-mobile-sort">
+      <label>Sort by<select value={sort.key} onChange={event => {
+        const key = userColumns.find(key => key === event.target.value)
+        if (key) sortBy(key)
+      }}>
+        {userColumns.map(key => <option key={key} value={key}>{userLabels[key]}</option>)}
+      </select></label>
+      <label>Order<select value={sort.descending ? 'desc' : 'asc'} onChange={event => setSort({ key: sort.key, descending: event.target.value === 'desc' })}>
+        <option value="desc">{sort.key === 'name' ? 'Z to A' : sort.key === 'last' ? 'Newest first' : 'Highest first'}</option>
+        <option value="asc">{sort.key === 'name' ? 'A to Z' : sort.key === 'last' ? 'Oldest first' : 'Lowest first'}</option>
+      </select></label>
+    </div>
+    <KeyboardScrollable as="div" className="usage-table-scroll" contentKey={users} label="Usage by account">
+      <table className="devices-table usage-table">
+        <caption className="visually-hidden">Usage by account. Choose a metric to sort or an account to open its report.</caption>
+        <thead><tr>{userColumns.map(key => <th aria-label={userLabels[key]}
+          aria-sort={sort.key === key ? (sort.descending ? 'descending' : 'ascending') : undefined} key={key} scope="col">
+          <button className="usage-sort" onClick={() => sortBy(key)} type="button">
+            {userLabels[key]}<span aria-hidden="true">{sort.key === key ? (sort.descending ? ' ↓' : ' ↑') : ''}</span>
+          </button>
+        </th>)}</tr></thead>
+        <tbody>{rows.map(row => <tr key={row.userId}>
+          <th scope="row"><button className="link-button" onClick={() => open(row.userId)} type="button">{row.displayName}</button></th>
+          <td data-label={userLabels.tokens}>{tokenAmount(row, totalTokens(row))}</td>
+          <td data-label={userLabels.input}>{tokenAmount(row, row.inputTokens)}</td>
+          <td data-label={userLabels.cached}>{tokenAmount(row, row.cachedInputTokens)}</td>
+          <td data-label={userLabels.output}>{tokenAmount(row, row.outputTokens)}</td>
+          <td data-label={userLabels.calls}>{formatCount(row.calls)}</td>
+          <td data-label={userLabels.failed}>{formatCount(row.failedCalls)}</td>
+          <td data-label={userLabels.system}>{formatCount(row.systemCalls)}</td>
+          <td data-label={userLabels.cost}>{costAmount(row)}{unpricedNote(row)}</td>
+          <td data-label={userLabels.last}>{row.lastCallAt ? formatDateTime(row.lastCallAt) : 'Never'}</td>
+        </tr>)}</tbody>
+      </table>
+    </KeyboardScrollable>
+  </>
 }
 
 type Loaded<T> = { value: T | null; error: string | null; loading: boolean }

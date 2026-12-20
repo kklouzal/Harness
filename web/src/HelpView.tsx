@@ -130,7 +130,15 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
           <section className={workspaceClasses.surface} id="help-start">
             <WorkspaceSurfaceHeader title="Getting around" description="Switch views, search, check system status or send feedback from the top bar." />
-            <p>To get started, open <strong>Chat</strong>, choose an agent, then select <strong>Start a conversation</strong>. Type a message and press <kbd>Enter</kbd>. Use <kbd>{shortcut}</kbd> to find a view, return to a conversation or search Help topics. You can bookmark a topic or share its link. On a phone, use the menu beside the Harness logo to switch views.</p>
+            <h4>Send your first message</h4>
+            <ol>
+              <li>Open <strong>Chat</strong>. On a phone, use the menu beside the Harness logo.</li>
+              <li>Choose an agent above the conversation list, then select <strong>Start a conversation</strong>.</li>
+              <li>Type your message and select <strong>Send</strong> or press <kbd>Enter</kbd>.</li>
+            </ol>
+            <h4>Find a view or conversation</h4>
+            <p>Open <strong>Go to</strong> with the magnifier or <kbd>{shortcut}</kbd>. Type a few letters, use the arrow keys to choose a result and press <kbd>Enter</kbd>.</p>
+            <p>Try “schedule” for Cron, “SSH” for Devices or “help voice” for the channel guide. You can bookmark or share the link to a Help topic.</p>
             <dl className="help-flag-list help-term-list">
               {workspaceViewIds.map((view) => <div key={view}>
                 <dt>{view === 'help' || !administrator && administrativeViewIds.includes(view)
@@ -140,27 +148,50 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
                 <dd>{viewPurposes[view]}</dd>
               </div>)}
             </dl>
-            <p><strong>Go to</strong> (the magnifier, or <kbd>{shortcut}</kbd>) is one search over the views, your Account panels, Settings sections for Administrators, your agents and your conversations: the current agent’s at once, and from two typed characters the titles of every agent’s. It also offers <strong>New conversation</strong>, <strong>Add cron job</strong> and <strong>Send feedback</strong>. Type a few letters, move with the arrow keys and press Enter.</p>
-            <p>On a phone the views are behind the button that names the current one, and a view shows one pane at a time: the page you opened, with a back control at the top that shows its list (conversations, jobs, sections) again.</p>
-            <p>The browser’s Back and Forward buttons move between views and between Settings sections, and each has its own address, which you can bookmark. A reload reopens the view you were in with the same agent and conversation. Each agent remembers the conversation and Wiki page you last had open.</p>
-            <p>The <strong>status</strong> pill shows whether Harness and its database answer and which provider and model new conversations use by default. Open it for details, including any provider that is down and the conversations waiting for it; they continue by themselves when it returns.</p>
-            <p><strong>Feedback</strong>, at the right end, sends a problem, idea or question to the Administrators, with an optional screenshot. Account → Feedback shows what you sent and its status.</p>
+            <p>Go to searches views, agents, your Account panels and the current agent’s conversations. After two characters it also searches conversation titles across all your agents. Administrators can find Settings sections here.</p>
+            <p>Start a <strong>New conversation</strong>, <strong>Add cron job</strong> or <strong>Send feedback</strong> directly from the results when those actions are available.</p>
+            <h4>Return to your work</h4>
+            <p>On a phone, the back button at the top of the page opens its list of conversations, jobs or sections. Use the button with the current view’s name to switch views.</p>
+            <p>Browser Back and Forward revisit views, Settings sections and Help topics. Reloading restores the current view, agent and conversation. Harness remembers each agent’s last conversation and Wiki page.</p>
+            <h4>Check status or report a problem</h4>
+            <p>Open <strong>System status</strong> for the API, database, and default provider and model for new chats. If a provider is down, you can see which conversations are waiting. They resume automatically when it returns.</p>
+            <p>Use <strong>Feedback</strong> at the right of the top bar to send administrators a problem, idea or question, optionally with a screenshot. Track it in Account → Feedback.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-chat">
-            <WorkspaceSurfaceHeader title="Chat" description="One agent at a time; each conversation keeps its own provider, model and thinking level." />
-            <p>Choose the agent above the conversation list. <strong>Start a conversation</strong> opens the message box for a new chat, titled later from its first message; <strong>New conversation</strong> at the bottom of the list starts one with a title you type, and <strong>Manage selected</strong> renames or deletes. The list is ordered by latest activity. <strong>Search titles and messages</strong> finds a conversation of any of your agents by its title or by words in its messages; a message result opens its conversation at that message, marked for a moment, with <strong>Jump to latest</strong> to return to the newest ones. A conversation moves to the top of the list as soon as a turn starts in it, also from another tab, another device or a channel. A conversation that a Cloak channel is bound to carries a badge; what you type here is not sent to that channel.</p>
-            <p>The settings by the title control the provider, model and thinking level. On a phone, tap the model name to open them. If the model list fails to load, <strong>Reload models</strong> asks the current provider again. <strong>MCP</strong> chooses the tool servers this conversation may use.</p>
-            <p>Write in the message box. <kbd>Enter</kbd> sends and <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. <strong>Attach files</strong>, or paste a file, to send it with the message.</p>
-            <p>While the agent works, <strong>Queue</strong> saves your message for a separate turn. Messages run in the order you sent them. The server keeps the queue, so the messages are sent even when this page is closed, and every tab and device shows the same list, where each waiting message can be edited or deleted until it is sent. A conversation holds at most 20 waiting messages on the server; further ones wait in this tab and join as the earlier ones are sent. While the queue waits for your answer with nothing working, a 21st message is refused until you answer or delete one.</p>
-            <p><strong>Steer</strong> is the other choice for the first waiting message: it goes into the work that is running now (the agent reads it at its next pause) instead of waiting for a turn of its own; a message with files always waits. With Claude Code the button reads <strong>Interrupt</strong>: it stops the work and sends the message as the next turn. <strong>Stop</strong> ends the work in progress, and the next queued message follows it.</p>
-            <p>When the agent ends its work with a question for you, the queue waits: those messages were written before the question, so they are sent, in order, only after you answer or dismiss it. While messages wait like that with nothing working (for your answer, or because a deletion stopped the work and was then refused), <strong>Clear context</strong> and <strong>Compact</strong> still work and leave them waiting, and editing an earlier message sends them after the edited one. Deleting the conversation stops the work and discards its queued messages; the confirmation says how many.</p>
-            <p>The title shows the current state: working, waiting to start, paused for a provider that is not responding, or compacting. When the agent has set a timer to continue later, the conversation shows <strong>Paused until</strong> with the time and the reason; <strong>Cancel</strong> beside it removes the timer, and nothing then resumes the conversation by itself.</p>
-            <p>Every message has <strong>Copy</strong>, which copies its Markdown source, and every code block has its own. When you have scrolled up, <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
-            <p><strong>Edit</strong> on one of your messages puts it back in the box; sending it hides that message and everything after it and continues from there.</p>
-            <p>When an agent asks you something, or a device asks before a risky change, a card appears in the conversation and the Chat entry shows a count. The agent waits for your answer.</p>
-            <p>The line under the message box shows how much of the model’s context the conversation uses. Older history is summarized automatically when it fills; <strong>Compact</strong> does that now, and <strong>Clear context</strong> starts the model’s context empty while keeping the messages on screen. On a phone, tap <strong>Context</strong> beside Send to see both actions. The gear beside Skills opens conversation display options. <strong>Expand Tools</strong> opens the tool groups, which start collapsed. <strong>Expand Reasoning</strong> opens the model’s thinking, and <strong>Show Injections</strong> shows what Harness added to the prompt (remembered facts, status, instructions). While you type on a phone with the keyboard up, the top bar, the Runtime strip and the way back to the list step aside for the conversation; <strong>More</strong> beside the message box shows them again, and so does leaving the message box.</p>
-            <p><strong>Runtime</strong>, at the right edge, lists the commands and terminals the conversation started, with their output and a way to stop them.</p>
+            <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model and thinking level." />
+            <h4>Start or find a conversation</h4>
+            <p>Choose an agent above the list. <strong>Start a conversation</strong> opens the message box and uses your first message as the title. To supply a title, open <strong>New conversation options</strong> below the list. Use <strong>Manage selected</strong> to rename or delete a chat.</p>
+            <p><strong>Search titles and messages</strong> searches across all your agents. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
+            <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
+            <h4>Write and edit</h4>
+            <ul>
+              <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong> or paste a file into the box.</li>
+              <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
+              <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
+            </ul>
+            <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation.</p>
+            <h4>Send another message while the agent works</h4>
+            <ul>
+              <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
+              <li><strong>Steer</strong> gives the first waiting message to the running agent at its next pause. Messages with files always wait for their own turn.</li>
+              <li>With Claude Code, <strong>Interrupt</strong> stops the work and sends that message as the next turn.</li>
+              <li><strong>Stop</strong> ends the current work. The next queued message follows.</li>
+            </ul>
+            <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
+            <h4>Handle questions and pauses</h4>
+            <p>When an agent asks a question or a device requests approval, look for a card in the conversation and a count on Chat. Answer or dismiss an outstanding question to let earlier queued messages proceed.</p>
+            <p>When the queue is on hold and no work is running, <strong>Clear context</strong> and <strong>Compact</strong> leave the queue intact. This can also happen if a deletion stops work and then fails. Editing an earlier message puts the edit first. Deleting the conversation discards the queue after showing how many messages will be lost.</p>
+            <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
+            <h4>Manage context and display options</h4>
+            <p>The line under the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
+            <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
+            <ul>
+              <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
+              <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
+              <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
+            </ul>
+            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, goals, display controls and Runtime. Leaving the message box also restores them.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-commands">
@@ -180,78 +211,193 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><code>/undo</code>, <code>/redo</code></dt><dd>Coding conversations: take back the newest turn’s file changes and messages, or restore them.</dd></div>
               <div><dt><code>/checkpoints</code>, <code>/diff</code></dt><dd>Coding conversations: the newest checkpoints, and a summary of the branch’s changes.</dd></div>
             </dl>
-            <p>Templates add commands of your own: a markdown file whose text becomes the message, with <code>$ARGUMENTS</code>, <code>$1</code>, <code>$2</code> replaced by what you type after the name. Administrators manage the shared ones under Settings → Commands; a project can carry its own in <code>.harness/commands/</code>. Prompts offered by a connected MCP server appear in the same menu.</p>
+            <h4>Add a custom command</h4>
+            <p>A command template is a Markdown file. Its text becomes the message, with <code>$ARGUMENTS</code>, <code>$1</code> and <code>$2</code> filled from what follows the command name.</p>
+            <p>Administrators manage shared templates in Settings → Commands. Projects can store their own in <code>.harness/commands/</code>. Prompts from connected MCP servers appear in the same menu.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-coding">
-            <WorkspaceSurfaceHeader title="Coding" description="Chat → Coding: conversations that work in a git repository Harness manages." />
-            <p>A <strong>project</strong> is a repository: empty, copied from an agent’s workspace or cloned from GitHub, stored on the server or on a network share. Every coding conversation gets its own branch and working folder, so conversations never overwrite each other.</p>
-            <p>The bar above the messages shows the branch and its state and switches between <strong>Plan</strong> and <strong>Build</strong>. In Plan mode the agent reads and proposes and changes no files; switch to Build to let it carry the plan out. When the base branch has moved on, <strong>Sync with …</strong> rebases the conversation’s commits onto the latest base once you confirm; when they conflict nothing changes, and the notice offers a request for the agent to resolve them. The inspector beside the conversation has <strong>Changes</strong> (the diff against the base), <strong>Checkpoints</strong> (restore the files, or the files and the conversation, to an earlier point; <strong>Save milestone</strong> there commits the changes no turn has committed yet under a name you give, as a checkpoint of your own), <strong>Files</strong>, <strong>Problems</strong> (diagnostics from the installed language packs; a position opens the file at that line), <strong>Terminal</strong> and <strong>Runtime</strong>.</p>
-            <p>Each finished turn that changed files is committed to the conversation’s branch. With a GitHub upstream configured on the project, the bar also opens a pull request for the branch. In the project list a conversation shows <strong>Working</strong> while a turn runs and <strong>Needs input</strong> when the agent waits for your answer; <strong>Show finished</strong> above the list shows or hides merged and abandoned conversations, and this browser remembers the choice. Deleting a project that still has conversations asks once, says what is lost and what stays, and then deletes them one by one.</p>
+            <WorkspaceSurfaceHeader title="Coding" description="Open Chat → Coding to work on a Git repository managed by Harness." />
+            <h4>Choose a project and branch</h4>
+            <p>Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Each coding conversation has its own branch and working folder.</p>
+            <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
+            <h4>Review or restore changes</h4>
+            <ul>
+              <li><strong>Changes</strong> compares the branch with its base.</li>
+              <li><strong>Checkpoints</strong> restores files alone or files together with the conversation. <strong>Save milestone</strong> commits any outstanding changes as a named checkpoint.</li>
+              <li><strong>Files</strong> lets you browse the project. <strong>Problems</strong> lists diagnostics from installed language packs. Choose a position to open the file at that line.</li>
+              <li>Open <strong>Terminal</strong> or <strong>Runtime</strong> in the inspector to work with commands.</li>
+            </ul>
+            <p>When the base branch advances, <strong>Sync with …</strong> asks before rebasing your commits. If they conflict, the branch stays unchanged and the notice offers a request for the agent to resolve them. With a GitHub upstream configured, the bar can open a pull request.</p>
+            <h4>Find unfinished work</h4>
+            <p>The list marks conversations as <strong>Working</strong> or <strong>Needs input</strong>. <strong>Show finished</strong> includes merged and abandoned conversations. This browser remembers the choice.</p>
+            <p>Before deleting a project, review the confirmation for what you’ll lose and what stays. If you confirm, Harness deletes the project’s conversations one by one.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-teams">
             <WorkspaceSurfaceHeader title="Subagents" description="An agent can hand parts of a task to a team of subagents it starts itself." />
-            <p>The team is listed under the conversation, one row per member with its state and token use. An ended member’s row says why it stopped (stopped by you, token budget used up, time limit, stopped by its parent). Open a member to read its transcript; it takes no messages from you, and <strong>Back to Main</strong> returns. <strong>Stop subagent</strong> stops only that member’s current run: the main agent is told you stopped it and can continue it later. <strong>Team messages</strong> shows what the members sent each other.</p>
-            <p>The team heading shows the <strong>turn budget</strong>, the tokens the team has used out of what one turn may spend; when it is used up the members stop and no more are started. An Administrator sets the limits under Settings → Runtime → Subagents. An ended member retires after the inactivity time set there (an hour by default), and its row says when; its transcript is kept.</p>
+            <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
+            <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
+            <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
-            <p><strong>Agents</strong> edits the name, the gender (used only to tell when people in a voice channel talk <em>about</em> the agent), the system prompt and the step limit, and <strong>Open chat</strong> goes to that agent’s conversations. <strong>Instruction files</strong>, below the system prompt, shows without editing what every run also receives from the agent’s workspace: its <code>AGENTS.md</code> (or <code>CLAUDE.md</code> when there is none), and for subagents <code>SUBAGENTS.md</code> instead when there is one (coding conversations get their project’s own files instead). <strong>Active memory</strong> looks up relevant remembered facts before each reply; <strong>Try a message</strong> shows what it would add for a message of yours without recording anything, and <strong>Calibrate now</strong> runs the weekly fitting of its thresholds as soon as the compaction model is idle (one request at a time; <strong>Withdraw request</strong> takes it back before it starts). Deleting an agent removes its conversations and history, its memory, its Cron jobs and its channel bindings; skills stay in the Skill Library.</p>
-            <p><strong>Memory Wiki</strong> shows the pages an agent keeps. Agents write to it when asked to remember something, and nightly <strong>Dreaming</strong> reads finished conversations: full batches every night, and the rest of a conversation once it has been quiet for 8 hours, and files what is worth keeping. Dreaming starts at midnight in the server’s time zone, which <strong>Memory status</strong> names.</p>
-            <p><strong>Memory status</strong>, in the Wiki’s list, has five parts: Dreaming (which conversations wait and when they are next read), Memory requests, Wiki consolidation, Recent Wiki changes and the Conversation search index, each showing what is waiting and what failed. To change what an agent remembers, use <strong>Send a request</strong> there, or <strong>Correct or forget something on this page</strong> under an article: you say what to remember, correct or forget, the agent’s curator edits the pages, and <strong>Recent requests</strong> shows what happened to it. A request that failed is also counted in the navigation badge and listed in the Chat conversation list under <strong>Memory requests failed</strong>; choosing it opens that agent’s Memory status, where you can requeue it. Pages are not edited by hand.</p>
-            <p><strong>Recent Wiki changes</strong> lists every change to a page, newest first, with who made it (the curator, consolidation or a restore). <strong>View change</strong> shows what it removed (−) and added (+); <strong>Restore this version</strong> asks first, then writes the page back as it was before that change (a deleted page comes back under its path). The current version stays in the history, so a restore can itself be undone. Earlier versions are kept 30 days; a version that may still hold something you asked to forget is kept only 7 days after the forget, and restoring it asks once more because it puts that knowledge back in the Wiki.</p>
-            <p><strong>Skill Library</strong> holds procedures learned from finished work, shared by all your agents. <strong>Disabled</strong> neither learns nor uses them, <strong>Shadow</strong> learns without using them, and <strong>Active</strong> does both. A skill learned in Shadow stays unused until you read and activate it; retiring one stops its use, and deleting removes it. The list can be searched by title and summary and narrowed to active, learning or retired skills. The <strong>Mine</strong> tab holds skills you write yourself with <strong>New skill</strong>, one box per part, and learned ones you <strong>Keep</strong>; nothing removes them but you. Choose <strong>Skills</strong> beside the gear in the message box to attach up to three skills. Each travels with the message in any mode. To have one made from a conversation, ask the agent to make a skill of what it just did, or to do something you describe: it is drafted in the background and published active when skill use is Active. Nightly Dreaming also takes a last look at conversations for methods worth a skill, in tool work or in prose such as role-play, writing, research or planning (facts and preferences stay in memory); what it points out is checked against the work's records like anything else, so it never adds a skill by itself. A learned skill retired as a duplicate of another can be brought back with <strong>Restore</strong>.</p>
+            <h4>Configure an agent</h4>
+            <p>In <strong>Agents</strong>, edit the name, system prompt and step limit. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>Open chat</strong> to see this agent’s conversations.</p>
+            <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
+            <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
+            <h4>Check what the agent recalls</h4>
+            <p><strong>Active memory</strong> looks up relevant facts before each reply. <strong>Try a message</strong> previews the results without saving a message. <strong>Calibrate now</strong> requests the weekly threshold adjustment when the compaction model is idle. Only one request can wait at a time. Choose <strong>Withdraw request</strong> to cancel it before it starts.</p>
+            <p>Agents update the <strong>Memory Wiki</strong> when asked to remember something. <strong>Dreaming</strong> also reviews finished conversations at midnight in the server’s time zone. It reads full batches nightly and the remainder after eight quiet hours.</p>
+            <h4>Correct or forget a memory</h4>
+            <ol>
+              <li>Open <strong>Memory status</strong> in the Wiki list. It shows the time zone, what Dreaming will read next, memory requests, Wiki consolidation, recent changes and the conversation search index.</li>
+              <li>Choose <strong>Send a request</strong> or use <strong>Correct or forget something on this page</strong> under an article. Describe what to remember, change or forget.</li>
+              <li>The agent’s curator edits the pages. Follow progress in <strong>Recent requests</strong>. Failed requests appear in the navigation count and under <strong>Memory requests failed</strong> in Chat. Select one to return to Memory status and requeue it.</li>
+            </ol>
+            <h4>Restore a Wiki page</h4>
+            <p><strong>Recent Wiki changes</strong> lists edits newest first and identifies the curator, consolidation or restore that made each change. <strong>View change</strong> shows additions (+) and removals (−).</p>
+            <p><strong>Restore this version</strong> asks for confirmation, then restores the page to its state before that change, including a deleted page at its old path. The current version stays in history so you can undo the restore.</p>
+            <p>Harness keeps earlier versions for 30 days. A version that could contain something you asked to forget is kept for only seven days after that request. Restoring it requires another confirmation because it can bring the forgotten information back.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-skills">
+            <WorkspaceSurfaceHeader title="Skill Library" description="Save a procedure once and share it across your agents." />
+            <h4>Write or attach a skill</h4>
+            <p>Choose <strong>Mine → New skill</strong> to write a skill one part at a time. On the <strong>Learned</strong> tab, choose <strong>Keep</strong> to copy a procedure into Mine. Only you can remove your copies.</p>
+            <p>Use <strong>Skills</strong> beside the gear in Chat to attach up to three skills to a message. Attached skills travel with that message in any mode.</p>
+            <h4>Choose how agents learn</h4>
+            <ul>
+              <li><strong>Disabled</strong> turns off automatic learning and selection.</li>
+              <li><strong>Shadow</strong> learns procedures for review. Agents leave those skills unused until you activate them.</li>
+              <li><strong>Active</strong> enables learning and automatic selection. Review and activate skills learned in Shadow separately.</li>
+            </ul>
+            <p>Ask the agent to make a skill from work it just completed or from a procedure you describe. It drafts the skill in the background and publishes it as active when skill use is Active.</p>
+            <p>Dreaming also looks for methods in tool use, role-play, writing, research and planning. Harness checks suggestions against the work’s records before adding a skill. Facts and preferences belong in memory.</p>
+            <h4>Manage saved skills</h4>
+            <p>Search by title or summary and filter by status. Retiring a skill stops its use. Use <strong>Restore</strong> for your own manually retired skills and for learned skills retired as unused or duplicates. Deleting a skill removes it and can stop active runs using it.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-cron">
-            <WorkspaceSurfaceHeader title="Cron" description="A prompt sent to an agent on a schedule, without you." />
-            <p>Choose the agent at the top of the list, then <strong>Add cron job</strong>: the prompt, the provider and model, the schedule and the longest one run may take. The schedule is <strong>Every so often</strong> (a cadence) or <strong>At a time of day</strong> on the days you choose, such as weekdays at 9:00, by the server’s clock. A <strong>one-shot</strong> job runs once. A <strong>continuous</strong> job keeps one history across its runs, so each run sees the earlier ones; an <strong>isolated</strong> job starts every run fresh.</p>
-            <p>The list shows each job’s state and schedule. Open a job to change it, set the <strong>Next run</strong> of an Every so often job to a date and time of your choosing, cancel a run in progress or delete it. <strong>Run now</strong> runs the saved job once without changing its schedule (not while it is paused), and <strong>Run history</strong> shows what its runs said and did; if a run asked a question you answer it there. <strong>Pause</strong> stops new runs until <strong>Resume</strong>: a run in progress finishes, and runs missed meanwhile are skipped. A job whose provider is disabled is <strong>on hold</strong> until the provider is enabled or another is chosen. Times name their time zone.</p>
-            <p><strong>Deliver results to</strong> says where each run’s reply goes: <strong>Nowhere</strong> (Run history only), <strong>where it was created</strong> (a job an agent creates for you in a conversation or a Cloak text channel starts that way), or one of the agent’s Cloak text channels or threads, by name (its forums, direct messages and voice channels are listed with why they cannot take results). A channel gets at most one scheduled message every five minutes, and a multi-user channel that does not allow memory lookups also keeps the job’s runs from looking up the agent’s memory. Results are never spoken into a voice session. Every run stays in Run history either way.</p>
+            <WorkspaceSurfaceHeader title="Cron" description="Schedule a prompt for one run or a repeating task." />
+            <h4>Create a schedule</h4>
+            <ol>
+              <li>Choose an agent above the job list and select <strong>Add cron job</strong>. Enter the prompt, provider, model and maximum run duration.</li>
+              <li>Pick <strong>Every so often</strong> for a recurring interval, or <strong>At a time of day</strong> for selected weekdays on the server’s clock. Check the time zone shown. A <strong>one-shot</strong> job runs only once.</li>
+              <li>Use <strong>continuous</strong> history so runs see earlier work, or <strong>isolated</strong> to start fresh each time. Choose where to deliver the results and select <strong>Save job</strong>.</li>
+            </ol>
+            <h4>Check or change a run</h4>
+            <p>Open a job to edit its schedule, cancel an active run or delete the job. For an interval schedule, you can set the date and time of the <strong>Next run</strong>.</p>
+            <ul>
+              <li><strong>Run now</strong> runs the saved job once without changing its schedule. Resume a paused job first.</li>
+              <li><strong>Run history</strong> shows each reply and action. Answer any question from a run here.</li>
+              <li><strong>Pause</strong> prevents new runs. The current run finishes, and <strong>Resume</strong> skips missed runs.</li>
+              <li><strong>On hold</strong> means the provider is disabled. Enable it or choose another.</li>
+            </ul>
+            <h4>Deliver results</h4>
+            <p>Every run stays in <strong>Run history</strong>. Under <strong>Deliver results to</strong>, choose <strong>Nowhere</strong> to keep results there, or choose one of the agent’s named Cloak text channels or threads.</p>
+            <p>For a job created in a conversation or Cloak text exchange, <strong>Where it was created</strong> can return the result there, including to the original direct message. This is the default for eligible jobs created by an agent. Jobs added in the editor have no such origin.</p>
+            <p>The named channel list explains why forums, direct messages and voice rooms are unavailable as choices. Harness never speaks scheduled results into a voice session.</p>
+            <p>A channel binding receives at most one scheduled message every five minutes. If a multi-user binding forbids memory lookups, that restriction also applies to jobs posting there.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-devices">
             <WorkspaceSurfaceHeader title="Devices and SSH" description="Places other than the Harness server where your agents can run commands." />
-            <p><strong>Add device</strong> gives you an installer for the Harness companion. Discard cancels an unused setup. If the computer has already registered, use <strong>Remove registration</strong> on its device page to revoke access. Once a computer is registered, a conversation can run commands on it, read and write its files and, where a desktop is available, see and control the screen. Choose where a conversation’s tools run with the node selector in Chat. A device’s page lists under <strong>Used by</strong> the conversations, channel bindings and cron jobs set to it, which stop working if you remove it.</p>
-            <p>A device asks you before deleting outside its <strong>approved folders</strong>, before writing to system or protected files and before commands that could break the system. The request appears as a card in the conversation. This is a guard against accidents, not a sandbox: read what Add device says before installing.</p>
-            <p><strong>SSH</strong> hosts are servers and network devices reached with a key Harness keeps. Add or generate a key, install its public half on the host, then use <strong>Test connection</strong> to confirm the host’s own key. Nothing runs on a host until that is done.</p>
+            <h4>Connect a computer</h4>
+            <p>Choose <strong>Add device</strong> and read the access notice before installing the Harness companion. A registered computer lets conversations run commands, read and write files and, where available, see and control its desktop. Choose where tools run with the node selector in Chat.</p>
+            <p>A device asks before deleting outside <strong>approved folders</strong>, writing to protected or system files, or running commands that could damage the system. Review the card in Chat. These checks help prevent accidents. Commands still run with the installer’s permissions.</p>
+            <h4>Cancel setup or revoke access</h4>
+            <p>Use <strong>Discard</strong> to cancel an unused setup. If registration has finished, open <strong>All devices</strong> and select the computer. Check <strong>Used by</strong> before choosing <strong>Remove registration</strong>. Conversations, bindings and cron jobs set to that computer will lose access.</p>
+            <h4>Connect an SSH host</h4>
+            <p>Add or generate a key in <strong>SSH keys</strong>, install its public half on the server or network device, and choose <strong>Test connection</strong>. Confirm the host’s key before Harness can run commands there.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-channels">
             <WorkspaceSurfaceHeader title="Channels" description="Talking to an agent from Cloak, in text or by voice. Administrators set this up." />
-            <p>Settings → Channels holds the Cloak account Harness signs in with, and lists under <strong>What failed</strong> the recent messages that could not be delivered (never their text), with a button that dismisses them. <strong>Channel Bindings</strong> then connects one Cloak channel to one agent: who is allowed to talk to it, which provider and model answer, which tools are on, and for voice channels when the agent listens and what stops it speaking. A voice binding also lists <strong>Recent voice activity</strong>: who was heard and what became of it and of each reply, never what was said. A voice reply is spoken while it is written (with Claude Code or Codex, once the run has ended), sentence by sentence (its first sentence waits until the next is ready, so the reply does not stall right after it starts); the activity shows how many parts each reply had and the longest pause between them, and how many replies of the last 30 days had a pause you could hear. In a group text or voice channel, <strong>Require the agent to be addressed</strong> lets name calls through, plus bot mentions and replies in text. <strong>Sidechat reply decisions</strong> can also let other messages through on a multi-user binding. A name counts when it calls the agent: at the start (“Claudia, …”), after a greeting (“Hey Claudia …”), or after a comma at the end (“…, Claudia?”); talking about it (“tell Claudia…”, “Claudia’s idea”) does not wake it.</p>
-            <p><strong>Sidechat reply decisions</strong> is off by default. On a <strong>Multi-user channel</strong> with <strong>Require the agent to be addressed</strong> enabled, it lets Sidechat decide which other messages warrant a reply. Direct name calls, text mentions and replies still work.</p>
-            <p>In a bound channel the slash commands above work as messages. <strong>Open chat</strong> on a binding (<strong>Open voice transcript</strong> on a voice binding) shows the same conversation here, and <strong>Start fresh</strong>, on a binding with one conversation, gives the channel a new one while keeping the old.</p>
-            <p>In a conversation of a Cloak channel with several people, <strong>Show channel chatter</strong> below the message box shows the messages that did not reach the agent as gray bubbles at their time. Harness remembers this setting in your browser, and it starts on. A message carried into an addressed turn is marked. The <strong>Live</strong> line shows whether Harness responded or ignored the message and why, including below messages sent to the agent. Open the line when Sidechat details are available to see its outcome, model revision and any recorded probability or inference time. New messages appear as they arrive, and messages removed by retention show that their text is no longer kept.</p>
+            <h4>Connect a Cloak channel</h4>
+            <ol>
+              <li>In <strong>Settings → Channels</strong>, configure the Cloak account Harness uses. <strong>What failed</strong> lists recent delivery failures without message text. You can dismiss them there.</li>
+              <li>In <strong>Channel Bindings</strong>, connect one channel to one agent. Choose who can talk to it, which provider and model answer, and which tools it may use.</li>
+              <li>For voice, set when the agent listens and what stops it speaking. Use <strong>Join voice</strong> to bring the bot into the room.</li>
+            </ol>
+            <h4>If the bot cannot join voice</h4>
+            <p>Check that the bot is a member of the Cloak server and can see the room. If it was removed, add it back before retrying. Harness requests the server’s channel list to find the room’s group. A missing or hidden room leaves the current connection in place during a manual move.</p>
+            <p>Each Cloak account can occupy one voice room at a time. Joining a different room leaves the old one first.</p>
+            <p>Set <strong>Voice follow target</strong> in Settings → Channels to follow a user into discovered rooms with enabled voice bindings. Speaker permissions still decide who can trigger a reply. Manual moves and moderator removals take precedence over automatic following.</p>
+            <h4>Decide when the agent replies</h4>
+            <p>In a group channel, <strong>Require the agent to be addressed</strong> accepts direct name calls. In text it also accepts bot mentions and replies. “Claudia, …”, “Hey Claudia …” and “…, Claudia?” call the agent. “Tell Claudia …” and “Claudia’s idea” leave it quiet.</p>
+            <p><strong>Sidechat reply decisions</strong> starts off. With both <strong>Multi-user channel</strong> and <strong>Require the agent to be addressed</strong> enabled, Sidechat can decide which other messages deserve a reply. Direct calls, text mentions and replies still work.</p>
+            <h4>Inspect a conversation</h4>
+            <p>Use <strong>Open chat</strong> or <strong>Open voice transcript</strong> on the binding. Slash commands work as messages in the channel. For bindings with one conversation, <strong>Start fresh</strong> starts another and keeps the old conversation.</p>
+            <p>In a group, <strong>Show channel chatter</strong> displays messages that never reached the agent as gray bubbles in time order. It starts on and this browser remembers the choice. New messages appear as they arrive. When retention removes text, a notice takes its place.</p>
+            <p>Harness marks messages carried into an addressed turn. The <strong>Live</strong> line explains each decision, including replies. Open it for any available Sidechat outcome, model revision, probability and inference time.</p>
+            <h4>Check voice activity</h4>
+            <p><strong>Recent voice activity</strong> shows who was heard and what happened to each utterance and reply, without recording the words in the activity list. It shows the number of parts, the longest pause in each reply and how many replies had an audible pause over the past 30 days.</p>
+            <p>Voice replies play sentence by sentence as the agent writes. Claude Code and Codex begin speech after the run ends. For a reply with several sentences, waiting for the second before playing the first helps avoid an early pause.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-usage">
-            <WorkspaceSurfaceHeader title="Usage" description="What the provider calls made for you used: tokens, speed, failures and estimated cost." />
-            <p>Choose a range (the last 24 hours to a year, or your own dates) and narrow it to one provider or one kind of work. <strong>You</strong> is your own work: chats, subagents, cron jobs and side questions. <strong>System</strong> is what Harness does for you in the background, such as compaction, memory upkeep and Dreaming. The charts show tokens by type (input read from or written to a prompt cache, the rest of the input, and output), prefill and decode speed with each period’s slowest and fastest call, calls by outcome and estimated cost; each has a table view.</p>
-            <p>Estimated cost comes from the prices under <strong>Pricing</strong>, in USD per million tokens, which you set for your own providers and an Administrator for shared ones. A call’s cost is fixed when it is recorded, so a price change applies only to later calls. Each call is kept for 90 days and its totals for good, so <strong>Recent calls</strong> covers only the last 90 days while the totals and charts cover any range. Administrators also see every account’s totals, can open any account’s report, and can see the whole Harness. This is not Account → Usage, which shows what you store.</p>
+            <WorkspaceSurfaceHeader title="Usage" description="Review provider calls, tokens, speed, failures and estimated costs." />
+            <h4>Compare work</h4>
+            <p>Choose a range from 24 hours to a year, or enter your own dates. Narrow the report to a provider or kind of work.</p>
+            <ul>
+              <li><strong>You</strong> covers chats, subagents, cron jobs and side questions.</li>
+              <li><strong>System</strong> covers background work such as compaction, memory upkeep and Dreaming.</li>
+            </ul>
+            <p>Every chart has a table view. You can compare cached input reads and writes, other input and output tokens, call outcomes and estimated cost. The speed charts show prefill and decode rates, including the slowest and fastest call in each period.</p>
+            <h4>Read the cost estimate</h4>
+            <p>Under <strong>Pricing</strong>, set prices for your providers in USD per million tokens. Administrators set shared prices. A call’s cost is fixed when recorded, so price changes apply only to later calls.</p>
+            <p><strong>Recent calls</strong> shows up to 100 calls from the selected range within the past 90 days. Totals and charts cover the lifetime of the account. Deleting the account deletes its usage. Administrators can also see each account’s totals, individual reports and the whole Harness.</p>
+            <p>For storage used by conversations, files and Wiki pages, open <strong>Account → Usage</strong>.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-account">
-            <WorkspaceSurfaceHeader title="Account" description="Everything that belongs to you rather than to the whole Harness." />
-            <p><strong>Profile and security</strong> changes your display name and password (15 to 128 characters; a long phrase works well); a new password signs you out everywhere. If you forget it, the sign-in page sends a reset link to your confirmed recovery address, or tells you to ask the person who operates this Harness. Its <strong>Appearance</strong> sets this browser’s colours: <strong>Dark</strong> (the default), <strong>Light</strong>, or <strong>System</strong>, which follows the device’s light or dark setting as it changes. <strong>Sessions</strong> lists the browsers you are signed in from and signs any of them out.</p>
-            <p><strong>Cloak user id</strong>, under Profile and security, is your own Cloak account’s user id (32 hexadecimal digits, with or without hyphens; saving may ask for your password). Harness uses this to recognise you in group channels; your statements there then carry owner authority for memory, as in a private chat with your agent. Without it you are a participant like anyone else. Each id belongs to one account of this Harness; save the field empty to remove it.</p>
-            <p><strong>Providers</strong> signs in your own Codex or Claude Code subscription, which only your account can use, lets you <strong>Edit</strong> each configuration’s name, model, timeout and whether it is enabled, and chooses the provider new conversations start with. <strong>MCP servers</strong> holds your own sign-in or token for each tool server an Administrator set to per-account credentials; your agents reach such a server only with yours.</p>
-            <p><strong>Rules</strong> shows the Global rules, which an Administrator manages, and lets you add rules for your own agents and projects and test a call against them. Yours can refuse more, never less: a refusal in any scope wins over an allowance elsewhere. An Administrator has the same editor under Settings → Rules.</p>
-            <p><strong>Notifications</strong> turns on browser notifications for questions, finished turns and failures; <strong>Send test notification</strong> checks that this browser shows them. They work with the page closed only over the trusted HTTPS address. <strong>Usage</strong> shows what your conversations, files and Wiki pages store, and <strong>Feedback</strong> what you sent to the Administrators and its status.</p>
+            <WorkspaceSurfaceHeader title="Account" description="Manage your profile, sign-ins, preferences and notifications." />
+            <h4>Profile and security</h4>
+            <p>Edit your display name or change your password. Use 15 to 128 characters. A long phrase works well. Changing the password signs you out everywhere. <strong>Sessions</strong> lets you sign out individual browsers.</p>
+            <p>If you forget your password, use the sign-in page to request a link at your confirmed recovery address. If email recovery is unavailable, ask the person who operates Harness for a recovery link.</p>
+            <p>Under <strong>Appearance</strong>, select <strong>Dark</strong> (the default), <strong>Light</strong> or <strong>System</strong> to follow this device’s color scheme. Each browser keeps its own choice.</p>
+            <h4>Identify yourself in Cloak</h4>
+            <p>Enter your own <strong>Cloak user id</strong> in Profile and security. It contains 32 hexadecimal digits, with or without hyphens. Saving may require your password. Each ID can belong to one account on this Harness. Save the field empty to unlink it.</p>
+            <p>For channel bindings you own, Harness recognizes your linked ID and gives your own messages the same authority for memory as a private chat. Without a linked ID, or when a turn contains another speaker’s words too, Harness treats the turn as coming from a participant.</p>
+            <h4>Providers, tool access and rules</h4>
+            <ul>
+              <li><strong>Providers</strong> connects your own Codex or Claude Code subscription for your account alone. Edit each configuration’s name, model, timeout and enabled state. Choose the default for new conversations here.</li>
+              <li><strong>MCP servers</strong> holds your sign-in or token for servers that require individual credentials. Your agents use only yours for these servers.</li>
+              <li>{administrator ? <>Open <strong>Settings → Rules</strong> to manage personal and global rules.</> : <>Open <strong>Account → Rules</strong> to see global rules and add your own rules for agents and projects.</>} You can test a call here. A refusal in any scope wins.</li>
+            </ul>
+            <h4>Notifications and feedback</h4>
+            <p>Turn on alerts for questions, finished turns and failures under <strong>Notifications</strong>. Use <strong>Send test notification</strong> to check this browser. Receiving alerts with the page closed requires the trusted HTTPS address.</p>
+            <p><strong>Feedback</strong> shows what you sent to administrators and the status of each report.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-admin">
             <WorkspaceSurfaceHeader title="Administration" description="Settings and Channel Bindings, for accounts with the Administrator role." />
-            <p><strong>Accounts</strong> creates an account and shows a one-time link with which the person chooses a password; it also changes roles, disables or deletes an account and signs one out everywhere. The audit below it records who changed what, never content, and can be narrowed by area and account. With mail settings saved, people can reset a forgotten password by email, and <strong>Send a test message to</strong> checks the settings.</p>
-            <p><strong>First steps on a new Harness.</strong> Chat says so while nothing can answer: add a provider (the model server Harness talks to) with <strong>Add provider</strong> under Settings → Providers (Connections offers it too while there is none), where <strong>Discover models</strong> lists what the server offers. The first provider that can chat is used for new conversations straight away; later ones are chosen under <strong>Default providers</strong>. Every account starts with an agent named Assistant, which you can rename or add to under Agents. Then <strong>Start a conversation</strong> in Chat (if every agent was deleted, Chat sends you to Agents first). A User cannot add shared providers: they see whom to ask, and can sign in to their own Codex or Claude Code under Account.</p>
-            <p>Use <strong>Find settings and providers</strong> to search by section, provider name or model. For example, search for <strong>timeouts</strong> to open Runtime.</p>
-            <p><strong>Providers</strong>, beside Channels and MCP servers at the foot of the Settings list, holds the providers; <strong>Connections</strong> shows under <strong>Default providers</strong> which provider does each job (chat, compaction, memory, embeddings, speech and the others). A provider that stops responding is shown as not responding with the time of the next attempt; conversations waiting for it continue by themselves. <strong>Runtime</strong> holds the limits for context, commands, terminals and subagents, <strong>Rules</strong> what tools and commands may never do, and <strong>Storage</strong> what is kept and for how long. <strong>MCP servers</strong> connects tool servers, each with one shared credential or with per-account credentials that everyone enters under Account → MCP servers. <strong>Web Search</strong> and <strong>eBay</strong> hold the keys for the agents' web search and eBay listing search: for eBay, create a production keyset at developer.ebay.com (opting out of account-deletion notifications, since Harness keeps no eBay user data), paste its Client ID and Client Secret, enable it and use <strong>Test connection</strong>; until then agents are not offered eBay search. <strong>Feedback</strong> is where Administrators read, answer and sort what people sent; its entry shows how many wait for review.</p>
+            <h4>Set up a new Harness</h4>
+            <ol>
+              <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
+              <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
+              <li>Open <strong>Chat</strong> and select <strong>Start a conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
+            </ol>
+            <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>
+            <h4>Manage accounts</h4>
+            <p>In <strong>Accounts</strong>, create an account and give the person its one-time activation link to choose a password. You can change roles, disable or delete an account, or sign it out everywhere.</p>
+            <p>Open <strong>Audit</strong> to see who changed what, without private content. Filter by area or account. For password recovery by email, configure mail, enter a test address and choose <strong>Send test message</strong>.</p>
+            <h4>Find a setting</h4>
+            <p>Use <strong>Find settings and providers</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
+            <ul>
+              <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
+              <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
+              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.</li>
+              <li><strong>Web Search</strong> and <strong>eBay</strong> hold the keys for web and listing searches.</li>
+              <li><strong>Feedback</strong> lets administrators read, answer and sort reports. The count shows how many await review.</li>
+            </ul>
+            <p>To enable eBay search, create a production keyset at developer.ebay.com. Harness keeps no eBay user data, so use the account-deletion notification opt-out. Save the Client ID and Client Secret, enable the service and choose <strong>Test connection</strong>. Search becomes available to agents after setup.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-keyboard">
-            <WorkspaceSurfaceHeader title="Keyboard and times" description="Every control is reachable with Tab; these keys do more." />
+            <WorkspaceSurfaceHeader title="Keyboard and times" description="Use Tab to move between controls and Shift+Tab to move back." />
             <dl className="help-flag-list help-term-list">
               <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
@@ -259,7 +405,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm.</dd></div>
               <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
             </dl>
-            <p>A button that deletes or cannot be undone asks twice in place: the first press turns it into <strong>Confirm</strong> beside a Cancel, and the second does it; moving away with the keyboard takes the Confirm back. Where leaving a form would lose unsaved changes, Harness asks first; the agent, cron and binding editors and the provider and runtime forms in Settings keep what you typed while you look at another view.</p>
+            <p>For a destructive action, the first press shows <strong>Confirm</strong> and <strong>Cancel</strong>. Choose Confirm to proceed. Moving away with the keyboard cancels the confirmation.</p>
+            <p>Harness asks before leaving a form that would lose unsaved changes. Agent, cron and binding editors and the provider and runtime forms in Settings keep your drafts while you visit another view.</p>
             <p>Dates and times are shown in this browser’s time zone and language. Work the server schedules by the clock, such as nightly Dreaming, follows the server’s time zone, which can differ.</p>
           </section>
 
@@ -327,16 +474,26 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <WorkspaceSurfaceHeader title="Cache and request telemetry" description="Telemetry absence is reported as unknown rather than zero." />
             <p>vLLM needs <code>--enable-prompt-tokens-details</code> for cached-token usage and <code>--enable-per-request-metrics</code> for per-request timings. llama.cpp reports request usage in its OpenAI response and exposes server counters with <code>--metrics</code>.</p>
             <p>TensorFold supplies <code>usage.prompt_tokens_details.cached_tokens</code> and native <code>tensorfold.prefill_s</code> and <code>decode_s</code> values. Its native <code>decode_tps</code> is optional. Harness converts reported seconds to milliseconds and shows the counts and timings from the latest provider call, separately from totals accumulated across a run.</p>
-            <p>The chat box shows the latest provider call on three lines: token counts, timings, and rates. Its TTFT is observed by Harness, from dispatching the request to the first meaningful text, reasoning, or tool-call output; it includes network and provider waits, and a provider's own TTFT is not shown. The input and output phase averages are backend-computed from that same call's counts and positive phase durations; the input phase average excludes cached tokens. A plain input or output rate appears only when the provider reports one, and each value is omitted when its counts or durations are unavailable.</p>
-            <p>Cached tokens still occupy the context window. Cache reuse improves latency; it does not change admission or compaction arithmetic.</p>
+            <p>The chat box shows token counts, timings and rates for the latest provider call. Harness measures time to first token (TTFT) from dispatch until the first meaningful text, reasoning or tool-call output. This includes network and provider waits. The provider’s own TTFT stays off this display.</p>
+            <p>Harness calculates phase averages from the same call’s token counts and positive durations. The input average excludes cached tokens. A plain input or output rate appears only when reported by the provider. Missing counts or durations leave the corresponding value blank.</p>
+            <p>Cached tokens still occupy context. Reuse can reduce latency. Admission and compaction calculations stay the same.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="maintenance-status">
-            <WorkspaceSurfaceHeader title="Maintenance and execution status" description="Accepted work and absent metrics are not proof of success." />
-            <p>Chat reports context-maintenance failures even when prompt measurement fails before a summary record can be created. The original context remains authoritative; a resolved notice is separate from an active error. TensorFold fragment planning uses native-template-valid windows containing a retained real user query, while final admission still measures the complete request exactly.</p>
-            <p>The Runtime inspector separates finite jobs from indefinite services, shows queue capacity, and distinguishes dispatch from application readiness. Verify a server's HTTP endpoint before browser navigation. A cancelled or failed command can still hold capacity until owned processes are confirmed stopped; Confirm stopped processes retries cleanup, never the command.</p>
-            <p>Memory Wiki → Memory status lists, under Conversation search index, the messages set aside after indexing failures, separately from Wiki curation. Large llama.cpp projections use bounded native-token windows without silently clipping the source to fit. Correct the cause before selecting failed sources for recovery. An acknowledged recovery schedules work; refresh failures must not cause automatic write replay.</p>
-            <p>Memory Wiki → Memory status shows when Dreaming next reviews each conversation and why not sooner, the memory request queue and Wiki consolidation. You can send a request to remember, correct or forget something there or from any Wiki page; the curator applies it. The queue keeps curation requests pending, without spending their attempt budget, while the curator provider is unavailable; they retry at most every 15 minutes until it recovers. Other curation failures end after five attempts. <strong>Requeue failed curation requests</strong> schedules up to 100 of them with a fresh budget in their original order; recall-suppressed or already-active duplicates stay failed. Acknowledgement is not completion.</p>
+            <WorkspaceSurfaceHeader title="Maintenance and execution status" description="Check the outcome of a request and find the next recovery step." />
+            <h4>Context and execution</h4>
+            <p>Chat reports maintenance errors even if prompt measurement fails before a summary exists. The original context remains authoritative. Resolved notices appear separately from active errors.</p>
+            <p>TensorFold plans fragments in windows that satisfy the native template and retain a real user query. Final admission measures the complete request exactly.</p>
+            <p><strong>Runtime</strong> separates finite jobs from long-running services and shows queue capacity. Dispatch can precede application readiness. Check a server’s HTTP endpoint before opening its page.</p>
+            <p>Cancelled or failed commands can hold capacity until their processes have stopped. <strong>Confirm stopped processes</strong> retries cleanup without running the command again.</p>
+            <h4>Memory and search</h4>
+            <p>In <strong>Memory Wiki → Memory status</strong>, the Conversation search index lists messages set aside after indexing failures. Large llama.cpp projections use bounded native-token windows to preserve the source. Fix the cause before selecting failed sources for recovery.</p>
+            <p>An acknowledged recovery is scheduled. If the following refresh fails, check the status before requesting recovery again.</p>
+            <p>Memory status also shows the next Dreaming review for each conversation, the reason for any wait, the memory request queue and Wiki consolidation. Ask the curator to remember, correct or forget something here or on a Wiki page.</p>
+            <ul>
+              <li>When the curator provider is unavailable, requests stay pending without spending their attempt budget. They retry at most once every 15 minutes until it recovers.</li>
+              <li>Other curation failures stop after five attempts. <strong>Requeue failed curation requests</strong> schedules up to 100 in original order with fresh budgets. Recall-suppressed or already-active duplicates stay failed.</li>
+            </ul>
           </section>
         </WorkspaceBody>
       </WorkspaceContent>

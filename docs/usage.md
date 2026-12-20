@@ -54,6 +54,11 @@ A call's cost is fixed when it is recorded:
 divided by a million. Changing a price applies to later calls only. Calls on an unpriced provider, and calls with
 unknown tokens, have no cost and are shown as unpriced.
 
+When no call in a period reports tokens or has a price, that measure is absent from the corresponding chart.
+A dash in a table marks an unknown measurement. **Unpriced** means no call in the row has a price. An explicit
+zero price still displays as zero. For mixed rows, the estimate covers the priced calls and the report shows
+how many calls had no price.
+
 ## Administrators
 
 The Usage view's **All accounts** table lists every account with its totals for the range, its background (system)

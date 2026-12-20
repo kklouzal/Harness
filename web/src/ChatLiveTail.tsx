@@ -89,7 +89,10 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
 const PartialAssistant = memo(function PartialAssistant({ content, assistantName }: { content: string; assistantName: string | null }) {
   return (
     <article className="partial-assistant" aria-label="Assistant response in progress">
-      <div className="message-header"><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
+      <div className="message-header">
+        <h3 aria-label={assistantName ?? 'assistant'}><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong></h3>
+        <span>responding…</span>
+      </div>
       <StreamingAssistantBody content={content} />
     </article>
   )
