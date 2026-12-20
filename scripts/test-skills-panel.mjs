@@ -378,6 +378,9 @@ try {
   failOwnPage = false
   await mineTab.click()
   await page.getByText('You have not written any skills yet.', { exact: true }).waitFor()
+  assert.equal(await page.getByLabel('Search skills').count(), 0, 'a confirmed empty tab has nothing to search')
+  assert.equal(await page.locator('.skill-library-statuses').count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'New skill', exact: true }).isVisible(), true)
   assert.equal(requests.filter(request => request.path === '/api/skills' && request.method === 'GET').at(-1).origin, 'user')
   assert.equal(await page.getByLabel('Skill use across all agents').count(), 0)
   assert.equal(await page.getByRole('button', { name: 'Mine past conversations', exact: true }).count(), 0)

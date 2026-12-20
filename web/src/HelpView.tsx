@@ -92,10 +92,10 @@ const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(naviga
 
 /** The views in navigation order with what each is for; the two administrative ones say so. */
 const viewPurposes: Record<WorkspaceViewId, string> = {
-  chat: 'Talk to an agent. Chat mode holds ordinary conversations; Coding mode holds conversations that work in a project.',
+  chat: 'Talk with an agent in Chat or work on a project in Coding.',
   cron: 'Prompts an agent runs on a schedule.',
   agents: 'Each agent’s name, system prompt, step limit and active memory.',
-  devices: 'Computers running the Harness companion, and SSH hosts, where your agents can run tools.',
+  devices: 'Connect computers, SSH hosts and voice satellites.',
   'memory-wiki': 'The pages an agent has remembered, with their upkeep.',
   'skill-library': 'Procedures learned from past work or written by you, shared by all your agents.',
   'channel-bindings': 'Which Cloak channels reach which agent, who may talk and the voice options.',
@@ -133,7 +133,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Send your first message</h4>
             <ol>
               <li>Open <strong>Chat</strong>. On a phone, use the menu beside the Harness logo.</li>
-              <li>Choose an agent above the conversation list, then select <strong>Start a conversation</strong>.</li>
+              <li>Open <strong>Conversations</strong>, choose an agent and select <strong>New conversation</strong>.</li>
               <li>Type your message and select <strong>Send</strong> or press <kbd>Enter</kbd>.</li>
             </ol>
             <h4>Find a view or conversation</h4>
@@ -149,20 +149,20 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               </div>)}
             </dl>
             <p>Go to searches views, agents, your Account panels and the current agent’s conversations. After two characters it also searches conversation titles across all your agents. Administrators can find Settings sections here.</p>
-            <p>Start a <strong>New conversation</strong>, <strong>Add cron job</strong> or <strong>Send feedback</strong> directly from the results when those actions are available.</p>
+            <p>You can switch between <strong>Chat</strong> and <strong>Coding</strong>, start a <strong>New conversation</strong>, open the current agent’s <strong>Memory status</strong>, <strong>Add cron job</strong> or <strong>Send feedback</strong> from the results.</p>
             <h4>Return to your work</h4>
             <p>On a phone, the back button at the top of the page opens its list of conversations, jobs or sections. Use the button with the current view’s name to switch views.</p>
             <p>Browser Back and Forward revisit views, Settings sections and Help topics. Reloading restores the current view, agent and conversation. Harness remembers each agent’s last conversation and Wiki page.</p>
             <h4>Check status or report a problem</h4>
-            <p>Open <strong>System status</strong> for the API, database, and default provider and model for new chats. If a provider is down, you can see which conversations are waiting. They resume automatically when it returns.</p>
+            <p>Open <strong>System status</strong> for the API, database, and default provider and model for new chats. If a provider is down, check the number of paused conversations and the next connection attempt. Conversations resume automatically when the provider returns.</p>
             <p>Use <strong>Feedback</strong> at the right of the top bar to send administrators a problem, idea or question, optionally with a screenshot. Track it in Account → Feedback.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-chat">
             <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model and thinking level." />
             <h4>Start or find a conversation</h4>
-            <p>Choose an agent above the list. <strong>Start a conversation</strong> opens the message box and uses your first message as the title. To supply a title, open <strong>New conversation options</strong> below the list. Use <strong>Manage selected</strong> to rename or delete a chat.</p>
-            <p><strong>Search titles and messages</strong> searches across all your agents. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
+            <p>Choose an agent above the list. <strong>New conversation</strong> opens the message box and uses your first message as the title. On a phone, <strong>New chat</strong> starts another chat with the same agent. To choose an agent and title together, open <strong>Options</strong>. Use <strong>Manage selected</strong> to rename or delete the current chat.</p>
+            <p><strong>Search chats</strong> looks through titles and messages across all your agents. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
             <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
             <h4>Write and edit</h4>
             <ul>
@@ -170,13 +170,13 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
-            <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation.</p>
+            <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
               <li><strong>Steer</strong> gives the first waiting message to the running agent at its next pause. Messages with files always wait for their own turn.</li>
               <li>With Claude Code, <strong>Interrupt</strong> stops the work and sends that message as the next turn.</li>
-              <li><strong>Stop</strong> ends the current work. The next queued message follows.</li>
+              <li><strong>Stop</strong> ends the current run. The next queued message follows. When viewing a subagent, <strong>Stop main</strong> stops the parent run.</li>
             </ul>
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
             <h4>Handle questions and pauses</h4>
@@ -252,13 +252,13 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Agents update the <strong>Memory Wiki</strong> when asked to remember something. <strong>Dreaming</strong> also reviews finished conversations at midnight in the server’s time zone. It reads full batches nightly and the remainder after eight quiet hours.</p>
             <h4>Correct or forget a memory</h4>
             <ol>
-              <li>Open <strong>Memory status</strong> in the Wiki list. It shows the time zone, what Dreaming will read next, memory requests, Wiki consolidation, recent changes and the conversation search index.</li>
+              <li>Open <strong>Memory status</strong> in the Wiki list, or choose <strong>Open Memory status</strong> in the agent’s Active memory section. It shows the time zone, what Dreaming will read next, memory requests, Wiki consolidation, recent changes and the conversation search index.</li>
               <li>Choose <strong>Send a request</strong> or use <strong>Correct or forget something on this page</strong> under an article. Describe what to remember, change or forget.</li>
               <li>The agent’s curator edits the pages. Follow progress in <strong>Recent requests</strong>. Failed requests appear in the navigation count and under <strong>Memory requests failed</strong> in Chat. Select one to return to Memory status and requeue it.</li>
             </ol>
             <h4>Restore a Wiki page</h4>
-            <p><strong>Recent Wiki changes</strong> lists edits newest first and identifies the curator, consolidation or restore that made each change. <strong>View change</strong> shows additions (+) and removals (−).</p>
-            <p><strong>Restore this version</strong> asks for confirmation, then restores the page to its state before that change, including a deleted page at its old path. The current version stays in history so you can undo the restore.</p>
+            <p>Choose <strong>Page history</strong> under the article to see its earlier versions. <strong>Recent Wiki changes</strong> lists edits newest first and identifies the curator, consolidation or restore that made each change. <strong>View change</strong> shows additions (+) and removals (−).</p>
+            <p><strong>Restore this version</strong> asks for confirmation, then restores the page to its state before that change, including a deleted page at its old path. The current version stays in history so you can undo the restore. Choose <strong>Load restored page</strong> when you are ready to leave the article you were reading.</p>
             <p>Harness keeps earlier versions for 30 days. A version that could contain something you asked to forget is kept for only seven days after that request. Restoring it requires another confirmation because it can bring the forgotten information back.</p>
           </section>
 
@@ -348,14 +348,14 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Every chart has a table view. You can compare cached input reads and writes, other input and output tokens, call outcomes and estimated cost. The speed charts show prefill and decode rates, including the slowest and fastest call in each period.</p>
             <h4>Read the cost estimate</h4>
             <p>Under <strong>Pricing</strong>, set prices for your providers in USD per million tokens. Administrators set shared prices. A call’s cost is fixed when recorded, so price changes apply only to later calls.</p>
-            <p><strong>Recent calls</strong> shows up to 100 calls from the selected range within the past 90 days. Totals and charts cover the lifetime of the account. Deleting the account deletes its usage. Administrators can also see each account’s totals, individual reports and the whole Harness.</p>
-            <p>For storage used by conversations, files and Wiki pages, open <strong>Account → Usage</strong>.</p>
+            <p><strong>Recent calls</strong> shows up to 100 calls from the selected range within the past 90 days. Totals and charts cover the selected range, including older usage when individual calls are no longer listed. Deleting the account deletes its usage. Administrators can also see each account’s totals, individual reports and the whole Harness.</p>
+            <p>For storage used by conversations, files and Wiki pages, open <strong>Account → Storage usage</strong>.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-account">
             <WorkspaceSurfaceHeader title="Account" description="Manage your profile, sign-ins, preferences and notifications." />
             <h4>Profile and security</h4>
-            <p>Edit your display name or change your password. Use 15 to 128 characters. A long phrase works well. Changing the password signs you out everywhere. <strong>Sessions</strong> lets you sign out individual browsers.</p>
+            <p>Edit your display name or change your password. Use 15 to 128 characters. A long phrase works well. Changing the password signs you out everywhere. <strong>Sessions</strong> lets you sign out individual browsers. Signing out clears unsent drafts across all tabs of that browser. Check your other tabs first.</p>
             <p>If you forget your password, use the sign-in page to request a link at your confirmed recovery address. If email recovery is unavailable, ask the person who operates Harness for a recovery link.</p>
             <p>Under <strong>Appearance</strong>, select <strong>Dark</strong> (the default), <strong>Light</strong> or <strong>System</strong> to follow this device’s color scheme. Each browser keeps its own choice.</p>
             <h4>Identify yourself in Cloak</h4>
@@ -378,14 +378,14 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ol>
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
-              <li>Open <strong>Chat</strong> and select <strong>Start a conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
+              <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
             </ol>
             <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>
             <h4>Manage accounts</h4>
             <p>In <strong>Accounts</strong>, create an account and give the person its one-time activation link to choose a password. You can change roles, disable or delete an account, or sign it out everywhere.</p>
             <p>Open <strong>Audit</strong> to see who changed what, without private content. Filter by area or account. For password recovery by email, configure mail, enter a test address and choose <strong>Send test message</strong>.</p>
             <h4>Find a setting</h4>
-            <p>Use <strong>Find settings and providers</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
+            <p>Use the search field in <strong>Settings</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
               <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>

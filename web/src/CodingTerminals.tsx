@@ -55,9 +55,10 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const [error, setError] = useState<string | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
+  const [reading, setReading] = useState(false)
   /** Counts refused opens: the quarantine notice reads the environment again after each. */
   const [refusals, setRefusals] = useState(0)
-  const membership = terminals.map(entry => entry.id).join(',')
+  const membership = terminals.map(entry => [entry.id, entry.cleanupError])
 
   // Invalidate a read that overlaps a mutation. Only re-read for an interrupted
   // or failed list, a changed membership, or a requested retry.
@@ -67,6 +68,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
     if (lastRead.current === listKey) return
     lastRead.current = null
     if (busy !== null) return
+    setReading(true)
     const controller = new AbortController()
     api<unknown>(codingPaths.terminals(conversationId), { signal: controller.signal })
       .then(value => {
@@ -76,6 +78,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
         setReadError(null)
       })
       .catch(failure => { if (!controller.signal.aborted) setReadError(failureText(failure, 'The terminals could not be read.')) })
+      .finally(() => { if (!controller.signal.aborted) setReading(false) })
     return () => controller.abort()
   }, [conversationId, listKey, busy])
 
@@ -172,9 +175,10 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       Limit of {MAX_CODING_TERMINALS} open terminals reached. Close one to start another.
     </p>}
     <ExecutionQuarantineNotice after={refusals} />
-    {error && <div className="pane-error" role="alert"><p>{error}</p>
-      <button className="secondary-button" onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">
-        Refresh terminals</button></div>}
+    {error && <p className="coding-notice danger compact" role="alert">{error}</p>}
+    {!readError && (error || current && current.state !== 'open') && <button className="secondary-button"
+      disabled={reading || busy !== null} onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">
+      {reading ? 'Refreshing…' : 'Refresh terminals'}</button>}
     {readError && <PaneError message={readError} retry={() => { setReadError(null); setAttempt(value => value + 1) }} />}
     {views === null && !readError && <p className="muted pane-status" role="status">Reading terminals…</p>}
     {views !== null && shown.length === 0 && <div className="coding-terminal-empty">
@@ -212,7 +216,7 @@ function TerminalView({ conversationId, terminal, hidden, onEnded, panel }: {
   }, [onEnded, terminal])
 
   if (terminal.state !== 'open' || !terminal.session)
-    return <div {...panel} className="pane-error" hidden={hidden}><p role="alert">{terminal.cleanupError
+    return <div {...panel} className="pane-error" hidden={hidden}><p role={terminal.state === 'starting' ? 'status' : 'alert'}>{terminal.cleanupError
       ?? (terminal.state === 'starting' ? 'The terminal is starting…' : 'The terminal is not running.')}</p></div>
   const session = terminal.session
   return <div {...panel} className="coding-terminal-view interactive-terminal-view" hidden={hidden}>
@@ -223,7 +227,7 @@ function TerminalView({ conversationId, terminal, hidden, onEnded, panel }: {
     <TerminalSurface columns={session.columns}
       eventsPath={cursor => codingPaths.terminalEvents(conversationId, terminal.id, cursor)}
       input={input} onStatus={onStatus}
-      regionLabel={`Terminal${terminal.readOnly ? ' (read-only worktree)' : ''}; type to send input`}
+      regionLabel={status === 'ended' ? 'Ended terminal output' : `Terminal${terminal.readOnly ? ' (read-only worktree)' : ''}; type to send input`}
       rows={session.rows} sessionId={session.sessionId} windowed />
   </div>
 }

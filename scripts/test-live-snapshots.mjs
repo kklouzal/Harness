@@ -150,6 +150,9 @@ try {
       const text = (url.searchParams.get('query') ?? '').toLowerCase(), from = url.searchParams.get('origin')
       const skills = attachable.filter(skill => (!from || skill.origin === from)
         && (`${skill.title} ${skill.summary}`.toLowerCase().includes(text)))
+      if (from === 'learned') return route.fulfill({ json: url.searchParams.has('after')
+        ? { skills: skills.slice(1), hasMore: false, nextCursor: null }
+        : { skills: skills.slice(0, 1), hasMore: true, nextCursor: skills[0].id } })
       return route.fulfill({ json: { skills, hasMore: false, nextCursor: null } })
     }
     if (pathname === `/api/conversations/${conversationId}/turns`) {
@@ -395,6 +398,15 @@ try {
   // The Learning (shadow) skill is marked; each says whose it is.
   assert.deepEqual(await options.nth(2).locator('.tone-badge').allInnerTexts(), ['Learning', 'Learned'])
   assert.deepEqual(await options.nth(0).locator('.tone-badge').allInnerTexts(), ['Mine'])
+  const picker = page.getByRole('dialog', { name: 'Attach a skill' })
+  await picker.getByRole('button', { name: 'Learned', exact: true }).click()
+  await picker.getByRole('button', { name: 'Next page' }).click()
+  await picker.getByText(attachable[3].title, { exact: true }).waitFor()
+  assert.equal(skillQueries.at(-1), `?attachable=true&origin=learned&after=${skillId(3)}`)
+  assert.deepEqual(await picker.locator('.skill-picker-title strong').allInnerTexts(), [attachable[3].title])
+  await picker.getByRole('button', { name: 'Previous page' }).click()
+  await picker.getByRole('button', { name: 'Next page' }).waitFor()
+  assert.equal(skillQueries.at(-1), '?attachable=true&origin=learned')
   await page.getByRole('button', { name: 'Mine', exact: true }).click()
   await eventually(() => skillQueries.at(-1) === '?attachable=true&origin=user')
   await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 2)

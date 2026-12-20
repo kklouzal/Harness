@@ -45,6 +45,13 @@ const time = (v: unknown) => typeof v === 'string' && v.length <= 64 && Number.i
 const textList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 24 && v.every(item => typeof item === 'string')
 const origin = (v: unknown): v is SkillOrigin => v === 'user' || v === 'learned'
 
+/** A successful write with an unreadable receipt must be reconciled from Mine, never submitted again. */
+export function skillSaveReceipt(value: unknown, editingId: string | null): { id: string; changed: boolean } | null {
+  if (!isRecord(value) || !isUuid(value.id) || !revision(value.revision)) return null
+  if (editingId === null) return { id: value.id, changed: true }
+  return value.id === editingId && typeof value.changed === 'boolean' ? { id: value.id, changed: value.changed } : null
+}
+
 export const noSkillFilter: SkillFilter = { status: null, query: '' }
 
 export function libraryListPath(after: string | null = null, filter: SkillFilter = noSkillFilter, tab: SkillOrigin | null = null): string {

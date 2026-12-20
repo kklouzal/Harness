@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  DIFF_CELL_LIMIT, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, restoreFailureText, wikiHistoryPath,
+  DIFF_CELL_LIMIT, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, diffRuns, restoredWikiPage, restoreFailureText, wikiHistoryPath,
   wikiHistoryRestorePath,
 } from './wikiHistory.ts'
 
@@ -17,6 +17,15 @@ test('history paths name the agent, the page and the page cursor', () => {
   assert.equal(wikiHistoryPath(agent, { pageId: 'p 1', limit: 20, cursor: 'a+b=' }),
     `/api/agents/${agent}/memory-wiki/pages/p%201/history?limit=20&cursor=a%2Bb%3D`)
   assert.equal(wikiHistoryRestorePath(agent, 'h'), `/api/agents/${agent}/memory-wiki/history/h/restore`)
+})
+
+test('an article cannot offer restoration of another page from a mixed history response', () => {
+  const page = entry()
+  const other = entry({ id: 'bbbbbbbb-0000-4000-8000-000000000002', pageId: 'cccccccc-0000-4000-8000-000000000002' })
+  const list = { entries: [page, other], nextCursor: null, retentionDays: 30, withdrawnRetentionDays: 7 }
+  assert.equal(decodeWikiHistoryList(list).entries.length, 2)
+  assert.equal(decodeWikiHistoryList({ ...list, entries: [page] }, page.pageId).entries.length, 1)
+  assert.throws(() => decodeWikiHistoryList(list, page.pageId), /different page/)
 })
 
 test('the list and a change decode strictly', () => {
@@ -80,4 +89,23 @@ test('Dream changes decode with their authority and reject malformed rows', asyn
   for (const bad of [{ ...change, outcome: 'applied' }, { ...change, authority: 'owner' }, { ...change, id: 'x' }])
     assert.throws(() => decodeWikiDreamChanges({ changes: [bad] }))
   assert.throws(() => decodeWikiDreamChanges({}))
+})
+
+test('a restore distinguishes writes and no-ops and surfaces unreadable or wrong page receipts', () => {
+  const pageId = entry().pageId
+  assert.equal(restoredWikiPage({ restored: true, page: { id: pageId } }, pageId), true)
+  assert.equal(restoredWikiPage({ restored: false }, pageId), false)
+  for (const result of [null, {}, { restored: true }, { restored: true, page: { id: agent } }])
+    assert.throws(() => restoredWikiPage(result, pageId), /result was unclear/)
+})
+
+test('short lines in a large Wiki change cannot exhaust the call stack or create one span per line', () => {
+  const many = 'a\n'.repeat(180000)
+  const smaller = 'b\n'.repeat(40)
+  const runs = diffRuns(diffLines(many, smaller))
+  assert.deepEqual(runs.map(run => run.kind), ['removed', 'added', 'same'])
+  assert.equal(runs[0]!.text, '− a\n'.repeat(180000).trimEnd())
+  assert.equal(runs[1]!.text, '+ b\n'.repeat(40).trimEnd())
+  assert.equal(runs[2]!.text, '  ')
+  assert.equal(diffLines('x\n' + many, 'y\n' + many).length, 180003)
 })

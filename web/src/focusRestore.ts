@@ -55,7 +55,7 @@ export function keepFocusAfterDialog(): void {
   // After the render that opens the dialog.
   requestAnimationFrame(() => {
     document.querySelector<HTMLDialogElement>('dialog[open]')?.addEventListener('close', () => requestAnimationFrame(() => {
-      if (document.activeElement === null || document.activeElement === document.body) frame.querySelector<HTMLElement>(':scope > .workspace-pane-switch button')?.focus()
+      if (document.activeElement === null || document.activeElement === document.body) frame.querySelector<HTMLElement>(':scope > .workspace-pane-switch > button')?.focus()
     }), { once: true })
   })
 }

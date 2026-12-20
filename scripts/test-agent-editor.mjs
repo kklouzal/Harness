@@ -44,6 +44,7 @@ function Fixture() {
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {},
     setPendingAttachmentWork() {},
+    openMemoryStatus(id) { setNavigation(value => [...value, 'memory:' + id]) },
     selectAgent(id) { setNavigation(value => [...value, 'agent:' + id]) }, selectView(view) { setNavigation(value => [...value, 'view:' + view]) },
     acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },
     tryAcquireAgentMutation(id) {
@@ -455,6 +456,15 @@ try {
     assert.deepEqual(writes.map(write => write.method + ' ' + write.path), [`DELETE /api/agents/${agentA}`, `DELETE /api/agents/${agentB}`])
   })
 
+  await scenario('Open Memory status targets the edited agent and preserves its draft', async ({ page, select, writes }) => {
+    await select('Beta agent')
+    await page.locator('#edit-agent-prompt').fill('Unsaved draft')
+    await page.getByRole('button', { name: 'Open Memory status', exact: true }).click()
+    assert.equal(await page.locator('#fixture-navigation').textContent(), `memory:${agentB}`)
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsaved draft')
+    assert.deepEqual(writes, [])
+  })
+
   await scenario('Open chat selects the edited agent in Chat without a write and keeps the draft', async ({ page, select, writes }) => {
     await select('Beta agent')
     await page.locator('#edit-agent-name').fill('Beta draft')
@@ -495,6 +505,10 @@ try {
       return { inside: c.width > 0 && c.left >= r.left && c.right <= r.right, scroll: document.documentElement.scrollWidth <= window.innerWidth }
     })
     assert.deepEqual(gender, { inside: true, scroll: true })
+    await page.setViewportSize({ width: 320, height: 568 })
+    const chat = await box('.content-form .workspace-header .secondary-button')
+    const save = await box('.content-form .workspace-header button[type="submit"]')
+    assert.ok(chat.top < save.bottom && save.top < chat.bottom, 'the two editor actions share a row on small phones')
   })
 
   await scenario('Instruction files lists what runs are given, shows file text as plain text on demand, and says when it cannot read', async ({ page, writes, instructions }) => {

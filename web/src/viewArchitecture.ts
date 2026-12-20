@@ -4,22 +4,24 @@ export type WorkspaceViewId = typeof workspaceViewIds[number]
 
 type WorkspaceViewDefinition = {
   label: string
+  hint: string
+  compactLabel?: string
   frame: 'rail-content'
   keywords: string
 }
 
 export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = {
-  chat: { label: 'Chat', keywords: 'messages chats coding projects terminal', frame: 'rail-content' },
-  cron: { label: 'Cron', keywords: 'scheduled jobs schedule reminders recurring automation timers', frame: 'rail-content' },
-  agents: { label: 'Agents', keywords: 'assistants instructions prompts identity', frame: 'rail-content' },
-  devices: { label: 'Devices', keywords: 'computers companion ssh remote servers voice devices', frame: 'rail-content' },
-  'memory-wiki': { label: 'Memory Wiki', keywords: 'knowledge notes topics pages search', frame: 'rail-content' },
-  'skill-library': { label: 'Skill Library', keywords: 'skills workflows', frame: 'rail-content' },
-  usage: { label: 'Usage', keywords: 'statistics costs tokens spending', frame: 'rail-content' },
-  account: { label: 'Account', keywords: 'my account', frame: 'rail-content' },
-  'channel-bindings': { label: 'Channel Bindings', keywords: 'channels cloak bots forum voice rooms permissions', frame: 'rail-content' },
-  settings: { label: 'Settings', keywords: 'configuration preferences administration', frame: 'rail-content' },
-  help: { label: 'Help', keywords: 'guide documentation getting started tutorial', frame: 'rail-content' },
+  chat: { label: 'Chat', hint: 'Messages and code', keywords: 'messages chats', frame: 'rail-content' },
+  cron: { label: 'Cron', hint: 'Scheduled jobs', keywords: 'scheduled jobs schedule reminders recurring automation timers', frame: 'rail-content' },
+  agents: { label: 'Agents', hint: 'Edit assistants', keywords: 'assistants instructions prompts identity', frame: 'rail-content' },
+  devices: { label: 'Devices', hint: 'SSH and voice', keywords: 'computers companion ssh remote servers voice devices', frame: 'rail-content' },
+  'memory-wiki': { label: 'Memory Wiki', hint: 'Agent knowledge', compactLabel: 'Wiki', keywords: 'knowledge notes topics pages search', frame: 'rail-content' },
+  'skill-library': { label: 'Skill Library', hint: 'Saved procedures', compactLabel: 'Skills', keywords: 'skills workflows', frame: 'rail-content' },
+  usage: { label: 'Usage', hint: 'Calls and costs', keywords: 'statistics costs tokens spending', frame: 'rail-content' },
+  account: { label: 'Account', hint: 'Profile and sign-in', keywords: 'my account', frame: 'rail-content' },
+  'channel-bindings': { label: 'Channel Bindings', hint: 'Route messages', compactLabel: 'Channels', keywords: 'channels cloak bots forum voice rooms permissions', frame: 'rail-content' },
+  settings: { label: 'Settings', hint: 'Admin tools', keywords: 'configuration preferences administration', frame: 'rail-content' },
+  help: { label: 'Help', hint: 'Find a guide', keywords: 'guide documentation getting started tutorial', frame: 'rail-content' },
 }
 
 /** Views only an Administrator has. Others neither list nor mount them; the server enforces the same independently. */

@@ -105,12 +105,12 @@ export function MyFeedbackPanel() {
   }, [reload, sent])
   return <section aria-labelledby="my-feedback-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader title="Your feedback" titleId="my-feedback-title"
-      description="Everything you sent with the Feedback button, newest first, and its status."
-      actions={<>{shell && <button className="secondary-button" onClick={shell.open} type="button">Send feedback</button>}
+      description="Track your reports and suggestions, newest first."
+      actions={<>{shell && <button className="primary-button" onClick={shell.open} type="button">Send feedback</button>}
         <button onClick={list.reload} type="button">Refresh</button></>} />
     {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.retry} type="button">Retry</button></div>}
     {list.items === null && !list.error && <p className="muted" role="status">Loading…</p>}
-    {list.items?.length === 0 && <p className="muted">You have not sent any feedback yet. Use Send feedback above, or the Feedback button at the top of every page.</p>}
+    {list.items?.length === 0 && <p className="muted">No feedback sent yet. Choose Send feedback to report a problem or suggest a change.</p>}
     {list.items && list.items.length > 0 && <ul className="feedback-list">
       {list.items.map((item) => <li key={item.id}>
         <button aria-expanded={selected === item.id} className="feedback-row" onClick={() => setSelected(selected === item.id ? null : item.id)} type="button">
@@ -137,7 +137,7 @@ const SUMMARY_POLL_MS = 30_000
 function CurationState({ summary }: { summary: FeedbackAdminSummary }) {
   const { curation } = summary
   if (!curation.configured) return <p className="feedback-curation-state warning" role="note">
-    <strong>Curation not configured.</strong> {curation.reason} Feedback can still be read, marked ready and declined.</p>
+    {curation.reason || 'Curation not configured.'} You can still review submissions, mark them ready or decline them.</p>
   return <p className={`feedback-curation-state${curation.paused ? ' warning' : ''}`} role="note">
     {curation.paused ? <><strong>Curation paused.</strong> {curation.reason}</>
       : <>Curated by <strong>{curation.provider?.name}</strong> ({curation.provider?.model}).</>}
@@ -204,8 +204,8 @@ export function FeedbackAdmin() {
   }
   return <>
     <section aria-labelledby="feedback-admin-title" className={workspaceClasses.surface}>
-      <WorkspaceSurfaceHeader title="Feedback" titleId="feedback-admin-title"
-        description="Review each submission with the curator, then mark it ready for the overview or decline it. Submitters see only a status."
+      <WorkspaceSurfaceHeader title="Review submissions" titleId="feedback-admin-title"
+        description="Open a submission to review it. Mark it ready for the overview or decline it. Submitters see only its status."
         actions={<button onClick={changed} type="button">Refresh</button>} />
       {summary && <CurationState summary={summary} />}
       <div aria-label="Feedback by review state" className="dialog-tabs feedback-tabs" onKeyDown={onKeyDown} role="tablist">
@@ -254,13 +254,13 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
   const path = useCallback((before: string | null) => feedbackPaths.all({ category, state }, before), [category, state])
   const list = useFeedbackList(path)
   return <>
-    <div className="feedback-filters">
+    {(category !== null || (list.items?.length ?? 0) > 0) && <div className="feedback-filters">
       <div><label htmlFor={categoryId}>Category</label>
         <select id={categoryId} onChange={(event) => onCategory((event.target.value || null) as FeedbackCategory | null)} value={category ?? ''}>
           <option value="">All categories</option>
           {FEEDBACK_CATEGORIES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select></div>
-    </div>
+    </div>}
     {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.retry} type="button">Retry</button></div>}
     {list.items === null && !list.error && <p className="muted">Loading…</p>}
     {list.items?.length === 0 && <p className="muted" role="status">{category

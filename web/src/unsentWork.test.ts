@@ -11,6 +11,7 @@ import {
   safeUnsentRoute,
   summarizeAgentUnsentWork,
   summarizeConversationUnsentWork,
+  summarizeSessionUnsentWork,
   summarizeUnsentWork,
   unsentNavigationMatchesLoad,
 } from './unsentWork.ts'
@@ -43,6 +44,17 @@ const knownA = [
   { id: 'failed', agentId: 'a', title: 'Failed current' },
 ]
 const knownB = [{ id: 'both', agentId: 'b', title: 'Both current' }]
+
+test('sign-out counts drafts, ambiguous queues and pending files once, including unknown conversations', () => {
+  const pending = { agentId: 'a', conversationId: 'files-only', title: 'Do not reveal this', fileCount: 3, byteLength: 512 }
+  const summary = summarizeSessionUnsentWork(state, pending)
+  assert.deepEqual(summary, {
+    conversationCount: 6, draftCount: 4, queuedTurnCount: 2, deliveryUnknownCount: 1, pendingFileCount: 3, pendingFileBytes: 512,
+  })
+  assert.doesNotMatch(describeLocalUnsentWork(summary), /secret|Do not reveal this/)
+  assert.equal(summarizeSessionUnsentWork(state, { ...pending, conversationId: 'both' }).conversationCount, 5)
+  assert.equal(summarizeSessionUnsentWork({ drafts: { blank: ' ' }, queues: {}, conversations: {} }, null).conversationCount, 0)
+})
 
 test('recovered prototype-named queues summarize without inherited drafts or metadata', () => {
   const recovered = decodeComposerSession('{"version":2,"drafts":{"keep":"draft"},"queues":{"constructor":[{"id":"queued","content":"work","phase":"failed"}],"__proto__":[{"id":"other","content":"more","phase":"failed"}]},"conversations":{}}')

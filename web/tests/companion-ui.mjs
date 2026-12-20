@@ -337,7 +337,7 @@ try {
     // A phone shows one pane: its switch reveals the rail, unless the view already opened on it (nothing selected yet).
     const openRail = async (page) => {
       if (!phone) return
-      const pane = page.locator('.workspace-pane-switch button')
+      const pane = page.locator('.workspace-pane-switch > button')
       await pane.waitFor()
       if (!/^Hide /.test((await pane.textContent()) ?? '')) await pane.click()
     }
@@ -513,6 +513,24 @@ try {
       await context.close()
     })
 
+    await check(`${label}: SSH and voice are reachable from an empty companion inventory`, async () => {
+      const s = state()
+      s.list.devices = []
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('button', { name: 'Add device', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Manage SSH keys' }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      await openRail(page)
+      await page.getByRole('button', { name: /^All devices/ }).click()
+      await page.getByRole('button', { name: 'Manage voice satellites' }).click()
+      await page.getByRole('button', { name: 'Set up a satellite' }).click()
+      await page.getByRole('heading', { name: 'New private voice binding' }).waitFor()
+      assert.deepEqual(s.writes, [])
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
     await check(`${label}: an unsupported deployment explains the restriction without prompting setup`, async () => {
       const s = state()
       s.list.devices = []
@@ -520,6 +538,8 @@ try {
       const { page, context } = await open(browser, origin, width, height, s)
       await go(page, origin, 'devices')
       await page.getByText('Devices require the Kubernetes deployment.').waitFor()
+      await page.getByRole('button', { name: 'Manage voice satellites' }).waitFor()
+      await page.getByRole('button', { name: 'Manage SSH keys' }).waitFor()
       assert.equal(await page.getByText('No devices registered').count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Add device', exact: true }).count(), 0)
       await openRail(page)
@@ -593,6 +613,37 @@ try {
       assert.deepEqual(s.errors, [])
     })
 
+    if (!phone) await check(`${label}: simultaneous SSH key drafts independently guard navigation`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      const rail = page.getByRole('group', { name: 'SSH', exact: true })
+      await rail.getByRole('button', { name: /^SSH keys/ }).click()
+      const generate = page.getByRole('region', { name: 'Generate a key' })
+      const importing = page.getByRole('region', { name: 'Import a key' })
+      const tryLeaving = async () => {
+        await rail.getByRole('button', { name: /Add SSH host/ }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+      }
+      await generate.getByLabel('Key name').fill('one')
+      await tryLeaving()
+      await importing.getByLabel('Private key', { exact: true }).fill('fixture draft')
+      await generate.getByLabel('Key name').fill('')
+      await tryLeaving()
+      assert.equal(await importing.getByLabel('Private key', { exact: true }).inputValue(), 'fixture draft')
+      await page.getByRole('button', { name: 'Rename homelab' }).click()
+      await page.getByLabel('New name').fill('updated')
+      await importing.getByLabel('Private key', { exact: true }).fill('')
+      await tryLeaving()
+      await page.getByLabel('New name').press('Escape')
+      await rail.getByRole('button', { name: /Add SSH host/ }).click()
+      await page.getByRole('button', { name: 'Add host' }).waitFor()
+      assert.deepEqual(s.writes, [])
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
     if (!phone) await check(`${label}: SSH keys are generated, imported (passphrase asked for), renamed, and deleted unless a host uses them`, async () => {
       const s = state()
       s.ssh.keys = [sshKeyRow()]
@@ -639,6 +690,12 @@ try {
       assert.equal(await importing.getByLabel('Key name').inputValue(), 'putty-laptop')
       await importing.getByText('putty-laptop.ppk', { exact: true }).waitFor()
       assert.ok(!(await importing.innerText()).includes('ENCRYPTED fixture'))
+      await file.setInputFiles({ name: 'oversize.ppk', mimeType: 'text/plain', buffer: Buffer.alloc(50_000) })
+      await importing.getByText('The .ppk file is too large to import.').waitFor()
+      await importing.getByText('putty-laptop.ppk', { exact: true }).waitFor()
+      assert.equal(await importing.getByRole('button', { name: 'Import key', exact: true }).isDisabled(), true)
+      await importing.getByRole('button', { name: 'Keep selected file' }).click()
+      assert.equal(s.writes.length, beforeFileImport)
       await importing.getByRole('button', { name: 'Import key', exact: true }).click()
       await importing.locator('.field-error', { hasText: 'Enter its passphrase.' }).waitFor()
       await importing.getByLabel(/Passphrase/).fill('fixture passphrase')
@@ -1030,6 +1087,11 @@ try {
       assert.equal(await page.locator('#cron-node').inputValue(), deviceId)
       assert.equal(await page.locator('#cron-node option:checked').textContent(), 'dev-01 (online)')
       assert.equal(await page.locator('.cron-editor .field-error').count(), 0)
+      s.nodes.push(nodeOf(offlineId, 'laptop', { online: false, desktop: null }))
+      await page.unroute('**/api/nodes*')
+      await page.getByRole('button', { name: 'Retry nodes' }).click()
+      await page.locator(`#cron-node option[value="${offlineId}"]`).waitFor({ state: 'attached' })
+      assert.equal(await page.locator('#cron-node').inputValue(), deviceId)
       await context.close()
     })
 
@@ -1133,11 +1195,24 @@ try {
       await third.context.close()
     })
 
+    // The composer uses a direct dialog on desktop. On a phone the disclosure
+    // shares the Context dialog. Exercise the visible controls in both layouts.
+    const verifyFileLimits = async (page) => {
+      const opener = page.getByRole('button', { name: phone ? 'Context' : 'File limits', exact: true })
+      await opener.click()
+      const dialog = page.getByRole('dialog', { name: phone ? 'Conversation context' : 'File limits', exact: true })
+      if (phone) await dialog.locator('summary').filter({ hasText: 'File limits' }).click()
+      await dialog.getByText('Up to 6 files, 512 MiB total: 256 MiB each for images, video and WAV audio, 25 MiB for anything else.', { exact: true }).waitFor()
+      await dialog.getByRole('button', { name: 'Close dialog' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.ok(await opener.evaluate(button => document.activeElement === button), 'closing file limits restores the opener')
+    }
+
     await check(`${label}: composer limits follow the catalog, the notice follows the model, and a 413 is shown`, async () => {
       const s = state()
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
-      await page.getByText('256 MiB each for images, video and WAV audio').waitFor({ state: 'attached' })
+      await verifyFileLimits(page)
       const input = page.locator('.attachment-controls input[type="file"]')
       // Playwright's in-memory file limit keeps this small: sizes above it are covered by the unit tests.
       await input.setInputFiles({ name: 'clip.mp4', mimeType: 'video/mp4', buffer: Buffer.alloc(2 * MiB) })
@@ -1154,7 +1229,7 @@ try {
       refused.uploadRefusal = { error: 'report.bin is a 30 MiB document. Files that are not model media may be at most 25 MiB.', code: 'file_too_large' }
       const second = await open(browser, origin, width, height, refused)
       await second.page.goto(origin)
-      await second.page.getByText('256 MiB each for images, video and WAV audio').waitFor({ state: 'attached' })
+      await verifyFileLimits(second.page)
       await second.page.locator('.attachment-controls input[type="file"]').setInputFiles({ name: 'mislabelled.mp4', mimeType: 'video/mp4', buffer: Buffer.alloc(1024) })
       await second.page.getByRole('alert').filter({ hasText: /mislabelled\.mp4 was refused: report\.bin is a 30 MiB document/ }).waitFor()
       assert.equal(refused.uploads, 1, 'a refused file is not sent again')

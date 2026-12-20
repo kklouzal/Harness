@@ -6,7 +6,7 @@ import { SettingsDirtyContext, useReportUnsavedChanges } from './settingsDirty.t
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import {
-  FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
+  ConfirmButton, FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
   WorkspaceSurfaceHeader, type FormStatusValue,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -82,15 +82,25 @@ function PricingRow({ row, saved }: { row: ProviderPricingRow; saved: () => void
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   const ids = useId()
+  const edit = useRef<HTMLButtonElement>(null)
   const baseline = pricingDraft(row.pricing)
-  useReportUnsavedChanges(row.providerId, draft !== null && pricingFields.some(({ key }) => draft[key] !== baseline[key]))
+  const dirty = draft !== null && pricingFields.some(({ key }) => draft[key] !== baseline[key])
+  const { confirmDiscard, dialog } = useDiscardConfirmation()
+  function closeEditor() {
+    setDraft(null)
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) edit.current?.focus()
+    })
+  }
+  useReportUnsavedChanges(row.providerId, dirty)
   async function put(pricing: ReturnType<typeof parsePricingDraft> | null, done: string) {
+    if (busy || !row.canEdit) return
     if (pricing && 'error' in pricing) { setStatus({ failed: true, text: pricing.error }); return }
     setBusy(true)
     setStatus(null)
     try {
       await api<void>(providerPricingPath(row.providerId), jsonRequest({ pricing: pricing ? pricing.pricing : null }, 'PUT'))
-      setDraft(null)
+      closeEditor()
       setStatus({ failed: false, text: done })
       saved()
     } catch (failure) {
@@ -100,27 +110,30 @@ function PricingRow({ row, saved }: { row: ProviderPricingRow; saved: () => void
     }
   }
   return <li className="usage-pricing-row">
+    {dialog}
     <div className="usage-pricing-head">
       <span><strong>{row.providerName}</strong><small>{row.model || row.providerType} · {row.shared ? 'Shared' : 'Yours'}</small></span>
       {row.pricing
         ? <dl className="usage-prices">{pricingFields.map((field) => <div key={field.key}><dt>{field.label}</dt><dd>{formatPrice(row.pricing![field.key])}</dd></div>)}</dl>
         : <span className="muted">No prices</span>}
-      {row.canEdit && !draft && <button onClick={() => { setDraft(baseline); setStatus(null) }} type="button">Edit prices</button>}
+      {row.canEdit && !draft && <button ref={edit} onClick={() => { setDraft(baseline); setStatus(null) }} type="button">Edit prices</button>}
     </div>
     {!row.canEdit && <small className="muted">{row.shared ? 'An Administrator sets the prices of shared providers.' : 'You cannot change these prices.'}</small>}
     {draft && <form className="usage-pricing-form" onSubmit={(event) => { event.preventDefault(); void put(parsePricingDraft(draft), 'Prices saved. They apply to calls from now on.') }}>
-      <fieldset disabled={busy}>
+      <fieldset disabled={busy || !row.canEdit}>
         <legend className="visually-hidden">Prices for {row.providerName}, USD per million tokens</legend>
         {pricingFields.map((field) => <label htmlFor={`${ids}-${field.key}`} key={field.key}>
           <span>{field.label}</span>
-          <input id={`${ids}-${field.key}`} inputMode="decimal" max={1_000_000} min={0} onChange={(event) => setDraft({ ...draft, [field.key]: event.target.value })}
+          <input autoFocus={field.key === pricingFields[0].key} id={`${ids}-${field.key}`} inputMode="decimal" max={1_000_000} min={0} onChange={(event) => setDraft({ ...draft, [field.key]: event.target.value })}
             required step="any" type="number" value={draft[field.key]} />
         </label>)}
       </fieldset>
       <div className="form-actions">
-        <button disabled={busy} type="submit">Save prices</button>
-        {row.pricing && <button disabled={busy} onClick={() => void put(null, 'Prices removed. Calls from now on are unpriced.')} type="button">Remove prices</button>}
-        <button disabled={busy} onClick={() => { setDraft(null); setStatus(null) }} type="button">Cancel</button>
+        {row.canEdit && <button disabled={busy} type="submit">{busy ? 'Saving…' : 'Save prices'}</button>}
+        {row.canEdit && row.pricing && <ConfirmButton disabled={busy} confirmLabel="Confirm removal"
+          message={`Remove prices for ${row.providerName}? Future calls will be unpriced.${dirty ? ' Your unsaved price changes will be discarded.' : ''}`}
+          onConfirm={() => void put(null, 'Prices removed. Calls from now on are unpriced.')}>Remove prices</ConfirmButton>}
+        <button disabled={busy} onClick={() => confirmDiscard(dirty, () => { closeEditor(); setStatus(null) })} type="button">Cancel</button>
       </div>
     </form>}
     <FormStatus status={status} />
@@ -331,7 +344,7 @@ export function UsageView({ administrator }: { administrator: boolean }) {
   const [filter, setFilter] = useState<UsageFilter>({ providerId: null, kind: 'all' })
   const [reload, setReload] = useState(0)
   const [report, setReport] = useState<Loaded<UsageReport> & { key: string }>({ key: '', value: null, error: null, loading: true })
-  const [users, setUsers] = useState<Loaded<UsageUserRow[]>>({ value: null, error: null, loading: true })
+  const [users, setUsers] = useState<Loaded<{ rows: UsageUserRow[]; range: string }>>({ value: null, error: null, loading: true })
   const [now, setNow] = useState(() => new Date())
   const ids = { provider: useId(), from: useId(), to: useId() }
   // The range is resolved again at each read, so a preset ("the last 7 days") ends at the time of the read or refresh.
@@ -342,23 +355,35 @@ export function UsageView({ administrator }: { administrator: boolean }) {
   useEffect(() => {
     const at = new Date()
     const range = resolveRange(choice, at)
-    if ('error' in range) return
+    if ('error' in range) {
+      // The previous read was aborted. Keep any displayed data and pricing drafts, but retire its busy/error state.
+      setReport(current => ({ ...current, error: null, loading: false }))
+      setUsers(current => ({ ...current, error: null, loading: false }))
+      return
+    }
     const controller = new AbortController()
     const readScope = reportScope(pane)
     const readKey = paneKey(pane)
-    setNow(at)
     if (readScope) {
       const bucket = chooseBucket(range.to.getTime() - range.from.getTime())
       setReport((current) => ({ key: readKey, value: current.key === readKey ? current.value : null, error: null, loading: true }))
       api<UsageReport>(`${usageReportPath(readScope)}?${usageReportQuery(range, bucket, timeZone, readScope)}`, { signal: controller.signal })
-        .then((value) => { if (!controller.signal.aborted) setReport({ key: readKey, value, error: null, loading: false }) })
+        .then((value) => {
+          if (controller.signal.aborted) return
+          setNow(at)
+          setReport({ key: readKey, value, error: null, loading: false })
+        })
         .catch((failure: unknown) => {
           if (!controller.signal.aborted) setReport((current) => ({ ...current, error: failureText(failure, 'Usage could not be read.'), loading: false }))
         })
     } else {
       setUsers((current) => ({ value: current.value, error: null, loading: true }))
       api<{ users: UsageUserRow[] }>(usageUsersPath(range), { signal: controller.signal })
-        .then((value) => { if (!controller.signal.aborted) setUsers({ value: value.users, error: null, loading: false }) })
+        .then((value) => {
+          if (controller.signal.aborted) return
+          const period = `${formatDateTime(range.from.toISOString())} to ${formatDateTime(range.to.toISOString())}`
+          setUsers({ value: { rows: value.users, range: period }, error: null, loading: false })
+        })
         .catch((failure: unknown) => {
           if (!controller.signal.aborted) setUsers((current) => ({ ...current, error: failureText(failure, 'Usage by account could not be read.'), loading: false }))
         })
@@ -383,8 +408,10 @@ export function UsageView({ administrator }: { administrator: boolean }) {
   const subjectKind = shownReport?.subject.kind ?? (pane.kind === 'harness' ? 'harness' : pane.kind === 'user' ? 'user' : 'self')
   const title = pane.kind === 'users' ? 'All accounts' : pane.kind === 'harness' ? 'Whole Harness'
     : pane.kind === 'user' ? shownReport?.subject.displayName ?? 'Account' : administrator ? 'My usage' : 'Usage'
-  const loading = scope ? report.loading : users.loading
-  const error = scope ? report.error : users.error
+  const loading = !rangeError && (scope ? report.loading : users.loading)
+  const error = rangeError ? null : scope ? report.key === key ? report.error : null : users.error
+  const previousRange = shownReport ? `${formatDateTime(shownReport.from)} to ${formatDateTime(shownReport.to)}`
+    : !scope ? users.value?.range : null
 
   const rail = <WorkspaceRail label="Usage">
     <WorkspaceHeader eyebrow="Statistics" title="Usage" titleId="usage-title" />
@@ -414,22 +441,24 @@ export function UsageView({ administrator }: { administrator: boolean }) {
         meta={pane.kind === 'users' ? 'Every account’s calls in this range, including the System work done for it. Choose an account to open its report.'
           : pane.kind === 'harness' ? 'Every provider call Harness made, for every account.'
             : pane.kind === 'user' ? 'This account’s calls, its own work and the System work Harness did for it.'
-              : 'Provider calls made for you: your own work and the System work Harness does for you in the background.'}
+              : 'Your provider calls, including background work by Harness (System).'}
         title={title}
         titleId="usage-content-title"
       />
       <WorkspaceBody className="usage-body">
         <div aria-label="Usage filters" className="usage-filters" role="group">
-          <SegmentedControl label="Range" onChange={(value) => setChoice(value === 'custom'
+          <SegmentedControl className="usage-range-options" label="Range" onChange={(value) => setChoice(value === 'custom'
             ? { kind: 'custom', ...custom }
             : { kind: 'preset', preset: value as RangePresetId })}
           options={[...rangePresets.map((preset) => ({ value: preset.id as string, label: preset.id, title: `Last ${preset.label}` })), { value: 'custom', label: 'Custom' }]}
           value={choice.kind === 'custom' ? 'custom' : choice.preset} />
           {choice.kind === 'custom' && <form className="usage-custom-range" onSubmit={(event) => { event.preventDefault(); setChoice({ kind: 'custom', ...custom }) }}>
-            <label htmlFor={ids.from}>From</label>
-            <input id={ids.from} max={custom.toDate || undefined} onChange={(event) => setCustom({ ...custom, fromDate: event.target.value })} type="date" value={custom.fromDate} />
-            <label htmlFor={ids.to}>To</label>
-            <input id={ids.to} min={custom.fromDate || undefined} onChange={(event) => setCustom({ ...custom, toDate: event.target.value })} type="date" value={custom.toDate} />
+            <label htmlFor={ids.from}>From
+              <input id={ids.from} max={custom.toDate || undefined} onChange={(event) => setCustom({ ...custom, fromDate: event.target.value })} type="date" value={custom.fromDate} />
+            </label>
+            <label htmlFor={ids.to}>To
+              <input id={ids.to} min={custom.fromDate || undefined} onChange={(event) => setCustom({ ...custom, toDate: event.target.value })} type="date" value={custom.toDate} />
+            </label>
             <button type="submit">Apply</button>
           </form>}
           {scope && <>
@@ -449,19 +478,22 @@ export function UsageView({ administrator }: { administrator: boolean }) {
               document.getElementById(ids.provider)?.focus()
             }}>Clear filters</button>}
           </>}
-          <button disabled={loading} onClick={refresh} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>
+          <button disabled={loading || !!rangeError} onClick={refresh} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>
         </div>
         {rangeError && <p className="error" role="alert">{rangeError}</p>}
         {error && <div className="error" role="alert"><span>{error}</span><button onClick={refresh} type="button">Retry</button></div>}
+        {previousRange && (error || rangeError || loading) && <p className="muted" role="status">
+          Showing the last loaded range, {previousRange}.
+        </p>}
         <div aria-busy={loading} className={`usage-content${loading ? ' usage-refreshing' : ''}`}>
           {scope
             ? shownReport && totals
               ? <UsageReportBody totals={totals} filter={filter} now={now} report={shownReport} />
               : !error && !rangeError && <p className="muted" role="status">Loading usage…</p>
             : users.value
-              ? users.value.length === 0 ? <WorkspaceEmptyState title="No accounts" /> : <section aria-labelledby="usage-users-title" className={workspaceClasses.surface}>
-                <WorkspaceSurfaceHeader description="Totals include each account’s System work. Estimated cost covers priced calls only." title="Accounts" titleId="usage-users-title" />
-                <UsersTable open={(userId) => choose({ kind: 'user', userId })} users={users.value} />
+              ? users.value.rows.length === 0 ? <WorkspaceEmptyState title="No accounts" description={users.value.range} /> : <section aria-labelledby="usage-users-title" className={workspaceClasses.surface}>
+                <WorkspaceSurfaceHeader description={`${users.value.range} · Totals include each account’s System work. Estimated cost covers priced calls only.`} title="Accounts" titleId="usage-users-title" />
+                <UsersTable open={(userId) => choose({ kind: 'user', userId })} users={users.value.rows} />
               </section>
               : !error && !rangeError && <p className="muted" role="status">Loading accounts…</p>}
           {pricing && <SettingsDirtyContext value={trackPrices}><PricingPanel rows={pricing} saved={refresh} /></SettingsDirtyContext>}

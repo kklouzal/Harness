@@ -166,7 +166,7 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
         {error && <p className="error" role="alert">{error}</p>}
         <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Sending…' : 'Send reset link'}</button></div>
       </form>}
-    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} ref={backButton} type="button">Back to sign in</button></div>
+    <div className="form-actions auth-actions"><button className="secondary-button" disabled={busy} onClick={back} ref={backButton} type="button">Back to sign in</button></div>
   </AuthScreenFrame>
 }
 
@@ -241,7 +241,7 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       restoreFocus()
     }
   }
-  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} ref={continueButton} type="button">Continue to Harness</button></div>
+  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} disabled={busy} onClick={() => controller.dismissCapability(redeemedUsername)} ref={continueButton} type="button">Continue to Harness</button></div>
   if (done) return <AuthScreenFrame title={screen.title}>
     {redeemedDisabled
       ? <p className="storage-warning" role="status">Your password is set{redeemedUsername && <> for <strong>{redeemedUsername}</strong></>}, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.</p>

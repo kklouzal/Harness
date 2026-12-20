@@ -5,10 +5,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { accountProviderPaths, decodeAccountProviders, type AccountProviders, type NativeProviderKind } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { useSessionDraft } from './DiscardChangesDialog.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
 import { decodeProviderPlugins, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 
@@ -68,6 +70,8 @@ export function ProvidersPanel({ active, onChanged }: { active: boolean; onChang
   return <>
     {error && <div className="error" role="alert"><span>{error}{providers && ' The list below may be out of date.'}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {!providers && !error && <p className="muted" role="status">Loading providers…</p>}
+    {providers && providers.kinds.length > 0 && <SettingsShortcuts targets={Object.fromEntries(
+      providers.kinds.map(kind => [`account-provider-${kind.kind}-title`, kind.displayName]))} />}
     {providers && <DefaultChatCard providers={providers} reload={reloadChanged} />}
     {providers?.kinds.map((kind) => <NativeKindCard active={active} kind={kind} key={kind.kind} plugin={plugins.find((plugin) => plugin.type === kind.kind)} reload={reloadChanged} />)}
   </>
@@ -98,7 +102,7 @@ function DefaultChatCard({ providers, reload }: { providers: AccountProviders; r
       ? 'Choose a default provider below to start new conversations.'
       : 'This Harness has no shared chat service yet. Sign in below and add a configuration, or ask an Administrator to set up a shared provider.'}</p>}
     {personalUnavailable && <p className="warning-notice" role="alert">Your default, {personalUnavailable.name}, can no longer be used for conversations, so new conversations fail to start. Choose another provider here.</p>}
-    <label>Default provider<select disabled={pending !== null || !personalProviderId && !personalUnavailable && options.length === 0} onChange={(event) => void choose(event.target.value)} value={pending ?? personalUnavailable?.id ?? personalProviderId ?? ''}>
+    <label>Default provider<select id="personal-provider-default" disabled={pending !== null || !personalProviderId && !personalUnavailable && options.length === 0} onChange={(event) => void choose(event.target.value)} value={pending ?? personalUnavailable?.id ?? personalProviderId ?? ''}>
       <option value="">{instanceDefault ? `This Harness's default (${instanceDefault.name})` : 'None'}</option>
       {personalUnavailable && <option disabled value={personalUnavailable.id}>{personalUnavailable.name} · {personalUnavailable.model} (unavailable)</option>}
       {options.map((option) => <option key={option.id} value={option.id}>{option.name} · {option.model}</option>)}
@@ -118,6 +122,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
   const [status, setStatus] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [model, setModel] = useState('')
+  const lastAddedModel = useRef<string | null>(null)
   const [editing, setEditing] = useState<ConfigurationDraft | null>(null)
   const signIn = useProviderSignIn({
     active,
@@ -135,6 +140,14 @@ function NativeKindCard({ active, kind, plugin, reload }: {
       return checked && published
     },
     setProviderError: setStatus,
+  })
+  useSessionDraft('Account → Providers', () => {
+    // A successful add clears the name but leaves the last model selected.
+    if (name || model && model !== (lastAddedModel.current ?? kind.models[0]?.id)) return true
+    if (!editing) return false
+    const saved = kind.configurations.find(item => item.id === editing.id)
+    return !saved || editing.name !== saved.name || editing.model !== saved.model
+      || editing.timeout !== String(saved.requestTimeoutSeconds) || editing.enabled !== saved.enabled
   })
   async function act(action: () => Promise<unknown>, failed: string) {
     if (busy) return
@@ -163,6 +176,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
         name: name.trim(), type: kind.kind, model: chosen, requestTimeoutSeconds: DEFAULT_NATIVE_TIMEOUT_SECONDS,
         enabled: true, displayOrder: kind.configurations.length, configuration: {},
       }))
+      lastAddedModel.current = chosen
       setName('')
     }, 'That configuration could not be added.')
   }
@@ -267,14 +281,21 @@ function NativeKindCard({ active, kind, plugin, reload }: {
         </select></label>
         {unavailable && kind.models.length > 0 && <p className="field-error" role="alert">The selected model is no longer available. Choose another model.</p>}
         {kind.models.length === 0 && <p className="muted">Use Check now to list the models your account offers.</p>}
-        <div className="form-actions"><button disabled={busy || unavailable || !chosen || !name.trim()} type="submit">Add configuration</button></div>
+        <div className="form-actions">
+          <button className="primary-button" disabled={busy || unavailable || !chosen || !name.trim()} type="submit">Add configuration</button>
+          {kind.configurations.some(item => item.enabled) && <button type="button" className="secondary-button" disabled={busy}
+            onClick={() => document.getElementById('personal-provider-default')?.focus()}>Choose default for new chats</button>}
+        </div>
       </form>}
     </div>
-    {!login && <div className="provider-account-erase" data-confirm-scope>
-      <div><strong>Erase {kind.displayName} account</strong><p>Removes the sign-in and session files Harness keeps for you. Your configurations stay, and need a new sign-in to work.</p></div>
-      <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy} label={`Erase ${kind.displayName} account`}
-      message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
-      onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>
-    </div>}
+    {!login && <details className="provider-account-erase">
+      <summary>Remove saved {kind.displayName} sign-in</summary>
+      <div data-confirm-scope>
+        <p>Removes the sign-in and session files Harness keeps for you. Your configurations stay and need a new sign-in to work.</p>
+        <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy || signIn.providerLoginStarting} label={`Erase ${kind.displayName} account`}
+          message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
+          onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>
+      </div>
+    </details>}
   </section>
 }

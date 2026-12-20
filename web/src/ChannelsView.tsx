@@ -74,7 +74,8 @@ import { BindingToolsField } from './BindingToolsField.tsx'
 import { BindingStopWordsField } from './BindingStopWordsField.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
-import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
+import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { formatDateTime } from './dateTime.ts'
 
 type AgentOption = { id: string; name: string }
@@ -300,7 +301,7 @@ export function ChannelSettings({
   agents: AgentOption[]
   agentListState: 'loading' | 'failed' | 'ready'
   children: (view: ChannelSettingsView) => ReactNode
-  onSelectAccount: () => void
+  onSelectAccount: (proceed: () => void) => void
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
   request: Request
@@ -327,13 +328,23 @@ export function ChannelSettings({
   // Poll failures are reported where the polled status is shown and clear on the
   // next successful read; they never replace a mutation's error or notice.
   const [runtimeError, setRuntimeError] = useState<string | null>(null)
+  const runtimePoll = useRef<ReturnType<typeof pollWhileVisible> | null>(null)
+  const voicePoll = useRef<ReturnType<typeof pollWhileVisible> | null>(null)
+  const voiceReceipt = useRef(0)
   const [voiceState, setVoiceState] = useState<{ key: string; value: ChannelVoiceSession } | null>(null)
   const [voiceError, setVoiceError] = useState<string | null>(null)
   const [showAccountForm, setShowAccountForm] = useState(false)
   const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
   const accountDraftGenerationRef = useRef(0)
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
-  const [voiceFollowTargetUserId, setVoiceFollowTargetUserId] = useState('')
+  // Draft identity distinguishes an in-flight submission from a newer edit, even
+  // when the owner types the same text again while the save is pending.
+  const [followDraft, setFollowDraft] = useState<{ value: string } | null>(null)
+  const accountDetailGeneration = useRef(0)
+  function editFollowTarget(value: string) {
+    accountDetailGeneration.current++
+    setFollowDraft({ value })
+  }
   // The server whose members the follow-target search reads: one of those this account's bindings are in.
   const [voiceFollowScope, setVoiceFollowScope] = useState('')
   // The failed work behind the runtime card's counts, read when they are non-zero or change.
@@ -378,6 +389,7 @@ export function ChannelSettings({
   const confirmBindingSwitch = (proceed: () => void) => confirmDiscard(showBindingForm && bindingDraftEditedRef.current, proceed)
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
+  const [catalogAttempt, setCatalogAttempt] = useState(0)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
   const loadGenerationRef = useRef(0)
   // The switchable tools are fixed per server build: read once per mount, or again after a failed read's Retry.
@@ -493,9 +505,16 @@ export function ChannelSettings({
   }, [channelNameBindingId, channelNameAddress, request])
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
   const selectedPlugin = plugins.find((plugin) => plugin.type === selectedAccount?.type)
-  useEffect(() => {
-    if (!accountsActive) setCredentialValues({})
-  }, [accountsActive])
+  const savedTarget = selectedAccount?.voiceFollowTargetUserId ?? ''
+  const voiceFollowTargetUserId = followDraft?.value ?? savedTarget
+  const followEdited = voiceFollowTargetUserId.trim() !== savedTarget
+  useReportUnsavedChanges('channel-account', accountsActive && (followEdited || Object.values(credentialValues).some(Boolean)))
+  // Keep secret input only for this account and clear it before another owner paints.
+  useLayoutEffect(() => {
+    setCredentialValues({})
+    setFollowDraft(null)
+    setVoiceFollowScope('')
+  }, [accountsActive, selectedAccountId, selectedPlugin?.type])
   const selectedBindings = selectedBinding ? [selectedBinding] : []
   // The servers this account's bindings are in, named by a binding there (Cloak sends no server names here).
   const followServers = useMemo(() => {
@@ -519,6 +538,9 @@ export function ChannelSettings({
   }
   const voiceConnected = voiceSession?.status === 'connected'
   const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
+  useSessionDraft('Channel Bindings', () => showBindingForm && bindingDraftEditedRef.current)
+  useSessionDraft('Settings', () => Boolean(accountDraft.name || (draftPlugin
+    && JSON.stringify(accountDraft.values) !== JSON.stringify(accountValues(draftPlugin)))))
   const supportsAuthentication = selectedPlugin?.capabilityNames.includes('authentication') === true
   const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
   const supportedKinds = useMemo(() => selectedPlugin
@@ -560,7 +582,6 @@ export function ChannelSettings({
 
   useEffect(() => {
     bindingEditorGenerationRef.current += 1
-    setCredentialValues(accountValues(selectedPlugin, {}, true))
     setRuntime(null)
     setRuntimeError(null)
     setVoiceSession(null)
@@ -585,10 +606,6 @@ export function ChannelSettings({
 
 
   useEffect(() => {
-    setVoiceFollowTargetUserId(selectedAccount?.voiceFollowTargetUserId ?? '')
-  }, [selectedAccountId, selectedAccount?.voiceFollowTargetUserId])
-
-  useEffect(() => {
     if (!active || !bindingsActive || !showBindingForm || !bindingDraft.providerId) {
       setProviderCatalog(null)
       setProviderCatalogLoading(false)
@@ -605,7 +622,8 @@ export function ChannelSettings({
       `/api/providers/${encodeURIComponent(providerId)}/models${model ? `?model=${encodeURIComponent(model)}` : ''}`,
       { signal: controller.signal },
     ).then(decodeProviderModelCatalog).then((catalog) => {
-      if (controller.signal.aborted || catalog.providerId !== providerId) return
+      if (controller.signal.aborted) return
+      if (catalog.providerId !== providerId) throw new Error('Provider model catalog returned for an unexpected provider.')
       setProviderCatalog(catalog)
       if (catalog.availability !== 'available') {
         setProviderCatalogError(catalog.error ?? 'Provider models are unavailable.')
@@ -631,7 +649,7 @@ export function ChannelSettings({
       if (!controller.signal.aborted) setProviderCatalogLoading(false)
     })
     return () => controller.abort()
-  }, [active, bindingsActive, showBindingForm, bindingDraft.providerId, bindingDraft.model, request])
+  }, [active, bindingsActive, showBindingForm, bindingDraft.providerId, bindingDraft.model, request, catalogAttempt])
 
   useEffect(() => {
     if (!active || !selectedAccountId) return
@@ -655,7 +673,7 @@ export function ChannelSettings({
           : 'Channel runtime status could not be refreshed.')
       }
     }
-    pollWhileVisible(refresh, () => statusPollDelay({ active: !runtimeSettled(latest), now: Date.now(),
+    runtimePoll.current = pollWhileVisible(refresh, () => statusPollDelay({ active: !runtimeSettled(latest), now: Date.now(),
       activeMs: CHANNEL_ACTIVE_POLL_MS, idleMs: CHANNEL_IDLE_POLL_MS }), controller.signal)
     return () => controller.abort()
   }, [active, request, selectedAccountId, selectedAccount?.revision])
@@ -680,22 +698,24 @@ export function ChannelSettings({
     if (!active || !bindingsActive || !voiceBindingId) { setVoiceSession(null); setVoiceError(null); return }
     const controller = new AbortController()
     const refresh = async () => {
+      // An earlier status read must not overwrite a join or leave receipt.
+      const receipt = voiceReceipt.current
       try {
         const value = decodeChannelVoiceSession(await request<unknown>(
           `/api/channel-bindings/${encodeURIComponent(voiceBindingId)}/voice`,
           { signal: controller.signal },
         ))
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && receipt === voiceReceipt.current) {
           setVoiceSession(value)
           setVoiceError(null)
         }
       } catch (reason) {
-        if (!controller.signal.aborted) setVoiceError(reason instanceof Error
+        if (!controller.signal.aborted && receipt === voiceReceipt.current) setVoiceError(reason instanceof Error
           ? reason.message : 'Voice session status could not be refreshed.')
       }
     }
     // A join/leave (from a poll or a control) restarts polling at the new cadence.
-    pollWhileVisible(refresh, () => statusPollDelay({ active: voiceConnected, now: Date.now(),
+    voicePoll.current = pollWhileVisible(refresh, () => statusPollDelay({ active: voiceConnected, now: Date.now(),
       activeMs: CHANNEL_ACTIVE_POLL_MS, idleMs: CHANNEL_IDLE_POLL_MS }), controller.signal)
     return () => controller.abort()
   }, [active, bindingsActive, request, voiceBindingId, voiceConnected, voiceOwnerKey])
@@ -759,9 +779,19 @@ export function ChannelSettings({
   function saveAccount(event: FormEvent) {
     event.preventDefault()
     if (!draftPlugin || mutation) return
-    // Navigation belongs to this explicit submission, never its late receipt.
-    onSelectAccount()
+    // A shared rail can submit while a different settings form has unsaved changes.
+    // Do not send the creation until the owner accepts leaving that form.
+    onSelectAccount(createAccount)
+  }
+
+  function createAccount() {
+    if (!draftPlugin) return
     const draftGeneration = accountDraftGenerationRef.current
+    const detailGeneration = accountDetailGeneration.current
+    // Any prior detail draft was discarded through onSelectAccount. New edits
+    // made during creation keep their current account even after the response.
+    setCredentialValues({})
+    setFollowDraft(null)
     const submittedName = accountDraft.name
     let retainedNewerDraft = false
     const consumeSubmittedDraft = () => {
@@ -794,7 +824,8 @@ export function ChannelSettings({
         throw new Error(`Channel account creation for “${submittedName}” was acknowledged, but its returned account data is unavailable or invalid. Inspect the account list; do not repeat this creation.${consumed ? '' : ' Your newer account draft remains unsaved.'}`, { cause })
       }
       if (consumeSubmittedDraft()) {
-        if (accountsActiveRef.current) setSelectedAccountId(created.id)
+        if (!accountsActiveRef.current || accountDetailGeneration.current !== detailGeneration) return
+        setSelectedAccountId(created.id)
         const focusGeneration = accountDraftGenerationRef.current
         focusNextFrame(() => accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration
           ? document.getElementById('channel-account-toggle') : null)
@@ -848,12 +879,19 @@ export function ChannelSettings({
 
   function saveVoiceFollowTarget(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAccount || selectedAccount.type !== 'cloak') return
+    if (!selectedAccount || selectedAccount.type !== 'cloak' || !followEdited) return
     const userId = voiceFollowTargetUserId.trim() || null
     void mutate(async () => {
-      await request(
+      const response = await request<unknown>(
         `/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/voice-follow-target`,
         jsonRequest({ userId, expectedRevision: selectedAccount.revision }, 'PUT'))
+      const [saved] = decodeChannelAccounts([response])
+      if (!saved || saved.id !== selectedAccount.id || saved.type !== 'cloak'
+          || saved.voiceFollowTargetUserId !== userId || saved.revision !== selectedAccount.revision + 1)
+        throw new Error('The voice follow target could not be confirmed. Check the refreshed account before retrying.')
+      setAccounts(current => current.map(account =>
+        account.id === saved.id && account.revision <= saved.revision ? saved : account))
+      setFollowDraft(current => current === followDraft ? null : current)
     }, userId
       ? 'Cloak voice follow target saved.'
       : 'Cloak voice following stopped.')
@@ -904,7 +942,7 @@ export function ChannelSettings({
     }, false)
     bindingDraftEditedRef.current = false
     setShowBindingForm(true)
-    focusNextFrame(() => document.getElementById('channel-binding-name'))
+    focusNextFrame(() => document.getElementById('channel-binding-name') ?? document.getElementById('channel-binding-account'))
   }
 
   function openEditBinding(binding: ChannelBinding) {
@@ -949,7 +987,7 @@ export function ChannelSettings({
     }, false)
     bindingDraftEditedRef.current = false
     setShowBindingForm(true)
-    focusNextFrame(() => document.getElementById('channel-binding-name'))
+    focusNextFrame(() => document.getElementById('channel-binding-name') ?? document.getElementById('channel-binding-account'))
   }
 
   function closeBindingForm() {
@@ -1026,7 +1064,7 @@ export function ChannelSettings({
 
   function saveBinding(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAccount || bindingWriteUnconfirmed) return
+    if (!selectedAccount || !activeBindingKind || !canBind || !providerSelectionReady || providerCatalogLoading || bindingWriteUnconfirmed) return
     const editing = bindingEditRevision
     const editorGeneration = bindingEditorGenerationRef.current
     const draftGeneration = bindingDraftGenerationRef.current
@@ -1182,8 +1220,14 @@ export function ChannelSettings({
         `/api/channel-bindings/${encodeURIComponent(binding.id)}/voice/${operation}`,
         { method: 'POST' },
       ))
+      voiceReceipt.current++
       moved = value.movedFromAnotherAdministrator
       setVoiceSession(value)
+      setVoiceError(null)
+      if (operation === 'join' && !bindingVoiceJoined(value, binding))
+        throw new Error('The bot is not in this voice channel. Refresh bindings to check its connection.')
+      if (operation === 'leave' && bindingVoiceJoined(value, binding))
+        throw new Error('The bot is still in this voice channel. Refresh bindings to check its connection.')
     }, operation === 'join'
       ? 'Joined the voice channel.'
       : 'Left the voice channel.').then((done) => {
@@ -1206,27 +1250,31 @@ export function ChannelSettings({
     }, 'Fresh Harness conversation started. The previous transcript remains available in Chat.')
   }
 
+  const firstAccount = accounts.length === 0 && Boolean(draftPlugin)
   const toggleAccountForm = () => {
+    if (firstAccount) {
+      onSelectAccount(() => focusNextFrame(() => document.getElementById('channel-account-name')))
+      return
+    }
     const opening = !showAccountForm
     setShowAccountForm(opening)
     focusNextFrame(() => document.getElementById(opening ? 'channel-account-name' : 'channel-account-toggle'))
   }
 
+  const createForm = draftPlugin && <form className={workspaceClasses.form} onChangeCapture={() => { accountDraftGenerationRef.current += 1 }} onSubmit={saveAccount}>
+    <label><span>Name</span><input id="channel-account-name" maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
+    <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
+    <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
+    <button disabled={mutation} type="submit">Create account</button>
+  </form>
   const accountRail = <>
     {!bindingsActive && <>
-    <button aria-controls="channel-account-panel" aria-expanded={showAccountForm} className="rail-action" disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={toggleAccountForm} type="button">
+    <button aria-controls={firstAccount ? undefined : 'channel-account-panel'} aria-expanded={firstAccount ? undefined : showAccountForm} className="rail-action" disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={toggleAccountForm} type="button">
       <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add account</strong><small>Connect an adapter identity</small></span>
-      <span className="row-arrow" aria-hidden="true">{showAccountForm ? '−' : '›'}</span>
+      <span className="row-arrow" aria-hidden="true">{!firstAccount && showAccountForm ? '−' : '›'}</span>
     </button>
-    <div className="rail-form" hidden={!showAccountForm} id="channel-account-panel">
-      {draftPlugin && <form className={workspaceClasses.form} onChangeCapture={() => { accountDraftGenerationRef.current += 1 }} onSubmit={saveAccount}>
-        <label><span>Name</span><input id="channel-account-name" maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
-        <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
-        <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
-        <button disabled={mutation} type="submit">Create account</button>
-      </form>}
-    </div>
+    {!firstAccount && <div className="rail-form" hidden={!showAccountForm} id="channel-account-panel">{createForm}</div>}
     </>}
     <div className="provider-rail-list settings-registry-list" aria-busy={loading}>
       {loading && accounts.length === 0 && <p className="muted" role="status">Loading channel accounts…</p>}
@@ -1234,8 +1282,8 @@ export function ChannelSettings({
         return <article className={`provider-rail-card channel-account-card ${account.id === selectedAccountId ? 'selected' : ''}`} key={account.id}>
           <div className="channel-account-card-heading">
             <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className="provider-card-select" disabled={mutation} onClick={() => {
-              const select = () => { setSelectedAccountId(account.id); onSelectAccount() }
-              if (account.id === selectedAccountId) select()
+              const select = () => onSelectAccount(() => setSelectedAccountId(account.id))
+              if (account.id === selectedAccountId) { if (!accountsActive) select() }
               else confirmBindingSwitch(select)
             }} type="button">
               <span><strong>{account.name}</strong><small>{plugins.find((plugin) => plugin.type === account.type)?.displayName ?? account.type} · {authenticationLabels[account.authenticationState]}</small></span>
@@ -1296,7 +1344,7 @@ export function ChannelSettings({
     ? accounts.length === 0
       ? <>Add an account in <a href={viewRouteHash('settings', 'channels')}>Settings → Channels</a> first.</>
       : agentListState === 'loading' ? 'Loading agents…'
-      : agentListState === 'failed' ? 'The agent list could not be loaded. Check the connection and reload the page.'
+      : agentListState === 'failed' ? 'The agent list could not be loaded. Check your connection and choose Retry loading agents.'
       : <>Create an agent in <a href={viewRouteHash('agents')}>Agents</a> first.</>
     : null
   const bindingRail = <>
@@ -1305,8 +1353,8 @@ export function ChannelSettings({
       onClick={() => confirmBindingSwitch(openNewBinding)} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
     {bindingPrerequisite && <p className="muted setup-hint" id="binding-prerequisite">{bindingPrerequisite}</p>}
-    <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
-      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, agent, channel or status" /></div>
+    {(bindings.length > 0 || bindingQuery) && <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
+      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, agent, channel or status" /></div>}
     <div className={workspaceClasses.list} aria-label="Channel bindings" aria-busy={loading}>
       {loading && bindings.length === 0 && <p className="muted" role="status">Loading bindings…</p>}
       {filteredBindings.map((binding) => <button key={binding.id} type="button" className={workspaceClasses.row}
@@ -1319,7 +1367,11 @@ export function ChannelSettings({
   </>
   const rail = bindingsActive ? bindingRail : accountRail
 
-  const actions = bindingsActive ? <button type="button" disabled={loading || mutation} onClick={() => void load()}>Refresh bindings</button> : selectedAccount ? <>
+  const actions = bindingsActive ? <button type="button" disabled={loading || mutation} onClick={() => {
+    void runtimePoll.current?.refreshNow()
+    void voicePoll.current?.refreshNow()
+    void load()
+  }}>Refresh bindings</button> : selectedAccount ? <>
     <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !selectedAccount.enabled && !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
     <ConfirmButton key={selectedAccount.id} className="danger" confirmLabel="Confirm delete" disabled={mutation} label={`Delete ${selectedAccount.name}`}
       message={`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`}
@@ -1331,17 +1383,25 @@ export function ChannelSettings({
     {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
   </>
   const detail = <>
-    {loading && !selectedAccount && <WorkspaceEmptyState description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
-    {!selectedAccount && !loading && !error && <WorkspaceEmptyState
+    {loading && !selectedAccount && !(accountsActive && firstAccount) && <WorkspaceEmptyState description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
+    {accountsActive && firstAccount && <section className={workspaceClasses.surface} aria-labelledby="first-channel-account-title">
+      <WorkspaceSurfaceHeader headingLevel="h3" title="Add your first channel account" titleId="first-channel-account-title"
+        description="Choose an adapter and name this account. After you connect and enable it, use Channel Bindings to choose which agent can reply and who may talk to it." />
+      {createForm}
+    </section>}
+    {!selectedAccount && !loading && !error && !(accountsActive && firstAccount) && <WorkspaceEmptyState
       description={bindingsActive ? bindingPrerequisite ?? 'Choose a binding or select Add binding from the list.'
-        : 'Channel traffic remains denied until an account and exact routing binding are configured.'}
+        : plugins.length ? 'Select an account to manage its connection.' : 'No channel adapters are installed.'}
       headingLevel="h3" title={bindingsActive && accounts.length === 0 ? 'Connect a channel account' : 'No channel account selected'} />}
     {selectedAccount && <section aria-label={`${selectedAccount.name} ${bindingsActive ? 'channel bindings' : 'channel account settings'}`} className="channel-settings-selected-account channels-body">
           {!bindingsActive && <>
           {supportsAuthentication && <section aria-labelledby="channel-auth-title" className={`${workspaceClasses.surface} channel-auth-card`}>
             <WorkspaceSurfaceHeader description="Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them." headingLevel="h3" title="Authentication" titleId="channel-auth-title" />
             {credentialFields.length > 0 && <form className={workspaceClasses.form} onSubmit={configureAuthentication}>
-              <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
+              <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => {
+                accountDetailGeneration.current++
+                setCredentialValues({ ...credentialValues, [key]: value })
+              }} />
               {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
               <div className={workspaceClasses.toolbar}>
                 {selectedAccount.authenticationState === 'authenticated' && <ConfirmButton key={selectedAccount.id} className="danger" confirmLabel="Confirm clear" disabled={mutation}
@@ -1355,17 +1415,18 @@ export function ChannelSettings({
           {selectedAccount.type === 'cloak' && <section aria-labelledby="channel-voice-follow-title" className={`${workspaceClasses.surface} channel-voice-follow-card`}>
             <WorkspaceSurfaceHeader description="When this Cloak user enters a voice channel that has an enabled binding, the bot joins it too." headingLevel="h3" title="Voice follow target" titleId="channel-voice-follow-title" />
             <form className={workspaceClasses.form} onSubmit={saveVoiceFollowTarget}>
-              <label><span id="channel-voice-follow-label">Cloak user ID</span><input aria-describedby="channel-voice-follow-help" aria-labelledby="channel-voice-follow-label" maxLength={500} placeholder="cloak-user-id" value={voiceFollowTargetUserId} onChange={(event) => setVoiceFollowTargetUserId(event.target.value)} /><small id="channel-voice-follow-help">One Cloak user ID; leave empty to stop following. The bot follows this person only into voice channels that have an enabled binding. Following does not let them talk to the agent: each binding’s allowed speakers decide that.</small></label>
+              <label><span id="channel-voice-follow-label">Cloak user ID</span><input aria-describedby="channel-voice-follow-help" aria-labelledby="channel-voice-follow-label" maxLength={500} placeholder="cloak-user-id" value={voiceFollowTargetUserId} onChange={(event) => editFollowTarget(event.target.value)} /><small id="channel-voice-follow-help">One Cloak user ID; leave empty to stop following. The bot follows this person only into voice channels that have an enabled binding. Following does not let them talk to the agent: each binding’s allowed speakers decide that.</small></label>
+              {followEdited && <p className="muted">The change to this target is unsaved.</p>}
               {followTargetName && <p className="muted">Following <strong>{followTargetName}</strong>.</p>}
               {followServers.length > 0 && selectedAccount.enabled && accountAuthenticationReady(selectedAccount) && <>
                 {followServers.length > 1 && <label><span>Server to search</span><select aria-label="Server to search" value={followScope} onChange={(event) => setVoiceFollowScope(event.target.value)}>{followServers.map((server) => <option key={server.scopeId} value={server.scopeId}>{server.label}</option>)}</select></label>}
                 <ChannelMemberSearch accountId={selectedAccount.id} accountRevision={selectedAccount.revision} scopeId={followScope} disabled={mutation}
-                  active={accountsActive} request={request} onSelect={(user) => setVoiceFollowTargetUserId(user.nativeUserId)}
+                  active={accountsActive} request={request} onSelect={(user) => editFollowTarget(user.nativeUserId)}
                   action={{ label: 'Choose', done: (name) => `${name} chosen. Save target to follow them.`,
                     description: 'Find the person by the start of their username, display name or nickname instead of pasting an ID.' }} />
               </>}
               <div className={workspaceClasses.toolbar}>
-                <button disabled={mutation || voiceFollowTargetUserId.trim() === (selectedAccount.voiceFollowTargetUserId ?? '')} type="submit">{voiceFollowTargetUserId.trim() || !selectedAccount.voiceFollowTargetUserId ? 'Save target' : 'Stop following'}</button>
+                <button disabled={mutation || !followEdited} type="submit">{voiceFollowTargetUserId.trim() || !selectedAccount.voiceFollowTargetUserId ? 'Save target' : 'Stop following'}</button>
               </div>
             </form>
           </section>}
@@ -1409,24 +1470,29 @@ export function ChannelSettings({
               : eligibleProviders.length === 0
                 ? <p className="muted">Configure and enable a <a href={viewRouteHash('settings', 'connections')}>chat-capable provider</a> before adding routing.</p>
                 : !canBind && <p className="muted">This adapter cannot accept inbound conversation bindings.</p>}
+            {runtimeError && selectedAccount.enabled && <p className="error" role="status">The connection status could not be refreshed. Choose Refresh bindings to try again. {runtimeError}</p>}
             {runtime && runtime.status !== 'ready' && selectedAccount.enabled && <p className="error" role="status"><span>The “{selectedAccount.name}” account is not connected ({runtime.status}), so its bindings receive and send nothing until it is. See <a href={viewRouteHash('settings', 'channels')}>Settings → Channels</a>.</span></p>}
             {runtime?.lastError && <p className="error" role="status">{selectedAccount.name}: {runtime.lastError}</p>}
             <div hidden={!showBindingForm} id="channel-binding-panel">
-            {bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
-              <label><span>Channel account</span><select aria-label="Channel account" disabled={mutation || editingBindingId !== null} value={selectedAccountId ?? ''} onChange={(event) => {
+            <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
+              <label><span>Channel account</span><select aria-label="Channel account" id="channel-binding-account" disabled={mutation || editingBindingId !== null} value={selectedAccountId ?? ''} onChange={(event) => {
                 const accountId = event.target.value
                 confirmBindingSwitch(() => {
                   setPendingNewBinding(true)
                   setSelectedAccountId(accountId)
                 })
               }}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
+              {bindingPresentation && activeBindingKind && <>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value, displayNameFromDirectory: false })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
               {bindingDraft.channelMode === 'text' && <label><span>Project</span><select aria-describedby="channel-binding-project-help" aria-label="Project" value={bindingDraft.projectId} onChange={(event) => setBindingProject(event.target.value)}><option value="">No project (conversation binding)</option>{bindingDraft.projectId && !projects.some((project) => project.id === bindingDraft.projectId) && <option value={bindingDraft.projectId}>{bindings.find((binding) => binding.id === editingBindingId)?.projectName ?? 'Saved project'} (unavailable)</option>}{projects.map((project) => <option disabled={!project.ready} key={project.id} value={project.id}>{project.name}{project.ready ? '' : ' (being created)'}</option>)}</select><small id="channel-binding-project-help">{projectsError ? `Projects could not be loaded (${projectsError}); the list may be incomplete. ` : ''}{bindingDraft.projectId ? bindingDraft.routingMode === 'subconversation' ? 'Coding binding: each forum post is a coding conversation of this project with its own branch and worktree. Allowed users can use /plan, /build, /undo and /pr.' : 'Coding binding: the channel is one coding conversation of this project on its own branch; /new starts a fresh branch from the default branch. Allowed users can use /plan, /build, /undo and /pr.' : 'Choose a project to make this a coding binding. Changing the project later starts fresh conversations; earlier branches are kept.'}</small></label>}
               <label><span>Agent</span><select aria-describedby="channel-binding-agent-help" aria-label="Agent" required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small id="channel-binding-agent-help">Changing the agent later starts a fresh conversation with the new agent.</small></label>
-              <label><span>Provider</span><select aria-describedby={providerCatalogError ? 'channel-binding-provider-help channel-binding-provider-error' : 'channel-binding-provider-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Provider" required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small id="channel-binding-provider-help">{bindingDraft.routingMode === 'subconversation' ? 'The provider new forum posts start with. Existing posts keep their own selection.' : 'The provider this channel’s conversation uses.'}</small></label>
+              <label><span>Provider</span><select aria-describedby={providerCatalogError ? 'channel-binding-provider-help channel-binding-provider-error' : 'channel-binding-provider-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Provider" id="channel-binding-provider" required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small id="channel-binding-provider-help">{bindingDraft.routingMode === 'subconversation' ? 'The provider new forum posts start with. Existing posts keep their own selection.' : 'The provider this channel’s conversation uses.'}</small></label>
               <label><span>Model</span><select aria-describedby={providerCatalogError ? 'channel-binding-model-help channel-binding-provider-error' : 'channel-binding-model-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Model" disabled={providerCatalogLoading || providerCatalog?.availability !== 'available'} required value={bindingDraft.model} onChange={(event) => setBindingModel(event.target.value)}>{bindingDraft.model && !selectedProviderModel && <option value={bindingDraft.model}>{bindingDraft.model}{providerCatalogLoading ? ' (loading…)' : ' (unavailable)'}</option>}{providerCatalog?.availability === 'available' && providerCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select><small id="channel-binding-model-help">/model in the channel changes it later.</small></label>
               <label><span>Thinking</span><select aria-describedby="channel-binding-thinking-help" aria-label="Thinking" disabled={providerCatalogLoading || !selectedProviderModel || selectedReasoningEfforts === null || selectedReasoningEfforts.length === 0} value={bindingDraft.reasoningEffort ?? ''} onChange={(event) => setBindingDraft({ ...bindingDraft, reasoningEffort: event.target.value || null })}>{selectedReasoningEfforts === null ? <option value="">Effort selection unavailable</option> : <option value="">Provider default</option>}{bindingDraft.reasoningEffort !== null && !selectedReasoningEfforts?.includes(bindingDraft.reasoningEffort) && <option value={bindingDraft.reasoningEffort}>{bindingDraft.reasoningEffort} (unavailable)</option>}{selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select><small id="channel-binding-thinking-help">{bindingDraft.routingMode === 'subconversation' ? 'The thinking level new forum posts start with; /think changes only the post it is sent in.' : '/think in the channel changes it later. A fresh conversation (/new) keeps the provider, model and thinking level in use.'}</small></label>
-              {providerCatalogError && <p className="error channel-provider-selection-error" id="channel-binding-provider-error" role="alert">{providerCatalogError}</p>}
+              {providerCatalogError && <div className="error channel-provider-selection-error" role="alert">
+                <span id="channel-binding-provider-error">{providerCatalogError}</span>
+                <button type="button" onClick={() => { document.getElementById('channel-binding-provider')?.focus(); setCatalogAttempt(value => value + 1) }}>Retry models</button>
+              </div>}
               <label><span>Conversation type</span><select aria-describedby="channel-binding-kind-help" aria-label="Conversation type" value={bindingDraft.conversationKind} onChange={(event) => setBindingConversationKind(event.target.value as 'direct' | 'group')}>{supportedKinds.map((kind) => <option key={kind} value={kind}>{bindingPresentation[kind]?.label ?? kind}</option>)}</select><small id="channel-binding-kind-help">{activeBindingKind.helpText}</small></label>
               {bindingDraft.conversationKind === 'group' && !bindingPresentation.discoverTopology && (supportsSubconversations || supportsVoice) && <label><span>Channel format</span><select aria-describedby="channel-binding-format-help" aria-label="Channel format" value={bindingDraft.channelMode === 'voice' ? 'voice' : bindingDraft.routingMode === 'subconversation' ? 'forum' : 'text'} onChange={(event) => setChannelFormat(event.target.value as 'text' | 'forum' | 'voice')}>{supportsTextForActiveKind && <option value="text">Text channel — one conversation</option>}{supportsSubconversations && <option value="forum">{activeBindingKind.subconversations!.label}</option>}{supportsVoice && <option value="voice">Voice channel — full duplex</option>}</select><small id="channel-binding-format-help">{bindingDraft.channelMode === 'voice' ? 'The bot joins this voice channel, listens to the allowed speakers and answers aloud.' : bindingDraft.routingMode === 'subconversation' ? activeBindingKind.subconversations!.helpText : 'All allowed messages in this channel share one active Harness conversation.'}</small></label>}
               {activeBindingKind.scopeId && <label><span>{bindingFieldLabel(activeBindingKind.scopeId)}</span><input aria-describedby="channel-binding-scope-help" aria-label={bindingFieldLabel(activeBindingKind.scopeId)} maxLength={500} placeholder={activeBindingKind.scopeId.placeholder ?? undefined} required={activeBindingKind.scopeId.required} value={bindingDraft.nativeScopeId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeScopeId: event.target.value, nativeConversationId: '', nativeThreadId: '' })} /><small id="channel-binding-scope-help">{activeBindingKind.scopeId.helpText}</small></label>}
@@ -1455,8 +1521,9 @@ export function ChannelSettings({
               <BindingToolsField key={editingBindingId ?? selectedAccountId} disabled={bindingDraft.disabledTools} error={toolCatalogError} onChange={(disabledTools) => setBindingDraft({ ...bindingDraft, disabledTools })} retry={() => setToolCatalogAttempt((attempt) => attempt + 1)} tools={toolCatalog} />
               <BindingActiveMemoryField activeMemory={bindingDraft.activeMemory} allowMemoryLookups={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && bindingDraft.allowMemoryLookups} disabledTools={bindingDraft.disabledTools} multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(value) => setBindingDraft({ ...bindingDraft, ...value })} summarize={bindingDraft.activeMemorySummarize} />
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Binding enabled</span></label>
-              <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
-            </form>}
+              </>}
+              <div className={workspaceClasses.toolbar}><button disabled={!activeBindingKind || !canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
+            </form>
             </div>
             <div className="channel-binding-list">
               {(selectedBinding && selectedBinding.accountId === selectedAccountId ? [selectedBinding] : []).map((binding) => {
@@ -1472,7 +1539,10 @@ export function ChannelSettings({
                     {binding.channelMode === 'voice' && (bindingVoiceJoined(voiceSession, binding)
                       ? <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave voice</button>
                       : <button disabled={mutation || !binding.enabled || !binding.nativeAvailable || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>)}
-                    <button aria-label={`Edit ${binding.displayName}`} disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
+                    <button aria-label={showBindingForm ? 'Back to editor' : `Edit ${binding.displayName}`} disabled={mutation} onClick={() => {
+                      if (showBindingForm) document.getElementById('channel-binding-name')?.focus()
+                      else openEditBinding(binding)
+                    }} type="button">{showBindingForm ? 'Back to editor' : 'Edit'}</button>
                     <ConfirmButton className="danger" confirmLabel="Confirm remove" disabled={mutation} label={`Remove ${binding.displayName}`}
                       message={`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`}
                       onConfirm={() => deleteBinding(binding)}>Remove</ConfirmButton>

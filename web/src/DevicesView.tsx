@@ -217,7 +217,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         eyebrow={sshPane ? 'SSH' : voicePane ? 'Voice' : 'Devices'}
         title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : voicePane ? voicePaneTitle(voicePane, voice.devices) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
         titleId="devices-content-title"
-        meta={pane.kind === 'list' ? devices.length ? 'Computers running the Harness companion. Select a device name for details.' : 'Companion computers, separate from SSH hosts and voice satellites.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
+        meta={pane.kind === 'list' ? devices.length ? 'Computers running the Harness companion. Select a device name for details.' : 'Computers running the Harness companion.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
         {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setFormDirty} state={ssh} />}
@@ -228,15 +228,24 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
           {!list && !listError && <p className="muted" role="status">Loading devices…</p>}
-          {list && devices.length === 0 && support?.available && (support.targets.length > 0
-            ? <WorkspaceEmptyState description="Install the companion to let Harness run tools on a computer." headingLevel="h3" title="No devices registered">
-              <button type="button" onClick={showSetup}>Add device</button>
+          {list && devices.length === 0 && <>
+            {support?.available && !support.targets.length && <p className="muted" role="status">{support.payloadProblem || 'This Harness carries no companion packages.'}</p>}
+            <WorkspaceEmptyState headingLevel="h3"
+              title={support?.available && support.targets.length ? 'No devices registered' : 'Other connections'}
+              description={support?.available && support.targets.length
+                ? 'Install the companion to run tools on a computer. SSH hosts and voice satellites work separately.'
+                : 'SSH hosts and voice satellites do not need a companion.'}>
+              <div className="devices-empty-actions">
+                {support?.available && support.targets.length > 0 && <button type="button" onClick={showSetup}>Add device</button>}
+                <button className="secondary-button" type="button" onClick={() => setPane({ kind: 'ssh-keys' })}>Manage SSH keys</button>
+                <button className="secondary-button" type="button" onClick={() => setPane({ kind: 'voice-list' })}>Manage voice satellites</button>
+              </div>
             </WorkspaceEmptyState>
-            : <p className="muted" role="status">{support.payloadProblem || 'This Harness carries no companion packages.'}</p>)}
+          </>}
           {devices.length > 0 && <DeviceTable devices={devices} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />}
         </>}
         {pane.kind === 'device' && (shownDevice
-          ? <DeviceDetails device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
+          ? <DeviceDetails key={shownDevice.id} device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
         {pane.kind === 'add' && <AddDevice
           now={now}
@@ -346,7 +355,7 @@ function DeviceDetails({ device, now, support, remove, removing, request, openCo
         <div><dt>Platform</dt><dd>{platformLabel(device.platform, device.architecture)}{device.osVersion ? ` · ${device.osVersion}` : ''}</dd></div>
         <div><dt>Registered</dt><dd>{when(device.registeredAt)}</dd></div>
         <div><dt>Companion</dt><dd>{updateLabel(device)}</dd></div>
-        <div><dt>Agent</dt><dd>{device.agentStopped ? 'Stopped by a person on that computer' : 'Accepting work'}</dd></div>
+        <div><dt>Agent</dt><dd>{device.agentStopped ? 'Stopped by a person on that computer' : device.online ? 'Accepting work' : 'Offline'}</dd></div>
         <div><dt>Desktop</dt><dd>{device.desktop ? `${device.desktop.ready ? 'Ready' : 'Not ready'}${device.desktop.backend ? ` · ${device.desktop.backend}` : ''}${device.desktop.reason ? ` · ${device.desktop.reason}` : ''}` : 'Reported while online'}</dd></div>
         <div><dt>Capabilities</dt><dd>{device.capabilities.length > 0 ? device.capabilities.join(', ') : 'Reported while online'}</dd></div>
       </dl>

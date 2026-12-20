@@ -123,7 +123,7 @@ export function useMcpArgumentMenu({ catalog, conversationId, draft, caret, enab
   const completion = useMcpCompletion(conversationId, body, request)
   const offered = body !== null
   const values = offered ? completion.values : []
-  const listKey = offered ? JSON.stringify([body.argument, completion.values]) : null
+  const listKey = offered ? JSON.stringify([conversationId, body, completion.values]) : null
   const cursor = useSuggestionCursor(listKey, values.length)
 
   const choose = (index: number) => {

@@ -290,12 +290,14 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   }, [conversationId, snapshotKey, revision, storageRecoveries, stateAttempt, treeReadable])
 
   const upstreamConfigured = upstream?.configured === true
+  const published = useRef(0)
   const readPullRequest = useCallback(async (id: string, signal: AbortSignal) => {
+    const generation = published.current
     try {
       const value = decodePullRequestRead(await api<unknown>(codingPaths.pullRequest(id), { signal }), id)
-      if (!signal.aborted) setPullRequest({ conversationId: id, value, error: null })
+      if (!signal.aborted && generation === published.current) setPullRequest({ conversationId: id, value, error: null })
     } catch (failure) {
-      if (signal.aborted) return
+      if (signal.aborted || generation !== published.current) return
       storageRef.current.report(failure)
       setPullRequest(current => ({ conversationId: id, value: current?.conversationId === id ? current.value : null,
         error: failureText(failure, 'The pull request could not be read.') }))
@@ -434,6 +436,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
       const opened = decodePullRequestOpened(await api<unknown>(codingPaths.pullRequest(conversationId),
         jsonRequest({ conversationUrl })), conversationId)
       if (conversationRef.current !== conversationId) return false
+      // Do not let an older poll restore the pre-push state or its errors.
+      published.current += 1
       setPullRequest({ conversationId, value: opened.pullRequest, error: null })
       setAction(null)
       return true

@@ -43,6 +43,7 @@ export function DesktopNotificationsCard() {
     try { return readPushPreferences(storage) } catch { return defaultPushPreferences }
   })
   const [state, setState] = useState<PushUiState>('checking')
+  const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   /** The status is a failed test: an error to read, with notifications still enabled. */
@@ -53,30 +54,32 @@ export function DesktopNotificationsCard() {
   const keepFocus = () => rememberFocus(() => card.current?.querySelector<HTMLElement>('button:not(:disabled)') ?? card.current)
 
   useEffect(() => {
-    let stopped = false
-    api<unknown>('/api/push/configuration')
-      .then(async (value) => {
-        if (stopped) return
-        let decoded: PushConfiguration
-        try {
-          decoded = decodePushConfiguration(value)
-        } catch (error) {
-          setState('error')
-          setStatus(error instanceof Error ? error.message : 'Desktop notification configuration is invalid.')
-          return
-        }
+    const controller = new AbortController()
+    const { signal } = controller
+    async function inspect() {
+      try {
+        const decoded = decodePushConfiguration(await api<unknown>('/api/push/configuration', { signal }))
+        if (signal.aborted) return
+        const inspected = await inspectPushState(decoded, storage)
+        if (signal.aborted) return
         setConfiguration(decoded)
-        try {
-          const inspected = await inspectPushState(decoded, storage)
-          if (!stopped) setState(inspected)
-        } catch {
-          if (!stopped) setState('error')
-        }
-      })
-      .catch(() => { if (!stopped) setState('unavailable') })
-    return () => { stopped = true }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- Inspected once per mount; a preference edit saves by itself.
-  }, [])
+        setState(inspected)
+      } catch (failure) {
+        if (signal.aborted) return
+        setState('error')
+        setStatus(failureText(failure, 'Desktop notification settings could not be checked.'))
+      }
+    }
+    void inspect()
+    return () => controller.abort()
+  }, [attempt, storage])
+
+  function retry() {
+    setStatus(null)
+    setTestFailed(false)
+    setState('checking')
+    setAttempt(value => value + 1)
+  }
 
   async function enable() {
     if (!configuration || busy) return
@@ -161,12 +164,13 @@ export function DesktopNotificationsCard() {
     <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
     <div>
       <strong>{state === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
+      {state === 'checking' && <p role="status">Checking notification settings…</p>}
       <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder{configuration ? ` after ${reminderDelayText(configuration.reminderSeconds)}` : ''}. A notification only says there is something to review: opening Harness shows what, after you sign in.</p>
       {state === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
       {state === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
-      {status && <p className={state === 'error' || testFailed ? 'error' : 'workspace-success'} role="status">{status}</p>}
+      {status && <p className={state === 'error' || state === 'denied' || testFailed ? 'error' : 'workspace-success'} role="status">{status}</p>}
     </div>
-    <fieldset disabled={busy || state === 'unavailable' || state === 'denied'}>
+    <fieldset disabled={busy || state !== 'enabled' && state !== 'disabled'}>
       <legend>Notify me when</legend>
       <label><input checked={preferences.notifyNeedsInput} onChange={(event) => void save({ ...preferences, notifyNeedsInput: event.target.checked })} type="checkbox" /> An agent needs input, including the one-time reminder</label>
       <label><input checked={preferences.notifyTurnCompleted} onChange={(event) => void save({ ...preferences, notifyTurnCompleted: event.target.checked })} type="checkbox" /> A turn completes</label>
@@ -177,6 +181,8 @@ export function DesktopNotificationsCard() {
         <button className="secondary-button" disabled={busy} onClick={() => void test()} type="button">Send test notification</button>
         <button disabled={busy} onClick={() => void disable()} type="button">{busy ? 'Working…' : 'Disable desktop notifications'}</button>
       </div>
-      : <button className="primary-button" disabled={busy || state === 'checking' || state === 'unavailable' || state === 'denied'} onClick={() => void enable()} type="button">{busy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
+      : state === 'disabled'
+        ? <button className="primary-button" disabled={busy} onClick={() => void enable()} type="button">{busy ? 'Enabling…' : 'Enable desktop notifications'}</button>
+        : <button className="secondary-button" disabled={busy || state === 'checking'} onClick={retry} type="button">Check notification settings again</button>}
   </section>
 }

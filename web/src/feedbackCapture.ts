@@ -5,8 +5,10 @@
 import { MAX_SCREENSHOT_BYTES } from './feedback.ts'
 
 const SVG_MARK = 'data-feedback-svg'
-/** Elements never drawn: the screen-reader-only copies and the skip links that are visible only while focused. */
-const HIDDEN_SELECTOR = '.visually-hidden, .skip-link:not(:focus)'
+// html2canvas 1.4.1 can paint collapsed content, including field values, over the visible UI.
+// Only the first direct summary of a closed disclosure is visible. Skip the other subtrees
+// during cloning, even when the first summary itself is visually hidden.
+const HIDDEN_SELECTOR = '.visually-hidden, .skip-link:not(:focus), details:not([open]) > :not(summary:first-of-type)'
 
 export type CapturedScreenshot = { blob: Blob; width: number; height: number }
 
@@ -96,6 +98,12 @@ export async function captureViewport(exclude: Element): Promise<CapturedScreens
       backgroundColor: getComputedStyle(document.body).backgroundColor,
       ignoreElements: (element) => element === exclude || element.matches(HIDDEN_SELECTOR),
       onclone: (clone) => {
+        // ignoreElements does not visit bare text nodes. Remove those in the clone only.
+        for (const disclosure of clone.querySelectorAll('details:not([open])')) {
+          for (const node of Array.from(disclosure.childNodes)) {
+            if (node.nodeType === Node.TEXT_NODE) node.remove()
+          }
+        }
         for (const copy of Array.from(clone.querySelectorAll(`svg[${SVG_MARK}]`))) {
           const original = originals[Number(copy.getAttribute(SVG_MARK))]
           const painted = original && paintSvg(original, clone, scale)

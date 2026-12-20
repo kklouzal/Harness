@@ -53,7 +53,7 @@ type ChatTranscriptProps = {
   /** Reads tool output when a row listed without it opens; stable for the conversation's lifetime. */
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
-  dismissQuestion: (executionId: string) => void
+  dismissQuestion: ((executionId: string) => Promise<void>) | undefined
   /** A one-step answer for one question (Coding mode's Switch to Build); memoized by the owner. */
   questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
@@ -110,6 +110,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
         <UserQuestionCard
+          key={questionTool.id}
           action={questionAction}
           contextLabel={usage}
           interaction={questionTool.id === activeQuestionId

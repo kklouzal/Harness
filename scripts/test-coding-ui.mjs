@@ -724,6 +724,11 @@ async function route(state, request) {
       state.checkpoints[id].unshift(item)
       return json({ status: 'saved', checkpoint: item, note: null })
     }
+    if (tail === 'checkpoints' && state.pageCheckpoints) {
+      if (!url.searchParams.has('before')) return json({ checkpoints: state.checkpoints[id].slice(0, 3), more: true })
+      if (state.pageCheckpoints === 'fail') return json({ error: 'Earlier checkpoints unavailable.' }, 503)
+      return json({ checkpoints: state.checkpoints[id].slice(3), more: false })
+    }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
       const checkpointId = tail.split('/')[1]
@@ -733,6 +738,13 @@ async function route(state, request) {
       const base = item.kind === 'turn' || item.kind === 'milestone' ? 'parent' : previous ? 'previous' : 'none'
       return json({ checkpoint: item, base, from: base === 'previous' ? previous.id : null,
         fromCommit: base === 'parent' ? sha('f') : base === 'previous' ? previous.commit : null, diff: patch, truncated: false })
+    }
+    if (tail === 'diff' && state.cutPatch) {
+      const split = patch.indexOf('diff --git a/old.txt')
+      if (url.searchParams.get('path') === 'old.txt') return json({ from: sha('a'), filesChanged: 1, insertions: 0, deletions: 1,
+        diff: patch.slice(split), truncated: false, omittedFiles: [] })
+      return json({ from: sha('a'), filesChanged: 3, insertions: 4, deletions: 2,
+        diff: patch.slice(0, split), truncated: true, omittedFiles: [] })
     }
     if (tail === 'diff') return json(url.searchParams.get('base') === 'head'
       ? { from: sha('6'), filesChanged: 0, insertions: 0, deletions: 0, diff: '', truncated: false, omittedFiles: [] }
@@ -1068,10 +1080,27 @@ try {
       await emitState(c2, agentB)
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
     })
+    await check('Go to restores each mode’s conversation even when the agents differ', async () => {
+      const palette = page.getByRole('dialog', { name: 'Go to' })
+      const chooseMode = async name => {
+        await page.keyboard.press('Control+k')
+        await palette.getByRole('group', { name: 'Views' }).getByRole('option', { name, exact: true }).click()
+        await palette.waitFor({ state: 'detached' })
+      }
+      await chooseMode('Chat')
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      await emitState(plain, agentA)
+      assert.deepEqual(await liveStreams(), [plain])
+      await chooseMode('Coding')
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      assert.deepEqual(await liveStreams(), [c2])
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+    })
     await check('a conversation created in Chat mode leaves the Coding selection alone', async () => {
       await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
-      await rail.getByText('New conversation', { exact: true }).click()
+      await rail.locator('summary[aria-label="New conversation options"]').click()
       await rail.locator('.create-form').getByLabel('Title').fill('Notes')
       await rail.locator('.create-form').getByRole('button', { name: 'Create conversation' }).click()
       await title.filter({ hasText: 'Notes' }).waitFor()
@@ -1436,6 +1465,14 @@ try {
       assert.equal(await name.getAttribute('maxlength'), '200')
       state.milestoneNothing = true
       await name.fill('  Parser works  ')
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await name.inputValue(), '  Parser works  ', 'checking terminals preserves the milestone draft')
+      await inspector.getByRole('button', { name: 'Collapse the coding inspector' }).click()
+      await inspector.getByRole('button', { name: /open the coding inspector/ }).click()
+      assert.equal(await name.inputValue(), '  Parser works  ', 'collapsing preserves the milestone draft')
+      assert.deepEqual(saves(), [], 'returning to the form never submits it')
       await name.press('Enter')
       await inspector.getByRole('status').filter({ hasText: 'Nothing changed since the last commit. There is nothing to save.' }).waitFor()
       assert.equal(await name.inputValue(), '  Parser works  ')
@@ -1472,12 +1509,22 @@ try {
       assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body), [{ checkpointId: uuid(107), scope: 'files' }])
     })
     await check('in Plan mode the milestone control is disabled and says what to do', async () => {
+      await name.fill('Keep this name on the current branch only')
       await bar.getByRole('button', { name: 'Plan', exact: true }).click()
       await bar.getByRole('alert').getByRole('button', { name: 'Cancel 1 job and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').waitFor()
       assert.equal(await name.isDisabled(), true)
       assert.equal(await name.getAttribute('aria-describedby'), await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').getAttribute('id'))
+      assert.equal(saves().length, 2)
+    })
+    await check('a different conversation never inherits the previous milestone name', async () => {
+      assert.equal(await name.inputValue(), 'Keep this name on the current branch only')
+      await page.locator('.project-rail .coding-row', { hasText: 'Explore the parser' }).click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await name.inputValue(), '')
       assert.equal(saves().length, 2)
     })
     await check('milestone: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
@@ -1555,6 +1602,31 @@ try {
       await inspector.getByText('Nothing changed since the latest turn commit.').waitFor()
       assert.ok(state.requests.some(r => r.path === `/api/conversations/${c1}/diff` && r.search.includes('base=head')))
     })
+    await check('refreshing a truncated worktree diff invalidates separately loaded files', async () => {
+      state.cutPatch = true
+      try {
+        await inspector.getByRole('button', { name: 'Since main', exact: true }).click()
+        const load = inspector.getByRole('button', { name: 'Load diff', exact: true })
+        await load.click()
+        const old = inspector.locator('.diff-file > summary', { hasText: 'old.txt' })
+        await old.waitFor()
+        await inspector.getByRole('button', { name: 'Refresh changes' }).click()
+        await load.waitFor()
+        assert.equal(await old.count(), 0)
+      } finally { delete state.cutPatch }
+    })
+    await check('retrying an earlier page keeps the checkpoint cursor', async () => {
+      state.pageCheckpoints = 'fail'
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      await inspector.getByRole('button', { name: 'Load earlier checkpoints' }).click()
+      await inspector.getByText('Earlier checkpoints unavailable.').waitFor()
+      state.pageCheckpoints = 'ready'
+      await inspector.getByRole('button', { name: 'Retry', exact: true }).click()
+      await inspector.getByRole('button', { name: /Branch start #1/ }).waitFor()
+      const reads = state.requests.filter(r => r.path === `/api/conversations/${c1}/checkpoints`).slice(-2)
+      assert.deepEqual(reads.map(read => new URLSearchParams(read.search).get('before')), ['4', '4'])
+      delete state.pageCheckpoints
+    })
     await check('Checkpoints group turns with their steps; both rewinds confirm, then Redo', async () => {
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByText('Coder: Wire the inspector panes').waitFor()
@@ -1565,6 +1637,7 @@ try {
       await inspector.getByRole('button', { name: 'Rewind files & conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
       await dialog.getByText(/hidden from the transcript and from the model/).waitFor()
+      await dialog.getByText(/Redo is available until the next turn starts or a sync or milestone moves the branch/).waitFor()
       await dialog.getByText(/force-updated/).count().then(count => assert.equal(count, 0, 'no pull request is open yet'))
       await shot('desktop-rewind-dialog')
       // Sent right after a run: refused twice as still settling, then retried by the page without an error.
@@ -1665,6 +1738,7 @@ try {
       const dialog = page.getByRole('dialog', { name: 'Open pull request' })
       await dialog.getByText('This publishes conversation text to GitHub.').waitFor()
       await dialog.getByText(/harness\/harness-web\/add-the-coding-ui-1000/).waitFor()
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel' }).evaluate(button => button === document.activeElement), true)
       await shot('desktop-pr-dialog')
       await dialog.getByRole('button', { name: 'Push and open pull request' }).click()
       await dialog.waitFor({ state: 'detached' })
@@ -1676,6 +1750,9 @@ try {
       await bar.getByText('Updated after each turn', { exact: false }).waitFor()
       assert.equal(await bar.getByRole('link', { name: 'View on GitHub' }).getAttribute('href'), 'https://github.com/example/harness-web/pull/12')
       await shot('desktop-pr-chip')
+      await bar.getByRole('button', { name: 'Close details' }).click()
+      await bar.locator('.pr-popover').waitFor({ state: 'detached' })
+      await bar.getByRole('button', { name: 'PR #12 Open' }).click()
       // Escape inside the details closes them and returns focus to the chip.
       await bar.getByRole('link', { name: 'View on GitHub' }).focus()
       await page.keyboard.press('Escape')
@@ -1826,6 +1903,23 @@ try {
       await emitState(c2, agentB)
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
+    })
+    await check('choosing a suggested answer preserves a typed response until submission', async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
+      const choice = card.getByRole('radio', { name: 'Keep planning' })
+      await typed.fill('Please explain the final step.')
+      await choice.check()
+      assert.equal(await typed.count(), 0)
+      await card.getByRole('button', { name: 'Use my typed response' }).click()
+      await page.waitForFunction(() => document.activeElement?.matches('.ask-user-custom textarea'))
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
+      assert.equal(await choice.isChecked(), false)
+      await card.getByRole('button', { name: 'Dismiss', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirm dismissal' }).waitFor()
+      await card.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
+      await typed.fill('')
     })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
       const card = page.getByRole('article', { name: 'Assistant question' })
@@ -2665,6 +2759,22 @@ try {
       await page.getByRole('heading', { name: 'Select a coding conversation or create a project' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
     })
+    await check('phone: direct Chat and Coding buttons preserve both selections without reopening the rail', async () => {
+      const frame = page.locator('[data-view="chat"]')
+      const actions = frame.locator('.workspace-pane-actions')
+      await frame.getByRole('button', { name: 'Projects', exact: true }).click()
+      await frame.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await frame.locator('.coding-row', { hasText: 'Add the coding UI' }).click()
+      const title = page.locator('#messages-title')
+      await title.filter({ hasText: 'Add the coding UI' }).waitFor()
+      for (const mode of ['Chat', 'Coding', 'Chat']) {
+        await actions.getByRole('button', { name: mode, exact: true }).click()
+        await title.filter({ hasText: mode === 'Chat' ? 'Plain chat' : 'Add the coding UI' }).waitFor()
+        assert.equal(await frame.getAttribute('data-pane'), 'content')
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      }
+      assert.equal(state.bodies.some(item => item.method === 'POST' && item.path.endsWith('/conversations')), false)
+    })
     await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
@@ -3307,6 +3417,7 @@ try {
       await inspector.getByText('Coder: Wire the inspector panes').waitFor()
       assert.equal(await page.locator('[data-view="chat"] > .workspace-content').isVisible(), false, 'the inspector replaces the conversation')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await inspector.getByLabel('Milestone name').fill('Snapshot before parser changes')
       await shot(`phone-${width}-checkpoints`)
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await inspector.locator('.diff-file', { hasText: 'README.md' }).locator('summary').click()
@@ -3320,6 +3431,8 @@ try {
       await inspector.getByRole('list', { name: 'Problems in src/big.py' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-problems`)
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await inspector.getByLabel('Milestone name').inputValue(), 'Snapshot before parser changes')
       await inspector.getByRole('button', { name: 'Back to the conversation' }).click()
       await page.locator('[data-view="chat"] > .workspace-content').waitFor()
       await page.locator('.coding-bar').getByRole('button', { name: 'Settings for Harness web' }).click()

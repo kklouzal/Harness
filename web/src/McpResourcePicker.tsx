@@ -50,6 +50,8 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   const { leave, dialog, dismiss } = useDialogDraft(() => dirty)
   const [attaching, setAttaching] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const attachmentError = useRef<HTMLParagraphElement>(null)
+  useEffect(() => { if (error) attachmentError.current?.scrollIntoView({ block: 'nearest' }) }, [error])
   const lifetime = useRef<AbortController | null>(null)
   const generation = useRef(0)
   useEffect(() => {
@@ -117,11 +119,10 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
       </select>
     </div>}
     {servers.length === 1 && <p className="muted">Resources of <strong>{server.name}</strong>.</p>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <p className="error" ref={attachmentError} role="alert">{error}</p>}
     {attaching !== null && <p className="muted" role="status">Attaching…</p>}
-    {current?.error && <p className="error" role="alert">{current.error}{' '}
-      {current.resources.length === 0 && current.templates.length === 0 && current.nextCursor === null
-        && <button className="link-button" onClick={() => void load(shownId, null)} type="button">Retry</button>}</p>}
+    {current?.error && current.nextCursor === null && <p className="error" role="alert">{current.error}{' '}
+      <button className="link-button" disabled={busy} onClick={() => void load(shownId, null)} type="button">Retry</button></p>}
     {current?.loading && current.resources.length === 0 && current.templates.length === 0 && <p className="muted" role="status">Loading resources…</p>}
     {empty && <p className="muted">{server.name} lists no resources or resource templates.</p>}
     {current && current.resources.length > 0 && <section aria-labelledby={`${id}-resources`} className="mcp-resource-section">
@@ -161,8 +162,9 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
       </ul>
     </section>}
     {current?.nextCursor && <div className="settings-actions">
+      {current.error && <p className="error" role="alert">{current.error}</p>}
       <button disabled={current.loading || busy} onClick={() => void load(shownId, current.nextCursor)} type="button">
-        {current.loading ? 'Loading…' : 'Load more'}</button>
+        {current.loading ? 'Loading…' : current.error ? 'Retry loading more' : 'Load more'}</button>
     </div>}
   </Dialog>{dialog}</>
 }
@@ -190,7 +192,7 @@ function TemplateForm({ conversationId, server, template, draft, busy, request, 
       template={template} values={draft.values} variable={variable} />)}
     <div className="settings-actions">
       <button autoFocus={template.variables.length === 0} className="primary-button" disabled={busy} type="submit">{busy ? 'Attaching…' : 'Attach'}</button>
-      <button disabled={busy} onClick={onCancel} type="button">Cancel</button>
+      <button disabled={busy} onClick={onCancel} type="button">Cancel template</button>
     </div>
   </form>
 }
@@ -220,7 +222,7 @@ function TemplateVariableField({ conversationId, server, template, variable, val
     value, context: Object.keys(context).length > 0 ? context : null } : null
   const completion = useMcpCompletion(conversationId, body, request)
   const open = body !== null && !dismissed && completion.values.length > 0
-  const cursor = useSuggestionCursor(body ? JSON.stringify([variable, completion.values]) : null, completion.values.length)
+  const cursor = useSuggestionCursor(body ? JSON.stringify([conversationId, body, completion.values]) : null, completion.values.length)
   useEffect(() => { if (autoFocus) input.current?.focus() }, [autoFocus])
   const choose = (index: number) => {
     const chosen = completion.values[index]

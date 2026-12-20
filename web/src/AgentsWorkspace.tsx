@@ -29,7 +29,7 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import type { WorkspaceControls } from './workspaceControls.ts'
-import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 
 // Names need not be unique (the server allows duplicates), but every agent selector lists names only.
 const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
@@ -273,6 +273,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       && saving.draftGeneration === editDraftGenerationRef.current)
   }
 
+  useSessionDraft('Agents', () => Boolean(agentName || systemPrompt) || editDraftAtRisk())
+
   async function deleteAgent() {
     if (!editingAgent) return
     const agentId = editingAgent.id
@@ -423,34 +425,32 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
             <WorkspaceHeader
               titleId="agent-editor-title"
               title={editingAgent.name}
-              eyebrow="Agent configuration"
+              meta={<span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
+                {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
+              </span>}
               actions={<>
                 {/* Chat shows the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
                 <button className="secondary-button" onClick={() => { selectAgent(editingAgent.id); selectView('chat') }} title={`Open Chat with ${editingAgent.name} selected`} type="button">Open chat</button>
-                <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
-                  {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
-                </span>
                 <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
                   {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                 </button>
               </>}
             />
             <WorkspaceBody key={editingAgent.id} className="agent-editor-body">
-              <div className="agent-profile">
-                <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
-                  <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
+              <section aria-label="Agent profile" className={`${workspaceClasses.surface} agent-profile`}>
+                <div className="agent-identity-surface">
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
                   <input aria-describedby={editAgentNameTaken ? 'edit-agent-name-taken' : undefined} autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                   {editAgentNameTaken && <small className="agent-name-taken" id="edit-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
-                </section>
-                <section className={`${workspaceClasses.surface} agent-gender-surface`} aria-labelledby="agent-gender-title">
-                  <WorkspaceSurfaceHeader description="Helps voice channels distinguish talking about the agent (“she” or “he”) from talking to it." title="Gender" titleId="agent-gender-title" />
-                  <label className="visually-hidden" htmlFor="edit-agent-gender">Gender</label>
-                  <select id="edit-agent-gender" value={editGender ?? ''} onChange={(e) => { editDraftGenerationRef.current += 1; setEditGender(isAgentGender(e.target.value) ? e.target.value : null); setAgentEditStatus(null) }}>
+                </div>
+                <div className="agent-gender-surface">
+                  <label htmlFor="edit-agent-gender">Gender</label>
+                  <select id="edit-agent-gender" aria-describedby="edit-agent-gender-help" value={editGender ?? ''} onChange={(e) => { editDraftGenerationRef.current += 1; setEditGender(isAgentGender(e.target.value) ? e.target.value : null); setAgentEditStatus(null) }}>
                     {AGENT_GENDER_OPTIONS.map((option) => <option key={option.value ?? ''} value={option.value ?? ''}>{option.label}</option>)}
                   </select>
-                </section>
-              </div>
+                  <small id="edit-agent-gender-help">Optional. Helps voice channels tell when people are talking about the agent.</small>
+                </div>
+              </section>
               <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
                 <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                 <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
@@ -466,7 +466,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
                   : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
               </section>
-              <AgentActiveMemory agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
+              <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
               <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">
                 <div>
                   <div>
@@ -484,7 +484,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           </form>
         ) : (
           <WorkspaceEmptyState
-            description={loadingAgents ? 'The editor will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Select an agent or create a new one.'}
+            description={loadingAgents ? 'The editor will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check your connection and choose Retry loading agents.' : 'Select an agent or create a new one.'}
             title={loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : 'No agent selected'}
           />
         )}

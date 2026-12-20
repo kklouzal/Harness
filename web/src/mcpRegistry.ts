@@ -750,6 +750,9 @@ export const mcpResourceToolSummary = (kind: Exclude<McpToolKind, 'tool'>) => ki
   ? 'Defined by Harness: lets the model read one of this server’s resources by URI.'
   : 'Defined by Harness: lets the model list this server’s resources and resource templates.'
 
+/** Use the same disclosure rule in the conversation picker and the administrator's tool list. */
+export const mcpLongToolDescription = (description: string) => description.length > 240 || description.includes('\n')
+
 /** Tools shown in Settings: removed tools are never advertised and are hidden. */
 export const listedMcpTools = (tools: readonly McpTool[]) => tools.filter(tool => tool.removedAt === null)
 

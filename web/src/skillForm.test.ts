@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import {
   decodeSkillPage, describeSkillRetention, documentFromForm, emptySkillForm, formFromDocument, libraryListPath, renderSkillBody,
-  SKILL_BODY_MAX_BYTES, skillParts, validateSkillForm, type SkillDocument,
+  SKILL_BODY_MAX_BYTES, skillParts, skillSaveReceipt, validateSkillForm, type SkillDocument,
 } from './skillLibrary.ts'
 import { MAX_ATTACHED_SKILLS, movePickerIndex, skillPickerPath, skillPickerUnavailable, withSkill } from './skillChips.ts'
 import { createTurnRequest, decodeComposerSession } from './composerSession.ts'
@@ -82,6 +82,8 @@ test('a message carries at most three skills, each once, and the picker says why
 test('the picker searches attachable skills by tab, and the arrow keys wrap', () => {
   assert.equal(skillPickerPath('', 'all'), '/api/skills?attachable=true')
   assert.equal(skillPickerPath('  deploy ', 'learned'), '/api/skills?attachable=true&query=deploy&origin=learned')
+  assert.equal(skillPickerPath('deploy', 'learned', chip(1).id), `/api/skills?attachable=true&query=deploy&origin=learned&after=${chip(1).id}`)
+  assert.throws(() => skillPickerPath('', 'all', 'invalid'), /cursor/)
   assert.equal(movePickerIndex(-1, 1, 3), 0)
   assert.equal(movePickerIndex(-1, -1, 3), 2)
   assert.equal(movePickerIndex(2, 1, 3), 0)
@@ -164,4 +166,13 @@ test('a skill_unavailable refusal names every refused skill, a deleted one by it
   for (const file of ['./ChatWorkspace.tsx', './queuedTurnDispatch.ts'])
     assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /skillRefusalText\(reason, /)
   assert.match(readFileSync(new URL('./ChatTranscript.tsx', import.meta.url), 'utf8'), /Skill: \{skill\.title\} \(retired\)/)
+})
+
+test('a skill write receipt distinguishes creation, unchanged edits and unreadable or mismatched replies', () => {
+  const id = chip(1).id
+  assert.deepEqual(skillSaveReceipt({ id, revision: 1 }, null), { id, changed: true })
+  assert.deepEqual(skillSaveReceipt({ id, revision: 1, changed: false }, id), { id, changed: false })
+  assert.equal(skillSaveReceipt({ id, revision: 2, changed: true }, chip(2).id), null)
+  assert.equal(skillSaveReceipt(undefined, null), null)
+  assert.equal(skillSaveReceipt({ id, revision: 2 }, id), null)
 })

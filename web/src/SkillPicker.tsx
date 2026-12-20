@@ -11,7 +11,7 @@ const origins: readonly { value: SkillPickerOrigin; label: string }[] = [
   { value: 'all', label: 'All' }, { value: 'user', label: 'Mine' }, { value: 'learned', label: 'Learned' },
 ]
 
-type Listing = { state: 'loading' } | { state: 'failed'; error: string } | { state: 'ready'; skills: SkillSummary[]; more: boolean }
+type Listing = { state: 'loading' } | { state: 'failed'; error: string } | { state: 'ready'; skills: SkillSummary[]; next: string | null }
 
 /**
  * The chat box's skill picker: an anchored popover (a sheet on a phone) that lists the skills a message can carry,
@@ -27,6 +27,9 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   const [query, setQuery] = useState('')
   const [origin, setOrigin] = useState<SkillPickerOrigin>('all')
   const [listing, setListing] = useState<Listing>({ state: 'loading' })
+  // Each page is fetched independently. Keep the cursor trail, never the previous results.
+  const [trail, setTrail] = useState<string[]>([])
+  const after = trail.at(-1) ?? null
   const [active, setActive] = useState(-1)
   const [attempt, setAttempt] = useState(0)
   const search = useRef<HTMLInputElement>(null)
@@ -41,18 +44,18 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
     // Never attach a result from the previous filter while the new lookup is pending.
     setListing({ state: 'loading' })
     const timer = window.setTimeout(() => {
-      api<unknown>(skillPickerPath(query, origin), { signal: controller.signal }).then(value => {
-        const page = decodeSkillPage(value, null)
+      api<unknown>(skillPickerPath(query, origin, after), { signal: controller.signal }).then(value => {
+        const page = decodeSkillPage(value, after)
         if (controller.signal.aborted) return
-        setListing({ state: 'ready', skills: page.skills, more: page.hasMore })
+        setListing({ state: 'ready', skills: page.skills, next: page.nextCursor })
         setActive(page.skills.length > 0 ? 0 : -1)
       }).catch((failure: unknown) => {
         if (!controller.signal.aborted)
           setListing({ state: 'failed', error: failure instanceof Error ? failure.message : 'The skills could not be loaded.' })
       })
-    }, query ? SEARCH_DELAY_MS : 0)
+    }, query && !after ? SEARCH_DELAY_MS : 0)
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [query, origin, attempt])
+  }, [query, origin, attempt, after])
 
   // A press outside the picker closes it, as Escape does, without taking the focus from where it went.
   useEffect(() => {
@@ -67,6 +70,11 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   }, [onClose])
 
   const skills = listing.state === 'ready' ? listing.skills : []
+  const next = listing.state === 'ready' ? listing.next : null
+  function changePage(nextTrail: string[]) {
+    setTrail(nextTrail)
+    search.current?.focus()
+  }
   const close = () => { onClose(); window.setTimeout(() => returnFocus.current?.focus()) }
   const choose = (skill: SkillSummary) => {
     if (skillPickerUnavailable(staged, skill.id) !== null) return
@@ -106,9 +114,9 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
       <label className="visually-hidden" htmlFor={`${listId}-search`}>Search skills to attach</label>
       <input aria-activedescendant={active >= 0 && skills[active] ? optionId(active) : undefined} aria-autocomplete="list"
         aria-controls={listId} aria-expanded="true" autoComplete="off" id={`${listId}-search`} maxLength={160}
-        onChange={event => setQuery(event.target.value)} placeholder="Search skills" ref={search} role="combobox" type="search" value={query} />
+        onChange={event => { setQuery(event.target.value); setTrail([]) }} placeholder="Search skills" ref={search} role="combobox" type="search" value={query} />
       <div aria-label="Show" className="skill-picker-origins" role="group">
-        {origins.map(item => <button aria-pressed={origin === item.value} key={item.value} onClick={() => { setOrigin(item.value); search.current?.focus() }}
+        {origins.map(item => <button aria-pressed={origin === item.value} key={item.value} onClick={() => { setOrigin(item.value); changePage([]) }}
           type="button">{item.label}</button>)}
       </div>
     </div>
@@ -134,9 +142,17 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
     </ul>
     {listing.state === 'loading' && <p className="skill-picker-note" role="status">Loading skills…</p>}
     {listing.state === 'failed' && <p className="skill-picker-note error" role="alert">{listing.error}{' '}
-      <button onClick={() => setAttempt(value => value + 1)} type="button">Try again</button></p>}
-    {listing.state === 'ready' && skills.length === 0 && <p className="skill-picker-note" role="status">{query.trim() || origin !== 'all'
-      ? 'No skills match.' : 'No skills to attach yet. Write one in the Skill Library (Mine), or let your agents learn some.'}</p>}
-    {listing.state === 'ready' && listing.more && <p className="skill-picker-note">Showing the first {skills.length}. Narrow your search to see more.</p>}
+      <button onClick={() => { setAttempt(value => value + 1); search.current?.focus() }} type="button">Try again</button></p>}
+    {listing.state === 'ready' && skills.length === 0 && <p className="skill-picker-note" role="status">{after
+      ? 'No more skills.' : query.trim() || origin !== 'all'
+        ? <>No skills match. <button type="button" className="link-button" onClick={() => {
+          setQuery(''); setOrigin('all'); changePage([])
+        }}>Show all skills</button></> : 'No skills to attach yet. Write one in the Skill Library (Mine), or let your agents learn some.'}</p>}
+    {(after || next) && <div className="skill-picker-pages" role="group" aria-label="Skill pages">
+      <span role="status">Page {trail.length + 1}</span>
+      {trail.length > 1 && <button type="button" onClick={() => changePage([])}>First page</button>}
+      {after && <button type="button" onClick={() => changePage(trail.slice(0, -1))}>Previous page</button>}
+      {next && <button type="button" onClick={() => changePage([...trail, next])}>Next page</button>}
+    </div>}
   </div>
 }

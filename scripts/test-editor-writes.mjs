@@ -92,7 +92,7 @@ async function runScenario(index, name, view, body, configure = () => {}) {
   Object.assign(state, { staged: { [ids.conversation]: [], [ids.alternateConversation]: [] }, uploadAttempts: 0, storedUploads: 0,
     failUploadAt: 0, uploadFailureMode: null, nextStagedRead: null, failConversationDirectory: false, conversationMissing: false, agentDeleted: false })
   state.scopeValues = { [ids.conversation]: { selectionRequired: false, scopes: [] }, [ids.alternateConversation]: { selectionRequired: false, scopes: [] } }
-  configure(state)
+  configure(state, ownedGate)
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
@@ -296,6 +296,9 @@ async function runScenario(index, name, view, body, configure = () => {}) {
     if (p.startsWith('/api/conversations/')) {
       const tail = p.split('/').at(-1)
       if (tail === 'history-window') return json({ fromRunId: null })
+      if (tail === 'messages' && state.firstMessage && p === `/api/conversations/${ids.conversation}/messages`)
+        return json([{ id: '40000000-0000-4000-8000-000000000001', conversationId: ids.conversation, role: 'user',
+          content: state.firstMessage, createdAt: stamp, runId: null, runSequence: null }])
       if (['messages', 'reasoning-messages', 'runs', 'tool-executions', 'exec-jobs', 'attachments', 'compactions'].includes(tail)) return json([])
       if (tail === 'execution-scopes') return json(state.scopeValues[p.split('/')[3]] ?? { selectionRequired: false, scopes: [] })
       if (tail === 'context-estimate') return json({ contextMaximum: 131072, promptTokens: 100,
@@ -460,6 +463,27 @@ try {
     assert.equal(state.settings.reservedCompletionTokens, 7000)
     assert.equal(state.settings.foregroundExecTimeoutSeconds, 250)
   })
+  await scenario('automatic naming never replaces a title being typed, and Reset restores the accepted title', 'chat', async ({ page, state, writes, release }) => {
+    await page.getByText('Manage selected', { exact: true }).click()
+    const title = page.locator('.edit-form input')
+    await page.getByText(state.firstMessage, { exact: true }).first().waitFor()
+    await title.fill('My unsaved title')
+    const save = page.getByRole('button', { name: 'Save title', exact: true })
+    assert.equal(await save.isDisabled(), true, 'a rename must wait for the automatic title write')
+    await release(state.heldTitle)
+    await page.getByRole('heading', { name: state.firstMessage, exact: true }).first().waitFor()
+    assert.equal(await title.inputValue(), 'My unsaved title')
+    assert.equal(await save.isEnabled(), true)
+    await page.getByRole('button', { name: 'Reset title', exact: true }).click()
+    assert.equal(await title.inputValue(), state.firstMessage)
+    assert.equal(await save.isDisabled(), true)
+    assert.deepEqual(writes.map(item => item.body), [{ title: state.firstMessage }])
+  }, (state, hold) => {
+    state.conversationTitle = 'New conversation'
+    state.firstMessage = 'Outline the release'
+    state.nextWrite = state.heldTitle = hold()
+  })
+
   await scenario('conversation rename retains a newer title while publishing the saved title in the directory', 'chat', async ({ page, state, writes, holdNext, release }) => {
     await page.getByText('Manage selected', { exact: true }).click()
     const title = page.locator('.edit-form input')
@@ -503,8 +527,56 @@ try {
     })
   }
 
+  await scenario('a created chat with a failed directory read reopens on Retry without repeating creation', 'chat', async ({ page, state, writes }) => {
+    await page.locator('#message').waitFor()
+    await page.setViewportSize({ width: 320, height: 568 })
+    state.failConversationDirectory = true
+    await page.locator('.workspace-pane-actions').getByRole('button', { name: /^New chat with/ }).click()
+    const failure = page.getByRole('alert').filter({ hasText: 'Controlled full directory read failure.' })
+    await failure.waitFor()
+    assert.match(await failure.textContent(), /Conversation created/)
+    await page.getByText('Conversation list unavailable', { exact: true }).waitFor()
+    assert.equal(await page.getByText('No conversations yet.').count(), 0)
+    assert.equal(await page.locator('.rail-new-conversation').count(), 0)
+    await page.getByRole('button', { name: 'Go to', exact: true }).click()
+    const palette = page.getByRole('dialog', { name: 'Go to' })
+    await palette.getByRole('combobox').waitFor()
+    assert.equal(await palette.getByRole('option', { name: /^New conversation/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    state.failConversationDirectory = false
+    await failure.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.getByRole('heading', { name: 'New conversation', exact: true }).waitFor()
+    await page.waitForFunction(() => document.activeElement?.id === 'message')
+    assert.equal(await failure.count(), 0)
+    assert.deepEqual(state.createdConversations.map(row => row.id), [ids.newConversation])
+    assert.equal(writes.length, 1)
+  })
+
+  await scenario('phone title editing stays in the rail and custom creation only opens after acceptance', 'chat', async ({ page, state, holdNext, release, submit }) => {
+    await page.locator('#message').waitFor()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    const manage = page.getByText('Manage selected', { exact: true })
+    await manage.click()
+    await page.locator('.edit-form input').fill('A revised title')
+    await page.getByRole('button', { name: 'Save title', exact: true }).click()
+    await page.locator('.edit-form').getByText('Saved.', { exact: true }).waitFor()
+    await manage.click()
+    const options = page.locator('summary[aria-label="New conversation options"]')
+    await options.click()
+    await page.locator('.create-form input').fill('My custom conversation')
+    const pending = holdNext()
+    await submit(page.getByRole('button', { name: 'Create conversation', exact: true }))
+    await pending.admitted
+    assert.equal(await options.isVisible(), true)
+    await release(pending)
+    await page.getByRole('heading', { name: 'My custom conversation', exact: true }).waitFor()
+    await page.waitForFunction(() => document.activeElement?.id === 'message')
+    assert.equal(state.createdConversations.length, 1)
+  })
+
   await scenario('acknowledged conversation creation consumes its title without duplicate POST or stale navigation', 'chat', async ({ page, state, writes, holdNext, release, submit }) => {
-    await page.getByText('New conversation', { exact: true }).click()
+    await page.locator('summary[aria-label="New conversation options"]').click()
     const title = page.locator('.create-form input')
     await title.fill('Acknowledged conversation')
     const pending = holdNext(); state.nextReceipt = 'malformed'

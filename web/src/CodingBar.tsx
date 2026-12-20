@@ -61,6 +61,7 @@ export const CodingBar = memo(function CodingBar({
   const [syncOpen, setSyncOpen] = useState(false)
   const syncBusy = syncOutcome?.status === 'busy'
   const syncBlocked = syncDisabledReason({ runActive, plan: mode.mode === 'plan', offline }, snapshot.base)
+    ?? (snapshot.terminals.length ? 'Close the open terminals in Inspector → Terminal before syncing.' : null)
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const issuesId = useId()
@@ -135,9 +136,10 @@ export const CodingBar = memo(function CodingBar({
         description={<>Branch <code>{snapshot.branch}</code>, {git ? aheadBehindLabel(git.ahead, git.behind, snapshot.base) : `based on ${snapshot.base}`}.</>}
         footer={<>
           <button className="secondary-button" disabled={syncBusy} onClick={() => setSyncOpen(false)} type="button">Cancel</button>
-          <button className="primary-button" data-autofocus disabled={syncBusy} onClick={() => void sync().then(() => setSyncOpen(false))} type="button">
+          <button className="primary-button" data-autofocus disabled={syncBusy || syncBlocked !== null} onClick={() => void sync().then(() => setSyncOpen(false))} type="button">
             {syncBusy ? 'Syncing…' : 'Sync'}</button>
         </>}>
+        {syncBlocked && !syncBusy && <p className="error" role="alert">{syncBlocked}</p>}
         <p>This rebases this conversation’s commits onto the latest <code>{snapshot.base}</code>, so the branch contains everything
           that was added there since it started. A checkpoint records the result.</p>
         <p>If a change here conflicts with <code>{snapshot.base}</code>, nothing is changed: you can then ask the agent to sync and
@@ -223,7 +225,7 @@ export function StorageOfflineNotice({ storage, check, compact = false }: { stor
       {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
     </div>
     <div className="coding-notice-actions">
-      <button aria-busy={storage.checking || undefined} className="secondary-button" onClick={check} type="button">
+      <button aria-busy={storage.checking || undefined} disabled={storage.checking} className="secondary-button" onClick={check} type="button">
         <Icon name="refresh" />{storage.checking ? 'Checking…' : 'Check now'}</button>
     </div>
   </div>
@@ -289,7 +291,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const detailsId = useId()
   const chip = useRef<HTMLButtonElement>(null)
   if (!upstream || upstream.status === 'loading') return null
-  if (upstream.status === 'failed') return <button className="ghost-button" onClick={openSettings} title={upstream.error} type="button">
+  if (upstream.status === 'failed') return <button aria-haspopup="dialog" className="ghost-button" onClick={openSettings} title={upstream.error} type="button">
     <Icon name="warning" /><span>GitHub unavailable</span>
   </button>
   const view = upstream.value
@@ -299,10 +301,12 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   </button>
   const repository = `${view.repositoryOwner}/${view.repositoryName}`
   const known = pullRequest?.state ? pullRequest : null
-  const confirm = <PullRequestDialog action={action} base={view.defaultBranch ?? snapshot.base} branch={snapshot.branch}
+  // GitHub keeps the branch of the first push even if the project's prefix changes.
+  const remote = pullRequest?.remoteBranch ?? (view.branchPrefix ?? view.defaultBranchPrefix) + snapshot.branch.slice('harness/'.length)
+  const confirm = <PullRequestDialog action={action} base={view.defaultBranch ?? snapshot.base} remote={remote} offline={offline}
     close={() => { setDialog(false); dismissError() }} open={openPullRequest}
     kind={known?.state === 'open' ? 'update' : known?.state === 'closed' ? 'reopen' : 'open'}
-    prefix={view.branchPrefix ?? view.defaultBranchPrefix} repository={repository} />
+    repository={repository} />
   if (!known) return <>
     <button aria-haspopup="dialog" className="primary-button pr-open-button" disabled={offline} onClick={() => setDialog(true)}
       title={offline ? 'Pushing needs the repository, which is on the offline share.' : undefined} type="button">
@@ -316,7 +320,10 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const presentation = pullRequestPresentation(known)
   // CI of the head commit, for an open pull request (a merged or closed one's checks no longer matter here).
   const checks = known.state === 'open' && known.checks ? checksPresentation(known.checks) : null
-  return <div className="pr-control">
+  const closeDetails = () => { setDetailsOpen(false); chip.current?.focus() }
+  return <div className="pr-control" onKeyDown={event => {
+    if (event.key === 'Escape' && detailsOpen && !dialog) { event.stopPropagation(); closeDetails() }
+  }}>
     <button aria-controls={detailsOpen ? detailsId : undefined} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
       onClick={() => setDetailsOpen(open => !open)} ref={chip} type="button">
       <Icon name="pullRequest" /><span>PR {presentation.label}</span>
@@ -325,12 +332,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
     {checks && <span className={`tone-badge tone-${checks.tone} pr-checks`} title={checks.detail}>
       {checks.label}<span className="visually-hidden">. {checks.detail}</span>
     </span>}
-    {/* Escape closes the details from inside them; focus goes back to the chip instead of the page. */}
-    {detailsOpen && <div className="pr-popover" id={detailsId} onKeyDown={event => {
-      if (event.key !== 'Escape') return
-      setDetailsOpen(false)
-      chip.current?.focus()
-    }}>
+    {detailsOpen && <div className="pr-popover" id={detailsId}>
       <p className="pr-popover-title"><strong>Pull request #{known.number}</strong> · {repository}</p>
       <p>{presentation.detail}</p>
       <dl className="pr-facts">
@@ -356,31 +358,31 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
           Push latest turn</button>}
         {known.state === 'closed' && <button aria-haspopup="dialog" className="secondary-button" disabled={offline} onClick={() => setDialog(true)} type="button">
           Open a new pull request</button>}
+        <button className="ghost-button" onClick={closeDetails} type="button">Close details</button>
       </div>
     </div>}
     {dialog && confirm}
   </div>
 }
 
-function PullRequestDialog({ repository, base, branch, prefix, kind, action, open, close }: {
+function PullRequestDialog({ repository, base, remote, offline, kind, action, open, close }: {
   repository: string
   base: string
-  branch: string
-  prefix: string
+  remote: string
+  offline: boolean
   /** Open a first pull request, open a new one after a close, or push new turns to the open one. */
   kind: 'open' | 'reopen' | 'update'
   action: { busy: boolean; error: string | null } | null
   open: () => Promise<boolean>
   close: () => void
 }) {
-  const remote = prefix + branch.slice('harness/'.length)
   const busy = action?.busy === true
   return <Dialog busy={busy} onClose={close} size="small"
     title={kind === 'update' ? 'Push the latest turn' : kind === 'reopen' ? 'Open a new pull request' : 'Open pull request'}
     description={`On ${repository}, against ${base}.`}
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" data-autofocus disabled={busy} onClick={() => void open().then(done => { if (done) close() })} type="button">
+      <button className="secondary-button" data-autofocus disabled={busy} onClick={close} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || offline} onClick={() => void open().then(done => { if (done) close() })} type="button">
         {busy ? 'Pushing…' : kind === 'update' ? 'Push to the pull request' : 'Push and open pull request'}
       </button>
     </>}>
@@ -390,9 +392,10 @@ function PullRequestDialog({ repository, base, branch, prefix, kind, action, ope
       {' '}Changes not yet committed by a finished turn are not included. Harness never merges: review and merge on GitHub.</p>
     <div className="disclosure-note" role="note">
       <Icon name="warning" />
-      <p><strong>This publishes conversation text to GitHub.</strong> The pull request title is this conversation’s title and its body
-        lists the turn summaries (the first line of each of your requests). Anyone who can read the repository can read them.</p>
+      <p><strong>This publishes conversation text to GitHub.</strong> Anyone who can read the repository can see the conversation title,
+        a link to the conversation and up to 30 recent turn summaries, including the first line of each request.</p>
     </div>
+    {offline && <p className="error" role="alert">Pushing needs the project’s offline share. Wait for it to reconnect.</p>}
     {action?.error && <p className="error" role="alert">{action.error}</p>}
   </Dialog>
 }

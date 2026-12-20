@@ -159,6 +159,13 @@ export function summarizeConversationUnsentWork(
   return summarizeConversationIds(state, [conversationId], pendingAttachments)
 }
 
+/** Include orphaned drafts and files that do not yet have a conversation entry. */
+export function summarizeSessionUnsentWork(state: ComposerSessionState, pending: PendingAttachmentWork | null): LocalUnsentWorkSummary {
+  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
+  if (pending) ids.add(pending.conversationId)
+  return summarizeConversationIds(state, [...ids], pending)
+}
+
 /** What a removal would lose, in counts only (never message text): "1 draft and 2 queued turns. …". */
 export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string {
   const count = (n: number, one: string) => `${n.toLocaleString()} ${n === 1 ? one : `${one}s`}`

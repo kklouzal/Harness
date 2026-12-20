@@ -96,7 +96,7 @@ export function serverQueuedAttachmentCount(queue: readonly ServerQueuedTurn[]):
 export const QUEUE_ENTRY_GONE = 'That queued message is no longer waiting: it was already sent, steered or deleted.'
 
 /** Shown with the queue while a run is active: what Queue does, and how Steer differs. */
-export const QUEUE_EXPLANATION = 'Queued messages are sent one at a time, each as its own turn, when this work has finished, even if this page is closed.'
+export const QUEUE_EXPLANATION = 'Queued messages are sent one at a time, each as its own turn, when this work has finished, even if this page is closed. Stop ends the current run and leaves the queue in place.'
 export const STEER_EXPLANATION = 'Steer puts the first one into the running work now instead.'
 
 /** Shown with a held queue: why nothing is being sent, and what sends it. */

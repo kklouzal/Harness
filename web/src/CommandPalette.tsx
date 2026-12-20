@@ -30,6 +30,7 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
   const list = useRef<HTMLDivElement>(null)
   const listId = useId()
   const text = query.trim()
+  const [searchAttempt, setSearchAttempt] = useState(0)
   const [found, setFound] = useState<{ text: string; items: PaletteDestination[]; failed: boolean } | null>(null)
   useEffect(() => {
     if (!searchConversations || text.length < PALETTE_REMOTE_SEARCH_MIN) { setFound(null); return }
@@ -41,7 +42,7 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
         () => { if (!controller.signal.aborted) setFound({ text, items: [], failed: true }) })
     }, 250)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [searchConversations, text])
+  }, [searchConversations, text, searchAttempt])
   const current = found?.text === text ? found : null
   const searching = searchConversations && text.length >= PALETTE_REMOTE_SEARCH_MIN && !current
   const feedback = useFeedbackShell()
@@ -125,9 +126,14 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
           </div>
         ))}
       </div>
-      <p className="muted command-palette-empty" role="status">{searching ? 'Searching conversations…' : shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.'
-        : activeIndex < 0 ? 'Results changed. Choose a destination.' : ''}{
-        current?.failed ? `${shown.length === 0 ? ' ' : ''}Other agents’ conversations could not be searched.` : ''}</p>
+      <p className="muted command-palette-empty" role="status">{searching ? 'Searching conversations…'
+        : current?.failed ? <>Could not search other agents’ conversations. <button className="link-button" onClick={() => {
+          list.current?.closest('dialog')?.querySelector('input')?.focus()
+          setFound(null)
+          setSearchAttempt(value => value + 1)
+        }} type="button">Retry search</button></>
+        : shown.length === 0 ? 'Nothing matches. Try a view, a conversation title or an agent name.'
+        : activeIndex < 0 ? 'Results changed. Choose a destination.' : ''}</p>
     </Dialog>
   )
 }

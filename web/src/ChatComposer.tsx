@@ -29,6 +29,7 @@ type ChatComposerProps = {
   messageContent: string
   executionScopes: ExecutionScopes | null
   executionScopesReady: boolean
+  switchingProvider: boolean
   resumeRuns: Record<string, string>
   editedQueuedTurn: QueuedTurn | null
   /** A sent user message being edited (edit and resend), or null. */
@@ -99,7 +100,7 @@ type ChatComposerProps = {
 /** The selected conversation's composer and its queue (the server's entries, then this tab's). Memoized so
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
-  selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
+  selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, switchingProvider, resumeRuns, editedQueuedTurn,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
@@ -109,7 +110,7 @@ export const ChatComposer = memo(function ChatComposer({
   compactConversation,
 }: ChatComposerProps) {
   // Why Clear context and Compact are unavailable right now, for their tooltips; null when nothing blocks them.
-  const idleActionBlocked = idleContextActionBlocked({ working: Boolean(activeRun), compacting: Boolean(pendingCompaction) || manualCompacting,
+  const idleActionBlocked = switchingProvider ? 'Wait for the selection to finish saving.' : idleContextActionBlocked({ working: Boolean(activeRun), compacting: Boolean(pendingCompaction) || manualCompacting,
     queued: queueBlocksIdleActions })
   const slashMenu = useSlashCommandMenu({
     catalog: commandCatalog,
@@ -160,6 +161,7 @@ export const ChatComposer = memo(function ChatComposer({
       setCaret(position)
     },
   })
+  const [fileLimitsFor, setFileLimitsFor] = useState<string | null>(null)
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
   const waitingForContext = !executionScopes && !editedTurn && !editedQueuedTurn
@@ -167,7 +169,34 @@ export const ChatComposer = memo(function ChatComposer({
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
   // Typing on a short phone screen, styles.css sets aside the channel chatter toggle, the composer's label, the pane switch and
   // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
-  const [moreShown, setMoreShown] = useState(false)
+  // Only the message box starts the typing layout. Focusing a button (Retry,
+  // Context, Attach) must not move that button between press and release.
+  const [layout, setLayout] = useState<'idle' | 'typing' | 'more'>('idle')
+  const composing = layout !== 'idle'
+  const moreShown = layout === 'more'
+  const pressed = useRef(false)
+  useEffect(() => {
+    if (!composing) return
+    // A press outside the composer can blur the box before the click lands.
+    // Touch browsers also send this mouse pair, after their pointerup.
+    const press = () => { pressed.current = true }
+    const release = () => {
+      if (!pressed.current) return
+      pressed.current = false
+      if (!textarea.current?.form?.contains(document.activeElement)) setLayout('idle')
+    }
+    document.addEventListener('mousedown', press, true)
+    document.addEventListener('mouseup', release, true)
+    document.addEventListener('dragend', release, true)
+    window.addEventListener('blur', release)
+    return () => {
+      pressed.current = false
+      document.removeEventListener('mousedown', press, true)
+      document.removeEventListener('mouseup', release, true)
+      document.removeEventListener('dragend', release, true)
+      window.removeEventListener('blur', release)
+    }
+  }, [composing, textarea])
   const moreButton = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
     // Restoring the bars can push the control itself below a phone keyboard.
@@ -197,8 +226,8 @@ export const ChatComposer = memo(function ChatComposer({
     return () => document.removeEventListener('pointerdown', outside)
   }, [displayOptionsOpen])
   return (<>
-    <form className="message-form" data-composer-more={moreShown || undefined} onSubmit={postMessage}
-      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMoreShown(false) }}>
+    <form className="message-form" data-composing={composing || undefined} data-composer-more={moreShown || undefined} onSubmit={postMessage}
+      onBlur={(event) => { if (!pressed.current && !event.currentTarget.contains(event.relatedTarget)) setLayout('idle') }}>
       <label htmlFor="message">{messageLabel}</label>
       {/* Top right, on the label's row. */}
       <div className="composer-skill-attach" onBlur={(event) => {
@@ -280,7 +309,7 @@ export const ChatComposer = memo(function ChatComposer({
       <textarea
         {...slashMenu.inputProps}
         {...argumentMenu.suggestionProps}
-        onFocus={() => { slashMenu.inputProps.onFocus(); argumentMenu.onFocus() }}
+        onFocus={() => { setLayout(current => current === 'idle' ? 'typing' : current); slashMenu.inputProps.onFocus(); argumentMenu.onFocus() }}
         onBlur={(event) => { slashMenu.inputProps.onBlur(event); argumentMenu.onBlur(event) }}
         onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
         aria-describedby="message-queue-status"
@@ -342,7 +371,8 @@ export const ChatComposer = memo(function ChatComposer({
         >
           <Icon name="link" /><span className="attach-label">Attach MCP resource</span>
         </button>}
-        <span title={attachmentLimitsText}>{attachmentLimitsText} Paste files into the message box to attach them.</span>
+        <span><button type="button" className="file-limits" aria-haspopup="dialog"
+          onClick={() => setFileLimitsFor(selectedConversationId)}>File limits</button></span>
       </div>
       {stagedAttachments.length > 0 && (
         <ul className="staged-attachments" aria-label="Files ready to send">
@@ -465,7 +495,7 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
-        <button aria-expanded={moreShown} className="composer-more" ref={moreButton} onClick={() => setMoreShown((shown) => !shown)}
+        <button aria-expanded={moreShown} className="composer-more" ref={moreButton} onClick={() => setLayout(moreShown ? 'typing' : 'more')}
           onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide extra controls while typing' : 'Show navigation, skills, display options, goals and runtime'} type="button">
           {moreShown ? 'Less' : 'More'}
         </button>
@@ -474,20 +504,25 @@ export const ChatComposer = memo(function ChatComposer({
           <input checked={showChatter} onChange={(event) => setShowChatter(event.target.checked)} type="checkbox" />
           Show channel chatter
         </label></div>}
-        <ContextActions key={selectedConversationId}
+        <ContextActions key={selectedConversationId} attachmentLimits={attachmentLimitsText}
           clear={clearConversationContext} compact={compactConversation} clearing={clearingContext} compacting={manualCompacting}
           blocked={idleActionBlocked ?? (contextEmpty ? 'Available once the conversation has loaded messages.' : null)}
           held={Boolean(queueHold && queuedTurns.length)} status={contextStatus} />
-        <button aria-describedby={waitingForContext ? 'conversation-context-status' : undefined} className="message-submit" disabled={editedTurn
+        <button aria-describedby={switchingProvider ? 'selection-pending' : waitingForContext ? 'conversation-context-status' : undefined}
+          className="message-submit" disabled={switchingProvider || (editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
-          : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          <Icon name={waitingForContext ? 'clock' : 'send'} />
+          : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0))} type="submit">
+          <Icon name={waitingForContext || switchingProvider ? 'clock' : 'send'} />
           {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
             // Behind a stopped run the next message is sent at once (and the held queue follows it).
             queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}
         </button>
       </div>
     </form>
+    {fileLimitsFor && fileLimitsFor === selectedConversationId && <Dialog title="File limits" size="small" onClose={() => setFileLimitsFor(null)}>
+      <p>{attachmentLimitsText}</p>
+      <p>Choose Attach files or paste files into the message box.</p>
+    </Dialog>}
     {/* Outside the message form: the picker's template form must not nest in it or submit it. */}
     {resourcePickerFor !== null && resourcePickerFor === selectedConversationId && resourceServers.length > 0 && <LazyView label="MCP resources"
       wrap={content => <Dialog className="mcp-resource-dialog" onClose={() => setResourcePickerFor(null)} size="large" title="Attach MCP resource">{content}</Dialog>}><McpResourcePicker
@@ -522,7 +557,8 @@ export function TranscriptViewToggles({ expandReasoningBlocks, expandTools, show
 
 /** Phones group the infrequent context operations behind one control. The
  * same actions and confirmation apply at either width, scoped to this chat. */
-function ContextActions({ clear, compact, clearing, compacting, blocked, held, status }: {
+function ContextActions({ clear, compact, clearing, compacting, blocked, held, status, attachmentLimits }: {
+  attachmentLimits: string
   clear: () => void
   compact: () => void
   clearing: boolean
@@ -553,6 +589,7 @@ function ContextActions({ clear, compact, clearing, compacting, blocked, held, s
       ? <Dialog className="context-dialog" title="Conversation context" description={status} size="small" onClose={() => setOpen(false)}>
           {blocked && <p className="storage-warning" role="status">{blocked}</p>}
           {held && <p>{heldNote}</p>}
+          <details className="context-file-limits"><summary>File limits</summary><p>{attachmentLimits}</p></details>
           <div className="context-operation">
             <p>{compactNote}</p>
             {compactButton}

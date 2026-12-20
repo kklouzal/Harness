@@ -1,9 +1,10 @@
-import { createElement, Fragment, type ReactNode } from 'react'
+import { createElement, Fragment, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
+import { KeyboardScrollable } from './messageBody.ts'
 import { formatDateTime } from './dateTime.ts'
 
 export type { ExecJob, InteractiveSession } from './appTypes.ts'
@@ -116,7 +117,7 @@ function output(label: string, text: string, bytes: number, truncated: boolean,
         `${label} tail unavailable.${error ? ` ${error}` : ''} Recorded byte counts are unchanged; this is not proof of empty output.`)
       : [available == null && createElement('p', { key: 'availability', className: 'muted' },
         `${label} tail availability was not reported.${error ? ` ${error}` : ''}`),
-      createElement('pre', { key: 'tail' }, text || (available === true
+      createElement(KeyboardScrollable, { key: 'tail', as: 'pre', label: `${label} output`, contentKey: text }, text || (available === true
         ? `No ${label.toLowerCase()} output.` : `No ${label.toLowerCase()} tail text was returned.`))],
   )
 }
@@ -180,6 +181,15 @@ export function RuntimeInspectorBody({
   notice,
 }: Omit<RuntimeInspectorProps, 'open' | 'onToggle'>) {
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
+  const selectedRow = useRef<HTMLButtonElement>(null)
+  const jobPanel = useRef<HTMLElement>(null)
+  const requestedJob = useRef<string | null>(null)
+  // Automatic selection and live updates must not steal focus. An explicit
+  // selection should bring the job into reach even below a long command list.
+  useLayoutEffect(() => {
+    if (requestedJob.current && requestedJob.current === selectedJobId) jobPanel.current?.focus()
+    requestedJob.current = null
+  }, [conversationId, selectedJobId])
   const duration = selectedJob ? formatDuration(selectedJob) : null
   const stdoutPath = safeExecJobRelativePath(selectedJob?.stdoutPath ?? null)
   const stderrPath = safeExecJobRelativePath(selectedJob?.stderrPath ?? null)
@@ -231,7 +241,12 @@ export function RuntimeInspectorBody({
           createElement('button', {
             'aria-current': job.id === selectedJobId ? 'true' : undefined,
             className: 'job-list-row',
-            onClick: () => onSelect(job.id),
+            ref: job.id === selectedJobId ? selectedRow : null,
+            onClick: () => {
+              if (job.id === selectedJobId) jobPanel.current?.focus()
+              else requestedJob.current = job.id
+              onSelect(job.id)
+            },
             type: 'button',
           },
           createElement('span', { className: `job-status ${job.status}` }, job.status),
@@ -245,11 +260,17 @@ export function RuntimeInspectorBody({
           ),
         )),
       ),
-    selectedJob && createElement('article', { 'aria-live': 'polite', className: 'job-detail' },
+    selectedJob && createElement('article', { 'aria-label': 'Job details', 'aria-live': 'polite', className: 'job-detail', ref: jobPanel, tabIndex: -1 },
+      jobs.length > 1 && createElement('button', {
+        className: 'link-button job-list-back',
+        onClick: () => selectedRow.current?.focus(),
+        type: 'button',
+      }, 'Back to jobs'),
       createElement('div', { className: 'job-detail-heading' },
         createElement('div', null,
           createElement('span', { className: `job-status ${selectedJob.status}` }, selectedJob.status),
-          createElement('code', { title: selectedJob.command }, selectedJob.command),
+          createElement(KeyboardScrollable, { as: 'div', label: 'Job command', className: 'job-command', contentKey: selectedJob.command },
+            createElement('code', null, selectedJob.command)),
         ),
         canCancelExecJob(selectedJob.status) && createElement('button', {
           className: 'danger-button',

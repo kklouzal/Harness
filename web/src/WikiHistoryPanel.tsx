@@ -6,7 +6,7 @@ import { ApiError } from './appApi.ts'
 import { formatDateTime } from './dateTime.ts'
 import { relativeWhen } from './memoryStatus.ts'
 import {
-  authorityLabels, decodeWikiDreamChanges, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, restoreFailureText,
+  authorityLabels, decodeWikiDreamChanges, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, diffRuns, restoredWikiPage, restoreFailureText,
   wikiCauseLabels, wikiChangeLabels, wikiDreamChangesPath, wikiHistoryDetailPath, wikiHistoryPath, wikiHistoryRestorePath,
   type WikiDreamChange, type WikiHistoryDetail, type WikiHistoryEntry,
 } from './wikiHistory.ts'
@@ -15,25 +15,42 @@ type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
 
 const PAGE_SIZE = 20
 
-export function RecentWikiChanges({ agentId, request, revision, openPage, onRestored }: {
+/** Fetch page-specific history only after the reader requests it. */
+export function PageHistory({ agentId, pageId, request, refresh }: {
+  agentId: string; pageId: string; request: Request; refresh: () => void
+}) {
+  const [opened, setOpened] = useState(false)
+  const [revision, setRevision] = useState(0)
+  return <details className="wiki-page-history" onToggle={event => { if (event.currentTarget.open) setOpened(true) }}>
+    <summary>Page history</summary>
+    {revision > 0 && <p role="status">Restored a previous version. The article above still shows the earlier copy.{' '}
+      <button type="button" onClick={refresh}>Load restored page</button></p>}
+    {opened && <RecentWikiChanges agentId={agentId} pageId={pageId} request={request} revision={revision}
+      onRestored={() => setRevision(value => value + 1)} />}
+  </details>
+}
+
+export function RecentWikiChanges({ agentId, pageId, request, revision, openPage, onRestored }: {
+  pageId?: string
   agentId: string
   request: Request
   /** Bumped by Memory status's Refresh. */
   revision: number
-  openPage: (path: string) => void
+  openPage?: (path: string) => void
   onRestored: () => void
 }) {
   const [entries, setEntries] = useState<WikiHistoryEntry[] | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
   const [retention, setRetention] = useState<{ days: number; withdrawn: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [open, setOpen] = useState<string | null>(null)
   const [reloads, setReloads] = useState(0)
   // The Dream notes behind change-review writes, by request id: what was noted and on whose authority.
   const [notes, setNotes] = useState<Map<string, WikiDreamChange> | null>(null)
   const [notesError, setNotesError] = useState<string | null>(null)
-  const generation = useRef(0)
+  const append = useRef<AbortController | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -49,12 +66,13 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
 
   useEffect(() => {
     const controller = new AbortController()
-    const mine = ++generation.current
+    setLoading(true)
+    setLoadingMore(false)
     setError(null)
-    request<unknown>(wikiHistoryPath(agentId, { limit: PAGE_SIZE }), { signal: controller.signal })
+    request<unknown>(wikiHistoryPath(agentId, { limit: PAGE_SIZE, ...(pageId && { pageId }) }), { signal: controller.signal })
       .then((value) => {
-        if (controller.signal.aborted || generation.current !== mine) return
-        const list = decodeWikiHistoryList(value)
+        if (controller.signal.aborted) return
+        const list = decodeWikiHistoryList(value, pageId)
         setEntries(list.entries); setCursor(list.nextCursor)
         setRetention({ days: list.retentionDays, withdrawn: list.withdrawnRetentionDays })
       })
@@ -62,27 +80,37 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
         if (!controller.signal.aborted && (reason as Error).name !== 'AbortError')
           setError(reason instanceof Error ? reason.message : 'The Wiki history could not be read.')
       })
-    return () => controller.abort()
-  }, [agentId, request, revision, reloads])
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => {
+      controller.abort()
+      append.current?.abort()
+      append.current = null
+    }
+  }, [agentId, pageId, request, revision, reloads])
 
   async function more() {
-    if (!cursor || loadingMore) return
-    const mine = generation.current
+    if (!cursor || loading || append.current) return
+    const controller = new AbortController()
+    append.current = controller
     setLoadingMore(true)
+    setError(null)
     try {
-      const list = decodeWikiHistoryList(await request<unknown>(wikiHistoryPath(agentId, { limit: PAGE_SIZE, cursor })))
-      if (generation.current !== mine) return
-      setEntries((current) => [...(current ?? []), ...list.entries]); setCursor(list.nextCursor)
+      const path = wikiHistoryPath(agentId, { limit: PAGE_SIZE, cursor, ...(pageId && { pageId }) })
+      const list = decodeWikiHistoryList(await request<unknown>(path, { signal: controller.signal }), pageId)
+      if (controller.signal.aborted) return
+      if (list.nextCursor === cursor) throw new Error('The Wiki history did not advance. Refresh the history to try again.')
+      setEntries(current => [...(current ?? []), ...list.entries]); setCursor(list.nextCursor)
     } catch (reason) {
-      if (generation.current === mine) setError(reason instanceof Error ? reason.message : 'More changes could not be read.')
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'More changes could not be read.')
     } finally {
-      setLoadingMore(false)
+      if (append.current === controller) { append.current = null; setLoadingMore(false) }
     }
   }
 
-  const restored = useCallback(() => { setOpen(null); setReloads((value) => value + 1); onRestored() }, [onRestored])
+  const restored = useCallback(() => { setOpen(null); onRestored() }, [onRestored])
+  const refresh = <button disabled={loading} type="button" onClick={() => setReloads(value => value + 1)}>Refresh history</button>
 
-  if (error && !entries) return <p className="error" role="alert">Recent Wiki changes could not be read: {error}</p>
+  if (error && !entries) return <p className="error" role="alert">Recent Wiki changes could not be read: {error} {refresh}</p>
   if (!entries) return <p className="muted" role="status">Loading recent Wiki changes…</p>
   return <>
     {retention && <p className="muted">Every change keeps the version it replaced for {retention.days} days; a version that may hold something
@@ -93,7 +121,8 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
         {entries.map((entry) => <li key={entry.id}>
           <div>
             <span className={`status-chip ${entry.change === 'deleted' ? 'unavailable' : entry.change === 'created' ? 'reachable' : 'checking'}`}>{wikiChangeLabels[entry.change]}</span>
-            <button className="memory-conversation-link" onClick={() => openPage(entry.path)} title="Open this page" type="button">{entry.path}</button>
+            {openPage ? <button className="memory-conversation-link" onClick={() => openPage(entry.path)} title="Open this page" type="button">{entry.path}</button>
+              : <span>{entry.title}</span>}
             <small>{wikiCauseLabels[entry.cause]}</small>
             <time dateTime={entry.changedAt} title={formatDateTime(entry.changedAt)}>{relativeWhen(entry.changedAt, Date.now())}</time>
             {entry.withdrawnAt && <small className="memory-wait-problem" title={`Removed from the history by ${formatDateTime(entry.keptUntil)}`}>holds withdrawn knowledge</small>}
@@ -108,9 +137,9 @@ export function RecentWikiChanges({ agentId, request, revision, openPage, onRest
           {open === entry.id && <WikiChangeDetail agentId={agentId} entry={entry} onRestored={restored} request={request} />}
         </li>)}
       </ul>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <p className="error" role="alert">{error} {refresh}</p>}
     {notesError && <p className="muted" role="status">The Dream notes behind change reviews could not be read: {notesError}</p>}
-    {cursor && <div><button disabled={loadingMore} onClick={() => void more()} type="button">{loadingMore ? 'Loading…' : 'Show older changes'}</button></div>}
+    {cursor && <div><button disabled={loading || loadingMore} onClick={() => void more()} type="button">{loadingMore ? 'Loading…' : 'Show older changes'}</button></div>}
   </>
 }
 
@@ -120,20 +149,28 @@ function WikiChangeDetail({ agentId, entry, request, onRestored }: {
   request: Request
   onRestored: () => void
 }) {
+  const [attempt, setAttempt] = useState(0)
   const [detail, setDetail] = useState<WikiHistoryDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [restoring, setRestoring] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   useEffect(() => {
     const controller = new AbortController()
+    setError(null)
     request<unknown>(wikiHistoryDetailPath(agentId, entry.id), { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setDetail(decodeWikiHistoryDetail(value)) })
+      .then((value) => {
+        if (controller.signal.aborted) return
+        const result = decodeWikiHistoryDetail(value)
+        if (result.entry.id !== entry.id || result.entry.pageId !== entry.pageId)
+          throw new Error('The Wiki returned a different change. Refresh the history.')
+        setDetail(result)
+      })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted && (reason as Error).name !== 'AbortError')
           setError(reason instanceof Error ? reason.message : 'This change could not be read.')
       })
     return () => controller.abort()
-  }, [agentId, entry.id, request])
+  }, [agentId, entry.id, entry.pageId, request, attempt])
 
   async function restore(current: WikiHistoryDetail) {
     setRestoring(true); setError(null); setNotice(null)
@@ -142,8 +179,7 @@ function WikiChangeDetail({ agentId, entry, request, onRestored }: {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expectedRevision: current.currentRevision, confirmWithdrawn: current.entry.withdrawnAt !== null }),
       })
-      const changed = typeof result === 'object' && result !== null && (result as { restored?: unknown }).restored === true
-      if (changed) onRestored()
+      if (restoredWikiPage(result, entry.pageId)) onRestored()
       else setNotice('The page already holds this version; nothing was written.')
     } catch (reason) {
       setError(reason instanceof ApiError ? restoreFailureText(reason.code, reason.message)
@@ -153,7 +189,8 @@ function WikiChangeDetail({ agentId, entry, request, onRestored }: {
     }
   }
 
-  if (error && !detail) return <p className="error" role="alert">{error}</p>
+  if (error && !detail) return <p className="error" role="alert">{error}{' '}
+    <button type="button" onClick={() => setAttempt(value => value + 1)}>Retry change</button></p>
   if (!detail) return <p className="muted" role="status">Loading the change…</p>
   const before = detail.markdown ?? ''
   const after = detail.afterMarkdown ?? ''
@@ -166,11 +203,10 @@ function WikiChangeDetail({ agentId, entry, request, onRestored }: {
       : detail.after === 'page' ? 'The version before this change against the page now.' : 'The version before this change against the version it wrote.'}
       {detail.afterTitle !== null && entry.change !== 'created' && detail.afterTitle !== entry.title ? ` Title: “${entry.title}” → “${detail.afterTitle}”.` : ''}</p>
     {unknownAfter
-      ? <pre className="wiki-diff">{before}</pre>
-      : <pre aria-label="Line changes" className="wiki-diff">{hunks.map((hunk, index) => hunk.kind === 'skipped'
+      ? <pre tabIndex={0} className="wiki-diff">{before}</pre>
+      : <pre tabIndex={0} aria-label="Line changes" className="wiki-diff">{hunks.map((hunk, index) => hunk.kind === 'skipped'
         ? <span className="wiki-diff-skipped" key={index}>{`… ${hunk.count.toLocaleString()} unchanged line${hunk.count === 1 ? '' : 's'}`}</span>
-        : hunk.lines.map((line, lineIndex) => <span className={`wiki-diff-${line.kind}`} key={`${index}-${lineIndex}`}>
-          {`${line.kind === 'removed' ? '− ' : line.kind === 'added' ? '+ ' : '  '}${line.text}`}</span>))}</pre>}
+        : diffRuns(hunk.lines).map((run, runIndex) => <span className={`wiki-diff-${run.kind}`} key={`${index}-${runIndex}`}>{run.text}</span>))}</pre>}
     {detail.markdown !== null && <div>
       <ConfirmButton confirmLabel={`Confirm restoring ${entry.path}`} disabled={restoring} message={() => describeRestore(detail)}
         onConfirm={() => void restore(detail)} title="Write the version from before this change back as the page's newest version">

@@ -19,7 +19,7 @@ export function goalHistoryFailure(cause: string, listShown: boolean): string {
 export function GoalHistory({ conversationId, scopeId, runId }: {
   conversationId: string; scopeId: string; runId?: string | undefined
 }): ReactNode {
-  const [page, setPage] = useState<GoalHistoryPage | null>(null)
+  const [page, setPage] = useState<(GoalHistoryPage & { filter: GoalHistoryState }) | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [state, setState] = useState<GoalHistoryState>('all')
@@ -37,7 +37,7 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
     setError(null)
     try {
       const result = await loadGoalHistoryPage(goalHistoryPath(conversationId, runId, after, filter), scopeId, controller.signal)
-      if (request.current !== controller) return
+      if (controller.signal.aborted || request.current !== controller) return
       if (direction === 'next') {
         previous.current.push(cursor.current)
         if (previous.current.length > 128) previous.current.shift()
@@ -45,7 +45,7 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
       if (direction === 'previous') previous.current.pop()
       if (direction === 'reset') previous.current = []
       cursor.current = after
-      setPage(result)
+      setPage({ ...result, filter })
     } catch (failure) {
       if (!controller.signal.aborted && request.current === controller)
         setError(failure instanceof Error && failure.message ? failure.message : 'The server did not answer.')
@@ -53,10 +53,13 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
       if (request.current === controller) setBusy(false)
     }
   }
-  const paged = previous.current.length > 0 || Boolean(page?.nextCursor)
+  // A failed or interrupted filter change leaves the last read visible. Its
+  // cursors only belong to that filter, never to the newly requested state.
+  const mismatched = page !== null && page.filter !== state
+  const paged = !mismatched && (previous.current.length > 0 || Boolean(page?.nextCursor))
   return createElement('details', { className: 'goal-history', onToggle: (event) => {
     if ((event.currentTarget as HTMLDetailsElement).open) {
-      if (!page && !busy) void load(null, 'reset')
+      if ((!page || mismatched) && !busy) void load(null, 'reset')
     } else {
       request.current?.abort()
       setBusy(false)
@@ -75,8 +78,9 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
     createElement('button', { type: 'button', disabled: busy, onClick: () => void load(null, 'reset') }, 'Reload goals'),
     busy ? createElement('span', { role: 'status' }, 'Loading goals…') : null),
   error ? createElement('p', { role: 'alert', className: 'error' }, goalHistoryFailure(error, page !== null)) : null,
+  mismatched && createElement('p', { className: 'muted' }, `Showing the previous list (${stateLabels[page.filter]}).`),
   page ? createElement(GoalLedgerTree, { ledger: { focus: 'Saved goal history', goals: page.goals }, showFocus: false,
-    emptyText: state === 'all' ? 'No goals recorded.' : `No ${stateLabels[state].toLowerCase()} goals.`,
+    emptyText: page.filter === 'all' ? 'No goals recorded.' : `No ${stateLabels[page.filter].toLowerCase()} goals.`,
     goalExtra: (goal) => goal.id ? createElement(GoalChanges, { key: goal.id, conversationId, scopeId, goalId: goal.id,
       label: goal.goalRef ?? goal.outcome }) : null }) : null,
   // One page needs no pager.

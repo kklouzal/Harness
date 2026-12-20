@@ -1,5 +1,5 @@
 // The node a conversation, binding or cron job runs its tools on (spec 17.2).
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import {
@@ -33,6 +33,7 @@ type ConversationNodeState = {
   saving: boolean
   saveError: string | null
   choose: (nodeId: string | null) => void
+  retry: () => void
 }
 
 /** The shown conversation's node. Online state changes with no event on this page, so it is reread
@@ -52,10 +53,11 @@ export function useConversationNode({ conversationId, active, locked, request = 
   const savingRef = useRef(false)
   const lockedRef = useRef(locked)
   lockedRef.current = locked
-  const conversationRef = useRef(conversationId)
-  conversationRef.current = conversationId
+  const poll = useRef<ReturnType<typeof pollWhileVisible> | null>(null)
 
-  useEffect(() => {
+  // A → B → A can leave two writes with the same conversation ID. Invalidate
+  // the old generation at commit, including its error and focus cleanup.
+  useLayoutEffect(() => {
     setSelection(null)
     setReadFailure(null)
     setSaveError(null)
@@ -79,7 +81,7 @@ export function useConversationNode({ conversationId, active, locked, request = 
         if (isCurrent()) setReadFailure(failureText(failure, 'The node selection could not be read.'))
       }
     }
-    pollWhileVisible(refresh, () => NODE_SELECTION_POLL_MS, controller.signal)
+    poll.current = pollWhileVisible(refresh, () => NODE_SELECTION_POLL_MS, controller.signal)
     return () => controller.abort()
   }, [active, conversationId, request])
 
@@ -98,9 +100,9 @@ export function useConversationNode({ conversationId, active, locked, request = 
         setReadFailure(null)
       }
     } catch (failure) {
-      if (conversationRef.current === conversationId) setSaveError(failureText(failure, 'The node could not be changed.'))
+      if (isCurrent()) setSaveError(failureText(failure, 'The node could not be changed.'))
     } finally {
-      if (conversationRef.current === conversationId) {
+      if (isCurrent()) {
         savingRef.current = false
         setSaving(false)
         restoreFocus()
@@ -110,7 +112,8 @@ export function useConversationNode({ conversationId, active, locked, request = 
 
   // The first render after a conversation change still holds the previous one's state.
   const shown = selection?.conversationId === conversationId ? selection : null
-  return { selection: shown, readFailure, saving, saveError, choose: (nodeId) => void choose(nodeId) }
+  return { selection: shown, readFailure, saving, saveError, choose: (nodeId) => void choose(nodeId),
+    retry: () => { void poll.current?.refreshNow() } }
 }
 
 /** The header's Node field, beside Provider, Model and Thinking. */
@@ -155,7 +158,8 @@ export function ConversationNodeNotes({ state }: { state: ConversationNodeState 
     {reason && <p className="provider-switch-note" id="conversation-node-reason">{reason}</p>}
     {note && <p className="provider-switch-note" id="conversation-node-note" role="status">{note}</p>}
     {!selection?.hidden && readFailure && <p className="provider-switch-note" id="conversation-node-read-error" role="status">
-      {selection ? 'This node’s state may be out of date.' : 'Node unavailable.'} {readFailure}
+      {selection ? 'This node’s state may be out of date.' : 'Node unavailable.'} {readFailure}{' '}
+      <button className="link-button" type="button" disabled={state.saving} onClick={state.retry}>Retry node status</button>
     </p>}
   </>
 }
@@ -176,17 +180,19 @@ export function NodeSelectField({ id, assignment, value, onChange, disabled = fa
   onRestrictedChange?: (restricted: boolean) => void
   request?: typeof api
 }) {
-  const [nodes, setNodes] = useState<NodeSummary[] | null>(null)
+  const [inventory, setInventory] = useState<{ savedId: string | null; nodes: NodeSummary[] } | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const savedId = assignment.nodeId
+  const nodes = inventory?.savedId === savedId ? inventory.nodes : null
   useEffect(() => {
     const controller = new AbortController()
     setError(null)
     void request<unknown>(`/api/nodes${savedId ? `?include=${encodeURIComponent(savedId)}` : ''}`, { signal: controller.signal })
-      .then((loaded) => { if (!controller.signal.aborted) setNodes(decodeNodeList(loaded)) })
+      .then((loaded) => { if (!controller.signal.aborted) setInventory({ savedId, nodes: decodeNodeList(loaded) }) })
       .catch((failure) => { if (!controller.signal.aborted) setError(failureText(failure, 'The list of devices could not be read.')) })
     return () => controller.abort()
-  }, [request, savedId])
+  }, [request, savedId, attempt])
   const chosen = (nodes ?? []).find((node) => node.id === value) ?? (assignment.nodeId === value ? assignment.node : null)
   const note = chosen ? selectedNodeNote(chosen) : null
   const helpId = `${id}-help`
@@ -200,7 +206,13 @@ export function NodeSelectField({ id, assignment, value, onChange, disabled = fa
       : nodeFieldHelp(restricted)}</small>
     {onRestrictedChange && !coding && <label className="checkbox-label"><input aria-describedby={`${id}-restricted-help`} aria-label="Restrict to this node only" checked={restricted} disabled={disabled} id={`${id}-restricted`} type="checkbox" onChange={(event) => onRestrictedChange(event.target.checked)} /><span>Restrict to this node only<small id={`${id}-restricted-help`}>{nodeRestrictionHelp(restricted)}</small></span></label>}
     {/* A read failure, not an invalid form: the saved node is kept and the form can still be saved. */}
-    {error && <small className="node-select-note" role="alert">{error}</small>}
+    {error && <div className="node-select-note" role="alert">
+      <span>{error}</span>{' '}
+      <button type="button" className="link-button" disabled={disabled} onClick={() => {
+        document.getElementById(id)?.focus()
+        setAttempt(current => current + 1)
+      }}>Retry nodes</button>
+    </div>}
     {note && <small className="node-select-note" role="status">{note}</small>}
     {multiUser && !coding && (!restricted
       ? <p className="warning-notice node-select-warning" role="alert">{multiUserEveryDeviceWarning}</p>

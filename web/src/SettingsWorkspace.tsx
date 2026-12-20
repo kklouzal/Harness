@@ -45,7 +45,7 @@ import type {
 import { LazyView } from './ViewLoading.tsx'
 import { useSkillModeSetting } from './SkillModeSettings.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
-import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
+import { useDiscardConfirmation, useLeaveGuard, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 
 const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
@@ -696,23 +696,37 @@ function useSettingsController({
   const providerFormDirty = providerFormMode === 'edit'
     ? editingProvider !== undefined && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(editingProvider, providerPlugins))
     : providerFormMode === 'add' && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(undefined, providerPlugins))
-  // A form whose save is in flight has been submitted: switching away then drops nothing.
-  const hasUnsavedChanges = () => unsavedFormsRef.current.size > 0 || providerFormDirty && providerMutation === null
+  // Role changes and reordering share the mutation lane but never submit a form.
+  const providerFormSaving = providerFormMode === 'add' && providerMutation === 'add'
+    || providerFormMode === 'edit' && providerMutation === `edit:${editingProviderId}`
+  const hasUnsavedChanges = () => unsavedFormsRef.current.size > 0 || providerFormDirty && !providerFormSaving
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
   // Leaving Settings unmounts the shown section, so the forms that reported go with it: the shell asks once, in place
   // of a section-switch question still open here. The provider and runtime drafts are owned here and survive the visit.
   useLeaveGuard(() => unsavedFormsRef.current.size > 0, dismissDiscard)
+  useSessionDraft('Settings', () => hasUnsavedChanges() || settingsDirty || hostnameEdited || companionEdited)
   /** Runs a switch that unmounts the shown form, after asking when that form holds unsaved edits; false when it asked. */
   const leavingForm = (proceed: () => void): boolean => {
     const asking = hasUnsavedChanges()
-    confirmDiscard(asking, () => { unsavedFormsRef.current.clear(); proceed() })
+    // Each reporter removes itself on unmount. Never clear reports belonging
+    // to forms retained across a registry or project-filter change.
+    confirmDiscard(asking, proceed)
     return !asking
   }
 
   // External navigation (Go to, a route or a setup link) has no rail click
   // to reveal the destination on phones. Wait for any discard decision.
   const [sectionRevision, setSectionRevision] = useState(0)
+  function showingSection(section: SettingsSection) {
+    return settingsSection === section && providerFormMode === 'closed' && selectedSettingsProviderId === null
+  }
+
   function openExternalSection(section: SettingsSection, project: RulesProjectFilter | null = null) {
+    if (showingSection(section) && rulesProjectFilter?.id === project?.id) {
+      if (!project) openSettingsSection(section)
+      setSectionRevision(value => value + 1)
+      return true
+    }
     return leavingForm(() => {
       openSettingsSection(section)
       if (project) setRulesProjectFilter(project)
@@ -761,6 +775,7 @@ function useSettingsController({
     sectionRevision,
     openExternalSection,
     loadRuntimeSettings,
+    loadProviders,
     loadStorageStatus,
     skillMode,
     acknowledgeContextControlChange,
@@ -791,18 +806,41 @@ function useSettingsController({
     mutateProvider,
     openChannelConversation,
     // The panel's switches ask before dropping a form's edits; the unguarded ones stay internal.
-    openProviderForm: (provider?: ProviderRecord) => leavingForm(() => openProviderForm(provider)),
-    openSettingsRegistry: (registry: SettingsRegistry, onOpened?: () => void) => leavingForm(() => {
-      openSettingsRegistry(registry)
-      onOpened?.()
-    }),
-    openSettingsSection: (section: SettingsSection) => leavingForm(() => openSettingsSection(section)),
+    openProviderForm: (provider?: ProviderRecord) => {
+      if (providerFormMode === 'add' && !provider || providerFormMode === 'edit' && provider?.id === editingProviderId) {
+        document.getElementById('provider-name')?.focus()
+        return true
+      }
+      return leavingForm(() => openProviderForm(provider))
+    },
+    openSettingsRegistry: (registry: SettingsRegistry, onOpened?: () => void) => {
+      if (registry === 'providers' ? settingsSection !== 'mcp' && settingsSection !== 'channels' : showingSection(registry)) {
+        setSettingsRegistry(registry)
+        onOpened?.()
+        return true
+      }
+      return leavingForm(() => {
+        openSettingsRegistry(registry)
+        onOpened?.()
+      })
+    },
+    openSettingsSection: (section: SettingsSection, onOpened?: () => void) => {
+      if (!onOpened && showingSection(section) && !rulesProjectFilter) {
+        openSettingsSection(section)
+        return true
+      }
+      return leavingForm(() => {
+        openSettingsSection(section)
+        onOpened?.()
+      })
+    },
     closeProviderFormAsking: () => leavingForm(closeProviderForm),
     reportUnsavedChanges,
     discardDialog,
     providerDiscoveryConnectionStatus,
     providerError,
     providerForm,
+    providerFormSaving,
     providerFormMode,
     providerFormPlugin,
     providerModelCatalog,

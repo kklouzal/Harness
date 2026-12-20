@@ -61,7 +61,7 @@ function Channels() {
       h('button', { type: 'button', onClick: () => setBindingsActive(false) }, 'Channel account settings'),
       h('button', { type: 'button', onClick: () => setBindingsActive(true) }, 'Channel bindings')),
     h(ChannelSettings, { active: true, bindingsActive, agents: fixture.agents, agentListState: 'ready', providers: fixture.providers, providerPlugins: fixture.providerPlugins,
-      request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
+      request: api, onSelectAccount(proceed) { proceed() }, onOpenConversation() {} }, (view) => h('div', null,
         h('h2', { id: 'channel-title' }, view.title), h('p', { id: 'channel-description' }, view.description),
         h('aside', { 'aria-label': bindingsActive ? 'Channel bindings' : 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
         h('section', { 'aria-label': 'Channel detail' }, view.feedback, view.detail))))
@@ -73,6 +73,7 @@ function Injections() {
 }
 // Cron as the App hosts it: the view unmounts when the user goes to another workspace, and its agent can change.
 function CronHost() {
+  const [keptCronDrafts] = useState(() => new Map())
   const [shown, setShown] = useState(true)
   const [creating, setCreating] = useState(false)
   const [agent, setAgent] = useState(fixture.agent)
@@ -82,13 +83,13 @@ function CronHost() {
       h('button', { type: 'button', onClick: () => setShown((value) => !value) }, shown ? 'Leave Cron' : 'Return to Cron'),
       !shown && h('button', { type: 'button', onClick: () => { setShown(true); setCreating(true) } }, 'Return to add a job'),
       h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
-    shown && h(CronJobsView, { administrator: true, agent, createRequested: creating, onCreateHandled: () => setCreating(false), providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
+    shown && h(CronJobsView, { keptCronDrafts, administrator: true, agent, createRequested: creating, onCreateHandled: () => setCreating(false), providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
 }
 const views = {
   'cron-host': () => h(CronHost),
   wiki: () => h(Wiki),
   channels: () => h(Channels),
-  cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }),
+  cron: () => h(CronJobsView, { keptCronDrafts: new Map(), administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }),
   'memory-index': () => h(MemoryIndexPanel, { agentId: fixture.agentId, request: api }),
   'skill-library': () => h(SkillLibraryView),
   'skill-mode': () => h(SkillModeSettings),
@@ -281,6 +282,53 @@ try {
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
     nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, voiceStopPhrases: ['stop'], nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false, sidechatEnabled: false }
+  const firstAccountGate = Promise.withResolvers()
+  let firstAccount = null
+  await scenario('First channel setup and target ownership', 'channels', { bindingsActive: false,
+    agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, async (request, raw) => {
+    if (request.path === '/api/channel-plugins') return { json: [{ ...channelPlugin, type: 'cloak', displayName: 'Cloak' }] }
+    if (request.path === '/api/projects' || request.path === '/api/channel-bindings') return { json: [] }
+    if (request.path === '/api/channel-accounts' && request.method === 'GET') return { json: firstAccount ? [firstAccount] : [] }
+    if (request.path === '/api/channel-accounts' && request.method === 'POST') {
+      firstAccount = { ...account(accountA, raw.postDataJSON().name, 'unconfigured', false, 0), type: 'cloak', bindingCount: 0 }
+      return { status: 201, json: firstAccount }
+    }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null,
+      botDisplayName: null, lastError: null, connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0,
+      queuedOutbound: 0, failedOutbound: 0, indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: false,
+      state: 'unconfigured', displayName: null, enabled: false, revision: firstAccount.revision } }
+    if (request.path === `/api/channel-accounts/${accountA}/voice-follow-target` && request.method === 'PUT') {
+      await firstAccountGate.promise
+      firstAccount = { ...firstAccount, voiceFollowTargetUserId: raw.postDataJSON().userId, revision: firstAccount.revision + 1 }
+      return { json: firstAccount }
+    }
+    return null
+  }, async ({ page, check }) => {
+    await check('the empty details pane owns one creation form and a late follow receipt preserves a newer target', async () => {
+      await page.getByRole('heading', { name: 'Add your first channel account' }).waitFor()
+      const detail = page.getByRole('region', { name: 'Channel detail' })
+      assert.equal(await page.locator('#channel-account-name').count(), 1)
+      await detail.locator('#channel-account-name').fill('Fixture account')
+      await detail.getByLabel('Server URL *', { exact: true }).fill('https://fixture.invalid')
+      await detail.getByRole('button', { name: 'Create account' }).click()
+      const target = detail.getByLabel('Cloak user ID', { exact: true })
+      await target.fill('first-user')
+      try {
+        const started = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/voice-follow-target'))
+        await detail.getByRole('button', { name: 'Save target' }).click()
+        await started
+        await target.fill('newer-user')
+      } finally { firstAccountGate.resolve() }
+      await detail.getByText('Cloak voice follow target saved.').waitFor()
+      assert.equal(firstAccount.voiceFollowTargetUserId, 'first-user')
+      assert.equal(await target.inputValue(), 'newer-user')
+      assert.equal(await detail.getByRole('button', { name: 'Save target' }).isEnabled(), true)
+      await page.getByRole('navigation', { name: 'Fixture channel surface' }).getByRole('button', { name: 'Channel bindings' }).click()
+      await page.getByText('No bindings yet.').waitFor()
+      assert.equal(await page.getByLabel('Find a binding').count(), 0)
+    })
+  })
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
@@ -415,6 +463,9 @@ try {
       { id: 'v3', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'spoken', reason: null, transcriptionMs: null, quietWaitMs: 0, synthesisMs: 900, parts: 4, longestPauseMs: 310, audiblePauses: 1 },
       { id: 'v2', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'not_spoken', reason: 'synthesis_failed', transcriptionMs: null, quietWaitMs: 0, synthesisMs: 12, parts: 0, longestPauseMs: 0, audiblePauses: 0 },
       { id: 'v1', kind: 'utterance', at: stamp, endedAt: stamp, speaker: 'Kyle', outcome: 'name_not_said', reason: null, transcriptionMs: 420, quietWaitMs: null, synthesisMs: null, parts: null, longestPauseMs: null, audiblePauses: null }] } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice/join`) return { json: { status: 'disconnected',
+      scopeId: null, conversationId: null, joinedAt: null, participants: [], mediaReady: false, mediaState: 'disconnected',
+      canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if (nameTriggerBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
@@ -446,6 +497,13 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Add account', exact: true }).count(), 0)
       assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path.endsWith('/authentication')).length, 0)
+    })
+    await check('a disconnected join receipt cannot report success', async () => {
+      await page.getByRole('button', { name: 'Join voice', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'The bot is not in this voice channel.' }).waitFor()
+      assert.equal(await page.getByText('Joined the voice channel.').count(), 0)
+      await page.getByRole('button', { name: 'Refresh bindings' }).click()
+      await page.getByRole('alert').filter({ hasText: 'The bot is not in this voice channel.' }).waitFor({ state: 'hidden' })
     })
     await check('a voice binding says what would leave the room silent, and can be started fresh', async () => {
       // The fixture's provider is default for neither speech role.
@@ -1168,12 +1226,13 @@ try {
       supportedReasoningEfforts: id === 'secondary/model' ? ['low', 'high'] : null,
       defaultReasoningEffort: id === 'secondary/model' ? 'low' : null })) }
   }
+  let bindingOutage = true
   await scenario('Channel selected-model thinking', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings') return { json: [{ ...voiceBinding, channelMode: 'text', displayName: 'Model binding' }] }
-    if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
+    if (request.path === `/api/providers/${providerId}/models`) return bindingOutage ? { status: 503, json: { error: 'Model list failed' } } : { json: modelCatalog(request) }
     if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
       connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
@@ -1185,9 +1244,16 @@ try {
       await selected.click()
       assert.equal(await selected.getAttribute('aria-current'), 'true')
       await page.getByRole('button', { name: 'Edit Model binding', exact: true }).click()
+      await page.locator('#channel-binding-name').fill('Unfinished name')
+      await page.getByRole('button', { name: 'Back to editor' }).click()
+      assert.equal(await page.locator('#channel-binding-name').inputValue(), 'Unfinished name')
+      await page.locator('#channel-binding-provider-error').filter({ hasText: 'Model list failed' }).waitFor()
+      bindingOutage = false
+      await page.getByRole('button', { name: 'Retry models' }).click()
       const model = page.getByLabel('Model', { exact: true }), thinking = page.getByLabel('Thinking', { exact: true })
       await page.waitForFunction(() => !document.querySelector('[aria-label="Model"]').disabled)
       assert.equal(await thinking.isDisabled(), true)
+      assert.equal(await page.locator('#channel-binding-name').inputValue(), 'Unfinished name')
       await model.selectOption('secondary/model')
       await page.waitForFunction(() => !document.querySelector('[aria-label="Thinking"]').disabled)
       assert.equal(new URLSearchParams(requests.filter(request => request.path.endsWith('/models')).at(-1).search).get('model'), 'secondary/model')
@@ -1265,9 +1331,10 @@ try {
     })
   })
 
+  let outage = true
   await scenario('Cron jobs with an unavailable model catalog', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: [] }
-    if (request.path === `/api/providers/${providerId}/models`) return { status: 503, json: { error: 'Catalog fixture outage' } }
+    if (request.path === `/api/providers/${providerId}/models`) return outage ? { status: 503, json: { error: 'Catalog fixture outage' } } : { json: catalog }
     return null
   }, async ({ page, check }) => {
     await check('a model catalog failure is shown once, at the provider fields', async () => {
@@ -1277,6 +1344,11 @@ try {
       assert.equal(await page.locator('.workspace-feedback.error').count(), 0)
       assert.equal(await page.locator('#cron-provider').getAttribute('aria-invalid'), 'true')
       assert.notEqual(await page.locator('#cron-thinking').getAttribute('aria-invalid'), 'true')
+      await page.locator('#cron-prompt').fill('Keep this draft')
+      outage = false
+      await page.getByRole('button', { name: 'Retry models' }).click()
+      await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+      assert.equal(await page.locator('#cron-prompt').inputValue(), 'Keep this draft')
     })
   })
 
@@ -1350,6 +1422,7 @@ try {
       cronRuns.posts.push(request.path)
       const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
       job.pending = true
+      await cronRuns.runGate
       return { status: 204, body: '' }
     }
     if (request.method === 'PUT' && request.path.startsWith('/api/cron-jobs/')) {
@@ -1427,7 +1500,14 @@ try {
         await page.waitForFunction(() => document.activeElement?.id === 'cron-run-history')
       })
       await check('Run now requests one run, says so, and waits for it instead of offering another', async () => {
-        await page.getByRole('button', { name: 'Run now', exact: true }).click()
+        const gate = Promise.withResolvers()
+        cronRuns.runGate = gate.promise
+        try {
+          await page.getByRole('button', { name: 'Run now', exact: true }).click()
+          await page.getByRole('button', { name: 'Requesting run…' }).waitFor()
+          assert.equal(await page.getByRole('button', { name: 'Delete cron job', exact: true }).isDisabled(), true)
+          assert.equal(await page.getByRole('button', { name: 'Save job', exact: true }).isDisabled(), true)
+        } finally { gate.resolve() }
         await page.getByRole('status').filter({ hasText: 'Run requested. It starts within a few seconds; the schedule is unchanged.' }).waitFor()
         assert.deepEqual(cronRuns.posts, [`/api/cron-jobs/${cronRuns.jobs[0].id}/run`])
         await page.getByText(/· one occurrence waiting$/).waitFor()
@@ -1527,6 +1607,10 @@ try {
         await shot('cron-desktop-calendar')
       })
       await check('days are chosen with the keyboard; no day is an error; the save sends the calendar and the delivery choice', async () => {
+        await page.getByRole('radio', { name: 'Every so often' }).check()
+        await page.locator('#cron-cadence-days').fill('0')
+        await page.locator('#cron-cadence-error').waitFor()
+        await page.getByRole('radio', { name: 'At a time of day' }).check()
         const days = page.getByRole('group', { name: 'Days' })
         for (const day of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']) { await days.getByRole('checkbox', { name: day }).focus(); await page.keyboard.press('Space') }
         await page.getByText('Choose at least one day.', { exact: true }).waitFor()
@@ -1543,6 +1627,7 @@ try {
         assert.match(await page.locator('#cron-destination-help').textContent(), /does not allow memory lookups, so this job’s runs cannot look up the agent’s memory either/)
         await page.getByRole('button', { name: 'Save job', exact: true }).click()
         await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.equal(cronRuns.posts[0].intervalSeconds, cronRuns.jobs[4].intervalSeconds, 'calendar retains the saved interval')
         assert.deepEqual([cronRuns.posts[0].schedule, cronRuns.posts[0].localTime, cronRuns.posts[0].weekdays, cronRuns.posts[0].deliverToOrigin,
           cronRuns.posts[0].deliveryBindingId, 'nextRunAt' in cronRuns.posts[0]], ['calendar', '18:30', 127, false, cronRuns.channels[0].id, false])
         await page.locator('.cron-delivery').filter({ hasText: 'Results: the channel Ops room (#ops)' }).waitFor()
@@ -1741,7 +1826,9 @@ try {
     }, { eventStreams: true, viewport: { width: 390, height: 844 } })
 
   const sourceId = '77777777-7777-4777-8777-777777777777'
-  await scenario('Memory index panel', 'memory-index', { agentId }, (request) => request.path === `/api/agents/${agentId}/memory-index`
+  await scenario('Memory index panel', 'memory-index', { agentId }, (request) => request.path === `/api/agents/${agentId}/memory-index/retry`
+    ? { status: 409, json: { error: 'Selected messages can no longer be retried.' } }
+    : request.path === `/api/agents/${agentId}/memory-index`
     ? { json: { pending: 0, running: 0, retrying: 0, quarantined: 1, maxAttempts: 8, failures: [{ sourceMessageId: sourceId, attempts: 1,
       historicalAttempts: 1, failureKind: 'permanent', errorCode: 'invalid_input', error: 'Fixture extraction failed', updatedAt: stamp }] } } : null,
   async ({ page, check }) => {
@@ -1762,6 +1849,13 @@ try {
       assert.equal(await page.getByRole('list', { name: 'Messages that need attention' }).getByRole('checkbox').isChecked(), true)
       assert.equal((await retry.textContent()).trim(), 'Retry selected (1)')
       assert.equal(await retry.isEnabled(), true)
+    })
+    await check('the retry refusal stays visible after reloading the index', async () => {
+      const reread = page.waitForResponse(response => new URL(response.url()).pathname === `/api/agents/${agentId}/memory-index`)
+      await page.getByRole('button', { name: /^Retry selected/ }).click()
+      await reread
+      await page.getByRole('button', { name: 'Refresh', exact: true }).waitFor()
+      await page.getByRole('alert').filter({ hasText: 'Selected messages can no longer be retried.' }).waitFor()
     })
   })
 
@@ -2224,6 +2318,7 @@ try {
     })
     await check('a refused parse shows the server diagnostic and keeps the draft open', async () => {
       await page.getByRole('button', { name: 'New template', exact: true }).click()
+      assert.equal(await page.getByLabel('Name', { exact: true }).evaluate(field => document.activeElement === field), true)
       await page.getByLabel('Name', { exact: true }).fill('explain')
       await page.getByLabel('Content (Markdown)').fill('---\nagent: [a, b]\n---\nExplain $1')
       await editor.getByRole('button', { name: 'Create template', exact: true }).click()
@@ -2255,6 +2350,16 @@ try {
       await editor.getByRole('button', { name: 'Save template', exact: true }).click()
       await page.getByRole('alert').filter({ hasText: 'This template was changed or deleted since it was loaded.' }).waitFor()
       assert.deepEqual(templateState.bodies.at(-1), ['PUT', { name: 'review', content: 'Review $ARGUMENTS carefully', expectedRevision: 1 }])
+      assert.equal(await page.getByLabel('Content (Markdown)').inputValue(), 'Review $ARGUMENTS carefully')
+      assert.equal(await page.getByRole('button', { name: 'Delete /review', exact: true }).isDisabled(), true)
+      await page.getByRole('button', { name: 'Reload templates', exact: true }).click()
+      const compare = editor.getByText('Review the saved version', { exact: true })
+      await compare.waitFor()
+      assert.equal(await page.getByLabel('Content (Markdown)').inputValue(), 'Review $ARGUMENTS carefully')
+      assert.equal(await editor.getByRole('button', { name: 'Save template' }).isDisabled(), true)
+      await compare.click()
+      await editor.getByRole('button', { name: 'Keep my draft and edit revision 2' }).click()
+      assert.equal(await editor.getByRole('button', { name: 'Save template' }).isEnabled(), true)
       assert.equal(await page.getByLabel('Content (Markdown)').inputValue(), 'Review $ARGUMENTS carefully')
       await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
       await page.getByRole('button', { name: 'Reload templates', exact: true }).click()

@@ -114,12 +114,15 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
             {data.settings.languages.map(code => <option key={code} value={code}>{webSearchCodeLabel(code, 'language')}</option>)}
           </select></label>
         <div className="settings-actions">
-          <button type="submit" disabled={!dirty}>Save Web Search settings</button>
+          <button className="primary-button" type="submit" disabled={!dirty}>Save Web Search settings</button>
           <button type="button" disabled={!data.settings.keyConfigured || dirty} onClick={() => void perform('test')}>Test saved connection</button>
           <ConfirmButton className="danger" confirmLabel="Confirm removal" disabled={!data.settings.keyConfigured}
             message="Remove the saved Brave key and disable Web Search for all your agents? Unsaved defaults will not be applied."
             onConfirm={() => void perform('remove')}>Remove key</ConfirmButton>
-          <button type="button" onClick={() => { setApiKey(''); void perform('load') }}>Reload settings</button>
+          {dirty
+            ? <ConfirmButton confirmLabel="Confirm discard and reload" className="secondary-button"
+              message="Discard your unsaved changes and reload the saved settings?" onConfirm={() => { setApiKey(''); void perform('load') }}>Reload settings</ConfirmButton>
+            : <button type="button" onClick={() => void perform('load')}>Reload settings</button>}
         </div>
         <small>Testing makes one fixed search and may consume quota. It uses saved settings and also works while agent search is disabled. Unsaved changes must be saved first.</small>
       </fieldset>

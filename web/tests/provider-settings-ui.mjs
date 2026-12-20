@@ -98,6 +98,13 @@ try {
         state.unavailableDefaultRoles = state.unavailableDefaultRoles.filter((name) => name !== role[1].replaceAll('-', '_'))
         return route.fulfill({ status: 204 })
       }
+      if (path === '/api/providers/reorder' && method === 'PUT') {
+        const { providerIds } = request.postDataJSON()
+        state.providers = providerIds.map((providerId, index) => ({
+          ...state.providers.find(item => item.id === providerId), displayOrder: index,
+        }))
+        return route.fulfill({ status: 204 })
+      }
       if (path === '/api/providers' && method === 'POST') {
         const body = request.postDataJSON()
         if (body.type === 'codex') {
@@ -197,6 +204,7 @@ try {
       await search.fill('qwen main')
       await results.getByRole('button', { name: /^Main chat/ }).waitFor()
       assert.equal(await results.getByRole('button').count(), 1)
+      assert.equal(await page.getByRole('button', { name: /^Move .+ (up|down)$/ }).count(), 0)
       await search.fill('nonexistent setting')
       await page.getByRole('status').filter({ hasText: 'No results.' }).waitFor()
       await search.fill('')
@@ -207,6 +215,23 @@ try {
       assert.deepEqual(await railCard(page, 'Parakeet').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible speech to text', 'Speech-to-text default'])
       assert.deepEqual(await railCard(page, 'Kokoro').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible text to speech', 'Text-to-speech default'])
       assert.deepEqual(await railCard(page, 'Main chat').locator('.provider-badges span').allTextContents(), ['vLLM', 'Chat default'])
+    })
+    await check('an order change only reorders providers and never dismisses a dirty provider form', async () => {
+      await railCard(page, 'Main chat').locator('.provider-card-select').click()
+      const form = page.getByRole('form', { name: 'Edit provider' })
+      const name = form.getByLabel('Name', { exact: true })
+      await name.fill('Local edit')
+      await whilePending(state, '/api/providers/reorder', async () => {
+        await page.getByRole('button', { name: 'Move Main chat down' }).click()
+        assert.equal(await form.getByRole('button', { name: 'Save provider' }).isDisabled(), true)
+        await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+      })
+      await page.getByRole('status').filter({ hasText: 'Provider order saved.' }).waitFor()
+      assert.equal(await name.inputValue(), 'Local edit')
+      assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: '/api/providers/reorder', body: { providerIds: [2, 1, 3, 4, 5].map(id) } })
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
     })
     await check('Default providers lists every role, offers only providers that can do it and changes a role in place', async () => {
       const card = page.getByRole('region', { name: 'Default providers' })
@@ -348,6 +373,12 @@ try {
       const question = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
       await section(/^Web Search/).click()
       await page.locator('#web-search-country').selectOption('DE')
+      await section(/^Web Search/).click()
+      assert.equal(await question.count(), 0, 'reselecting the same section preserves its draft')
+      await page.getByRole('button', { name: 'Reload settings', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm discard and reload' }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('#web-search-country').inputValue(), 'DE')
       await section(/^Storage/).click()
       await question.getByRole('button', { name: 'Keep editing', exact: true }).click()
       assert.equal(await page.locator('#web-search-country').inputValue(), 'DE')
@@ -450,9 +481,36 @@ try {
         assert.equal(await form.getByLabel('Name').isDisabled(), true)
       })
       await card.getByRole('button', { name: 'Edit Extra' }).waitFor()
+      await card.getByRole('button', { name: 'Choose default for new chats' }).click()
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'personal-provider-default')
+      assert.equal(state.personalDefault, null)
       assert.equal(state.writes.at(-1).body.model, 'gpt-codex')
     })
+    await check('sign-out names retained feedback and provider drafts without showing their contents', async () => {
+      const writes = state.writes.length
+      const name = card.getByRole('form', { name: 'Add a Codex configuration' }).getByLabel('Name')
+      await name.fill('PRIVATE-CONFIG-DRAFT')
+      await page.getByRole('banner').getByRole('button', { name: 'Feedback', exact: true }).click()
+      const feedback = page.locator('dialog.feedback-dialog')
+      await feedback.getByLabel('Your feedback').fill('PRIVATE-FEEDBACK-DRAFT')
+      await feedback.getByRole('button', { name: 'Close', exact: true }).click()
+      await page.getByRole('button', { name: /^Profile and security/ }).click()
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+      const confirmation = page.getByRole('dialog', { name: 'Sign out and discard unsaved work?' })
+      const warning = await confirmation.innerText()
+      assert.match(warning, /Account → Providers/)
+      assert.match(warning, /Feedback/)
+      assert.doesNotMatch(warning, /PRIVATE-/)
+      await confirmation.getByRole('button', { name: 'Stay signed in' }).click()
+      await page.getByRole('button', { name: /^Providers/ }).click()
+      assert.equal(await name.inputValue(), 'PRIVATE-CONFIG-DRAFT')
+      assert.equal(state.writes.length, writes)
+    })
     await check('signing in comes before erasing the account on the card', async () => {
+      const erase = card.getByRole('button', { name: 'Erase Codex account', exact: true })
+      assert.equal(await erase.count(), 0)
+      await card.getByText('Remove saved Codex sign-in', { exact: true }).click()
+      await erase.waitFor()
       const order = await card.evaluate((element) => {
         const position = (label) => [...element.querySelectorAll('button')].findIndex((button) => button.textContent.trim() === label)
         return [position('Reconnect Codex'), position('Add configuration'), position('Erase account')]
@@ -507,12 +565,15 @@ try {
       await page.locator('header button', { hasText: 'Chat' }).first().click()
       await page.getByRole('menuitem', { name: 'Settings' }).or(page.getByRole('button', { name: 'Settings', exact: true })).last().click()
       await page.getByRole('heading', { name: 'Default providers' }).waitFor()
+      await page.getByRole('button', { name: 'Add provider', exact: true }).waitFor()
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
       assert.equal(await fits(), true)
       // One picker per row, so a provider's name and model are readable.
       const columns = await page.locator('.provider-roles-list li').evaluateAll((items) => new Set(items.map((item) => Math.round(item.getBoundingClientRect().left))).size)
       assert.equal(columns, 1)
       await page.getByRole('button', { name: 'Settings', exact: true }).last().click()
+      await page.getByRole('button', { name: 'Jump to providers, channels and MCP servers' }).click()
+      assert.equal(await page.evaluate(() => document.activeElement.closest('nav')?.getAttribute('aria-label')), 'Settings registries')
       await railCard(page, 'Tuned chat').waitFor()
       await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
       await page.getByRole('form', { name: 'Edit provider' }).waitFor()

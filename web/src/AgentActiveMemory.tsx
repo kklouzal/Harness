@@ -108,7 +108,8 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
 
 export type MemoryOverrideDraft = { profileKey: string; fields: ThresholdDraft }
 
-export function AgentActiveMemory({ agentId, agentName, override, onOverride }: {
+export function AgentActiveMemory({ agentId, agentName, override, onOverride, openMemoryStatus }: {
+  openMemoryStatus: (agentId: string) => void
   agentId: string
   agentName: string
   override: MemoryOverrideDraft | null
@@ -215,6 +216,7 @@ export function AgentActiveMemory({ agentId, agentName, override, onOverride }: 
       description="Before the agent answers, Harness looks in its memory and, when something clearly relevant is found, adds one short hidden note to your message. Show Injections in Chat displays the notes. They come from the Wiki, and from past conversations only when included. In a multi-user channel, only when its binding allows memory lookups."
       meta={busy ? 'Saving…' : status ?? undefined}
       title="Active memory"
+      actions={<button type="button" onClick={() => openMemoryStatus(agentId)} title={`Read and update memory requests for ${agentName}`}>Open Memory status</button>}
       titleId={`${id}-title`}
     />
     {loadError && <div className="error" role="alert"><span>Active memory could not be read: {loadError}</span><button onClick={() => setAttempt((value) => value + 1)} type="button">Retry</button></div>}

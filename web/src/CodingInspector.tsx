@@ -107,12 +107,17 @@ function useReadFailure() {
  */
 function usePaneRead<T>(path: string | null, decode: (value: unknown) => T, fallback: string) {
   const [state, setState] = useState<Loadable<T>>({ status: 'loading' })
+  // Never display the previous branch's diff under a newly inspected branch.
+  const [shownPath, setShownPath] = useState(path)
+  if (path !== shownPath) {
+    setShownPath(path)
+    setState({ status: 'loading' })
+  }
   const [attempt, setAttempt] = useState(0)
   const readFailure = useReadFailure()
   useEffect(() => {
     if (path === null) return
     const controller = new AbortController()
-    setState({ status: 'loading' })
     api<unknown>(path, { signal: controller.signal })
       .then(value => { if (!controller.signal.aborted) setState({ status: 'loaded', value: decode(value) }) })
       .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, fallback) }) })
@@ -120,7 +125,7 @@ function usePaneRead<T>(path: string | null, decode: (value: unknown) => T, fall
     // The path names everything `decode` checks the response against; the callbacks change on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt, path])
-  return { state, retry: () => setAttempt(value => value + 1) }
+  return { state, retry: () => { setState({ status: 'loading' }); setAttempt(value => value + 1) } }
 }
 
 /**
@@ -134,6 +139,16 @@ function usePaneRead<T>(path: string | null, decode: (value: unknown) => T, fall
 export const CodingInspector = memo(function CodingInspector(props: CodingInspectorProps) {
   const { open, toggle, tab, setTab, checkpointCount, runtimeCount, conversationId } = props
   const tabRefs = useRef(new Map<CodingInspectorTab, HTMLButtonElement>())
+  const toggleButton = useRef<HTMLButtonElement>(null)
+  // The conversation owns the inspector. Its panes unmount on a tab switch or collapse.
+  const [milestoneName, setMilestoneName] = useState('')
+  const wasOpen = useRef(open)
+  useEffect(() => {
+    if (open === wasOpen.current) return
+    wasOpen.current = open
+    if (open) tabRefs.current.get(tab)?.focus()
+    else if (document.activeElement === document.body) toggleButton.current?.focus()
+  }, [open, tab])
   const baseId = useId()
   // A file asked for from Problems or Changes opens in Files; choosing a tab by hand shows that pane as usual.
   const [fileRequest, setFileRequest] = useState<{ conversationId: string; request: FileRequest } | null>(null)
@@ -190,6 +205,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           aria-expanded={open}
           aria-label={open ? 'Collapse the coding inspector' : `Inspector ${checkpointCount} checkpoints, open the coding inspector`}
           className="jobs-inspector-toggle"
+          ref={toggleButton}
           onClick={toggle}
           type="button"
         >{open ? '›' : <span>Inspector <b>{checkpointCount}</b></span>}</button>
@@ -208,8 +224,8 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           {tab === 'changes' && !offline && !props.archived && props.parkedBranches.length > 0 && <ParkedBranches {...props} />}
           {tab === 'changes' && props.archived && <ArchivedWorktree view="changes" />}
           {tab === 'changes' && !props.archived && props.treeWait === null && <ChangesPane {...props} />}
-          {tab === 'checkpoints' && <CheckpointsPane {...props} />}
-          {tab === 'files' && props.treeWait === null && <FilesPane {...props} request={requestedFile} />}
+          {tab === 'checkpoints' && <CheckpointsPane {...props} milestoneName={milestoneName} setMilestoneName={setMilestoneName} />}
+          {tab === 'files' && props.treeWait === null && <FilesPane {...props} key={props.archived ? 'archive' : 'active'} request={requestedFile} />}
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
           {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
@@ -328,7 +344,7 @@ function ArchivedWorktree({ view }: { view: 'changes' | 'files' | 'plan' }) {
 
 // Changes ------------------------------------------------------------------------------------
 
-type LoadedDiff = { diff: CodingDiff; patch: ParsedPatch }
+type LoadedDiff = { diff: CodingDiff; patch: ParsedPatch; generation: number }
 
 function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps) {
   const [against, setAgainst] = useState<'base' | 'head'>('base')
@@ -341,8 +357,12 @@ function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps)
     const timer = window.setTimeout(() => {
       api<unknown>(codingPaths.diff(conversationId, against), { signal: controller.signal })
         .then(value => {
+          if (controller.signal.aborted) return
           const diff = decodeCodingDiff(value)
-          setData({ status: 'loaded', value: { diff, patch: parseGitPatch(diff.diff, diff.truncated) } })
+          const patch = parseGitPatch(diff.diff, diff.truncated)
+          setData(previous => ({ status: 'loaded', value: {
+            diff, patch, generation: previous.status === 'loaded' ? previous.value.generation + 1 : 0,
+          } }))
         })
         .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: readFailure(failure, 'The diff could not be read.') }) })
     }, data.status === 'loaded' ? 800 : 0)
@@ -371,17 +391,20 @@ function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps)
       {loaded.diff.omittedFiles.length > 0 && <p className="coding-notice warning compact">
         {loaded.diff.omittedFiles.length} large untracked {loaded.diff.omittedFiles.length === 1 ? 'file is' : 'files are'} left out of
         checkpoints and this diff: {loaded.diff.omittedFiles.join(', ')}</p>}
-      <PatchFileList conversationId={conversationId} against={against} patch={loaded.patch} truncated={loaded.diff.truncated} />
+      <PatchFileList conversationId={conversationId} against={against} patch={loaded.patch} truncated={loaded.diff.truncated}
+        generation={loaded.generation} />
     </>}
   </div>
 }
 
-function PatchFileList({ patch, truncated, conversationId, against }: {
+function PatchFileList({ patch, truncated, conversationId, against, generation }: {
   patch: ParsedPatch
   truncated: boolean
   /** With a conversation, files the bounded patch lost can be read one at a time. */
   conversationId?: string
   against?: 'base' | 'head'
+  /** A fresh worktree read invalidates separately fetched files even if the visible prefix did not change. */
+  generation?: number
 }) {
   const shown = new Set(patch.files.map(file => file.path))
   const missing = truncated ? patch.statPaths.filter(entry => entry.path === null || !shown.has(entry.path)) : []
@@ -391,7 +414,7 @@ function PatchFileList({ patch, truncated, conversationId, against }: {
     </ul>}
     {truncated && <p className="coding-notice warning compact">The patch is larger than {MAX_DIFF_BYTES / 1024} KiB; it was cut
       {missing.length > 0 ? `, and ${missing.length} more ${missing.length === 1 ? 'file is' : 'files are'} listed without their diff.` : '.'}</p>}
-    {missing.length > 0 && <ul className="diff-file-list">
+    {missing.length > 0 && <ul className="diff-file-list" key={generation}>
       {missing.map(entry => <li key={entry.label}>{entry.path !== null && conversationId && against
         ? <LazyPatchFile against={against} conversationId={conversationId} path={entry.path} />
         : <div className="diff-file-static"><code>{entry.label}</code><small>Name shortened by git; not loadable here.</small></div>}</li>)}
@@ -447,9 +470,10 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
   if (state?.status === 'loaded' && state.value) return <PatchFileRow file={state.value} openable />
   return <div className="diff-file-static">
     <code>{path}</code>
-    {state === null && <button className="secondary-button" onClick={() => setState({ status: 'loading' })} type="button">Load diff</button>}
+    {(state === null || state.status === 'failed') && <button className="secondary-button" onClick={() => setState({ status: 'loading' })}
+      type="button">{state === null ? 'Load diff' : 'Retry diff'}</button>}
     {state?.status === 'loading' && <small role="status">Loading…</small>}
-    {state?.status === 'failed' && <small className="field-error">{state.error}</small>}
+    {state?.status === 'failed' && <small className="field-error" role="alert">{state.error}</small>}
     {state?.status === 'loaded' && <small>No changes.</small>}
   </div>
 }
@@ -457,7 +481,8 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
 // Checkpoints --------------------------------------------------------------------------------
 
 function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, diagnostics, pendingRewind, rewindAction, rewind, redo,
-  fork, pullRequestOpen, storage, treeWait, saveMilestone, milestoneAction, mode, archived }: CodingInspectorProps) {
+  fork, pullRequestOpen, storage, treeWait, saveMilestone, milestoneAction, mode, archived, terminals, milestoneName, setMilestoneName
+}: CodingInspectorProps & { milestoneName: string; setMilestoneName: (name: string) => void }) {
   // Checkpoint rows are database records and stay listed; restoring, forking and diffs need the share
   // (and wait while its state is not yet known).
   const offline = storage?.state === 'offline'
@@ -468,6 +493,7 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
   const [status, setStatus] = useState<{ loading: boolean; error: string | null }>({ loading: true, error: null })
   const [attempt, setAttempt] = useState(0)
   const [olderRead, setOlderRead] = useState<number | null>(null)
+  const [olderError, setOlderError] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<{ checkpoint: CodingCheckpoint; scope: RewindScope } | null>(null)
 
@@ -476,6 +502,7 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     setStatus(current => ({ ...current, loading: true }))
     api<unknown>(codingPaths.checkpoints(conversationId), { signal: controller.signal })
       .then(value => {
+        if (controller.signal.aborted) return
         const page = decodeCheckpointPage(value)
         // The newest page replaces its range; earlier pages stay (checkpoint rows are never removed),
         // and so does what their own read said about older ones.
@@ -493,16 +520,18 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
 
   useEffect(() => {
     if (olderRead === null) return
+    setOlderError(null)
     const controller = new AbortController()
     api<unknown>(codingPaths.checkpoints(conversationId, olderRead), { signal: controller.signal })
       .then(value => {
+        if (controller.signal.aborted) return
         const page = decodeCheckpointPage(value)
         setLoaded(current => ({ items: [...(current?.items ?? []).filter(item => item.sequence >= olderRead), ...page.checkpoints], more: page.more }))
         setOlderRead(null)
       })
       .catch(failure => {
         if (controller.signal.aborted) return
-        setStatus(current => ({ ...current, error: failureText(failure, 'Earlier checkpoints could not be read.') }))
+        setOlderError(failureText(failure, 'Earlier checkpoints could not be read.'))
         setOlderRead(null)
       })
     return () => controller.abort()
@@ -511,17 +540,21 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
   const groups = useMemo(() => groupCheckpoints(items ?? []), [items])
   const runActive = activeRunId !== null
   const history = historyDiagnostics(diagnostics)
+  const terminalHint = terminals.length > 0 ? 'Close open terminals in Inspector → Terminal to rewind, redo or save a milestone.' : null
+  const rewindBlocked = runActive || blocked || terminalHint !== null
+  const loadOlder = () => setOlderRead(items?.at(-1)?.sequence ?? null)
   return <div className="coding-pane-content">
     {pendingRewind && <div className="coding-notice info" role="status">
       <p>{rewindSummary(pendingRewind)}</p>
       {pendingRewind.redoable && <div className="coding-notice-actions">
-        <button className="secondary-button" disabled={rewindAction?.busy || blocked} onClick={redo} type="button"><Icon name="redo" />Redo</button>
+        <button className="secondary-button" disabled={rewindAction?.busy || rewindBlocked} onClick={redo} type="button"><Icon name="redo" />Redo</button>
       </div>}
     </div>}
     {rewindAction?.error && rewindAction.kind === 'redo' && <p className="coding-notice danger compact" role="alert">{rewindAction.error}</p>}
     {(violations.length > 0 || history.length > 0) && <CodingIssues diagnostics={history} gitError={null} violations={violations} />}
-    {!archived && <MilestoneForm action={milestoneAction} save={saveMilestone}
-      reason={milestoneDisabledReason({ runActive, plan: mode === 'plan', offline })} />}
+    {!archived && <MilestoneForm action={milestoneAction} label={milestoneName} setLabel={setMilestoneName} save={saveMilestone}
+      reason={terminalHint ?? milestoneDisabledReason({ runActive, plan: mode === 'plan', offline })} />}
+    {archived && terminalHint && <p className="muted pane-status">{terminalHint}</p>}
     {runActive && <p className="muted pane-status">Rewinds are available once the current turn finishes.</p>}
     {offline && <p className="muted pane-status">Rewinds, forks and checkpoint diffs are available again when the share answers.</p>}
     {status.error && <PaneError message={status.error} retry={() => setAttempt(value => value + 1)} />}
@@ -530,13 +563,14 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
       and commits each finished turn.</p>}
     <ol className="checkpoint-timeline">
       {groups.map(group => <CheckpointGroupView group={group} key={group.key} activeRunId={activeRunId} conversationId={conversationId}
-        blocked={blocked} runActive={runActive} selected={selected} select={id => setSelected(current => current === id ? null : id)}
+        blocked={blocked} rewindBlocked={rewindBlocked} selected={selected} select={id => setSelected(current => current === id ? null : id)}
         request={(checkpoint, scope) => setConfirm({ checkpoint, scope })} fork={fork} />)}
     </ol>
-    {more && <button className="secondary-button load-earlier" disabled={olderRead !== null}
-      onClick={() => setOlderRead(items?.at(-1)?.sequence ?? null)} type="button">
-      {olderRead !== null ? 'Loading…' : 'Load earlier checkpoints'}</button>}
+    {more && (olderError ? <PaneError message={olderError} retry={loadOlder} />
+      : <button className="secondary-button load-earlier" disabled={olderRead !== null} onClick={loadOlder} type="button">
+        {olderRead !== null ? 'Loading…' : 'Load earlier checkpoints'}</button>)}
     {confirm && <RewindDialog action={rewindAction} checkpoint={confirm.checkpoint} close={() => setConfirm(null)}
+      blocked={rewindBlocked ? terminalHint ?? (runActive ? 'Wait for the current turn to finish.' : 'Wait for project storage to be available.') : null}
       pullRequestOpen={pullRequestOpen} rewind={rewind} scope={confirm.scope} />}
   </div>
 }
@@ -545,12 +579,13 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
  * The user's milestone: a name and Save (Enter submits). While it cannot be saved the control is disabled and the reason
  * replaces the hint, as text, so it is read without hovering.
  */
-function MilestoneForm({ reason, action, save }: {
+function MilestoneForm({ reason, action, label, setLabel, save }: {
+  label: string
+  setLabel: (name: string) => void
   reason: string | null
   action: MilestoneAction | null
   save: (label: string) => Promise<boolean>
 }) {
-  const [label, setLabel] = useState('')
   const inputId = useId()
   const hintId = useId()
   const busy = action?.busy === true
@@ -579,11 +614,11 @@ const historyDiagnostics = (diagnostics: readonly CodingDiagnostic[]) =>
 
 const kindTone: Record<CodingCheckpoint['kind'], string> = { base: 'info', snapshot: 'step', turn: 'turn', milestone: 'milestone', sync: 'sync' }
 
-function CheckpointGroupView({ group, activeRunId, conversationId, runActive, blocked, selected, select, request, fork }: {
+function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked, blocked, selected, select, request, fork }: {
   group: CheckpointGroup
   activeRunId: string | null
   conversationId: string
-  runActive: boolean
+  rewindBlocked: boolean
   blocked: boolean
   selected: string | null
   select: (id: string) => void
@@ -599,7 +634,7 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, bl
     <span aria-hidden="true" className={`checkpoint-dot ${kindTone[lone.kind]}`} />
     <ol className="checkpoint-items">
       <CheckpointItem checkpoint={lone} conversationId={conversationId} fork={fork} group={group} key={lone.id} blocked={blocked}
-        open={selected === lone.id} request={request} runActive={runActive} title={title} toggle={() => select(lone.id)} />
+        open={selected === lone.id} request={request} rewindBlocked={rewindBlocked} title={title} toggle={() => select(lone.id)} />
     </ol>
   </li>
   return <li className="checkpoint-group" data-kind={group.turn ? 'turn' : group.items[0]!.kind}>
@@ -613,13 +648,13 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, bl
     </div>
     <ol className="checkpoint-items">
       {group.items.map(checkpoint => <CheckpointItem checkpoint={checkpoint} conversationId={conversationId} fork={fork} group={group}
-        key={checkpoint.id} blocked={blocked} open={selected === checkpoint.id} request={request} runActive={runActive}
+        key={checkpoint.id} blocked={blocked} open={selected === checkpoint.id} request={request} rewindBlocked={rewindBlocked}
         toggle={() => select(checkpoint.id)} />)}
     </ol>
   </li>
 }
 
-function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runActive, blocked, request, fork, title }: {
+function CheckpointItem({ checkpoint, group, conversationId, open, toggle, rewindBlocked, blocked, request, fork, title }: {
   checkpoint: CodingCheckpoint
   blocked: boolean
   group: CheckpointGroup
@@ -628,7 +663,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
   conversationId: string
   open: boolean
   toggle: () => void
-  runActive: boolean
+  rewindBlocked: boolean
   request: (checkpoint: CodingCheckpoint, scope: RewindScope) => void
   fork: (checkpoint: CodingCheckpoint) => void
 }) {
@@ -649,9 +684,9 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        {filesOnly === null && <button aria-haspopup="dialog" className="primary-button" disabled={runActive || blocked || !checkpoint.available}
+        {filesOnly === null && <button aria-haspopup="dialog" className="primary-button" disabled={rewindBlocked || !checkpoint.available}
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
-        <button aria-haspopup="dialog" className="secondary-button" disabled={runActive || blocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
+        <button aria-haspopup="dialog" className="secondary-button" disabled={rewindBlocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
           type="button">Rewind files only</button>
         <button aria-haspopup="dialog" className="ghost-button" disabled={blocked || !checkpoint.available} onClick={() => fork(checkpoint)} type="button">
           <Icon name="branch" />Fork new conversation</button>
@@ -680,8 +715,9 @@ function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string
   </div>
 }
 
-function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action, rewind, close }: {
+function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action, rewind, close, blocked }: {
   checkpoint: CodingCheckpoint
+  blocked: string | null
   scope: RewindScope
   pullRequestOpen: boolean
   action: { kind: string; busy: boolean; error: string | null } | null
@@ -700,19 +736,21 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
     onClose={close} size="small" title="Rewind to this checkpoint"
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} onClick={() => void rewind(checkpoint, scope).then(done => { if (done) close() })} type="button">
+      <button className="primary-button" disabled={busy || blocked !== null} onClick={() => void rewind(checkpoint, scope).then(done => { if (done) close() })} type="button">
         {busy ? 'Rewinding…' : scope === 'files' ? 'Rewind files' : 'Rewind files & conversation'}</button>
     </>}>
     <fieldset className="choice-group" disabled={busy}>
       <legend>What to rewind</legend>
       {filesOnly === null && choice('files_and_conversation', 'Files and conversation',
-        'Restores the files this conversation changed after this point. The later messages stay visible until you send your next message; then they are hidden from the transcript and from the model. Until then, Redo undoes the rewind.')}
+        'Restores the files this conversation changed after this point. The later messages stay visible until you send your next message; then they are hidden from the transcript and from the model.')}
       {choice('files', 'Files only',
         'Restores the files and keeps the whole transcript. A note in the transcript tells the agent that the files changed underneath it.')}
     </fieldset>
     {filesOnly !== null && <p className="muted dialog-note">{filesOnly}</p>}
-    <p className="muted dialog-note">A safety point is saved first, so Redo always works. Only files this conversation changed are restored;
-      rewinding across a turn commit resets the branch to that commit and keeps the previous tip for Redo.
+    {blocked && !busy && <p className="error" role="alert">{blocked}</p>}
+    <p className="muted dialog-note">Harness saves a safety point. Redo is available until the next turn starts or a sync or milestone moves the branch.
+      Only files this conversation changed are restored. Rewinding across a turn commit resets the branch to that commit
+      and keeps the previous tip for Redo.
       {pullRequestOpen && ' The open pull request is force-updated (with a lease) the next time the branch is pushed.'}</p>
     {action?.kind === 'rewind' && action.error && <p className="error" role="alert">{action.error}</p>}
   </Dialog>

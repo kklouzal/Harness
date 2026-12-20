@@ -157,8 +157,15 @@ export const ProjectRail = memo(function ProjectRail({
                 <button className="secondary-button" onClick={() => reloadConversations(project.id)} type="button">Retry</button>
               </div>}
               {offline && <p className="coding-notice danger compact project-offline-note">{share.reason ?? 'The share does not answer.'} New
-                conversations wait until it answers.</p>}
+                conversations wait until it answers.{' '}
+                <button className="link-button" disabled={share.checking} onClick={() => void checkStorage(project.id, true)} type="button">
+                  {share.checking ? 'Checking…' : 'Check now'}</button></p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
+              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
+                onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
+                type="button">
+                <Icon name="plus" /><span>New conversation</span>
+              </button>
               {listed?.filter(conversation => showFinished || conversation.conversationId === selectedConversationId
                 || !isFinishedConversation(conversation.status, conversation.pullRequest)).map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}
@@ -171,11 +178,6 @@ export const ProjectRail = memo(function ProjectRail({
               />)}
               {finishedHidden > 0 && <button className="project-finished-hidden" onClick={() => chooseShowFinished(true)} type="button"
                 title="Merged and abandoned conversations are hidden; show them again">{finishedHidden} finished hidden</button>}
-              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
-                onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
-                type="button">
-                <Icon name="plus" /><span>New conversation</span>
-              </button>
             </div>}
           </section>
         })}

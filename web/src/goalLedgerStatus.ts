@@ -3,7 +3,7 @@ import { isRecord } from './jsonValues.ts'
 
 export function goalLedgerStatusLabel(ledger: ConversationGoalLedger): string {
   if (ledger.status === 'pending') return 'observing…'
-  if (ledger.failureHeld) return 'needs correction'
+  if (ledger.failureHeld) return 'Update failed'
   if (ledger.catchUpPending) return 'catching up…'
   if (ledger.status === 'failed') return 'retry pending'
   if (ledger.revision !== ledger.attemptRevision) return 'refresh needed'
@@ -32,7 +32,7 @@ export function goalLedgerCounts(goals: readonly { state: string }[]): string | 
 export function goalLedgerNotices(ledger: ConversationGoalLedger): string[] {
   const notices: string[] = []
   if (ledger.failureHeld)
-    notices.push('The messages this observation did not record are kept. Harness tries again after new activity in this conversation, or after the goal-ledger provider, the Runtime goal settings or Harness itself changes.')
+    notices.push('You can keep chatting. Messages missing from this update are kept. Harness tries again after new activity in this conversation, or after the goal-ledger provider, the Runtime goal settings or Harness itself changes.')
   else if (ledger.catchUpPending)
     notices.push('These goals are current up to the time shown above. Later messages are read between steps of a run and while the conversation is idle.')
   if (ledger.status === 'succeeded' && ledger.revision !== ledger.attemptRevision)

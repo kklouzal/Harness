@@ -250,7 +250,6 @@ type ChildState = {
 const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], maintenanceFailures: [] }
 const NO_IDS: ReadonlySet<string> = new Set()
 const answerNothing = () => false
-const ignore = () => {}
 const NO_ELICITATIONS: McpElicitation[] = []
 const historyProblem = (noun: string) => `The ${noun}’s full history could not be loaded`
 
@@ -616,7 +615,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     return true
   }, [conversationId, question.pendingId, question.sentId])
   const dismissQuestion = useCallback((executionId: string) => {
-    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
+    return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
       .then(() => setQuestion(current => current.pendingId === executionId ? { pendingId: null, sentId: null, problem: null, readProblem: null } : current))
       .catch((reason: unknown) => setQuestion(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') })))
   }, [conversationId])
@@ -659,7 +658,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           answerQuestion={answers ? answerQuestion : answerNothing}
           assistantName={assistantName}
           deferredQuestionIds={deferredQuestionIds}
-          dismissQuestion={answers ? dismissQuestion : ignore}
+          dismissQuestion={answers ? dismissQuestion : undefined}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
           expandTools={expandTools}

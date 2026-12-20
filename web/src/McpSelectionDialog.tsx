@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
+import { useMcpToolFilter } from './McpToolFilter.tsx'
 import { useDialogDraft } from './useDialogDraft.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import {
@@ -14,6 +15,7 @@ import {
 } from './mcp.ts'
 import {
   isMcpResourceTool,
+  mcpLongToolDescription,
   mcpDraftServerEnabled,
   mcpDraftToolEnabled,
   mcpSelectionChanges,
@@ -156,6 +158,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   const ownNoun = mcpOwnCredentialNoun(server)
   const ownSignsIn = ownNoun === 'sign-in'
   const totals = mcpServerTotals(draft, server)
+  const { filter, filtered, filtering } = useMcpToolFilter(server.name, server.tools)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
   // Nothing of a server an Administrator disabled or removed can be switched on; what is on can be switched off
@@ -204,14 +207,15 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     </div>}
     <div hidden={!expanded} id={`${id}-tools`}>
       {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. An Administrator can test it in Settings → MCP servers.</p> : <>
-        <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
+        {filter}
+        {!filtering && <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
           <button className="secondary-button" disabled={disabled || fenced} type="button" aria-label={`Select every ${server.name} tool`}
             onClick={() => onChange(withAllMcpTools(draft, server, true))}>All</button>
           <button className="secondary-button" disabled={disabled} type="button" aria-label={`Select no ${server.name} tools`}
             onClick={() => onChange(withAllMcpTools(draft, server, false))}>None</button>
-        </div>
+        </div>}
         <ul className="mcp-panel-tools" aria-label={`${server.name} tools`}>
-          {server.tools.map(tool => <McpPanelTool disabled={disabled} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
+          {filtered.map(tool => <McpPanelTool disabled={disabled} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
         </ul>
       </>}
     </div>
@@ -229,13 +233,18 @@ function McpPanelTool({ server, tool, draft, disabled, fenced, onChange }: {
 }) {
   const id = useId()
   const checked = mcpDraftToolEnabled(draft, server, tool)
+  const [expanded, setExpanded] = useState(false)
+  const long = tool.description && mcpLongToolDescription(tool.description)
   return <li className={`mcp-panel-tool${tool.unavailableReason ? ' unavailable' : ''}`}>
-    <input aria-describedby={`${id}-details`} checked={checked} disabled={disabled || (fenced && !checked && !tool.enabled)} id={id} type="checkbox"
+    <input aria-describedby={tool.description ? `${id}-description ${id}-details` : `${id}-details`} checked={checked} disabled={disabled || (fenced && !checked && !tool.enabled)} id={id} type="checkbox"
       onChange={event => onChange(withMcpToolEnabled(draft, server, tool, event.target.checked))} />
     <div className="mcp-panel-tool-body">
       <label className="mcp-panel-tool-name" htmlFor={id}><code>{tool.name}</code>{tool.title && <span>{tool.title}</span>}</label>
+      {tool.description && <span className={`mcp-panel-tool-description${long && !expanded ? ' clamped' : ''}`}
+        id={`${id}-description`}>{tool.description}</span>}
+      {long && <button aria-controls={`${id}-description`} aria-expanded={expanded} className="link-button"
+        onClick={() => setExpanded(value => !value)} type="button">{expanded ? 'Show less' : 'Show full description'}</button>}
       <div className="mcp-panel-tool-details" id={`${id}-details`}>
-        {tool.description && <span className="mcp-panel-tool-description">{tool.description}</span>}
         <span className="mcp-panel-tool-badges">
           {isMcpResourceTool(tool) && <span className="tone-badge">Resources · by Harness</span>}
           {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}

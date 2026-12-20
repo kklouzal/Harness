@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
+import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
@@ -81,13 +82,13 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
       agents={agents}
       agentListState={settings.agentListState}
       onOpenConversation={openChannelConversation}
-      onSelectAccount={() => { if (!bindingsActive) openSettingsSection('channels') }}
+      onSelectAccount={proceed => { if (!bindingsActive) openSettingsSection('channels', proceed); else proceed() }}
       providerPlugins={providerPlugins}
       providers={providers}
       request={api}
     >
       {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <McpServerRegistry
-        active={settingsRegistry === 'mcp'} onSelect={() => openSettingsSection('mcp')}>
+        active={settingsRegistry === 'mcp'} onSelect={proceed => openSettingsSection('mcp', proceed)}>
         {(mcp) => <WorkspaceFrame
           contentRevision={settings.sectionRevision}
           feedback={settings.settingsSection === 'channels' && settings.providerFormMode === 'closed' && !settings.selectedRegistryProvider && channelSettings.feedback}
@@ -114,13 +115,17 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
     settingsSection } = settings
   const [query, setQuery] = useState('')
   const tabs = useRef<HTMLElement>(null)
+  function showRegistry() {
+    const current = tabs.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]')
+    current?.focus({ preventScroll: true })
+    tabs.current?.scrollIntoView({ block: 'start' })
+  }
   // Clear only after any discard prompt was accepted. The result button goes
   // away, so on desktop move focus to the registry it opened.
   function revealRegistry() {
     setQuery('')
     window.requestAnimationFrame(() => {
-      if (document.activeElement === document.body)
-        tabs.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]')?.focus()
+      if (document.activeElement === document.body) showRegistry()
     })
   }
   const searching = query.trim() !== ''
@@ -136,29 +141,38 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
   const newFeedback = useFeedbackShell()?.newCount ?? 0
   const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
   return (
-    <WorkspaceRail label="Settings navigation">
+    <WorkspaceRail className="settings-rail" label="Settings navigation">
       <WorkspaceHeader
-        actions={settingsRegistry === 'providers'
+        actions={<button className="secondary-button settings-services" type="button"
+          aria-label="Jump to providers, channels and MCP servers" title="Go to providers, channels and MCP servers" onClick={() => {
+            if (searching) {
+              setQuery('')
+              requestAnimationFrame(showRegistry)
+            } else showRegistry()
+          }}>
+          {settingsRegistry === 'providers' ? 'Providers' : settingsRegistry === 'channels' ? 'Channels' : 'MCP servers'}
+          {settingsRegistry === 'providers'
           ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
           : settingsRegistry === 'mcp' ? <CountBadge count={mcp.count} label={`${mcp.count} MCP ${mcp.count === 1 ? 'server' : 'servers'}`} />
           : <CountBadge count={channelSettings.accountCount}
             label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
-        eyebrow="Configure"
+          <span aria-hidden="true">↓</span>
+        </button>}
         title="Settings"
         titleId="settings-title"
       />
       <label className="rail-search">
         <span className="visually-hidden">Find settings and providers</span>
-        <input type="search" placeholder="Find settings and providers" maxLength={128} autoComplete="off"
+        <input type="search" placeholder="Find a setting…" maxLength={128} autoComplete="off"
           value={query} onChange={event => setQuery(event.target.value)} />
       </label>
       <div className={`${workspaceClasses.list} settings-rail-scroll`}>
         {searching && <p role="status" className={resultCount ? 'visually-hidden' : 'muted'}>
           {resultCount ? `${resultCount} ${resultCount === 1 ? 'result' : 'results'}` : 'No results. Try a different name or clear the search.'}
         </p>}
-        <nav aria-label="Settings sections" className="settings-navigation">
+        <nav aria-label="Settings sections" className="settings-navigation" data-browse={!searching || undefined}>
           {sections.map((entry) => <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === entry.section ? 'true' : undefined}
-            key={entry.section} onClick={() => {
+            key={entry.section} title={entry.hint} onClick={() => {
               if (entry.section === 'channels' || entry.section === 'mcp') openSettingsRegistry(entry.section, revealRegistry)
               else openSettingsSection(entry.section)
             }} type="button">
@@ -201,10 +215,10 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
                   <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
                   {providerDefaultRoleBadges(provider).map((badge) => <span key={badge}>{badge}</span>)}
                 </div>
-                <div className="provider-row-actions">
-                  <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
-                  <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
-                </div>
+                {!searching && providers.length > 1 && <div className="provider-row-actions">
+                  <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providersLoading || providersReadFailed || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
+                  <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providersLoading || providersReadFailed || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
+                </div>}
               </article>
             ))}
             </div>
@@ -252,15 +266,17 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
               : settingsSection === 'mcp' ? mcp.title : settingsSectionPresentation.title)}
         titleId="settings-content-title"
       />
-      <WorkspaceBody className="settings-body">
+      <WorkspaceBody key={settingsSection} className="settings-body">
         {/* Registry results (e.g. "Provider added.") stay visible in every section. */}
         {!providerGroupShown && providerMessages}
+        {selectedRegistryProvider && <SettingsShortcuts targets={{ 'provider-health-title': 'Health and roles', 'provider-removal-title': 'Removal' }} />}
         {providerGroupShown && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
         {providerMessages}
         {providerFormMode !== 'closed' && <ProviderFormCard settings={settings} />}
         {selectedRegistryProvider && <ProviderDetailCard key={selectedRegistryProvider.id} provider={selectedRegistryProvider} settings={settings} />}
         </section>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && <>
+        <SettingsShortcuts targets={{ 'managed-https-title': 'HTTPS and certificates' }} />
         <ProviderRolesCard settings={settings} />
         <ManagedHttpsForm settings={settings} />
         </>}
@@ -325,7 +341,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
       </div>
       {advanced.length > 0 && <ProviderAdvancedFields fields={advanced} key={`${providerFormMode}:${settings.editingProvider?.id ?? ''}:${providerForm.type}`} settings={settings} />}
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
-      <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
+      <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{settings.providerFormSaving ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
   )
 }
@@ -471,7 +487,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     <WorkspaceSurfaceHeader
       actions={<span className={`status-chip ${provider.enabled && !outage ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outage ? 'not responding' : 'enabled'}</span>}
       description="Check current reachability and assign this provider to supported workloads."
-      title="Health and roles"
+      title="Health and roles" titleId="provider-health-title"
     />
     {roleBadges.length > 0 && <div className="provider-badges provider-detail-badges">
       {roleBadges.map((badge) => <span key={badge}>{badge}</span>)}
@@ -532,7 +548,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       <strong>Outside your network.</strong> {provider.isDefaultFeedbackCuration ? 'As the Feedback curation provider, it receives' : 'As the Feedback curation provider, it would receive'} the
       text and screenshots of every feedback submission, so they leave this deployment.
     </p>}
-    <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
+    <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" id="provider-removal-title" data-confirm-scope>
       <div>
         <div><strong>Remove provider</strong><p>{supportsChat
           ? 'Its conversations move to the chat default; history is kept.'
@@ -562,9 +578,14 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
   const plugin = (provider: ProviderRecord) => providerPlugins.find((item) => item.type === provider.type)
   return (
     <section aria-labelledby="provider-roles-title" className={`${workspaceClasses.surface} provider-roles`}>
-      <WorkspaceSurfaceHeader description="Which provider does each job for this Harness. Conversations can still choose their own provider." meta="Providers" title="Default providers" titleId="provider-roles-title" />
+      <WorkspaceSurfaceHeader actions={providers.length > 0 && <button className="settings-mobile-add primary-button" type="button"
+        onClick={() => openProviderForm()}><Icon name="plus" />Add provider</button>}
+        description="Shared defaults save immediately. Conversations can use another provider." title="Default providers" titleId="provider-roles-title" />
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
-      {!providersLoading && providers.length === 0 && providersReadFailed && <p className="muted">The provider list could not be read, so the roles cannot be shown.</p>}
+      {!providersLoading && providersReadFailed && <div className="settings-actions">
+        <p className="muted">{providers.length === 0 ? 'The provider list could not be read, so the roles cannot be shown.' : 'The provider list may be out of date.'}</p>
+        <button type="button" disabled={providerMutation !== null} onClick={() => void settings.loadProviders()}>Retry provider list</button>
+      </div>}
       {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
         <p>No shared providers yet. Add a model server to make it available to accounts on this Harness.</p>
         <button className="primary-button" onClick={() => openProviderForm()} type="button"><Icon name="plus" />Add provider</button>
@@ -589,7 +610,7 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
                   ? mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
                   : mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, `${definition.label}: no provider. ${definition.unset}`))
               }}>
-              {(current === null || definition.clearable) && <option value="">{current === null && !definition.clearable ? 'Choose a provider' : 'None'}</option>}
+              {(current === null || definition.clearable) && <option value="">{current === null && !definition.clearable ? options.length ? 'Choose a provider' : 'No eligible provider' : 'None'}</option>}
               {options.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{provider.enabled ? '' : ' (disabled)'}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
             </select>
             {note && <small className={unavailable || current && !current.enabled ? 'provider-role-warning' : undefined} id={`${id}-note`}>{note}</small>}
@@ -706,8 +727,15 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
     {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
+    {settingsError && !settingsLoading && !runtimeSettings && <button type="button" onClick={() => void settings.loadRuntimeSettings()}>Retry runtime settings</button>}
     {!settingsLoading && !runtimeSettings && goalLedgerStatus}
     {!settingsLoading && runtimeSettings && <>
+      <SettingsShortcuts targets={{
+        'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
+        ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
+        'runtime-goals': 'Goal ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
+      }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
       <fieldset className="settings-timeouts">
         <legend>Context headroom</legend>
@@ -721,7 +749,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2) ?? '–'}%)` : ' · live percentage unavailable'}. Default: 4,096 tokens.</p>
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Conversation summary slots</legend>
+        <legend id="runtime-summary">Conversation summary slots</legend>
         <label><input checked={settingsCompactionEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for summarization and compaction</label>
         <small>Also applies to goal-progress summaries. Used when the selected provider supports thinking; it can increase latency and consume response capacity.</small>
         <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
@@ -734,7 +762,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Command and terminal limits</legend>
+        <legend id="runtime-command">Command and terminal limits</legend>
         <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsForegroundError ? 'settings-foreground-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsForegroundError)} id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
         {settingsForegroundError && <small className="field-error" id="settings-foreground-exec-seconds-error">{settingsForegroundError}</small>}
@@ -749,14 +777,14 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
       </fieldset>
       {runtimeSettings.deviceCaptureRetentionDays !== undefined && <fieldset className="settings-timeouts">
-        <legend>Devices</legend>
+        <legend id="runtime-devices">Devices</legend>
         <label htmlFor="settings-device-capture-retention-days">Keep device captures for</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsDeviceCaptureError ? 'settings-device-capture-retention-days-help settings-device-capture-retention-days-error' : 'settings-device-capture-retention-days-help'} aria-invalid={Boolean(settingsDeviceCaptureError)} id="settings-device-capture-retention-days" min="1" max="365" step="1" type="number" value={settingsDeviceCaptureRetentionDays} onChange={(event) => { setSettingsDeviceCaptureRetentionDays(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>days</span></div>
         {settingsDeviceCaptureError && <small className="field-error" id="settings-device-capture-retention-days-error">{settingsDeviceCaptureError}</small>}
         <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
       </fieldset>}
       <fieldset className="settings-timeouts">
-        <legend>Goal ledger</legend>
+        <legend id="runtime-goals">Goal ledger</legend>
         {goalLedgerStatus}
         <label htmlFor="settings-goal-ledger-mode">Goal-ledger mode</label>
         <select id="settings-goal-ledger-mode" disabled={settingsSaving} value={settingsGoalLedgerMode} onChange={(event) => { setSettingsGoalLedgerMode(event.target.value as GoalLedgerDeploymentStatus['mode']); setSettingsError(null); setSettingsStatus(null) }}>
@@ -774,7 +802,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Background prompt-prefix reuse</legend>
+        <legend id="runtime-cache">Background prompt-prefix reuse</legend>
         <p className="muted">Main conversation requests always request prefix reuse. On a llama.cpp server with at least two advertised slots, Harness pins main conversations to slot 0 and background generation to slot 1. These controls affect reuse within the background lane; disabling one does not reserve or protect a server slot. Providers with engine-wide automatic prefix caching, such as vLLM and TensorFold, may not support a per-request opt-out.</p>
         <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse summarization and compaction prefixes</label>
         <small>Includes conversation, tool-pair, and goal-progress summaries.</small>
@@ -787,7 +815,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       </fieldset>
       </div>
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
-      <div className="form-actions">
+      <div className="form-actions" id="runtime-actions" role="group" aria-label="Runtime changes">
         <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
         <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
       </div>

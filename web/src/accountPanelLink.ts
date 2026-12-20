@@ -15,7 +15,7 @@ const accountPanels = [
   { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens', keywords: 'tool servers credentials authorization token authentication' },
   { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents', keywords: 'guardrails permission deny tools commands paths' },
   { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications', keywords: 'alerts desktop push sounds' },
-  { id: 'usage', label: 'Usage', detail: 'What your work stores', keywords: 'storage files quota' },
+  { id: 'usage', label: 'Storage usage', detail: 'Files, conversations and Wiki pages', keywords: 'storage files quota' },
   { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status', keywords: 'reports bugs ideas requests status' },
 ] as const
 

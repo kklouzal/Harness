@@ -195,6 +195,7 @@ export function WorkspaceFrame({
   labelledBy,
   rail,
   railLabel,
+  paneActions,
   feedback,
   contentRevision = 0,
   selectionEmpty = false,
@@ -205,6 +206,8 @@ export function WorkspaceFrame({
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
+  /** Frequent actions from the rail that should remain at hand when it is hidden on a phone. */
+  paneActions?: ReactNode
   /** A result of working in either pane stays visible when a narrow screen hides the other pane. */
   feedback?: ReactNode
   /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
@@ -281,15 +284,23 @@ export function WorkspaceFrame({
           setPane('rail')
           window.requestAnimationFrame(() => {
             const shownRail = frame.current?.querySelector(`:scope > .${workspaceClasses.rail}`)
-            const target = shownRail?.querySelector<HTMLElement>('[aria-current="true"]')
-              ?? shownRail?.querySelector<HTMLElement>('button:not(:disabled), a[href]')
-            target?.focus()
+            if (!shownRail || document.activeElement !== back.current) return
+            const selected = shownRail.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)')
+            if (selected?.getClientRects().length) selected.focus()
+            if (document.activeElement === back.current) {
+              for (const target of shownRail.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], summary, select:not(:disabled)')) {
+                if (!target.getClientRects().length) continue
+                target.focus()
+                if (document.activeElement === target) break
+              }
+            }
           })
         }} ref={back} type="button">
           {pane === 'rail'
             ? <><span>Hide {railLabel}</span><Icon className="pane-switch-hide" name="chevronDown" /></>
             : <><Icon name="back" /><span>{railLabel}</span></>}
         </button>
+        {pane === 'content' && paneActions && <div className="workspace-pane-actions">{paneActions}</div>}
       </div>
       {feedback && <KeyboardScrollable as="div" className="workspace-notices" label="Workspace messages">{feedback}</KeyboardScrollable>}
       {rail}
@@ -828,7 +839,7 @@ export function UserQuestionCard({
   /** Shown while the question is active when it is meant for this question. */
   action?: QuestionAction | null | undefined
   onAnswer?: ((executionId: string, content: string) => boolean) | undefined
-  onDismiss?: ((executionId: string) => void) | undefined
+  onDismiss?: ((executionId: string) => Promise<void>) | undefined
   contextLabel?: string | null | undefined
   timestamp?: string | undefined
 }) {
@@ -836,16 +847,21 @@ export function UserQuestionCard({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [customResponse, setCustomResponse] = useState('')
   const [submitted, setSubmitted] = useState(false)
+  const [dismissing, setDismissing] = useState(false)
+  const custom = useRef<HTMLTextAreaElement>(null)
   const card = useRef<HTMLElement>(null)
   const promptId = useId()
   const state = submitted ? 'queued' : interaction
-  const answer = userQuestionAnswer(question, selectedIds, customResponse)
+  const busy = dismissing || Boolean(action?.questionId === tool.id && action.busy)
+  // Choosing an option replaces what would be sent, but does not erase a typed answer.
+  const heldResponse = selectedIds.length > 0 && customResponse.trim().length > 0
+  const answer = userQuestionAnswer(question, selectedIds, selectedIds.length ? '' : customResponse)
 
   useEffect(() => setSubmitted(false), [interaction])
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    if (state !== 'active' || !answer || !onAnswer) return
+    if (state !== 'active' || busy || !answer || !onAnswer) return
     if (onAnswer(tool.id, answer)) {
       setSubmitted(true)
       // The focused submit control is removed once the response is queued.
@@ -854,10 +870,16 @@ export function UserQuestionCard({
   }
 
   const selectChoice = (choiceId: string, checked: boolean) => {
-    setCustomResponse('')
     setSelectedIds((current) => question.allowMultiple
       ? checked ? [...current, choiceId] : current.filter((id) => id !== choiceId)
       : checked ? [choiceId] : [])
+  }
+
+  async function dismiss() {
+    if (!onDismiss || busy || state !== 'active') return
+    setDismissing(true)
+    card.current?.focus()
+    try { await onDismiss(tool.id) } finally { setDismissing(false) }
   }
 
   return (
@@ -871,13 +893,13 @@ export function UserQuestionCard({
         <div className="ask-user-header">
           <strong>Assistant question</strong>
           <span>
-            <span role="status">{state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
+            <span role="status">{state === 'active' ? dismissing ? 'Dismissing…' : 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
             {contextLabel && <> · {contextLabel}</>}
             {timestamp && <> · <time dateTime={timestamp}>{formatDateTime(timestamp)}</time></>}
           </span>
         </div>
         <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
-        <fieldset aria-describedby={promptId} disabled={state !== 'active'}>
+        <fieldset aria-describedby={promptId} disabled={state !== 'active' || busy}>
           <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
           <div className="ask-user-choices">
             {question.choices.map((choice) => (
@@ -896,7 +918,13 @@ export function UserQuestionCard({
               </label>
             ))}
           </div>
-          {question.allowCustomResponse && (
+          {question.allowCustomResponse && heldResponse && state === 'active' && (
+            <button className="link-button" type="button" onClick={() => {
+              setSelectedIds([])
+              requestAnimationFrame(() => custom.current?.focus())
+            }}>Use my typed response</button>
+          )}
+          {question.allowCustomResponse && !heldResponse && (
             <label className="ask-user-custom">
               <span>Or enter a custom response</span>
               <textarea
@@ -906,6 +934,7 @@ export function UserQuestionCard({
                   setCustomResponse(event.target.value)
                 }}
                 placeholder="Type your response…"
+                ref={custom}
                 rows={2}
                 value={customResponse}
               />
@@ -914,7 +943,7 @@ export function UserQuestionCard({
         </fieldset>
         {state === 'active' && action?.questionId === tool.id && (
           <div className="ask-user-actions ask-user-quick-action">
-            <button className="primary-button" disabled={action.busy} onClick={action.run} type="button">
+            <button className="primary-button" disabled={busy} onClick={action.run} type="button">
               {action.busy ? 'Switching…' : action.label}
             </button>
             <small>{action.detail}</small>
@@ -922,10 +951,13 @@ export function UserQuestionCard({
         )}
         {state === 'active' && (
           <div className="ask-user-actions">
-            <button className="ask-user-submit" disabled={!answer} type="submit">
+            <button className="ask-user-submit" disabled={busy || !answer || !onAnswer} type="submit">
               Submit response
             </button>
-            {onDismiss && <button className="secondary-button" onClick={() => onDismiss(tool.id)} type="button">Dismiss</button>}
+            {onDismiss && (customResponse.trim()
+              ? <ConfirmButton confirmLabel="Confirm dismissal" disabled={busy} message="Dismiss this question without sending your typed response? Queued messages can resume."
+                onConfirm={() => void dismiss()}>Dismiss</ConfirmButton>
+              : <button className="secondary-button" disabled={busy} onClick={() => void dismiss()} title="Close without answering and allow queued messages to continue" type="button">Dismiss</button>)}
           </div>
         )}
       </form>

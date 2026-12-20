@@ -458,6 +458,18 @@ try {
       await page.waitForFunction(() => document.title === '(2) Chat · Harness')
       await page.locator('.workspace-rail button', { hasText: 'Clean the build' }).filter({ hasNotText: 'approvals' }).getByText('Needs approval').waitFor()
     })
+    await check('dismissing a toast keeps the pending approval and does not navigate', async () => {
+      const before = page.url()
+      await page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id: 40, kind: 'needs_input', conversationId: chat,
+        agentId: agentA, runId: null, questionExecutionId: toolRunning, conversationTitle: 'Clean the build', agentName: 'Coder', createdAt: stamp(3),
+        deviceConfirmationId: '55555555-5555-4555-8555-555555555555' }])
+      const toast = page.getByRole('complementary', { name: 'Notifications' })
+      await toast.getByRole('button', { name: 'Dismiss notification for Clean the build' }).click()
+      await toast.waitFor({ state: 'detached' })
+      assert.equal(page.url(), before)
+      assert.equal(await page.locator('#primary-navigation .nav-attention-count').textContent(), '2')
+      assert.equal(await rail.getByText('2 approvals').isVisible(), true)
+    })
     await check('attention: the needs_input notification of a confirmation is toasted as needing approval and opens its conversation', async () => {
       await page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id: 41, kind: 'needs_input', conversationId: chat,
         agentId: agentA, runId: null, questionExecutionId: toolRunning, conversationTitle: 'Clean the build', agentName: 'Coder', createdAt: stamp(3),
@@ -517,7 +529,7 @@ try {
     const { context, page, state, shot, overflow } = await open({ viewport, navigation: devicesNavigation })
     const puts = () => state.bodies.filter((item) => item.method === 'PUT').map((item) => [item.path.split('/').at(-2), item.body])
     const openDevice = async (name) => {
-      if (label === 'phone') await page.locator('.workspace-pane-switch button').click()
+      if (label === 'phone') await page.locator('.workspace-pane-switch > button').click()
       await page.locator('.workspace-rail').getByRole('button', { name: new RegExp(`^${name}`) }).click()
       const section = page.getByRole('region', { name: 'Approved folders' })
       await section.waitFor()

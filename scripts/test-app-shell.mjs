@@ -896,7 +896,7 @@ try {
       assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
       await page.getByText('No Wiki pages yet.').waitFor()
       await page.getByRole('heading', { name: 'This agent has no Wiki pages yet' }).waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: /Previous topics|Next topics/ }).count(), 0, 'no paging for an empty directory')
       const directoryReads = requested(/memory-wiki\/directory/).length
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
@@ -1055,7 +1055,7 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state, requested } = await open()
+    const { context, page, state, requested, gate } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
     await check('live snapshot reasoning text is shown without a read and survives a later listing', async () => {
@@ -1099,6 +1099,14 @@ try {
       await history.getByText('No paused goals.', { exact: true }).waitFor()
       const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
       assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
+      const resumeGoals = gate(new RegExp(`/api/conversations/${alpha}/goals$`))
+      try {
+        await history.getByRole('combobox', { name: 'Show' }).selectOption('active')
+        await history.getByText('Showing the previous list (Paused).', { exact: true }).waitFor()
+        assert.equal(await history.getByText('No paused goals.', { exact: true }).isVisible(), true)
+        assert.equal(await history.getByText('No active goals.', { exact: true }).count(), 0)
+      } finally { resumeGoals() }
+      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
     })
 
     await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
@@ -2551,7 +2559,7 @@ try {
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
     await page.locator('#message').fill('Keep Chat draft')
     await check('Channel Bindings sits between Skill Library and Settings and owns routing controls exclusively', async () => {
-      const labels = await page.locator('.primary-navigation button').allTextContents()
+      const labels = await page.locator('.primary-navigation button').allInnerTexts()
       assert.equal(labels[labels.indexOf('Skill Library') + 1], 'Channel Bindings')
       assert.equal(labels[labels.indexOf('Channel Bindings') + 1], 'Settings')
       await page.getByRole('button', { name: 'Settings', exact: true }).click()
@@ -2562,8 +2570,14 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Bindings for Community bot', exact: true }).count(), 0)
       await page.getByLabel('Access token *', { exact: true }).fill('synthetic-secret')
+      await page.locator('.channel-account-card .provider-card-select[aria-current="true"]').click()
+      assert.equal(await page.getByRole('dialog').count(), 0)
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await page.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).inputValue(), 'synthetic-secret')
       const authReads = channels.authReads
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click()
       await selectBinding('Text room')
       await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
       // The channel is named as Cloak lists it (read once on opening, the stored name being old), never by its ID.
@@ -2766,7 +2780,25 @@ try {
       await model.waitFor()
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
-      await model.selectOption('secondary-model'); await savedModel
+      // Replace only await model.selectOption('secondary-model'); await savedModel (keep savedModel declaration and subsequent value check).
+      const holdSelection = gate(/\/provider-selection$/)
+      const submissionCount = () => state.requests.filter(request => /\/(turns|edit-turn|queue)$/.test(request.path) && request.method === 'POST').length
+      const sentBefore = submissionCount()
+      const composer = page.locator('#message')
+      try {
+        await composer.fill('Keep this draft while changing models')
+        await model.selectOption('secondary-model')
+        await page.locator('#selection-pending').waitFor()
+        assert.equal(await page.locator('.message-submit').isDisabled(), true)
+        await composer.press('Enter')
+        assert.equal(await composer.inputValue(), 'Keep this draft while changing models')
+        assert.equal(submissionCount(), sentBefore)
+      } finally { holdSelection() }
+      await savedModel
+      await page.locator('#selection-pending').waitFor({ state: 'detached' })
+      assert.equal(await composer.inputValue(), 'Keep this draft while changing models')
+      assert.equal(submissionCount(), sentBefore)
+      await composer.fill('')
       // The select is controlled by the saved selection, which applies once the page has read the PUT
       // response (after waitForResponse resolves): wait for it rather than reading the pre-save value.
       await page.waitForFunction(() => document.querySelector('#conversation-model')?.value === 'secondary-model')
@@ -3002,7 +3034,7 @@ try {
         await page.getByRole('button', { name: /^Alpha agent/ }).click()
         await page.locator('#edit-agent-prompt').fill('Alpha editor draft')
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-        const creation = page.locator('details.conversation-controls').filter({ hasText: 'New conversation' })
+        const creation = page.locator('details.conversation-controls:has(summary[aria-label="New conversation options"])')
         await creation.locator('summary').click()
         const creationAgent = creation.getByRole('combobox', { name: 'Agent', exact: true })
         await creationAgent.selectOption(agentB)
@@ -3208,7 +3240,7 @@ try {
       await page.locator('#wiki-agent').selectOption(agentB)
       await article('Beta second').waitFor()
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1)
-      assert.equal(await page.getByRole('button', { name: 'Previous topics' }).isDisabled(), true, 'the old agent\'s position does not carry over')
+      assert.equal(await page.getByRole('button', { name: /Previous topics|Next topics/ }).count(), 0, 'the old agent\'s position does not carry over')
       state.wikiPaged.delete(agentA)
       await page.locator('#wiki-agent').selectOption(agentA)
       await article('Alpha').first().waitFor()
@@ -3395,7 +3427,7 @@ try {
       assert.equal(await search.evaluate((input) => input === document.activeElement), true, 'the search field takes focus')
       // Every view this role has is offered before anything is typed.
       assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
-        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help'])
+        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help', 'Coding'])
       await search.fill('schedule')
       assert.equal(await selected(), 'Cron')
       await search.fill('cron')
@@ -3428,6 +3460,20 @@ try {
       await hit.press('Escape')
       assert.equal(await box.inputValue(), '')
       assert.equal(await box.evaluate(input => document.activeElement === input), true)
+      const failTitle = /\/conversations\/search$/
+      state.abort.add(failTitle)
+      try {
+        await box.fill('itin')
+        await hit.waitFor()
+        await results.getByText(/Title search failed/).waitFor()
+      } finally { state.abort.delete(failTitle) }
+      await results.getByRole('button', { name: 'Retry search' }).click()
+      await hit.waitFor()
+      assert.equal(await results.getByRole('alert').count(), 0)
+      await box.press('Enter')
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      await page.locator('#chat-agent').selectOption(agentA)
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       // A word of a title: the title group; no message holds it.
       await box.fill('empty')
       await results.getByRole('button', { name: /^Empty conversation/ }).waitFor()
@@ -3443,6 +3489,21 @@ try {
       await page.locator('#chat-agent').selectOption(agentA)
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       assert.deepEqual(state.errors, [])
+    })
+    await check('Go to can retry a failed remote title search without losing the query', async () => {
+      const failSearch = /\/conversations\/search$/
+      state.abort.add(failSearch)
+      await page.keyboard.press('Control+k')
+      try {
+        await search.fill('beta conv')
+        await palette.getByRole('button', { name: 'Retry search' }).waitFor()
+        assert.equal(await palette.getByText(/Nothing matches/).count(), 0)
+      } finally { state.abort.delete(failSearch) }
+      await palette.getByRole('button', { name: 'Retry search' }).click()
+      await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).waitFor()
+      assert.equal(await search.inputValue(), 'beta conv')
+      assert.equal(await search.evaluate(el => el === document.activeElement), true)
+      await page.keyboard.press('Escape')
     })
     await check('Go to finds a conversation and an agent, and the arrow keys move the choice', async () => {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
@@ -3634,7 +3695,7 @@ try {
       const frame = page.locator('.workspace-frame[data-view="settings"]')
       await frame.waitFor()
       const showRail = async () => {
-        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch button').click()
+        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch > button').click()
         await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="settings"]')?.getAttribute('data-pane') === 'rail')
       }
       await showRail()
@@ -3677,7 +3738,7 @@ try {
       assert.deepEqual({ ...typing, transcript: 0 }, { topbar: false, gear: true, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
       // Out of sight, not out of reach: the box keeps its name, and the top bar, pane switch and Runtime stay in the accessibility tree.
       assert.equal(await page.getByRole('combobox', { name: 'New user message' }).count() + await page.getByRole('textbox', { name: 'New user message' }).count(), 1)
-      assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch button').isVisible(), true)
+      assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch > button').isVisible(), true)
       assert.equal(await page.locator('.topbar .palette-button').isVisible(), true)
       // More is in the Tab order beside the toggles it shows; activating it keeps focus in the composer.
       for (let index = 0; index < 4 && !await page.locator('.composer-more').evaluate((button) => button === document.activeElement); index++) await page.keyboard.press('Tab')
@@ -3783,6 +3844,19 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Go to', exact: true }).count(), 1)
       await page.locator('.topbar .palette-button').focus()
       assert.equal((await measure()).topbar, true)
+      // Neither entering the composer on a button nor leaving it for a control
+      // in the header may move the target between pointer press and release.
+      await page.setViewportSize({ width: 390, height: 480 })
+      await page.getByRole('button', { name: 'Context', exact: true }).tap()
+      const contextDialog = page.getByRole('dialog', { name: 'Conversation context' })
+      await contextDialog.getByRole('button', { name: 'Close dialog' }).tap()
+      await contextDialog.waitFor({ state: 'detached' })
+      await page.locator('#message').fill('Preserve this draft while checking the model')
+      await page.getByRole('button', { name: /^Conversation settings/ }).tap()
+      const settings = page.getByRole('dialog', { name: 'Conversation settings' })
+      await settings.getByRole('button', { name: 'Done' }).tap()
+      await settings.waitFor({ state: 'hidden' })
+      assert.equal(await page.locator('#message').inputValue(), 'Preserve this draft while checking the model')
       // The keyboard closes: the tall phone layout is back.
       await page.locator('#message').focus()
       await page.setViewportSize({ width: 390, height: 844 })
@@ -3802,7 +3876,7 @@ try {
     // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
     await page.addInitScript(() => {
       const press = () => {
-        const button = document.querySelector('.workspace-frame[data-view="cron"] .workspace-pane-switch button')
+        const button = document.querySelector('.workspace-frame[data-view="cron"] .workspace-pane-switch > button')
         if (!button) return void requestAnimationFrame(press)
         window.__firstCronPane = button.textContent
         button.click()
@@ -3983,6 +4057,10 @@ try {
       for (const tab of [first, second]) {
         const note = await tab.page.locator('.queue-explanation').textContent()
         assert.match(note, /sent one at a time, each as its own turn, when this work has finished, even if this page is closed/)
+        assert.match(note, /Stop ends the current run and leaves the queue in place/)
+        const stop = tab.page.getByRole('button', { name: 'Stop', exact: true })
+        assert.match(await stop.getAttribute('title'), /The next queued message follows/)
+        assert.equal(await stop.getAttribute('aria-describedby'), 'queue-explanation')
         assert.match(note, /Steer puts the first one into the running work now instead/)
         assert.match(await tab.page.getByRole('button', { name: 'Steer active run with first queued turn' }).getAttribute('title'), /instead of leaving it queued for a turn of its own/)
       }
@@ -3992,6 +4070,7 @@ try {
       await second.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
       assert.equal(await second.page.locator('#message').inputValue(), 'Then run the tests')
       await second.page.getByText('Editing queued message 1; saving keeps its queue position.').waitFor()
+      assert.equal(await second.page.evaluate(() => document.activeElement?.id), 'message')
       await second.page.locator('#message').fill('Then run the tests and the linter')
       await second.page.getByRole('button', { name: 'Update', exact: true }).click()
       await rows(first).filter({ hasText: '1. Then run the tests and the linter' }).waitFor()
@@ -4145,6 +4224,11 @@ try {
       await nav.getByRole('button', { name: 'Usage', exact: true }).click()
       await page.getByRole('button', { name: 'Edit prices' }).click()
       const input = page.locator('#usage-pricing').getByLabel('Input', { exact: true })
+      assert.equal(await input.evaluate(element => document.activeElement === element), true)
+      await page.locator('#usage-pricing').getByRole('button', { name: 'Cancel', exact: true }).click()
+      const editPrices = page.getByRole('button', { name: 'Edit prices' })
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Edit prices')
+      await editPrices.click()
       await input.fill('1.25')
       await page.getByRole('group', { name: 'Kind of work' }).getByRole('button', { name: 'System' }).click()
       await page.getByRole('heading', { name: 'No usage' }).waitFor()
@@ -4160,7 +4244,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await check('Usage keeps chart and call labels, distinguishes unpriced calls and shares sorting across widths', async () => {
+      let failUsers = false
       await page.route(url => url.pathname === '/api/admin/usage/users', route => {
+        if (failUsers) return route.fulfill({ status: 503, json: { error: 'Range could not be loaded' } })
         const row = { calls: 1, failedCalls: 0, cancelledCalls: 0, systemCalls: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0,
           inputTokens: 0, outputTokens: 0, uncountedCalls: 0, costUsd: 0, unpricedCalls: 0, lastCallAt: null }
         return route.fulfill({ json: { users: [
@@ -4209,6 +4295,63 @@ try {
       assert.equal(await sort.inputValue(), 'name')
       assert.equal(await page.getByRole('combobox', { name: 'Order', exact: true }).inputValue(), 'asc')
       assert.equal(await page.locator('.usage-mobile-sort').evaluate(el => el.scrollWidth <= el.clientWidth), true)
+      failUsers = true
+      await page.getByRole('button', { name: 'Custom', exact: true }).click()
+      const dates = page.locator('.usage-custom-range')
+      await dates.waitFor()
+      assert.equal(await dates.evaluate(form => form.scrollWidth <= form.clientWidth
+        && [...form.querySelectorAll('input,button')].every(field => field.getBoundingClientRect().right <= innerWidth)), true)
+      await page.getByText(/Showing the last loaded range/).waitFor()
+      await page.getByRole('alert').filter({ hasText: 'Range could not be loaded' }).waitFor()
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      await dates.getByLabel('From').fill('')
+      await dates.getByRole('button', { name: 'Apply' }).click()
+      await page.getByRole('alert').filter({ hasText: 'Choose a start and an end date.' }).waitFor()
+      assert.equal(await page.locator('.usage-content').getAttribute('aria-busy'), 'false')
+      assert.equal(await page.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+      failUsers = false
+      await page.locator('.usage-range-options button').first().click()
+      await page.getByText(/Showing the last loaded range/).waitFor({ state: 'detached' })
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    const path = /^\/api\/agents$/
+    state.abort.add(path)
+    await page.goto(origin + `/?agent=${agentB}&conversation=${beta}`)
+    await check('retrying the agent directory preserves the notification destination and other view state', async () => {
+      const retry = page.getByRole('button', { name: 'Retry loading agents', exact: true })
+      await retry.waitFor()
+      assert.equal(await page.getByText('No conversations yet.').count(), 0)
+      const reads = requested(path).length
+      const plugins = requested(/\/api\/provider-plugins$/).length
+      state.abort.delete(path)
+      await retry.click()
+      await page.locator('#chat-agent').waitFor({ state: 'attached' })
+      await page.waitForFunction(id => document.querySelector('#chat-agent')?.value === id, agentB)
+      await page.waitForFunction(() => document.querySelector('#messages-title')?.textContent.includes('Beta conversation'))
+      assert.equal(new URL(page.url()).search, '')
+      assert.equal(requested(path).length, reads + 1)
+      assert.equal(requested(/\/api\/provider-plugins$/).length, plugins)
+      assert.equal(await retry.count(), 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Memory status opens directly on a phone for the chat agent and never replaces an open Wiki editor', async () => {
+      const openStatus = async () => {
+        await page.getByRole('button', { name: 'Go to', exact: true }).click()
+        const palette = page.getByRole('dialog', { name: 'Go to' })
+        await palette.getByRole('combobox').fill('Memory status')
+        return palette.getByRole('option', { name: 'Memory status Beta agent' })
+      }
+      await (await openStatus()).click()
+      await page.locator('.workspace-content[aria-label="Memory status"]').waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentB)
+      assert.equal(await (await openStatus()).count(), 0)
+      await page.keyboard.press('Escape')
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -4287,6 +4430,8 @@ try {
       const opener = page.getByRole('button', { name: 'Context', exact: true })
       const view = page.getByRole('dialog', { name: 'Conversation context' })
       await opener.click()
+      await view.locator('summary').filter({ hasText: 'File limits' }).click()
+      await view.getByText(/Up to 6 files/).waitFor()
       await view.getByText(/next message starts with no prior conversation context/).waitFor()
       await view.getByRole('button', { name: 'Clear context' }).click()
       await view.getByRole('button', { name: 'Confirm clear' }).waitFor()
@@ -4307,7 +4452,7 @@ try {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     await page.goto(origin + '/#/settings/runtime')
     await check('a phone search opens the chosen settings section even from its list pane', async () => {
-      await page.locator('[data-view="settings"] .workspace-pane-switch button').click()
+      await page.locator('[data-view="settings"] .workspace-pane-switch > button').click()
       await page.getByRole('searchbox', { name: 'Find settings and providers' }).waitFor()
       await page.getByRole('button', { name: 'Go to', exact: true }).click()
       const input = page.getByRole('dialog', { name: 'Go to' }).getByRole('combobox')
@@ -4530,6 +4675,15 @@ try {
       assert.equal(await person.getAttribute('data-origin'), null)
       assert.match(await person.locator('.message-label strong').textContent(), /^user$/i)
       assert.equal(await person.locator('.message-edit').count(), 1)
+      await page.locator('#message').fill('Unsent draft')
+      await person.locator('.message-edit').click()
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+      await page.locator('#message').fill('Unsent edit')
+      await person.locator('.message-edit').click()
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent edit')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent draft')
+      await page.locator('#message').fill('')
       // Steering accepted in another tab (or before a reload) is shown from the state.
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: state1 })
       await page.getByText('2 steering messages (newest: “And update the docs”) reach this run after its current tool step; if the run finishes first, they become the next turn.').waitFor()

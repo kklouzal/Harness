@@ -142,9 +142,10 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
             <span><strong>An empty repository</strong><small>The default branch starts with an empty commit.</small></span>
           </label>
           <label className="choice-card">
-            <input checked={draft.source === 'import'} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
+            <input checked={draft.source === 'import'} disabled={agents.length === 0} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
             <span><strong>A copy of an agent workspace</strong>
-              <small>Copies a folder into the new repository; the agent workspace is left untouched.</small></span>
+              <small>{agents.length === 0 ? 'Create an agent in Agents before importing a workspace.'
+                : 'Copies a folder into the new repository. The agent workspace is left untouched.'}</small></span>
           </label>
           <label className="choice-card">
             <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
@@ -165,6 +166,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
         {draft.source === 'import' && <div className="dialog-grid">
           <label>Agent workspace
             <select onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
+              {!agents.some(agent => agent.id === draft.importAgentId) && <option value="">Choose an agent</option>}
               {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
             </select></label>
           <label>Folder
@@ -436,6 +438,7 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
   const [title, setTitle] = useState('')
   const [initialAgent] = useState(project.defaultAgentId ?? defaultAgentId)
   const [agentId, setAgentId] = useState(initialAgent)
+  const hasAgent = agents.some(agent => agent.id === agentId)
   const { leave, dialog } = useDialogDraft(() => title !== '' || agentId !== initialAgent)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -444,6 +447,7 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     event.preventDefault()
     setError(null)
     let body: ReturnType<typeof codingConversationBody>
+    if (!hasAgent) return
     try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null }) }
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
     if (busy) return
@@ -472,7 +476,7 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     title={fork ? 'Fork a new conversation' : 'New coding conversation'}
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
+      <button className="primary-button" disabled={busy || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit}>
       <label>Title
@@ -480,17 +484,21 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
           placeholder="New coding conversation" value={title} /></label>
       <small>The branch name is derived from the title.</small>
       <label>Agent
-        <select disabled={busy} onChange={event => setAgentId(event.target.value)} required value={agentId}>
-          {!agents.some(agent => agent.id === agentId) && <option value="">Choose an agent</option>}
+        <select disabled={busy || agents.length === 0} onChange={event => setAgentId(event.target.value)} required value={hasAgent ? agentId : ''}>
+          {!hasAgent && <option value="">Choose an agent</option>}
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}{agent.id === project.defaultAgentId ? ' (project default)' : ''}</option>)}
         </select></label>
+      {!hasAgent && <p className="muted" role="status">{agents.length === 0
+        ? 'Create an agent in Agents before starting a coding conversation.'
+        : 'Choose an available agent to create the conversation.'}</p>}
       <div className="dialog-facts">
         <p><Icon name="branch" /><span>{fork
           ? <>Starts at checkpoint #{fork.checkpoint.sequence} of “{fork.conversationTitle}”.</>
           : <>Starts from the latest <code>{project.defaultBranch}</code>.</>}</span></p>
         <p><Icon name="sparkles" /><span>{project.defaultModel
           ? <>Uses the project’s pinned model <code>{project.defaultModel}</code>; you can switch it in the conversation.</>
-          : <>Uses your default chat model; you can switch it in the conversation.</>}</span></p>
+          : project.defaultProviderId ? <>Uses the project provider’s default model. You can switch models in the conversation.</>
+            : <>Uses your default chat model. You can switch models in the conversation.</>}</span></p>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
     </form>

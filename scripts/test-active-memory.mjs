@@ -55,7 +55,7 @@ function Agents() {
 }
 function Channels() {
   return h(ChannelSettings, { active: true, bindingsActive: true, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,
-    request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
+    request: api, onSelectAccount(proceed) { proceed() }, onOpenConversation() {} }, (view) => h('div', null,
       h('aside', { 'aria-label': 'Channel bindings' }, view.rail), h('div', null, view.actions), h('section', { 'aria-label': 'Channel detail' }, view.detail)))
 }
 createRoot(document.getElementById('root')).render(h(StrictMode, null, fixture.view === 'agents' ? h(Agents) : h(Channels)))

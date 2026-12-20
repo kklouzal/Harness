@@ -193,6 +193,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/admin/providers') return reply({ providers: [], unavailableDefaultRoles: [] })
   if (pathname === '/api/health/live') return reply({ status: 'live' })
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
+  if (pathname === '/api/push/configuration' && server.push.failRead) return reply({ error: 'Notification fixture offline.' }, 503)
   if (pathname === '/api/push/configuration') return reply({ available: server.push.available, publicKey: server.push.available ? pushPublicKey : null, reminderSeconds: 900, secureContextRequired: true })
   if (pathname === '/api/push/subscriptions' && method === 'POST') return reply({ id: pushSubscriptionId })
   // The first test push is accepted; by the next, the push service has forgotten the subscription and the server removed it.
@@ -280,6 +281,7 @@ async function handle(server, route, labels) {
       : empty()
   }
   if (pathname === '/api/admin/mail-settings') {
+    if (method === 'GET' && server.failMailRead) return reply({ error: 'Mail fixture offline.' }, 503)
     if (method === 'PUT') {
       const body = request.postDataJSON()
       server.mail = { configured: true, host: body.host, port: body.port, username: body.username, hasPassword: body.password !== null, fromAddress: body.fromAddress }
@@ -503,6 +505,23 @@ try {
     assert.ok(keys.every((key) => key.startsWith(`harness:${instanceId}:${accounts.alice.id}:`)), keys.join())
   })
 
+  await check('both current-browser sign-out actions protect local work without exposing draft contents', async () => {
+    const before = server.log.filter(entry => entry.pathname === '/api/auth/logout').length
+    await signOutFromAccount(second)
+    const prompt = second.getByRole('dialog', { name: 'Sign out and discard unsaved work?' })
+    await prompt.waitFor()
+    assert.match(await prompt.innerText(), /1 draft/)
+    assert.doesNotMatch(await prompt.innerText(), /ALICE-SECRET-DRAFT/)
+    assert.equal(await prompt.getByRole('button', { name: 'Stay signed in' }).evaluate(el => el === document.activeElement), true)
+    await second.keyboard.press('Escape')
+    await second.getByRole('button', { name: /^Sessions/ }).click()
+    await second.getByRole('region', { name: 'Active sessions' }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await prompt.getByRole('button', { name: 'Stay signed in' }).click()
+    assert.equal(server.log.filter(entry => entry.pathname === '/api/auth/logout').length, before)
+    await nav(second, 'Chat').click()
+    assert.equal(await second.locator('#message').inputValue(), 'ALICE-SECRET-DRAFT')
+  })
+
   await check('Alice logs out in one tab: both tear down, with drafts, content and requests gone', async () => {
     await signOutFromAccount(first)
     await signInForm(first).waitFor()
@@ -535,7 +554,7 @@ try {
     await first.goto(`${origin}/#/settings`)
     await first.getByRole('heading', { name: 'Settings requires an Administrator' }).waitFor()
     // It points to every section this User has.
-    await first.getByText('your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account.').waitFor()
+    await first.getByText('Your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account.').waitFor()
     await first.goto(`${origin}/#/channel-bindings`)
     await first.getByRole('heading', { name: 'Channel Bindings requires an Administrator' }).waitFor()
     assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')
@@ -545,8 +564,7 @@ try {
 
   await check('a User reads their own storage in Account, from a reply without the server-wide figures', async () => {
     await nav(first, 'Account').click()
-    // The Account section, not the Usage view's navigation button of the same name.
-    await first.locator('[data-view="account"]').getByRole('button', { name: /^Usage/ }).click()
+    await first.locator('[data-view="account"]').getByRole('button', { name: /^Storage usage/ }).click()
     const usage = first.locator('section[aria-labelledby="account-usage-title"]')
     await usage.getByText('12 · 2.0 KiB', { exact: true }).waitFor()
     const text = (await usage.innerText()).replace(/\s+/g, ' ')
@@ -750,6 +768,16 @@ try {
     await mail.getByRole('button', { name: 'Send test message' }).click()
     await mail.getByText('The mail server accepted a test message for alice@example.test.').waitFor()
     assert.deepEqual(server.mailTests, ['alice@example.test', 'alice@example.test'])
+    server.failMailRead = true
+    await mail.getByLabel('SMTP host').fill('smtp.example')
+    await mail.getByRole('button', { name: 'Save mail settings' }).click()
+    await mail.getByRole('alert').filter({ hasText: 'could not be verified' }).waitFor()
+    assert.equal(await mail.getByRole('button', { name: 'Save mail settings' }).count(), 0)
+    server.failMailRead = false
+    const writes = sent('/api/admin/mail-settings').length
+    await mail.getByRole('button', { name: 'Retry mail settings' }).click()
+    assert.equal(await mail.getByLabel('SMTP host').inputValue(), 'smtp.example')
+    assert.equal(sent('/api/admin/mail-settings').length, writes)
     // Removing the settings takes the Remove button and the test form away: focus goes to the form's first field.
     await mail.getByRole('button', { name: 'Remove' }).click()
     await mail.getByRole('button', { name: 'Confirm remove' }).click()
@@ -958,7 +986,7 @@ try {
     assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed', 'The discarded name is gone')
     // At phone width the rail row that asked is hidden once the dialog closes: focus goes to the pane switch, as after any rail choice.
     await first.setViewportSize({ width: 390, height: 844 })
-    const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch button')
+    const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch > button')
     const onPaneSwitch = () => first.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null).catch(() => assert.fail('Focus should be on the pane switch'))
     await first.getByLabel('Display name').fill('Alice Draft')
     for (const leave of ['Escape', 'Discard']) {
@@ -1016,8 +1044,14 @@ try {
     const page = await tab(context, 'push')
     await page.addInitScript(pushStandIn)
     await page.goto(origin + '/#/account')
+    server.push.failRead = true
     await page.getByRole('button', { name: /^Notifications/ }).click()
     const card = page.getByRole('region', { name: 'Desktop notifications' })
+    await card.getByText('Notification fixture offline.').waitFor()
+    assert.equal(await card.getByRole('button', { name: 'Enable desktop notifications' }).count(), 0)
+    server.push.failRead = false
+    await card.getByRole('button', { name: 'Check notification settings again' }).click()
+    await card.getByRole('button', { name: 'Enable desktop notifications' }).waitFor()
     const press = async (control, key = 'Enter') => { await control.focus(); await page.keyboard.press(key) }
     for (const [width, height] of [[1400, 900], [390, 844]]) {
       await page.setViewportSize({ width, height })

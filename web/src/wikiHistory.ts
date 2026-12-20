@@ -74,12 +74,24 @@ function decodeEntry(value: unknown): WikiHistoryEntry {
   }
 }
 
-export function decodeWikiHistoryList(value: unknown): WikiHistoryList {
+export function decodeWikiHistoryList(value: unknown, pageId?: string): WikiHistoryList {
   if (!isRecord(value) || !Array.isArray(value.entries) || value.entries.length > MAX_LIST || !nullable(value.nextCursor, text)
       || !count(value.retentionDays) || !count(value.withdrawnRetentionDays))
     throw new Error('The Wiki history is invalid.')
-  return { entries: value.entries.map(decodeEntry), nextCursor: value.nextCursor, retentionDays: value.retentionDays,
+  const entries = value.entries.map(decodeEntry)
+  if (pageId !== undefined && entries.some(entry => entry.pageId !== pageId))
+    throw new Error('The Wiki returned history for a different page.')
+  return { entries, nextCursor: value.nextCursor, retentionDays: value.retentionDays,
     withdrawnRetentionDays: value.withdrawnRetentionDays }
+}
+
+/** A malformed 2xx receipt cannot be described as a no-op or justify another restore. */
+export function restoredWikiPage(value: unknown, pageId: string): boolean {
+  if (isRecord(value)) {
+    if (value.restored === false) return false
+    if (value.restored === true && isRecord(value.page) && value.page.id === pageId) return true
+  }
+  throw new Error('The restore was acknowledged but its result was unclear. Check the current page before trying again.')
 }
 
 const afterKinds = ['page', 'version', 'deleted', 'unavailable'] as const
@@ -123,7 +135,9 @@ export function diffLines(before: string, after: string): DiffLine[] {
   const result: DiffLine[] = a.slice(0, head).map((line) => ({ kind: 'same', text: line }))
   const left = a.slice(head, a.length - tail), right = b.slice(head, b.length - tail)
   if (left.length * right.length > DIFF_CELL_LIMIT) {
-    result.push(...left.map((line): DiffLine => ({ kind: 'removed', text: line })), ...right.map((line): DiffLine => ({ kind: 'added', text: line })))
+    // Even a sub-megabyte page can have more lines than the runtime permits as call arguments.
+    for (const line of left) result.push({ kind: 'removed', text: line })
+    for (const line of right) result.push({ kind: 'added', text: line })
   } else {
     // lengths[i][j]: the longest common subsequence of left[i..] and right[j..].
     const width = right.length + 1
@@ -141,8 +155,22 @@ export function diffLines(before: string, after: string): DiffLine[] {
       else result.push({ kind: 'added', text: right[j++]! })
     }
   }
-  result.push(...a.slice(a.length - tail).map((line): DiffLine => ({ kind: 'same', text: line })))
+  for (let i = a.length - tail; i < a.length; i++) result.push({ kind: 'same', text: a[i]! })
   return result
+}
+
+/** A run of lines with one color is a single preformatted span. This keeps the DOM bounded
+ * even for a whole page of short added or removed lines. */
+export function diffRuns(lines: readonly DiffLine[]): DiffLine[] {
+  const runs: DiffLine[] = []
+  for (let start = 0; start < lines.length;) {
+    const kind = lines[start]!.kind
+    const prefix = kind === 'removed' ? '− ' : kind === 'added' ? '+ ' : '  '
+    const parts: string[] = []
+    while (lines[start]?.kind === kind) parts.push(prefix + lines[start++]!.text)
+    runs.push({ kind, text: parts.join('\n') })
+  }
+  return runs
 }
 
 /** Changed lines with `context` unchanged lines around them; longer unchanged runs are counted, not shown. */
