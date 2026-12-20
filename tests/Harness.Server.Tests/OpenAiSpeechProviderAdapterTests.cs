@@ -131,7 +131,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
             extra: new(fields) { [SpeechEmphasisSettings.EnabledKey] = true });
         Assert.Equal(new SpeechEmphasisSettings(0.6, 0.75), SpeechEmphasisSettings.From(With([])));
         Assert.Equal(new SpeechEmphasisSettings(0.5, 0.9), SpeechEmphasisSettings.From(With(new()
-            { [SpeechEmphasisSettings.EmphasisKey] = 50, [SpeechEmphasisSettings.StrongKey] = 90 })));
+        { [SpeechEmphasisSettings.EmphasisKey] = 50, [SpeechEmphasisSettings.StrongKey] = 90 })));
         foreach (var invalid in new object[] { 0, 101, 55.5, "60" })
             Assert.Throws<InvalidOperationException>(() => SpeechEmphasisSettings.From(With(new() { [SpeechEmphasisSettings.EmphasisKey] = invalid })));
         Assert.Null(SpeechEmphasisSettings.From(SpeechProvider(ProviderTypes.OpenAiTextToSpeech,
