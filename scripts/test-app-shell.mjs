@@ -3701,6 +3701,44 @@ try {
   })
 
   sections.add(async () => {
+    const { context, page, state, gate } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    const release = gate(/\/execution-scopes$/)
+    try {
+      await page.goto(origin)
+      await check('a slow context read and collapsed goals keep space for typing, and More remains reversible', async () => {
+        await page.getByText('Loading conversation contexts…').waitFor()
+        await page.waitForFunction(id => window.__sources.some(source => source.url.includes(id)), alpha)
+        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
+        const goals = page.locator('.goal-ledger-inspector')
+        await goals.waitFor()
+        const message = page.locator('#message')
+        await message.fill('Draft to keep')
+        await page.setViewportSize({ width: 390, height: 323 })
+        await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
+        const submit = page.locator('.message-submit')
+        assert.equal(await submit.isDisabled(), true)
+        assert.equal(await submit.evaluate(button => document.getElementById(button.getAttribute('aria-describedby'))?.textContent), 'Loading conversation contexts…')
+        assert.ok((await page.locator('.messages').boundingBox()).height >= 180)
+        const more = page.locator('.composer-more')
+        await more.click()
+        assert.ok((await goals.boundingBox()).height > 20)
+        const runtime = await page.locator('.jobs-inspector').boundingBox()
+        for (const button of [more, submit]) {
+          const box = await button.boundingBox()
+          assert.ok(box.y >= 0 && box.y + box.height <= runtime.y, `Less and Send stay reachable above Runtime: ${JSON.stringify({ box, runtime })}`)
+        }
+        await more.click()
+        release()
+        await page.locator('#conversation-context-status').waitFor({ state: 'detached' })
+        await page.waitForFunction(() => document.querySelector('.message-submit')?.disabled === false)
+        assert.equal(await message.inputValue(), 'Draft to keep')
+        assert.equal(await message.evaluate(field => document.activeElement === field), true)
+        assert.deepEqual(state.errors, [])
+      })
+    } finally { release(); await context.close() }
+  })
+
+  sections.add(async () => {
     // A touch phone (coarse pointer: the larger targets) with the keyboard up: an iPhone 15 leaves about 323 px.
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
     await page.goto(origin)
@@ -4234,6 +4272,57 @@ try {
       await panel.waitFor({ state: 'hidden' })
       const [history, send] = await Promise.all([page.locator('.messages').boundingBox(), page.locator('.message-submit').boundingBox()])
       assert.ok(history.height > 0 && history.y + history.height <= send.y && send.y + send.height <= 610)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    await page.goto(origin + '/#/help')
+    const frame = page.locator('[data-view="help"]')
+    const list = frame.getByRole('button', { name: 'Help topics', exact: true })
+    const expectTopic = async id => {
+      await page.waitForFunction(target => {
+        const article = document.querySelector('.help-content')?.getBoundingClientRect()
+        const heading = document.querySelector('#' + target + ' h3')
+        const rect = heading?.getBoundingClientRect()
+        return location.hash === '#' + target && article && rect && rect.height > 0 &&
+          rect.top >= article.top && rect.bottom <= article.bottom && document.activeElement === heading
+      }, id)
+      assert.equal(await frame.getAttribute('data-pane'), 'content')
+    }
+    await check('Help topics open directly, work with Back and reload, and reveal their headings from the phone list', async () => {
+      await list.click()
+      const search = page.getByRole('searchbox', { name: 'Filter help topics' })
+      await search.fill('ssh devices')
+      await search.press('Enter')
+      await expectTopic('help-devices')
+      await list.click()
+      await search.fill('')
+      const devicesLink = page.locator('a[href="#help-devices"]')
+      assert.equal(await devicesLink.getAttribute('aria-current'), 'true')
+      await page.locator('a[href="#llama-launch"]').click()
+      await expectTopic('llama-launch')
+      await page.goBack()
+      await expectTopic('help-devices')
+      await page.reload()
+      await expectTopic('help-devices')
+      await list.click()
+      await page.locator('.palette-button').click()
+      const go = page.getByRole('dialog', { name: 'Go to' })
+      await go.getByRole('combobox').fill('keyboard')
+      await go.getByRole('option', { name: /Keyboard shortcuts/ }).click()
+      await expectTopic('help-keyboard')
+      await page.locator('.palette-button').click()
+      await go.getByRole('combobox').fill('cloak voice')
+      await go.getByRole('group', { name: 'Help' }).getByRole('option', { name: /^Channels/ }).click()
+      await expectTopic('help-channels')
+      await page.locator('.nav-menu-toggle').click()
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('[data-view="chat"]').waitFor()
+      await page.goBack()
+      await expectTopic('help-channels')
+      assert.deepEqual(state.errors, [])
     })
     await context.close()
   })

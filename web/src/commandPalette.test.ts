@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { filterPaletteItems, groupPaletteItems, isApplePlatform, isPaletteShortcut, mergePaletteItems, paletteShortcutLabel, type PaletteItem } from './commandPalette.ts'
+import { filterPaletteItems, groupPaletteItems, paletteResults, isApplePlatform, isPaletteShortcut, mergePaletteItems, paletteShortcutLabel, type PaletteItem } from './commandPalette.ts'
 
 const items: PaletteItem[] = [
   { id: 'view:chat', group: 'Views', label: 'Chat' },
@@ -30,6 +30,21 @@ test('a label that starts with the query comes first, then a word start, then ot
   // "ea" starts no word: both matches are plain substrings, in the given order.
   assert.deepEqual(ids(filterPaletteItems(items, 'ea')), ['conversation:1', 'conversation:2'])
   assert.deepEqual(ids(filterPaletteItems(items, 'search')), ['conversation:2'])
+})
+
+test('Help suggestions use spare slots and leave direct searches and their keyboard order alone', () => {
+  const topics: PaletteItem[] = [{ id: 'help:chat', label: 'Chat', group: 'Help', detail: 'Help', keywords: 'conversation attachment' }]
+  const full: PaletteItem[] = Array.from({ length: 60 }, (_, n) => ({ id: String(n), label: `Review my chat ${n}`, group: 'Conversations' }))
+  assert.deepEqual(ids(paletteResults(full, topics, 'chat')), ids(full))
+  assert.deepEqual(ids(paletteResults(full.slice(0, 1), topics, 'chat')), ['0'])
+  assert.deepEqual(ids(paletteResults([...items, { id: 'action', group: 'Actions', label: 'New conversation' }], topics, 'conversation')), ['action'])
+  assert.deepEqual(ids(paletteResults(items, topics, 'attachment')), ['help:chat'])
+  assert.deepEqual(ids(paletteResults(items, topics, 'help chat')), ['help:chat'])
+  assert.deepEqual(ids(paletteResults(items, topics, '')), ids(items))
+  assert.deepEqual(ids(paletteResults(items, topics, 'c')), ids(filterPaletteItems(items, 'c')))
+  const agents: PaletteItem[] = full.map(item => ({ ...item, group: 'Agents' }))
+  assert.deepEqual(ids(paletteResults(agents, topics, 'chat')), ids(agents))
+  assert.deepEqual(ids(paletteResults(agents.slice(1), topics, 'chat')), [...ids(agents.slice(1)), 'help:chat'])
 })
 
 test('groups are shown in one fixed order and empty groups are left out', () => {

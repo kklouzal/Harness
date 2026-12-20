@@ -162,11 +162,18 @@ export const ChatComposer = memo(function ChatComposer({
   })
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const waitingForContext = !executionScopes && !editedTurn && !editedQueuedTurn
   const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
   // Typing on a short phone screen, styles.css sets aside the channel chatter toggle, the composer's label, the pane switch and
   // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
   const [moreShown, setMoreShown] = useState(false)
+  const moreButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    // Restoring the bars can push the control itself below a phone keyboard.
+    // Keep Less and Send in reach without moving the caret or the transcript.
+    if (moreShown) moreButton.current?.scrollIntoView({ block: 'nearest' })
+  }, [moreShown])
   // The skill picker belongs to the conversation it was opened in. A queued message being edited keeps its skills.
   const [skillPickerFor, setSkillPickerFor] = useState<string | null>(null)
   const skillPickerOpen = skillPickerFor !== null && skillPickerFor === selectedConversationId && !editedQueuedTurn
@@ -458,8 +465,8 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
-        <button aria-expanded={moreShown} className="composer-more" onClick={() => setMoreShown((shown) => !shown)}
-          onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide navigation while typing' : 'Show navigation, channel options and runtime while typing'} type="button">
+        <button aria-expanded={moreShown} className="composer-more" ref={moreButton} onClick={() => setMoreShown((shown) => !shown)}
+          onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide extra controls while typing' : 'Show navigation, skills, display options, goals and runtime'} type="button">
           {moreShown ? 'Less' : 'More'}
         </button>
         {showChatter !== null && <div className="composer-view-toggles"><label className="reasoning-expand-toggle"
@@ -471,10 +478,10 @@ export const ChatComposer = memo(function ChatComposer({
           clear={clearConversationContext} compact={compactConversation} clearing={clearingContext} compacting={manualCompacting}
           blocked={idleActionBlocked ?? (contextEmpty ? 'Available once the conversation has loaded messages.' : null)}
           held={Boolean(queueHold && queuedTurns.length)} status={contextStatus} />
-        <button className="message-submit" disabled={editedTurn
+        <button aria-describedby={waitingForContext ? 'conversation-context-status' : undefined} className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
           : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          <Icon name="send" />
+          <Icon name={waitingForContext ? 'clock' : 'send'} />
           {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
             // Behind a stopped run the next message is sent at once (and the held queue follows it).
             queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}

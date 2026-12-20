@@ -3409,6 +3409,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   /* Beside Stop the settings button is its icon (its name stays for assistive technology), so the title keeps some room. */
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-settings-toggle > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-mcp-button { max-width: 5.5rem; }
+  /* The visual viewport can be much shorter than the layout viewport while
+     typing. Expanded details must scroll even if a height media query misses it. */
+  :root[data-viewport-short] [data-view="chat"] > .workspace-content { overflow-y: auto; }
   :root[data-viewport-short] .messages { padding-block: var(--space-2) var(--space-3); }
   :root[data-viewport-short] .message-form { margin-bottom: var(--space-1); }
   :root[data-viewport-short] .message-form .queue-status { display: none; }
@@ -3429,11 +3432,17 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) .composer-actions > .composer-view-toggles { display: none; }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) > label[for="message"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more { display: inline-flex; margin-block: var(--space-1); padding-inline: 0.25rem; }
+  :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more {
+    display: inline-flex;
+    margin-block: var(--space-1);
+    padding-inline: 0.25rem;
+    scroll-margin-block-end: var(--space-2);
+  }
   :root[data-viewport-short] .message-form:focus-within { column-gap: var(--space-1); grid-template-columns: auto minmax(0, 1fr) auto auto; }
-  /* Keep the node diagnostic available to screen readers and reveal it with
-     More, just like the navigation, while the keyboard takes up the screen. */
-  :root[data-viewport-short] .workspace-content:has(.message-form:focus-within:not([data-composer-more])) #conversation-node-read-error {
+  /* More restores secondary details while typing. A context read still
+     describes Send. Its errors and an expanded goal ledger stay visible. */
+  :root[data-viewport-short] .workspace-content:has(.message-form:focus-within:not([data-composer-more]))
+    :is(#conversation-node-read-error, .conversation-context-loading, .goal-ledger-inspector:not([open])) {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
   /* The keyboard leaves a phone about 320-420 px: while typing the top bar steps aside as the pane switch does (out of

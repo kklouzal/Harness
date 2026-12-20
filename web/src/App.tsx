@@ -45,6 +45,7 @@ import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 import { openAccountPanel, visibleAccountPanels } from './accountPanelLink.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+import { helpTopics, type HelpTopicId } from './helpTopics.ts'
 import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
@@ -191,6 +192,10 @@ export function App({ session }: { session: AccountSession }) {
   const [activeView, setActiveViewNow] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
+  const [helpTarget, setHelpTarget] = useState(() => ({
+    topic: activeView === 'help' ? routeFromHash(window.location.hash)?.helpTopic ?? null : null,
+    revision: 0,
+  }))
   // Leaving a view whose form is unmounted when hidden would drop an unsaved draft. Such a form registers a probe
   // while it is mounted (useLeaveGuard: Devices' SSH host form, Account's profile forms, the Settings section forms);
   // every way of changing the view (navigation, Go to, Back and Forward, a notification) then asks once with the shared
@@ -743,10 +748,9 @@ export function App({ session }: { session: AccountSession }) {
     showPage: setAttentionCursor, retry: invalidateAttention,
   }), [attentionCursor, attentionPage, attentionStale, invalidateAttention])
 
-  // Each view change made in the app, and each Settings section opened, adds one history entry (the first only
-  // labels the initial entry); Back/Forward re-enter the routed view and section.
+  // Back and Forward restore the view, Settings section or Help topic. The first sync labels the existing entry.
   useEffect(() => {
-    const hash = viewRouteHash(activeView, administrator ? settingsSection : null)
+    const hash = viewRouteHash(activeView, administrator ? settingsSection : null, helpTarget.topic)
     shownRouteRef.current = hash
     const synced = viewRouteSyncedRef.current
     viewRouteSyncedRef.current = true
@@ -754,7 +758,7 @@ export function App({ session }: { session: AccountSession }) {
     const url = window.location.pathname + window.location.search + hash
     if (synced) window.history.pushState(null, '', url)
     else window.history.replaceState(window.history.state, '', url)
-  }, [activeView, settingsSection, administrator])
+  }, [activeView, settingsSection, administrator, helpTarget.topic])
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
@@ -925,11 +929,12 @@ export function App({ session }: { session: AccountSession }) {
     setSelectedAgentId(step.agentId)
   }
 
-  function selectView(view: WorkspaceViewId) {
+  function selectView(view: WorkspaceViewId, topic: HelpTopicId | null = null) {
     whenLeaveAllowed(view, () => {
       explicitNavigationGenerationRef.current += 1
       pendingUnsentNavigationRef.current = null
       setActiveView(view)
+      if (view === 'help') setHelpTarget(current => ({ topic, revision: current.revision + 1 }))
       if (view === 'settings' && administrator) {
         settingsRef.current?.open()
         void loadProviders()
@@ -1109,7 +1114,7 @@ export function App({ session }: { session: AccountSession }) {
       if (!route) return
       const section = route.settingsSection
       whenLeaveAllowed(route.view, () => {
-        stableSelectView(route.view)
+        stableSelectView(route.view, route.helpTopic)
         // Settings asks about its own unsaved section form; while it does, the address stays on the section shown.
         if (section && settingsRef.current?.openSection(section) === false) restoreShownRoute()
       })
@@ -1184,18 +1189,13 @@ export function App({ session }: { session: AccountSession }) {
         id: `account:${id}`, group: 'Account', label, keywords, detail: 'Account',
         run: to('account', () => openAccountPanel(id)),
       })),
-      { id: 'help:shortcuts', group: 'Help', label: 'Keyboard shortcuts', detail: 'Help', keywords: 'keys hotkeys',
-        run: to('help', () => {
-          stableSelectView('help')
-          // Help loads on first use: wait (about two seconds at most) for the section before scrolling to it.
-          let frames = 0
-          const reveal = () => {
-            const section = document.getElementById('help-keyboard')
-            if (section) section.scrollIntoView()
-            else if (++frames < 120) window.requestAnimationFrame(reveal)
-          }
-          window.requestAnimationFrame(reveal)
-        }) },
+      ...helpTopics.map((topic): PaletteDestination => ({
+        id: `help:${topic.id}`, group: 'Help',
+        label: topic.id === 'help-keyboard' ? 'Keyboard shortcuts' : topic.title,
+        detail: 'Help', searchOnly: topic.id !== 'help-keyboard',
+        keywords: `${topic.summary} ${'keywords' in topic ? topic.keywords : ''}`,
+        run: () => stableSelectView('help', topic.id),
+      })),
     ]
   }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, chatProviderCount, chatSetup, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
   // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
@@ -1304,7 +1304,8 @@ export function App({ session }: { session: AccountSession }) {
             />
           </LazyView>
         ),
-        help: () => <LazyView label="Help"><HelpView administrator={administrator} /></LazyView>,
+        help: () => <LazyView label="Help"><HelpView administrator={administrator} topic={helpTarget.topic}
+          revision={helpTarget.revision} open={topic => stableSelectView('help', topic)} /></LazyView>,
         usage: () => <LazyView label="Usage"><UsageView administrator={administrator} /></LazyView>,
         devices: () => <LazyView label="Devices"><DevicesView openConversation={stableOpenDeviceConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
         // Rendered by their always-mounted owners below.

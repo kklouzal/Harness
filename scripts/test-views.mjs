@@ -92,7 +92,7 @@ const views = {
   'memory-index': () => h(MemoryIndexPanel, { agentId: fixture.agentId, request: api }),
   'skill-library': () => h(SkillLibraryView),
   'skill-mode': () => h(SkillModeSettings),
-  help: () => h(HelpView, { administrator: false }),
+  help: () => h(HelpView, { administrator: false, topic: null, revision: 0, open(id) { window.openedTopic = id } }),
   'web-search': () => h(WebSearchSettings),
   ebay: () => h(EbaySettings),
   'language-packs': () => h(LanguagePackSettings, { agents: fixture.agents ?? [] }),
@@ -2470,6 +2470,8 @@ try {
       await search.fill('ssh devices')
       assert.equal(await links.count(), 1)
       assert.equal(await links.first().getAttribute('href'), '#help-devices')
+      await search.press('Enter')
+      assert.equal(await page.evaluate(() => window.openedTopic), 'help-devices')
       assert.equal(await page.locator('.help-content section[id]').count(), count)
       await search.fill('')
       assert.equal(await links.count(), count)

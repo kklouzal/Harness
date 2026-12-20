@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
 import { Icon, type IconName } from './icons.tsx'
-import { filterPaletteItems, groupPaletteItems, mergePaletteItems, PALETTE_REMOTE_SEARCH_MIN, type PaletteGroup, type PaletteItem } from './commandPalette.ts'
+import { paletteResults, groupPaletteItems, mergePaletteItems, PALETTE_REMOTE_SEARCH_MIN, type PaletteGroup, type PaletteItem } from './commandPalette.ts'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 
 /** A destination the palette offers; `run` goes there. */
-export type PaletteDestination = PaletteItem & { run: () => void; icon?: IconName }
+export type PaletteDestination = PaletteItem & { run: () => void; icon?: IconName; searchOnly?: boolean }
 
 const groupIcons: Record<PaletteGroup, IconName> = {
   Views: 'monitor', Actions: 'plus', Conversations: 'chat', Agents: 'agent', Account: 'account', Settings: 'sliders', Help: 'help',
@@ -45,13 +45,15 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
   const current = found?.text === text ? found : null
   const searching = searchConversations && text.length >= PALETTE_REMOTE_SEARCH_MIN && !current
   const feedback = useFeedbackShell()
+  const topics = useMemo(() => destinations.filter(item => item.searchOnly), [destinations])
   const offered = useMemo((): readonly PaletteDestination[] => {
+    const available = destinations.filter(item => !item.searchOnly)
     const local: readonly PaletteDestination[] = feedback
-      ? [...destinations, { id: 'action:feedback', group: 'Actions', label: 'Send feedback', icon: 'feedback', keywords: 'report problem idea question bug', run: feedback.open }]
-      : destinations
+      ? [...available, { id: 'action:feedback', group: 'Actions', label: 'Send feedback', icon: 'feedback', keywords: 'report problem idea question bug', run: feedback.open }]
+      : available
     return current ? mergePaletteItems(local, current.items) : local
   }, [destinations, feedback, current])
-  const sections = useMemo(() => groupPaletteItems(filterPaletteItems(offered, query)), [offered, query])
+  const sections = useMemo(() => groupPaletteItems(paletteResults(offered, topics, query)), [offered, topics, query])
   const shown = useMemo(() => sections.flatMap((section) => section.items), [sections])
   // A title search can add rows above a keyboard selection. Keep the
   // destination itself selected instead of opening whatever now has its index.
@@ -73,7 +75,7 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
   }, [chosenIndex])
   let position = 0
   return (
-    <Dialog className="command-palette" description="Find a view, action, conversation, agent or setting."
+    <Dialog className="command-palette" description="Find a view, action, conversation, agent, setting or Help topic."
       footer={<div className="palette-shortcuts"><span><kbd>↑</kbd> <kbd>↓</kbd> Choose</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span><kbd>{shortcut}</kbd></div>}
       onClose={onClose} title="Go to">
       <input

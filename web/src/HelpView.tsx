@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
+import { focusableByScript } from './focusRestore.ts'
+import { guideTopics, helpTopics, providerTopics, type HelpTopicId } from './helpTopics.ts'
 import {
   WorkspaceBody,
   WorkspaceContent,
@@ -36,51 +38,42 @@ const tensorFoldCore = `python3 /opt/harness/tensorfold_harness.py serve <model-
 --vision-max-images 50
 --thinking`
 
-/** The guide's topics in reading order; the rail and the article are both drawn from it, so they cannot disagree. */
-const guideTopics = [
-  { id: 'help-start', keywords: 'navigate search magnifier menu find dashboard setup', title: 'Getting around', summary: 'Views, search and status' },
-  { id: 'help-chat', keywords: 'messages conversations files attachments upload paste queue queued answer edit resend clear compact skills gear reasoning injections tools', title: 'Chat', summary: 'Messages, files and context' },
-  { id: 'help-commands', keywords: 'slash command templates autocomplete custom shortcuts', title: 'Slash commands', summary: 'Typed in the message box' },
-  { id: 'help-coding', keywords: 'code git repository branch files terminal plan build rewind review pull request checkpoint', title: 'Coding', summary: 'Projects, changes and rewinds' },
-  { id: 'help-teams', keywords: 'teammates tasks child messages delegation', title: 'Subagents', summary: 'Teams an agent starts' },
-  { id: 'help-agents', keywords: 'system prompts memory wiki dreaming active remember forget skills learned', title: 'Agents and memory', summary: 'Prompts, Wiki and skills' },
-  { id: 'help-cron', keywords: 'cron jobs daily interval schedule calendar time zone', title: 'Cron', summary: 'Scheduled prompts' },
-  { id: 'help-devices', keywords: 'ssh companion install pairing register permissions folders satellite keys approvals', title: 'Devices and SSH', summary: 'Your computers and hosts' },
-  { id: 'help-channels', keywords: 'cloak bindings channel bot accounts access users speech voice text replies forums', title: 'Channels', summary: 'Cloak text and voice' },
-  { id: 'help-usage', keywords: 'metrics spending pricing reports per model provider tokens', title: 'Usage', summary: 'Tokens, speed and cost' },
-  { id: 'help-account', keywords: 'theme appearance dark light password reset recovery email sessions desktop notifications feedback screenshot sounds personal login codex claude mcp', title: 'Account', summary: 'Sign-in, providers, notifications' },
-  { id: 'help-admin', keywords: 'admin feedback smtp mail invitations access rules guardrails settings providers api keys search ebay tool servers mcp languages', title: 'Administration', summary: 'Accounts, providers and limits' },
-  { id: 'help-keyboard', keywords: 'enter tab escape shortcuts ctrl command hotkeys time zone', title: 'Keyboard and times', summary: 'Shortcuts and how times are shown' },
-] as const
-
-const providerTopics = [
-  { id: 'provider-setup', title: 'Provider setup', summary: 'Shared requirements' },
-  { id: 'vllm-launch', title: 'vLLM', summary: 'Flags and feature gates' },
-  { id: 'llama-launch', title: 'llama.cpp', summary: 'Flags, slots, and cache lanes' },
-  { id: 'tensorfold-launch', title: 'TensorFold', summary: 'Setup, flags, and tokenizer requirements' },
-  { id: 'reasoning-controls', title: 'Reasoning', summary: 'Effort and token budgets' },
-  { id: 'telemetry', title: 'Telemetry', summary: 'Cache and provider metrics' },
-  { id: 'maintenance-status', title: 'Maintenance', summary: 'Failures, recovery, and execution status' },
-] as const
-
-const helpSearch = [...guideTopics, ...providerTopics].map(topic => ({
+const helpSearch = helpTopics.map(topic => ({
   id: topic.id, group: 'Help' as const, label: topic.title, detail: topic.summary, keywords: 'keywords' in topic ? topic.keywords : '',
 }))
 
-function HelpNavigation() {
+type HelpNavigationProps = {
+  topic: HelpTopicId | null
+  open: (topic: HelpTopicId) => void
+}
+
+function HelpNavigation({ topic: selected, open }: HelpNavigationProps) {
   const [query, setQuery] = useState('')
   const matches = new Set(filterPaletteItems(helpSearch, query, helpSearch.length).map(topic => topic.id))
   const guides = guideTopics.filter(topic => matches.has(topic.id))
   const references = providerTopics.filter(topic => matches.has(topic.id))
-  const link = (topic: { id: string; title: string; summary: string }) =>
-    <a className={workspaceClasses.row} href={`#${topic.id}`} key={topic.id}><span><strong>{topic.title}</strong><small>{topic.summary}</small></span></a>
+  const link = (topic: typeof helpTopics[number]) =>
+    <a aria-current={selected === topic.id ? 'true' : undefined} className={workspaceClasses.row} href={`#${topic.id}`} key={topic.id}
+      onClick={event => {
+        // This link has a real destination for Copy link and Open in new tab.
+        // A normal activation hands focus to its heading, including on phones.
+        event.stopPropagation()
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+        event.preventDefault()
+        open(topic.id)
+      }}><span><strong>{topic.title}</strong><small>{topic.summary}</small></span></a>
   return (
     <WorkspaceRail labelledBy="help-title">
       <WorkspaceHeader eyebrow="Reference" title="Help" titleId="help-title" />
       <label className="rail-search">
         <span className="visually-hidden">Filter help topics</span>
         <input type="search" placeholder="Filter help topics" maxLength={128} autoComplete="off"
-          value={query} onChange={event => setQuery(event.target.value)} />
+          value={query} onChange={event => setQuery(event.target.value)}
+          onKeyDown={event => {
+            if (event.key !== 'Enter' || event.nativeEvent.isComposing || matches.size !== 1) return
+            const match = guides[0] ?? references[0]
+            if (match) { event.preventDefault(); open(match.id) }
+          }} />
       </label>
       <nav aria-label="Help topics" className={`${workspaceClasses.list} help-navigation`}>
         {query.trim() && <p role="status" className={matches.size ? 'visually-hidden' : 'muted'}>
@@ -112,16 +105,32 @@ const viewPurposes: Record<WorkspaceViewId, string> = {
   help: 'This guide.',
 }
 
-export function HelpView({ administrator }: { administrator: boolean }) {
+export function HelpView({ administrator, topic, revision, open }: HelpNavigationProps & { administrator: boolean; revision: number }) {
   const shortcut = paletteShortcutLabel(applePlatform)
+  useLayoutEffect(() => {
+    if (!topic && !revision) return
+    const section = document.getElementById(topic ?? 'help-start')
+    if (!section) return
+    const opener = document.activeElement
+    // A history traversal finishes its own fragment handling after popstate,
+    // which otherwise sends focus back to the body. Respect a newer choice.
+    const frame = requestAnimationFrame(() => {
+      const active = document.activeElement
+      if (active && active !== opener && active !== document.body && active.id !== 'workspace') return
+      focusableByScript(section.querySelector('h3'))?.focus({ preventScroll: true })
+      section.scrollIntoView({ block: 'start', behavior: 'instant' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [topic, revision])
   return (
-    <WorkspaceFrame labelledBy="help-title" railLabel="Help topics" view="help" rail={<HelpNavigation />}>
+    <WorkspaceFrame contentRevision={revision} labelledBy="help-title" railLabel="Help topics" view="help"
+      rail={<HelpNavigation topic={topic} open={open} />}>
       <WorkspaceContent label="Harness help">
         <WorkspaceHeader eyebrow="Guide and reference" title="Using Harness" titleId="help-content-title" meta="What each view is for and how to work in it, then the launch reference for model servers." />
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
           <section className={workspaceClasses.surface} id="help-start">
             <WorkspaceSurfaceHeader title="Getting around" description="Switch views, search, check system status or send feedback from the top bar." />
-            <p>To get started, open <strong>Chat</strong>, choose an agent, then select <strong>Start a conversation</strong>. Type a message and press <kbd>Enter</kbd>. Use <kbd>{shortcut}</kbd> to find a view or return to a conversation. On a phone, use the menu beside the Harness logo to switch views.</p>
+            <p>To get started, open <strong>Chat</strong>, choose an agent, then select <strong>Start a conversation</strong>. Type a message and press <kbd>Enter</kbd>. Use <kbd>{shortcut}</kbd> to find a view, return to a conversation or search Help topics. You can bookmark a topic or share its link. On a phone, use the menu beside the Harness logo to switch views.</p>
             <dl className="help-flag-list help-term-list">
               {workspaceViewIds.map((view) => <div key={view}>
                 <dt>{view === 'help' || !administrator && administrativeViewIds.includes(view)

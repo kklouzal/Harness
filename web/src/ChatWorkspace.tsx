@@ -4112,8 +4112,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </div></McpLiveContext.Provider>}
         {!shownSubagent && <>
-        {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p role="status">Loading conversation contexts…</p>}
-        {selectedConversation && currentExecutionScopeRead?.error && <p role="status">
+        {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">Loading conversation contexts…</p>}
+        {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
