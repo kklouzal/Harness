@@ -456,7 +456,11 @@ public sealed class CodingTerminalsPostgreSqlTests
 
         static object Confirm(Guid[] jobs, Guid[] terminals) => new
         {
-            mode = "plan", revision = 1, cancelRunning = true, expectedRunningJobs = jobs, expectedOpenTerminals = terminals
+            mode = "plan",
+            revision = 1,
+            cancelRunning = true,
+            expectedRunningJobs = jobs,
+            expectedOpenTerminals = terminals
         };
 
         // All blockers may have finished since the UI asked. The stale request must not switch modes.
