@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Client, Op } from '@cloak-software/bot-sdk'
-import { parseStartup, releaseVoiceMediaAfterDisconnect, restoreVoiceMediaAfterRejoin,
+import { ChannelType, Client, Op } from '@cloak-software/bot-sdk'
+import { ensureVoiceSession, parseStartup, releaseVoiceMediaAfterDisconnect, restoreVoiceMediaAfterRejoin,
   validateVoiceEndpoint } from './bridge.mjs'
 
 const regionalJoin = (index, advertised = 'wss://regional-sfu.example.test') =>
   [1, `fixture-media-token-${index}`, null, advertised, `fixture-region-${index}`]
 
-function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, joins } = {}) {
+function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, joins, channels } = {}) {
   const requests = []
   const replies = joins ?? [regionalJoin(1, advertised)]
   let deliver = null
@@ -18,6 +18,12 @@ function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, 
       transportFactory: (options) => {
         deliver = options.onFrame
         return {
+          waitFor(op) {
+            if (op === Op.RETRIEVE_SERVER_CHANNELS && channels)
+              return { promise: Promise.resolve(channels) }
+            if (op === Op.SEND_VOICE_CHANNEL_DATA) return { promise: Promise.resolve([]) }
+            throw new Error('Unexpected offline SDK waiter')
+          },
           async request(frame) {
             requests.push(frame)
             if (frame[0] === Op.UPDATE_CURRENT_SERVER) return 1
@@ -105,5 +111,29 @@ test('effective signaling URL preserves the configured secure-transport boundary
     ' wss://regional-sfu.example.test', 'wss://regional-sfu.example.test/' + 'x'.repeat(2048)]) {
     assert.throws(() => validateVoiceEndpoint(value), /Cloak LiveKit URL/)
     assert.throws(() => validateVoiceEndpoint(value, true), /Cloak LiveKit URL/)
+  }
+})
+
+const room = { scopeId: 'server', conversationId: 'channel' }
+
+test('a cold voice join selects the server and sends the exact op-7 group on the first attempt', async t => {
+  const { client, requests } = fixture(t, { channels: [
+    ['other', 'channel'], ['Other', 'Room'], ['other-group', 'group'], [ChannelType.VOICE, ChannelType.VOICE],
+  ] })
+  const attached = []
+  const connection = await ensureVoiceSession(client, room, { attach: value => attached.push(value) })
+  assert.deepEqual(requests[0], [Op.UPDATE_CURRENT_SERVER, 'server'])
+  assert.deepEqual(voiceFrames(requests), [[Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER, 'channel', 'group', false, false]])
+  assert.deepEqual(attached, [connection])
+})
+
+test('missing, non-voice and invalid destinations do not displace the current voice room', async t => {
+  for (const [id, group, type] of [['other', 'group', ChannelType.VOICE], ['channel', 'group', ChannelType.TEXT],
+    ['channel', '', ChannelType.VOICE], ['channel', 'channel', ChannelType.VOICE]]) {
+    const { client, requests } = fixture(t, { channels: [[id], ['Room'], [group], [type]] })
+    const current = await client.joinVoice('server', 'old', { groupId: 'old-group' })
+    await assert.rejects(ensureVoiceSession(client, room, { manual: true }), /missing or not visible|valid group/)
+    assert.equal(client.voiceConnection(), current)
+    assert.equal(voiceFrames(requests).length, 1)
   }
 })

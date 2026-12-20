@@ -5119,24 +5119,36 @@ export async function handleBotState(command, activeClient = client) {
   }
 }
 
-async function ensureVoiceSession(activeClient, target) {
+async function voiceGroupId(activeClient, { scopeId, conversationId }) {
+  // joinVoice resolves the group before selecting the server. Refresh the
+  // server-scoped cache first, including after a channel changes groups.
+  await activeClient.fetchChannels(scopeId)
+  const channel = activeClient.getChannel(scopeId, conversationId)
+  if (!channel) throw new Error('Cloak voice channel is missing or not visible to this bot in the selected server.')
+  if (channel.type !== ChannelType.VOICE || !validString(channel.groupId)
+      || channel.groupId.trim() !== channel.groupId
+      || normalizedCloakId(channel.groupId) === normalizedCloakId(conversationId))
+    throw new Error('Cloak did not return a voice channel with a valid group for this room.')
+  return channel.groupId
+}
+
+export async function ensureVoiceSession(activeClient, target, { manual = false, attach = attachVoiceMedia } = {}) {
   let current = activeClient.voiceConnection()
-  if (current && (current.serverId !== target.scopeId
-      || current.channelId !== target.conversationId)) {
-    await leaveVoiceSession(activeClient)
-    current = null
-  }
-  let joined = false
-  if (!current) {
+  const joined = !voiceRoomIs(current, target)
+  const groupId = joined ? await voiceGroupId(activeClient, target) : null
+  if (joined && activeClient.voiceConnection() !== current)
+    throw new Error('Cloak voice session changed during channel lookup.')
+  if (manual) voiceRuntime?.manualJoin()
+  if (joined) {
+    if (current) await leaveVoiceSession(activeClient)
     current = await activeClient.joinVoice(target.scopeId, target.conversationId,
-      { muted: false, deafened: false })
-    joined = true
+      { groupId, muted: false, deafened: false })
   } else await activeClient.setVoiceSelfState({ muted: false, deafened: false })
   // A control-plane rejoin always carries a fresh short-lived LiveKit
   // credential. An old media object can still be present while a queued
   // moderator-disconnect cleanup is waiting, so replace it on every join.
   if (joined || !voiceMedia) {
-    try { await attachVoiceMedia(current) }
+    try { await attach(current) }
     catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
   }
   await activeClient.refreshVoiceRoster(target.scopeId)
@@ -5859,8 +5871,7 @@ async function handleVoice(command, received = {}) {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateVoiceCommand(command)
     if (command.type === 'voice_join') {
-      voiceRuntime?.manualJoin()
-      await ensureVoiceSession(client, command)
+      await ensureVoiceSession(client, command, { manual: true })
     } else if (command.type === 'voice_status') {
       await prepareVoiceStatus(client, command, voiceMedia !== null, async (current) => {
         try { await attachVoiceMedia(current) }

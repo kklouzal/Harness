@@ -45,6 +45,8 @@ Quick writes are disabled while a full binding draft is open.
 Cloak voice details show current participants and mute/deafen/reconnection flags
 for the bot's exact joined room; permission checkboxes control who may trigger
 agent turns, not Cloak membership or whether authorized speech enters live context.
+Before joining a new room, Harness requests the selected server’s channel list to find the room’s current group.
+If the room is missing or hidden, a manual move leaves the current connection in place.
 Other rooms offer **Join voice** rather than an unverified roster. While the bot is in a
 room another Administrator bound, the binding shows only **in use in another Administrator's
 room** and offers **Join voice**, whose notice says when it took the bot from there. Names are labels
