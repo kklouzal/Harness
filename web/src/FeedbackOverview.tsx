@@ -171,14 +171,18 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
           <option value="">All decisions</option>
           {TOPIC_STATUSES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select></div>
+      {(filter.category || filter.area || filter.status) && <button type="button" onClick={() => {
+        setFilter({ category: null, area: null, status: null })
+        document.getElementById(ids.category)?.focus()
+      }}>Clear filters</button>}
       <button disabled={busy || !configured} onClick={() => void act(feedbackPaths.refresh, {}, 'POST', 'The curator rewrites every topic in the background.')}
-        title={configured ? 'Rewrite every topic from its submissions' : 'Curation not configured'} type="button">Refresh overview</button>
+        title={configured ? 'Rewrite every topic from its submissions' : 'Curation not configured'} type="button">Refresh overview (rewrite all topics)</button>
     </div>
     <FormStatus status={status} />
     {error && <p className="error" role="alert">{error}</p>}
     {topics === null && !error && <p className="muted">Loading…</p>}
-    {topics?.length === 0 && <p className="muted">No topics yet: feedback reaches the overview when an Administrator marks it ready.</p>}
-    {topics && topics.length > 0 && shown.length === 0 && <p className="muted">No topic matches.</p>}
+    {topics?.length === 0 && <p className="muted">Topics appear here when an Administrator marks feedback ready.</p>}
+    {topics && topics.length > 0 && shown.length === 0 && <p className="muted" role="status">No topics match these filters. Clear filters to see all topics.</p>}
     <div className="feedback-topics">
       {shown.map((topic) => <TopicCard busy={busy} key={`${topic.id}:${topic.revision}`} onAct={act} onOpen={onOpen}
         others={(topics ?? []).filter((other) => other.id !== topic.id)} topic={topic} />)}

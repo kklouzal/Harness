@@ -120,15 +120,17 @@ export function ConversationNodeField({ state, locked }: { state: ConversationNo
     if (!readFailure) return null
     return <label className="conversation-selection-field" htmlFor="conversation-node" title={readFailure}>
       <span>Node</span>
-      <select aria-label="Node: unavailable" disabled id="conversation-node" value=""><option value="">Unavailable</option></select>
+      <select aria-describedby="conversation-node-read-error" aria-label="Node: unavailable" disabled id="conversation-node" value=""><option value="">Unavailable</option></select>
     </label>
   }
   if (selection.hidden) return null
   const label = nodeOptionLabel(selection.node)
+  const described = [state.saveError && 'conversation-node-error', !selection.editable && selection.reason && 'conversation-node-reason',
+    selectedNodeNote(selection.node) && 'conversation-node-note', readFailure && 'conversation-node-read-error'].filter(Boolean).join(' ')
   return <label className="conversation-selection-field" htmlFor="conversation-node">
     <span>Node</span>
     <select
-      aria-describedby={state.saveError ? 'conversation-node-error' : undefined}
+      aria-describedby={described || undefined}
       aria-label={`Node: ${label}`}
       disabled={locked || saving || !selection.editable}
       id="conversation-node"
@@ -150,9 +152,11 @@ export function ConversationNodeNotes({ state }: { state: ConversationNodeState 
   const note = selection && !selection.hidden ? selectedNodeNote(selection.node) : null
   return <>
     {saveError && <p className="provider-switch-error" id="conversation-node-error" role="alert">{saveError}</p>}
-    {reason && <p className="provider-switch-note">{reason}</p>}
-    {note && <p className="provider-switch-note" role="status">{note}</p>}
-    {selection && !selection.hidden && readFailure && <p className="provider-switch-note" role="status">This node’s state may be out of date: {readFailure}</p>}
+    {reason && <p className="provider-switch-note" id="conversation-node-reason">{reason}</p>}
+    {note && <p className="provider-switch-note" id="conversation-node-note" role="status">{note}</p>}
+    {!selection?.hidden && readFailure && <p className="provider-switch-note" id="conversation-node-read-error" role="status">
+      {selection ? 'This node’s state may be out of date.' : 'Node unavailable.'} {readFailure}
+    </p>}
   </>
 }
 

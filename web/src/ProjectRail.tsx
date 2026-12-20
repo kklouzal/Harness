@@ -116,7 +116,7 @@ export const ProjectRail = memo(function ProjectRail({
         <button className="secondary-button" onClick={reloadProjects} type="button">Retry</button>
       </div>}
       {projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
-        description="A project is a git repository that Harness manages. Each coding conversation works on its own branch and worktree." />}
+        description="Choose New project to start from scratch, copy an agent folder or clone from GitHub. Each conversation gets its own Git branch." />}
       <div aria-label="Projects" className={`${workspaceClasses.list} project-list`} role="list">
         {items.map(project => {
           const open = expanded.has(project.id)
@@ -130,7 +130,7 @@ export const ProjectRail = memo(function ProjectRail({
             conversation.conversationId !== selectedConversationId && isFinishedConversation(conversation.status, conversation.pullRequest)).length
           return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} role="listitem">
             <div className="project-row">
-              <button aria-controls={`project-${project.id}-conversations`} aria-expanded={open} className="project-toggle"
+              <button aria-controls={open ? `project-${project.id}-conversations` : undefined} aria-expanded={open} className="project-toggle"
                 id={`project-${project.id}`} onClick={() => toggle(project.id)} type="button">
                 <Icon className="project-chevron" name="chevronRight" />
                 <span className="project-copy">

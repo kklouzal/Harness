@@ -83,8 +83,8 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
     <small id={`${id}-try-help`}>See what active memory would add to a message, with the settings saved above (it works while the switch is off). Nothing is recorded or sent to a conversation.</small>
     <div className="active-memory-try-row">
       <input aria-describedby={`${id}-try-help`} aria-label="Message to try" disabled={disabled || running} maxLength={4000} placeholder="When was Neo born?" value={message}
-        onChange={(event) => setMessage(event.target.value)}
-        onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void run() } }} />
+        onChange={(event) => { setMessage(event.target.value); setResult(null); setError(null) }}
+        onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void run() } }} />
       <button disabled={disabled || running || !message.trim()} onClick={() => void run()} type="button">{running ? 'Trying…' : 'Try'}</button>
     </div>
     {error && <small role="alert">{error}</small>}

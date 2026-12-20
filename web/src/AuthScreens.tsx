@@ -64,7 +64,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
     {notice && <p className="storage-warning" role="status">{notice}</p>}
     {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code className="auth-command">--bootstrap-admin</code> <code className="auth-command">--username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
     <form onSubmit={(event) => void submit(event)}>
-      <label>Username<input autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
+      <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
       <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions auth-actions">
@@ -102,7 +102,7 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
     {sent
       ? <p className="workspace-success" role="status">If that account has a confirmed recovery address, a reset link is on its way. It is valid for 30 minutes. Without one, ask the person who operates this Harness for a recovery link.</p>
       : <form onSubmit={(event) => void submit(event)}>
-        <label>Username<input autoComplete="username" autoFocus disabled={busy} maxLength={64} onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
+        <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="username" autoFocus disabled={busy} maxLength={64} onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
         {error && <p className="error" role="alert">{error}</p>}
         <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Sending…' : 'Send reset link'}</button></div>
       </form>}
@@ -156,7 +156,8 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
     const local = !needsPassword ? null : password !== confirmation ? 'The two passwords differ.' : passwordLengthProblem(password)
     if (local) {
       setError(local)
-      ;(event.currentTarget as HTMLFormElement).querySelector<HTMLElement>('input[type="password"]')?.focus()
+      const field = password !== confirmation ? 'confirmation' : 'password'
+      ;(event.currentTarget as HTMLFormElement).querySelector<HTMLInputElement>(`input[name="${field}"]`)?.focus()
       return
     }
     // The form goes once the link is redeemed: Continue to Harness is what remains.
@@ -192,9 +193,9 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>
       {needsPassword && <>
-        <label>New password<input autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
-        <label>Repeat it<input autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label>
-        <p className="muted">{PASSWORD_HINT}</p>
+        <label>New password<input aria-describedby="activation-password-help" name="password" autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
+        <label>Repeat it<input name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label>
+        <p id="activation-password-help" className="muted">{PASSWORD_HINT}</p>
       </>}
       {error && <p className="error" role="alert">{error}</p>}
       {/* A link with nothing to type: its one action takes focus, as a password field does on the others. */}

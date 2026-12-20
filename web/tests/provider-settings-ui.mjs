@@ -178,6 +178,20 @@ try {
   {
     const { context, page, state } = await open()
     await openSettings(page)
+    await check('settings search matches section keywords and provider models without changing configuration', async () => {
+      const search = page.getByRole('searchbox', { name: 'Find settings and providers' })
+      const results = page.getByRole('navigation', { name: 'Settings sections' })
+      await search.fill('TIMEOUTS')
+      await results.getByRole('button', { name: /^Runtime/ }).waitFor()
+      await search.fill('qwen main')
+      await results.getByRole('button', { name: /^Main chat/ }).waitFor()
+      assert.equal(await results.getByRole('button').count(), 1)
+      await search.fill('nonexistent setting')
+      await page.getByRole('status').filter({ hasText: 'No results.' }).waitFor()
+      await search.fill('')
+      await railCard(page, 'Main chat').waitFor()
+      assert.equal(state.writes.length, 0)
+    })
     await check('the provider rail names each type and every default role, speech included', async () => {
       assert.deepEqual(await railCard(page, 'Parakeet').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible speech to text', 'Speech-to-text default'])
       assert.deepEqual(await railCard(page, 'Kokoro').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible text to speech', 'Text-to-speech default'])

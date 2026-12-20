@@ -516,6 +516,7 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
   const clearsPin = host?.hostKey && sshDraftClearsPin(host, draft)
   const keyMissing = draft.keyId !== '' && !keys.some((key) => key.id === draft.keyId)
   return <form className="ssh-form ssh-host-form" noValidate onSubmit={(event) => void onSubmit(event)}>
+    {keys.length === 0 && <p className="muted">Create or import a key first. <button className="devices-name" onClick={() => select({ kind: 'ssh-keys' })} type="button">Open SSH keys</button></p>}
     {shown('name', 'Name', 'What the agent calls it: lowercase letters, digits, “.”, “_” and “-”.',
       <input {...field('name')} autoCapitalize="none" maxLength={63} onChange={(event) => change({ name: event.target.value })} placeholder="mikrotik-core" spellCheck={false} value={draft.name} />)}
     <div className="ssh-form-row">
@@ -533,14 +534,13 @@ function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
         {keyMissing && <option value={draft.keyId}>{host?.keyName || 'Deleted key'}</option>}
         {keys.map((key) => <option key={key.id} value={key.id}>{key.name} ({sshAlgorithmLabel(key.algorithm)})</option>)}
       </select>)}
-    {keys.length === 0 && <p className="muted">Create or import a key first. <button className="devices-name" onClick={() => select({ kind: 'ssh-keys' })} type="button">Open SSH keys</button></p>}
     {shown('platform', 'Platform', 'Tells the agent which command language the host speaks.',
       <select {...field('platform')} onChange={(event) => change({ platform: event.target.value as SshPlatform })} value={draft.platform}>
         {sshPlatforms.map((platform) => <option key={platform} value={platform}>{sshPlatformLabels[platform]}</option>)}
       </select>)}
     {shown('tags', 'Tags', 'Separated by commas or spaces. The agent can run one command on every host with a tag.',
       <input {...field('tags')} autoCapitalize="none" onChange={(event) => change({ tags: event.target.value })} placeholder="mikrotik, core" spellCheck={false} value={draft.tags} />)}
-    {shown('notes', 'Notes', <>The agent sees these notes when it lists hosts, so describe what the host is for and anything it should take care with. {draft.notes.length}/{SSH_NOTES_MAXIMUM}</>,
+    {shown('notes', 'Notes', <>Describe the host’s purpose and any precautions. The agent sees these notes when it lists hosts. {draft.notes.length}/{SSH_NOTES_MAXIMUM}</>,
       <textarea {...field('notes')} maxLength={SSH_NOTES_MAXIMUM} onChange={(event) => change({ notes: event.target.value })} rows={4} value={draft.notes} />)}
     <label className="checkbox-label"><input checked={draft.enabled} onChange={(event) => change({ enabled: event.target.checked })} type="checkbox" /><span>Enabled<small className="muted">A disabled host stays listed but nothing connects to it.</small></span></label>
     <div className="form-actions"><button disabled={saving || keys.length === 0} type="submit">{saving ? 'Saving…' : submitLabel}</button></div>

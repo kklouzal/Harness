@@ -183,7 +183,7 @@ function TemplateForm({ conversationId, server, template, draft, busy, request, 
       key={variable} onChange={value => onChange({ ...draft, values: { ...draft.values, [variable]: value } })} request={request} server={server}
       template={template} values={draft.values} variable={variable} />)}
     <div className="settings-actions">
-      <button className="primary-button" disabled={busy} type="submit">{busy ? 'Attaching…' : 'Attach'}</button>
+      <button autoFocus={template.variables.length === 0} className="primary-button" disabled={busy} type="submit">{busy ? 'Attaching…' : 'Attach'}</button>
       <button disabled={busy} onClick={onCancel} type="button">Cancel</button>
     </div>
   </form>
@@ -226,7 +226,7 @@ function TemplateVariableField({ conversationId, server, template, variable, val
   }}>
     <label htmlFor={id}>{variable}</label>
     <input aria-activedescendant={open && cursor.activeIndex >= 0 ? `${listboxId}-${cursor.activeIndex}` : undefined}
-      aria-autocomplete={completes ? 'list' : undefined} aria-controls={completes ? listboxId : undefined} aria-describedby={status ? `${id}-status` : undefined}
+      aria-autocomplete={completes ? 'list' : undefined} aria-controls={open ? listboxId : undefined} aria-describedby={status ? `${id}-status` : undefined}
       aria-expanded={completes ? open : undefined} autoCapitalize="none" autoComplete="off" disabled={disabled} id={id} ref={input}
       role={completes ? 'combobox' : undefined} spellCheck={false} value={value}
       onChange={event => { setDismissed(false); onChange(event.target.value) }} onFocus={() => setFocused(true)}
@@ -242,6 +242,6 @@ function TemplateVariableField({ conversationId, server, template, variable, val
       }} />
     {open && <McpSuggestionList activeIndex={cursor.activeIndex} id={listboxId} label={`Suggestions for ${variable}`} onActivate={cursor.activate}
       onChoose={choose} values={completion.values} />}
-    {status && <small id={`${id}-status`}>{status}</small>}
+    {status && <small id={`${id}-status`} role="status">{status}</small>}
   </div>
 }

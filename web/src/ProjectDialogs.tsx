@@ -179,7 +179,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
             {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
           </select></label>
         {draft.source !== 'clone' && <details className="dialog-more">
-          <summary>More options</summary>
+          <summary>More options · Default branch and .gitignore</summary>
           <label>Default branch
             <input maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
               value={draft.defaultBranch} /></label>

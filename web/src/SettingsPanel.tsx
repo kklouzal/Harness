@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
@@ -62,7 +62,8 @@ import { AccountsSettings } from './AccountsSettings.tsx'
 import { FeedbackAdmin } from './FeedbackViews.tsx'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
-import { settingsRailSections } from './settingsSections.ts'
+import { filterPaletteItems } from './commandPalette.ts'
+import { settingsPaletteSections, settingsRailSections } from './settingsSections.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
 import { formatDateTime } from './dateTime.ts'
 
@@ -99,65 +100,115 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
   )
 }
 
+const addProviderAction = { id: 'new-provider', group: 'Actions', label: 'Add provider', keywords: 'register new connection' } as const
+const sectionSearch = settingsPaletteSections.map(entry => ({
+  ...entry, id: entry.section, group: 'Settings' as const, detail: entry.hint,
+}))
+
 function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { openProviderForm, openSettingsRegistry, openSettingsSection, providerFormMode, providerMutation,
     providerPlugins, providers, providersLoading, providersReadFailed, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
+  const [query, setQuery] = useState('')
+  const tabs = useRef<HTMLElement>(null)
+  // Clear only after any discard prompt was accepted. The result button goes
+  // away, so on desktop move focus to the registry it opened.
+  function revealRegistry() {
+    setQuery('')
+    window.requestAnimationFrame(() => {
+      if (document.activeElement === document.body)
+        tabs.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]')?.focus()
+    })
+  }
+  const searching = query.trim() !== ''
+  const sections = searching ? filterPaletteItems(sectionSearch, query) : settingsRailSections
+  const showAdd = searching && filterPaletteItems([addProviderAction], query).length > 0
+  const matches = searching ? filterPaletteItems(providers.map(provider => ({
+    id: provider.id, group: 'Settings' as const, label: provider.name,
+    detail: fixedProviderModels[provider.type]?.summary ?? provider.model,
+    keywords: `providers ${provider.model} ${provider.type} ${providerPlugins.find(plugin => plugin.type === provider.type)?.displayName ?? ''}`,
+    provider,
+  })), query, providers.length) : []
+  const resultCount = sections.length + matches.length + Number(showAdd)
   const newFeedback = useFeedbackShell()?.newCount ?? 0
   const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
   return (
-      <WorkspaceRail label="Settings navigation">
-    <WorkspaceHeader
-      actions={settingsRegistry === 'providers'
-        ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
-        : settingsRegistry === 'mcp' ? <CountBadge count={mcp.count} label={`${mcp.count} MCP ${mcp.count === 1 ? 'server' : 'servers'}`} />
-        : <CountBadge count={channelSettings.accountCount}
-          label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
-      eyebrow="Configure"
-      title="Settings"
-      titleId="settings-title"
-    />
-    <nav aria-label="Settings sections" className="settings-navigation">
-      {settingsRailSections.map((entry) => <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === entry.section ? 'true' : undefined}
-        key={entry.section} onClick={() => openSettingsSection(entry.section)} type="button">
-        <span><strong>{entry.label}</strong><small>{entry.hint}</small></span>
-        {entry.section === 'feedback' && newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} feedback awaiting review`} />}
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>)}
-    </nav>
-    <nav aria-label="Settings registries" className="settings-registry-tabs">
-      <button aria-current={settingsRegistry === 'providers' ? 'true' : undefined} onClick={() => openSettingsRegistry('providers')} type="button">Providers</button>
-      <button aria-current={settingsRegistry === 'channels' ? 'true' : undefined} onClick={() => openSettingsRegistry('channels')} type="button">Channels</button>
-      <button aria-current={settingsRegistry === 'mcp' ? 'true' : undefined} onClick={() => openSettingsRegistry('mcp')} type="button">MCP servers</button>
-    </nav>
-    {settingsRegistry === 'providers' ? <>
-      <button className="rail-action" onClick={() => openProviderForm()} type="button">
-        <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
-        <span><strong>Add provider</strong><small>Register a new connection</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <div className="provider-rail-list settings-registry-list" aria-busy={providersLoading}>
-      {providersLoading && <p className="muted" role="status">Loading providers…</p>}
-      {!providersLoading && providers.length === 0 && <p className="muted">{providersReadFailed ? 'The provider list could not be read.' : 'No providers registered.'}</p>}
-      {providers.map((provider, index) => (
-        <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
-          <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
-            <span><strong>{provider.name}</strong><small>{fixedProviderModels[provider.type]?.summary ?? provider.model}</small></span>
-            <span className={`status-chip ${provider.enabled && !outages.has(provider.id) ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outages.has(provider.id) ? 'not responding' : 'enabled'}</span>
-          </button>
-          <div className="provider-badges">
-            <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
-            {providerDefaultRoleBadges(provider).map((badge) => <span key={badge}>{badge}</span>)}
-          </div>
-          <div className="provider-row-actions">
-            <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
-            <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
-          </div>
-        </article>
-      ))}
+    <WorkspaceRail label="Settings navigation">
+      <WorkspaceHeader
+        actions={settingsRegistry === 'providers'
+          ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
+          : settingsRegistry === 'mcp' ? <CountBadge count={mcp.count} label={`${mcp.count} MCP ${mcp.count === 1 ? 'server' : 'servers'}`} />
+          : <CountBadge count={channelSettings.accountCount}
+            label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
+        eyebrow="Configure"
+        title="Settings"
+        titleId="settings-title"
+      />
+      <label className="rail-search">
+        <span className="visually-hidden">Find settings and providers</span>
+        <input type="search" placeholder="Find settings and providers" maxLength={128} autoComplete="off"
+          value={query} onChange={event => setQuery(event.target.value)} />
+      </label>
+      <div className={`${workspaceClasses.list} settings-rail-scroll`}>
+        {searching && <p role="status" className={resultCount ? 'visually-hidden' : 'muted'}>
+          {resultCount ? `${resultCount} ${resultCount === 1 ? 'result' : 'results'}` : 'No results. Try a different name or clear the search.'}
+        </p>}
+        <nav aria-label="Settings sections" className="settings-navigation">
+          {sections.map((entry) => <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === entry.section ? 'true' : undefined}
+            key={entry.section} onClick={() => {
+              if (entry.section === 'channels' || entry.section === 'mcp') openSettingsRegistry(entry.section, revealRegistry)
+              else openSettingsSection(entry.section)
+            }} type="button">
+            <span><strong>{entry.label}</strong><small>{entry.hint}</small></span>
+            {entry.section === 'feedback' && newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} feedback awaiting review`} />}
+            <span className="row-arrow" aria-hidden="true">›</span>
+          </button>)}
+          {showAdd && <button type="button" onClick={() => openProviderForm()}>
+            <strong>{addProviderAction.label}</strong><Icon name="plus" />
+          </button>}
+          {matches.map(({ provider, detail }) => <button key={`provider:${provider.id}`} type="button"
+            aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} onClick={() => openProviderForm(provider)}>
+            <span><strong>{provider.name}</strong><small>Provider · {detail}</small></span>
+            <span className="row-arrow" aria-hidden="true">›</span>
+          </button>)}
+        </nav>
+        {/* Keep registry forms and their focus targets mounted while narrowing destinations. */}
+        <div hidden={searching}>
+          <nav aria-label="Settings registries" className="settings-registry-tabs" ref={tabs}>
+            <button aria-current={settingsRegistry === 'providers' ? 'true' : undefined} onClick={() => openSettingsRegistry('providers')} type="button">Providers</button>
+            <button aria-current={settingsRegistry === 'channels' ? 'true' : undefined} onClick={() => openSettingsRegistry('channels')} type="button">Channels</button>
+            <button aria-current={settingsRegistry === 'mcp' ? 'true' : undefined} onClick={() => openSettingsRegistry('mcp')} type="button">MCP servers</button>
+          </nav>
+          {settingsRegistry === 'providers' ? <>
+            <button className="rail-action" onClick={() => openProviderForm()} type="button">
+              <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
+              <span><strong>Add provider</strong><small>Register a new connection</small></span>
+              <span className="row-arrow" aria-hidden="true">›</span>
+            </button>
+            <div className="provider-rail-list settings-registry-list" aria-busy={providersLoading}>
+            {providersLoading && <p className="muted" role="status">Loading providers…</p>}
+            {!providersLoading && providers.length === 0 && <p className="muted">{providersReadFailed ? 'The provider list could not be read.' : 'No providers registered.'}</p>}
+            {providers.map((provider, index) => (
+              <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
+                <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
+                  <span><strong>{provider.name}</strong><small>{fixedProviderModels[provider.type]?.summary ?? provider.model}</small></span>
+                  <span className={`status-chip ${provider.enabled && !outages.has(provider.id) ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outages.has(provider.id) ? 'not responding' : 'enabled'}</span>
+                </button>
+                <div className="provider-badges">
+                  <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
+                  {providerDefaultRoleBadges(provider).map((badge) => <span key={badge}>{badge}</span>)}
+                </div>
+                <div className="provider-row-actions">
+                  <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
+                  <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
+                </div>
+              </article>
+            ))}
+            </div>
+          </> : settingsRegistry === 'mcp' ? mcp.rail : channelSettings.rail}
+        </div>
       </div>
-    </> : settingsRegistry === 'mcp' ? mcp.rail : channelSettings.rail}
-      </WorkspaceRail>
+    </WorkspaceRail>
   )
 }
 

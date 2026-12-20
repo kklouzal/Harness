@@ -2089,6 +2089,9 @@ try {
         await inspector.getByRole('tab', { name: new RegExp(`Terminal ${n}`) }).waitFor()
       }
       await emitState(c1, agentA)
+      const newTerminal = inspector.getByRole('button', { name: 'New terminal' })
+      assert.equal(await newTerminal.isDisabled(), true)
+      await inspector.getByText('Limit of 2 open terminals reached. Close one to start another.').waitFor()
       const tabs = inspector.getByRole('tablist', { name: 'Terminals' }).getByRole('tab')
       const states = () => tabs.evaluateAll(items => items.map(item => [item.textContent.slice(0, 10), item.tabIndex, item.getAttribute('aria-selected')]))
       assert.deepEqual(await states(), [['Terminal 1', -1, 'false'], ['Terminal 2', 0, 'true']])
@@ -2951,7 +2954,10 @@ try {
       await page.getByRole('dialog', { name: 'Merge parser-fix-4 into this conversation' }).getByRole('button', { name: 'Merge', exact: true }).click()
       await section.getByRole('status').getByText('Merged parser-fix-4: 3 files +40 −5, one commit on this branch.').waitFor()
       await section.locator('.parked-branch', { hasText: 'docs-pass-5' }).getByRole('button', { name: 'Delete…' }).click()
-      await page.getByRole('dialog', { name: "Delete docs-pass-5's branch" }).getByRole('button', { name: 'Delete branch' }).click()
+      const deletion = page.getByRole('dialog', { name: "Delete docs-pass-5's branch" })
+      assert.equal(await deletion.getByRole('button', { name: 'Cancel' }).evaluate(button => button === document.activeElement), true,
+        'confirming branch deletion must require moving focus')
+      await deletion.getByRole('button', { name: 'Delete branch' }).click()
       await section.getByRole('status').getByText('Deleted docs-pass-5\'s branch.').waitFor()
       assert.deepEqual(state.parkedMerges, [uuid(652), uuid(651)])
       assert.deepEqual(state.parkedDeletes, [uuid(653)])

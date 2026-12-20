@@ -66,13 +66,13 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
   return <form className="memory-request-form" onSubmit={(event) => { event.preventDefault(); void send() }}>
     <div aria-label="Kind of request" className="memory-request-actions" role="radiogroup">
       {memoryEditActions.map((item) => <label key={item.action}>
-        <input checked={action === item.action} disabled={sending} name={`${id}-action`} onChange={() => setAction(item.action)} type="radio" value={item.action} />
+        <input checked={action === item.action} disabled={sending} name={`${id}-action`} onChange={() => { setAction(item.action); setNotice(null) }} type="radio" value={item.action} />
         <span>{item.label}</span>
       </label>)}
     </div>
     <label className="visually-hidden" htmlFor={`${id}-text`}>{current.label}</label>
     {prefix && <small className="memory-request-prefix">{prefix}</small>}
-    <textarea aria-describedby={`${id}-help`} disabled={sending} id={`${id}-text`} placeholder={current.placeholder} rows={3} value={text}
+    <textarea aria-invalid={Boolean(text.trim()) && 'error' in checked} aria-describedby={`${id}-help`} disabled={sending} id={`${id}-text`} placeholder={current.placeholder} rows={3} value={text}
       onChange={(event) => { setText(event.target.value); setNotice(null) }} />
     <div className={workspaceClasses.toolbar}>
       <small id={`${id}-help`}>{text.trim() && 'error' in checked ? checked.error : 'The curator applies requests in order; nothing is edited directly.'}</small>

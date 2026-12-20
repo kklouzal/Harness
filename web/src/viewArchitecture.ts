@@ -5,20 +5,21 @@ export type WorkspaceViewId = typeof workspaceViewIds[number]
 type WorkspaceViewDefinition = {
   label: string
   frame: 'rail-content'
+  keywords: string
 }
 
 export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = {
-  chat: { label: 'Chat', frame: 'rail-content' },
-  cron: { label: 'Cron', frame: 'rail-content' },
-  agents: { label: 'Agents', frame: 'rail-content' },
-  devices: { label: 'Devices', frame: 'rail-content' },
-  'memory-wiki': { label: 'Memory Wiki', frame: 'rail-content' },
-  'skill-library': { label: 'Skill Library', frame: 'rail-content' },
-  usage: { label: 'Usage', frame: 'rail-content' },
-  account: { label: 'Account', frame: 'rail-content' },
-  'channel-bindings': { label: 'Channel Bindings', frame: 'rail-content' },
-  settings: { label: 'Settings', frame: 'rail-content' },
-  help: { label: 'Help', frame: 'rail-content' },
+  chat: { label: 'Chat', keywords: 'messages chats conversations coding projects terminal', frame: 'rail-content' },
+  cron: { label: 'Cron', keywords: 'scheduled jobs schedule reminders recurring automation timers', frame: 'rail-content' },
+  agents: { label: 'Agents', keywords: 'assistants instructions prompts identity', frame: 'rail-content' },
+  devices: { label: 'Devices', keywords: 'computers companion ssh remote servers voice devices', frame: 'rail-content' },
+  'memory-wiki': { label: 'Memory Wiki', keywords: 'knowledge notes topics pages search', frame: 'rail-content' },
+  'skill-library': { label: 'Skill Library', keywords: 'skills workflows', frame: 'rail-content' },
+  usage: { label: 'Usage', keywords: 'statistics costs tokens spending', frame: 'rail-content' },
+  account: { label: 'Account', keywords: 'profile password security sign out logout personal providers', frame: 'rail-content' },
+  'channel-bindings': { label: 'Channel Bindings', keywords: 'channels cloak bots forum voice rooms permissions', frame: 'rail-content' },
+  settings: { label: 'Settings', keywords: 'configuration preferences administration', frame: 'rail-content' },
+  help: { label: 'Help', keywords: 'guide documentation getting started tutorial', frame: 'rail-content' },
 }
 
 /** Views only an Administrator has. Others neither list nor mount them; the server enforces the same independently. */

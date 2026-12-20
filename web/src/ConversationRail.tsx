@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
 import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
 import { formatDateTime } from './dateTime.ts'
@@ -232,7 +232,7 @@ export const ConversationRail = memo(function ConversationRail({
             updateConversation={updateConversation}
           />}
           {!providerNeeded && <details className="conversation-controls">
-            <summary>New conversation</summary>
+            <summary title="Choose an agent and optional title"><span>New conversation</span> options</summary>
             <form className="create-form" onSubmit={createConversation}>
               <label>
                 Agent
@@ -240,7 +240,7 @@ export const ConversationRail = memo(function ConversationRail({
                   {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
                 </select>
               </label>
-              <label>Title<input disabled={creatingConversation} maxLength={200} placeholder="Optional: the first message titles it" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+              <label>Title<input disabled={creatingConversation} maxLength={200} placeholder="Defaults to the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
               <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
                 {creatingConversation ? 'Creating…' : 'Create conversation'}
               </button>
@@ -275,6 +275,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   open: (agentId: string, conversationId: string) => void; openMessage: (hit: MessageSearchHit) => void; selectedConversationId: string | null
 }) {
   const [query, setQuery] = useState('')
+  const search = useRef<HTMLInputElement>(null)
   type Found = { query: string; titles: ConversationSearchHit[] | null; messages: MessageSearchHit[] | null; error: string | null }
   const [found, setFound] = useState<Found | null>(null)
   const text = query.trim()
@@ -298,14 +299,34 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   const current = found?.query === text ? found : null
   const choose = (agentId: string, conversationId: string) => { open(agentId, conversationId); setQuery('') }
   const nothing = current !== null && current.error === null && current.titles?.length === 0 && current.messages?.length === 0
-  return <div className="conversation-search">
+  return <div className="conversation-search" onKeyDown={event => {
+    if (!query || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+      || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      setQuery('')
+      search.current?.focus()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const hits = event.currentTarget.querySelectorAll('button')
+    if (!hits.length) return
+    event.preventDefault()
+    const index = Array.from(hits).indexOf(event.target as HTMLButtonElement)
+    const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? hits.length - 1 : index - 1
+    const destination = hits[next] ?? search.current
+    destination?.focus()
+  }}>
     <input aria-label="Search titles and messages of all agents' conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
-      onKeyDown={(event) => { if (event.key === 'Escape' && query) { event.preventDefault(); setQuery('') } }}
-      placeholder="Search conversations" type="search" value={query} />
+      placeholder="Search titles and messages" ref={search} type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
       {!current && <p className="muted" role="status">Searching…</p>}
       {current?.error && <p className="muted" role="alert">{current.error}</p>}
       {nothing && <p className="muted" role="status">No title or message contains “{text}”.</p>}
+      {current && !nothing && !current.error && <span className="visually-hidden" role="status">
+        {current.titles?.length} title matches and {current.messages?.length} message matches. Use the arrow keys to browse.
+      </span>}
       {current?.titles && current.titles.length > 0 && <p className="context-label">Titles</p>}
       {current?.titles?.map((hit) => <button aria-current={hit.id === selectedConversationId ? 'true' : undefined} className={workspaceClasses.row}
         key={hit.id} onClick={() => choose(hit.agentId, hit.id)} type="button">
@@ -342,7 +363,7 @@ export function ConversationManageControls({
 }) {
   return (
     <details className="conversation-controls">
-      <summary>Manage selected</summary>
+      <summary title="Rename or delete this conversation">Manage selected</summary>
       <form className="edit-form" onSubmit={updateConversation}>
         <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
         <div className="form-actions">

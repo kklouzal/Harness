@@ -350,7 +350,7 @@ try {
         <div class="attachment-controls"><button type="button"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"></svg><span class="attach-label">Attach files</span></button><span>Up to 6 files, 25 MiB each, 150 MiB total.</span></div>
         <div class="queue-status"><span class="composer-status-text">Ready · Context unavailable</span><span class="provider-metrics-status">TTFT 3.2 s</span></div>
         <div class="composer-actions"><div class="composer-view-toggles"><label class="reasoning-expand-toggle"><input type="checkbox"> Expand Reasoning</label><label class="reasoning-expand-toggle"><input type="checkbox"> Show Injections</label></div>
-          <button class="manual-compaction" type="button">Clear Ctx</button><button class="manual-compaction" type="button">Compact</button><button class="message-submit" type="submit">Send</button></div>
+          <button class="manual-compaction" type="button">Clear context</button><button class="manual-compaction" type="button">Compact</button><button class="message-submit" type="submit">Send</button></div>
       </form></section></div></main></div>`)
   await check('phone chat keeps a usable transcript and a full-width composer status line', async () => {
     const layout = await chatPage.evaluate(() => {

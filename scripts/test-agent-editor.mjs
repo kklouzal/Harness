@@ -175,6 +175,22 @@ try {
   await server.listen()
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
+  await scenario('searching agents keeps the current draft and clears back to the directory', async ({ page, writes }) => {
+    const rail = page.getByRole('complementary', { name: 'Agent directory' })
+    const search = rail.getByRole('searchbox', { name: 'Search agents by name' })
+    await page.locator('#edit-agent-prompt').fill('Keep my draft')
+    await search.fill(' BETA ')
+    await rail.getByRole('button', { name: /Beta agent/ }).waitFor()
+    assert.equal(await rail.getByRole('button', { name: /Alpha agent/ }).count(), 0)
+    await search.fill('Missing')
+    await rail.getByRole('button', { name: 'Clear search' }).click()
+    assert.equal(await search.inputValue(), '')
+    assert.equal(await search.evaluate(input => input === document.activeElement), true)
+    await rail.getByRole('button', { name: /Alpha agent/ }).waitFor()
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Keep my draft')
+    assert.equal(writes.length, 0)
+  })
+
   await scenario('saving an agent preserves newer name and prompt edits while publishing the accepted cache', async ({ page, writes, holdNext, waitForWrite, releaseAndSettle, cache }) => {
     await page.locator('#edit-agent-name').fill('Submitted alpha')
     await page.locator('#edit-agent-prompt').fill('Submitted instructions.')

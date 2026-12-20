@@ -1146,7 +1146,7 @@ export function App({ session }: { session: AccountSession }) {
       window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
     })
     return [
-      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: to(view, () => stableSelectView(view)) })),
+      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, keywords: workspaceViews[view].keywords, run: to(view, () => stableSelectView(view)) })),
       ...(selectedAgent ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
         run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
       ...(cronAgent ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',

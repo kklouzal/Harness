@@ -774,7 +774,10 @@ function useSettingsController({
     openChannelConversation,
     // The panel's switches ask before dropping a form's edits; the unguarded ones stay internal.
     openProviderForm: (provider?: ProviderRecord) => leavingForm(() => openProviderForm(provider)),
-    openSettingsRegistry: (registry: SettingsRegistry) => leavingForm(() => openSettingsRegistry(registry)),
+    openSettingsRegistry: (registry: SettingsRegistry, onOpened?: () => void) => leavingForm(() => {
+      openSettingsRegistry(registry)
+      onOpened?.()
+    }),
     openSettingsSection: (section: SettingsSection) => leavingForm(() => openSettingsSection(section)),
     closeProviderFormAsking: () => leavingForm(closeProviderForm),
     reportUnsavedChanges,

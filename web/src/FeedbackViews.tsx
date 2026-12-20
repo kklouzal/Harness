@@ -246,7 +246,9 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
     </div>
     {list.error && <p className="error" role="alert">{list.error}</p>}
     {list.items === null && !list.error && <p className="muted">Loading…</p>}
-    {list.items?.length === 0 && <p className="muted">Nothing here.</p>}
+    {list.items?.length === 0 && <p className="muted" role="status">{category
+      ? 'No feedback in this category. Choose All categories to see the rest of this tab.'
+      : 'No feedback in this tab yet.'}</p>}
     {list.items && list.items.length > 0 && <table className="devices-table feedback-table">
       <thead><tr><th scope="col">Sent</th><th scope="col">From</th><th scope="col">Category</th><th scope="col">Feedback</th><th scope="col">Curator</th></tr></thead>
       <tbody>{list.items.map((item) => <tr aria-selected={selected === item.id} key={item.id}>

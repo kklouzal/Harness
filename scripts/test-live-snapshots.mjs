@@ -97,6 +97,7 @@ try {
   ].map(skill => ({ ...skill, revision: 1, retirementReason: null, originAgentId: null, originAgentName: null,
     deliveredBytes: skill.title === 'Deploy the web app' ? 300 : 8400 }))
   const skillQueries = [], turnBodies = []
+  let pendingSkillSearch = null
   const eventually = async predicate => { for (let i = 0; i < 150; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail('Fixture condition did not settle') }
   await page.route('**/*', async route => {
     const url = new URL(route.request().url()), pathname = url.pathname
@@ -145,6 +146,7 @@ try {
     } })
     if (pathname === '/api/skills') {
       skillQueries.push(url.search)
+      if (url.searchParams.get('query') === 'pending') { pendingSkillSearch = route; return }
       const text = (url.searchParams.get('query') ?? '').toLowerCase(), from = url.searchParams.get('origin')
       const skills = attachable.filter(skill => (!from || skill.origin === from)
         && (`${skill.title} ${skill.summary}`.toLowerCase().includes(text)))
@@ -397,6 +399,12 @@ try {
   await eventually(() => skillQueries.at(-1) === '?attachable=true&origin=user')
   await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 2)
   await page.getByRole('button', { name: 'All', exact: true }).click()
+  await options.nth(3).waitFor()
+  await skillSearch.fill('pending')
+  await eventually(() => pendingSkillSearch !== null)
+  await skillSearch.press('Enter')
+  assert.equal(await pills.count(), 0, 'Enter cannot attach a skill from the previous filter')
+  await pendingSkillSearch.fulfill({ json: { skills: [], hasMore: false, nextCursor: null } })
   await skillSearch.fill('zebra')
   await eventually(() => skillQueries.at(-1) === '?attachable=true&query=zebra')
   await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 1)
@@ -433,7 +441,8 @@ try {
   await page.getByRole('button', { name: 'Remove skill Review a migration', exact: true }).click()
   assert.equal(await pills.count(), 2)
   assert.equal(await page.locator('.skill-size-warning').count(), 0)
-  assert.equal(await skillButton.innerText(), '2')
+  assert.equal(await skillButton.locator('.composer-skill-label').innerText(), 'Skills')
+  assert.equal(await skillButton.locator('.count-badge').innerText(), '2')
   await page.locator('#message').fill('Accepted local acknowledgement')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await page.getByText('Accepted local acknowledgement', { exact: true }).waitFor()

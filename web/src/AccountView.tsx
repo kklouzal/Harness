@@ -231,12 +231,14 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
     if (!binding) return
     if (next !== repeat) {
       setError('The two new passwords differ.')
+      ;(event.currentTarget as HTMLFormElement).querySelector<HTMLInputElement>('input[name="confirmation"]')?.focus()
       return
     }
     // Before the request: a new password the rule refuses would otherwise cost a round trip that also checks the current one.
     const problem = passwordLengthProblem(next)
     if (problem) {
       setError(problem)
+      ;(event.currentTarget as HTMLFormElement).querySelector<HTMLInputElement>('input[name="new-password"]')?.focus()
       return
     }
     const restoreFocus = rememberFocus()
@@ -257,9 +259,9 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
     <form onSubmit={(event) => void submit(event)}>
       <input autoComplete="username" hidden readOnly type="text" value={username} />
       <label>Current password<input autoComplete="current-password" disabled={busy} onChange={(event) => setCurrent(event.target.value)} required type="password" value={current} /></label>
-      <label>New password<input autoComplete="new-password" disabled={busy} onChange={(event) => setNext(event.target.value)} required type="password" value={next} /></label>
-      <label>Repeat the new password<input autoComplete="new-password" disabled={busy} onChange={(event) => setRepeat(event.target.value)} required type="password" value={repeat} /></label>
-      <p className="muted">{PASSWORD_HINT}</p>
+      <label>New password<input aria-describedby="account-password-help" name="new-password" autoComplete="new-password" disabled={busy} onChange={(event) => setNext(event.target.value)} required type="password" value={next} /></label>
+      <label>Repeat the new password<input name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setRepeat(event.target.value)} required type="password" value={repeat} /></label>
+      <p id="account-password-help" className="muted">{PASSWORD_HINT}</p>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions"><button disabled={busy || !current || !next || !repeat} type="submit">{busy ? 'Changing…' : 'Change password'}</button></div>
     </form>

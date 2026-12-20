@@ -344,11 +344,12 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
       <label><span>Name</span><input disabled={busy} maxLength={80} required value={draft.name} onChange={(event) => update({ name: event.target.value })} /></label>
       <label><span>IPv4 address</span><input aria-describedby={`${id}-host-help`} aria-label="IPv4 address" autoCapitalize="none" disabled={busy} maxLength={15} placeholder="192.168.1.50" required spellCheck={false} value={draft.host} onChange={(event) => update({ host: event.target.value })} /><small id={`${id}-host-help`}>The address must be on a private LAN approved by this Harness’s operator. ESPHome uses port 6053.</small></label>
       <label><span>ESPHome encryption key</span><input aria-describedby={`${id}-key-help`} aria-label="ESPHome encryption key" autoComplete="new-password" disabled={busy} maxLength={44} required={!device?.hasEncryptionKey} spellCheck={false} type="password" value={draft.encryptionKey} onChange={(event) => update({ encryptionKey: event.target.value })} /><small id={`${id}-key-help`}>{device?.hasEncryptionKey ? 'Leave blank to keep the saved key.' : 'Copy the key from the satellite’s ESPHome settings.'}</small></label>
-      <label><span>Agent</span><select aria-label="Agent" disabled={busy || agents === null} required value={agentId} onChange={(event) => chooseAgent(event.target.value)}>
+      <label><span>Agent</span><select aria-label="Agent" disabled={busy || agents === null || agents.length === 0} required value={agentId} onChange={(event) => chooseAgent(event.target.value)}>
         <option value="">Choose an agent</option>
         {agentId && !agentExists && <option value={agentId}>Saved agent (unavailable)</option>}
         {agents?.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
       </select></label>
+      {!agentsError && agents?.length === 0 && <p className="muted" role="status">Create an agent in Agents, then start a private conversation in Chat.</p>}
       <label><span>Private conversation</span><select aria-describedby={`${id}-conversation-help`} aria-label="Private conversation" disabled={busy || !agentExists || !availableConversations} required value={draft.conversationId} onChange={(event) => update({ conversationId: event.target.value })}>
         <option value="">Choose a conversation</option>
         {oldConversationMissing && <option value={draft.conversationId}>Saved conversation (unavailable)</option>}

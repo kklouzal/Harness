@@ -78,18 +78,27 @@ export const ShellHeader = memo(function ShellHeader({
     setMenuView(activeView)
     setMenuOpen(false)
   }
-  const header = useRef<HTMLElement>(null)
+  const navigation = useRef<HTMLElement>(null)
+  const status = useRef<HTMLDetailsElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {
-    if (!menuOpen) return
-    const closeOutside = (event: PointerEvent) => {
-      if (!header.current?.contains(event.target as Node)) setMenuOpen(false)
+    // Header disclosures share space on small screens. Dismiss either
+    // when the other opens, or when keyboard focus leaves it.
+    const dismiss = (event: Event) => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      if (status.current?.open && !status.current.contains(target)) status.current.open = false
+      if (menuOpen && !navigation.current?.contains(target) && !menuToggle.current?.contains(target)) setMenuOpen(false)
     }
-    document.addEventListener('pointerdown', closeOutside)
-    return () => document.removeEventListener('pointerdown', closeOutside)
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+    }
   }, [menuOpen])
   return (
-    <header className="topbar" ref={header} onKeyDown={(event) => {
+    <header className="topbar" onKeyDown={(event) => {
       if (event.key !== 'Escape' || !menuOpen) return
       event.preventDefault()
       setMenuOpen(false)
@@ -118,6 +127,7 @@ export const ShellHeader = memo(function ShellHeader({
         aria-label="Primary navigation"
         className={`primary-navigation${menuOpen ? ' open' : ''}`}
         id="primary-navigation"
+        ref={navigation}
       >
         {views.map((viewId) => (
           <button
@@ -145,8 +155,10 @@ export const ShellHeader = memo(function ShellHeader({
       <button aria-haspopup="dialog" aria-keyshortcuts={paletteShortcut === '⌘K' ? 'Meta+K' : 'Control+K'} aria-label="Go to" className="icon-button palette-button"
         onClick={openPalette} title={`Go to a view, conversation, agent or setting (${paletteShortcut})`} type="button">
         <Icon name="search" />
+        <span>Go to</span>
+        <kbd>{paletteShortcut}</kbd>
       </button>
-      <details className="system-status" onKeyDown={closeStatusOnEscape}
+      <details className="system-status" ref={status} onKeyDown={closeStatusOnEscape}
         onToggle={(event) => {
           if (!event.currentTarget.open) return
           refreshProviderStatus()

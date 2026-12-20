@@ -94,6 +94,11 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       selectEditingAgent(agents[0] ?? null)
   }, [agents, editingAgentId])
 
+  const [agentSearch, setAgentSearch] = useState('')
+  const agentQuery = agentSearch.trim().toLowerCase()
+  const visibleAgents = useMemo(() => agentQuery
+    ? agents.filter(agent => agent.name.toLowerCase().includes(agentQuery))
+    : agents, [agents, agentQuery])
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
   const [createAgentOpen, setCreateAgentOpen] = useState(false)
@@ -162,6 +167,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         if (createFormGenerationRef.current === formGeneration) setCreateAgentOpen(false)
         if (createFormGenerationRef.current === formGeneration
             && editDraftGenerationRef.current === editorGeneration) {
+          setAgentSearch('')
           selectEditingAgent(created)
           const focusGeneration = editDraftGenerationRef.current
           window.requestAnimationFrame(() => {
@@ -349,7 +355,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               setCreateAgentOpen(false)
               window.requestAnimationFrame(() => document.getElementById('agent-create-toggle')?.focus())
             }} type="button">×</button>}
-            description="Start with a name; instructions are optional."
+            description="Give your agent a name. You can add instructions later."
             title="New agent"
           />
           <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
@@ -357,7 +363,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
             <input aria-describedby={newAgentNameTaken ? 'new-agent-name-taken' : undefined} autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => { createDraftGenerationRef.current += 1; setAgentName(e.target.value) }} />
             {newAgentNameTaken && <small className="agent-name-taken" id="new-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
             <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
-            <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => { createDraftGenerationRef.current += 1; setSystemPrompt(e.target.value) }} />
+            <textarea id="new-agent-prompt" placeholder="Describe what this agent should do and how it should respond…" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => { createDraftGenerationRef.current += 1; setSystemPrompt(e.target.value) }} />
             <div className={workspaceClasses.toolbar}>
               <small id="new-agent-prompt-size">{systemPromptBytes.toLocaleString()} / {AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes ({systemPromptLimitKiB} KiB){systemPromptTooLarge ? ' — shorten the prompt to save.' : ''}</small>
               <button disabled={creatingAgent || deletingAgentId !== null || systemPromptTooLarge} type="submit">
@@ -366,10 +372,22 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
             </div>
           </form>
         </div>
+        {(agents.length > 1 || agentSearch) && <div className="agent-directory-search">
+          <label className="visually-hidden" htmlFor="agent-directory-search">Search agents by name</label>
+          <input id="agent-directory-search" maxLength={100} type="search" placeholder="Search agents by name"
+            value={agentSearch} onChange={event => setAgentSearch(event.target.value)} />
+          <span className="visually-hidden" role="status">{agentQuery && `${visibleAgents.length} of ${agents.length} agents`}</span>
+        </div>}
         <div className={workspaceClasses.list} aria-busy={loadingAgents}>
           {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
           {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">{agentsLoadFailed ? 'The agent list could not be read.' : 'No agents yet. Use the create form above to add your first.'}</p>}
-          {agents.map((agent) => (
+          {!loadingAgents && agents.length > 0 && visibleAgents.length === 0 && <p className="agent-list-empty">
+            No matching agents. <button className="link-button" type="button" onClick={() => {
+              setAgentSearch('')
+              document.getElementById('agent-directory-search')?.focus()
+            }}>Clear search</button>
+          </p>}
+          {visibleAgents.map((agent) => (
             <button
               aria-current={agent.id === editingAgentId ? 'true' : undefined}
               className={workspaceClasses.row}
@@ -422,14 +440,14 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   </select>
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent. It takes precedence over the instruction files below where they conflict." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                  <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                   <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                   <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                   {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
                 </section>
                 <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
                 <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
-                  <WorkspaceSurfaceHeader description="Applies to new runs on providers whose tool loop Harness runs (llama.cpp, vLLM, TensorFold). The last allowed call asks for a summary of status and next steps; tools in that reply do not run." title="Run limits" titleId="agent-limits-title" />
+                  <WorkspaceSurfaceHeader description="Limit how many times Harness can call llama.cpp, vLLM or TensorFold in a new run. The final call asks for a summary and next steps. Harness skips any tools in that reply." title="Run limits" titleId="agent-limits-title" />
                   <label htmlFor="edit-agent-step-limit">Step limit (provider calls per run)</label>
                   <input aria-describedby={editStepLimitError ? 'edit-agent-step-limit-error' : 'edit-agent-step-limit-help'} aria-invalid={editStepLimitError !== null} autoComplete="off" id="edit-agent-step-limit" inputMode="numeric" max={AGENT_STEP_LIMIT_MAX} min={AGENT_STEP_LIMIT_MIN} placeholder="No limit" step={1} type="number" value={editStepLimit} onChange={(e) => { editDraftGenerationRef.current += 1; setEditStepLimit(e.target.value); setAgentEditStatus(null) }} />
                   {editStepLimitError

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import {
   WorkspaceBody,
   WorkspaceContent,
@@ -7,7 +8,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { administrativeViewIds, workspaceClasses, workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
-import { isApplePlatform, paletteShortcutLabel } from './commandPalette.ts'
+import { filterPaletteItems, isApplePlatform, paletteShortcutLabel } from './commandPalette.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 
 const vllmCore = `--enable-prefix-caching
@@ -61,17 +62,33 @@ const providerTopics = [
   { id: 'maintenance-status', title: 'Maintenance', summary: 'Failures, recovery, and execution status' },
 ] as const
 
+const helpSearch = [...guideTopics, ...providerTopics].map(topic => ({
+  id: topic.id, group: 'Help' as const, label: topic.title, detail: topic.summary,
+}))
+
 function HelpNavigation() {
+  const [query, setQuery] = useState('')
+  const matches = new Set(filterPaletteItems(helpSearch, query, helpSearch.length).map(topic => topic.id))
+  const guides = guideTopics.filter(topic => matches.has(topic.id))
+  const references = providerTopics.filter(topic => matches.has(topic.id))
   const link = (topic: { id: string; title: string; summary: string }) =>
     <a className={workspaceClasses.row} href={`#${topic.id}`} key={topic.id}><span><strong>{topic.title}</strong><small>{topic.summary}</small></span></a>
   return (
     <WorkspaceRail labelledBy="help-title">
       <WorkspaceHeader eyebrow="Reference" title="Help" titleId="help-title" />
+      <label className="rail-search">
+        <span className="visually-hidden">Filter help topics</span>
+        <input type="search" placeholder="Filter help topics" maxLength={128} autoComplete="off"
+          value={query} onChange={event => setQuery(event.target.value)} />
+      </label>
       <nav aria-label="Help topics" className={`${workspaceClasses.list} help-navigation`}>
-        <p className="eyebrow help-navigation-group">Using Harness</p>
-        {guideTopics.map(link)}
-        <p className="eyebrow help-navigation-group">Running model servers</p>
-        {providerTopics.map(link)}
+        {query.trim() && <p role="status" className={matches.size ? 'visually-hidden' : 'muted'}>
+          {matches.size ? `${matches.size} matching topics` : 'No topics found. Try another word or clear the search.'}
+        </p>}
+        {guides.length > 0 && <p className="eyebrow help-navigation-group">Using Harness</p>}
+        {guides.map(link)}
+        {references.length > 0 && <p className="eyebrow help-navigation-group">Running model servers</p>}
+        {references.map(link)}
       </nav>
     </WorkspaceRail>
   )
@@ -103,6 +120,7 @@ export function HelpView() {
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
           <section className={workspaceClasses.surface} id="help-start">
             <WorkspaceSurfaceHeader title="Getting around" description="The bar at the top is always there: the views, Go to, the system status and Feedback." />
+            <p>To get started, open <strong>Chat</strong>, choose an agent, then select <strong>Start a conversation</strong>. Type a message and press <kbd>Enter</kbd>. Use <kbd>{shortcut}</kbd> to find a view or return to a conversation.</p>
             <dl className="help-flag-list help-term-list">
               {workspaceViewIds.map((view) => <div key={view}>
                 <dt>{workspaceViews[view].label}{administrativeViewIds.includes(view) && <small> Administrators</small>}</dt>
@@ -121,11 +139,14 @@ export function HelpView() {
             <p>Choose the agent above the conversation list. <strong>Start a conversation</strong> opens one at once, titled later from its first message; <strong>New conversation</strong> at the bottom of the list starts one with a title you type, and <strong>Manage selected</strong> renames or deletes. The list is ordered by latest activity. <strong>Search conversations</strong> finds a conversation of any of your agents by its title or by words in its messages; a message result opens its conversation at that message, marked for a moment, with <strong>Jump to latest</strong> to return to the newest ones. A conversation moves to the top of the list as soon as a turn starts in it, also from another tab, another device or a channel. A conversation that a Cloak channel is bound to carries a badge; what you type here is not sent to that channel.</p>
             <p>The selectors under the title change the provider, the model and, where the model offers levels, how much it thinks; <strong>MCP</strong> chooses which connected tool servers this conversation may use.</p>
             <p>Write in the message box. <kbd>Enter</kbd> sends and <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. <strong>Attach files</strong>, or paste a file, to send it with the message.</p>
-            <p>While the agent is working the button reads <strong>Queue</strong>: what you send waits and is sent as a turn of its own when the work in progress has finished, one message per turn, in the order you sent them. The server keeps the queue, so the messages are sent even when this page is closed, and every tab and device shows the same list, where each waiting message can be edited or deleted until it is sent. A conversation holds at most 20 waiting messages on the server; further ones wait in this tab and join as the earlier ones are sent. While the queue waits for your answer with nothing working, a 21st message is refused until you answer or delete one. <strong>Steer</strong> is the other choice for the first waiting message: it goes into the work that is running now (the agent reads it at its next pause) instead of waiting for a turn of its own; a message with files always waits. With Claude Code the button reads <strong>Interrupt</strong>: it stops the work and sends the message as the next turn. <strong>Stop</strong> ends the work in progress, and the next queued message follows it. When the agent ends its work with a question for you, the queue waits: those messages were written before the question, so they are sent, in order, only after you answer or dismiss it. While messages wait like that with nothing working (for your answer, or because a deletion stopped the work and was then refused), <strong>Clear Ctx</strong> and <strong>Compact</strong> still work and leave them waiting, and editing an earlier message sends them after the edited one. Deleting the conversation stops the work and discards its queued messages; the confirmation says how many. The title line also says what is happening: working, waiting to start, paused for a provider that is not responding, or compacting. When the agent has set a timer to continue later, the conversation shows <strong>Paused until</strong> with the time and the reason; <strong>Cancel</strong> beside it removes the timer, and nothing then resumes the conversation by itself.</p>
+            <p>While the agent works, <strong>Queue</strong> saves your message for a separate turn. Messages run in the order you sent them. The server keeps the queue, so the messages are sent even when this page is closed, and every tab and device shows the same list, where each waiting message can be edited or deleted until it is sent. A conversation holds at most 20 waiting messages on the server; further ones wait in this tab and join as the earlier ones are sent. While the queue waits for your answer with nothing working, a 21st message is refused until you answer or delete one.</p>
+            <p><strong>Steer</strong> is the other choice for the first waiting message: it goes into the work that is running now (the agent reads it at its next pause) instead of waiting for a turn of its own; a message with files always waits. With Claude Code the button reads <strong>Interrupt</strong>: it stops the work and sends the message as the next turn. <strong>Stop</strong> ends the work in progress, and the next queued message follows it.</p>
+            <p>When the agent ends its work with a question for you, the queue waits: those messages were written before the question, so they are sent, in order, only after you answer or dismiss it. While messages wait like that with nothing working (for your answer, or because a deletion stopped the work and was then refused), <strong>Clear context</strong> and <strong>Compact</strong> still work and leave them waiting, and editing an earlier message sends them after the edited one. Deleting the conversation stops the work and discards its queued messages; the confirmation says how many.</p>
+            <p>The title shows the current state: working, waiting to start, paused for a provider that is not responding, or compacting. When the agent has set a timer to continue later, the conversation shows <strong>Paused until</strong> with the time and the reason; <strong>Cancel</strong> beside it removes the timer, and nothing then resumes the conversation by itself.</p>
             <p>Every message has <strong>Copy</strong>, which copies its Markdown source, and every code block has its own. When you have scrolled up, <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
             <p><strong>Edit</strong> on one of your messages puts it back in the box; sending it hides that message and everything after it and continues from there.</p>
             <p>When an agent asks you something, or a device asks before a risky change, a card appears in the conversation and the Chat entry shows a count. The agent waits for your answer.</p>
-            <p>The line under the message box shows how much of the model’s context the conversation uses. Older history is summarized automatically when it fills; <strong>Compact</strong> does that now, and <strong>Clear Ctx</strong> starts the model’s context empty while keeping the messages on screen. The gear beside Skills opens conversation display options. <strong>Expand Tools</strong> opens the tool groups, which start collapsed. <strong>Expand Reasoning</strong> opens the model’s thinking, and <strong>Show Injections</strong> shows what Harness added to the prompt (remembered facts, status, instructions). While you type on a phone with the keyboard up, the top bar, the Runtime strip and the way back to the list step aside for the conversation; <strong>More</strong> beside the message box shows them again, and so does leaving the message box.</p>
+            <p>The line under the message box shows how much of the model’s context the conversation uses. Older history is summarized automatically when it fills; <strong>Compact</strong> does that now, and <strong>Clear context</strong> starts the model’s context empty while keeping the messages on screen. The gear beside Skills opens conversation display options. <strong>Expand Tools</strong> opens the tool groups, which start collapsed. <strong>Expand Reasoning</strong> opens the model’s thinking, and <strong>Show Injections</strong> shows what Harness added to the prompt (remembered facts, status, instructions). While you type on a phone with the keyboard up, the top bar, the Runtime strip and the way back to the list step aside for the conversation; <strong>More</strong> beside the message box shows them again, and so does leaving the message box.</p>
             <p><strong>Runtime</strong>, at the right edge, lists the commands and terminals the conversation started, with their output and a way to stop them.</p>
           </section>
 
@@ -212,6 +233,7 @@ export function HelpView() {
             <WorkspaceSurfaceHeader title="Administration" description="Settings and Channel Bindings, for accounts with the Administrator role." />
             <p><strong>Accounts</strong> creates an account and shows a one-time link with which the person chooses a password; it also changes roles, disables or deletes an account and signs one out everywhere. The audit below it records who changed what, never content, and can be narrowed by area and account. With mail settings saved, people can reset a forgotten password by email, and <strong>Send a test message to</strong> checks the settings.</p>
             <p><strong>First steps on a new Harness.</strong> Chat says so while nothing can answer: add a provider (the model server Harness talks to) with <strong>Add provider</strong> under Settings → Providers (Connections offers it too while there is none), where <strong>Discover models</strong> lists what the server offers. The first provider that can chat is used for new conversations straight away; later ones are chosen under <strong>Default providers</strong>. Every account starts with an agent named Assistant, which you can rename or add to under Agents. Then <strong>Start a conversation</strong> in Chat (if every agent was deleted, Chat sends you to Agents first). A User cannot add shared providers: they see whom to ask, and can sign in to their own Codex or Claude Code under Account.</p>
+            <p>Use <strong>Find settings and providers</strong> to search by section, provider name or model. For example, search for <strong>timeouts</strong> to open Runtime.</p>
             <p><strong>Providers</strong>, beside Channels and MCP servers at the foot of the Settings list, holds the providers; <strong>Connections</strong> shows under <strong>Default providers</strong> which provider does each job (chat, compaction, memory, embeddings, speech and the others). A provider that stops responding is shown as not responding with the time of the next attempt; conversations waiting for it continue by themselves. <strong>Runtime</strong> holds the limits for context, commands, terminals and subagents, <strong>Rules</strong> what tools and commands may never do, and <strong>Storage</strong> what is kept and for how long. <strong>MCP servers</strong> connects tool servers, each with one shared credential or with per-account credentials that everyone enters under Account → MCP servers. <strong>Web Search</strong> and <strong>eBay</strong> hold the keys for the agents' web search and eBay listing search: for eBay, create a production keyset at developer.ebay.com (opting out of account-deletion notifications, since Harness keeps no eBay user data), paste its Client ID and Client Secret, enable it and use <strong>Test connection</strong>; until then agents are not offered eBay search. <strong>Feedback</strong> is where Administrators read, answer and sort what people sent; its entry shows how many wait for review.</p>
           </section>
 

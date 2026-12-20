@@ -98,17 +98,22 @@ export function MemoryWikiPanel({
           <form className="wiki-search" onSubmit={(event) => {
             event.preventDefault()
             setWikiQuery(normalizeMemoryWikiQuery(wikiQueryInput))
+            // Results belong to the directory. Keep it open on a phone until the user picks a page.
+            event.stopPropagation()
           }}>
             <label htmlFor="wiki-search">Search pages</label>
             <div><input disabled={!selectedAgent} id="wiki-search" maxLength={MEMORY_WIKI_QUERY_MAX_LENGTH} placeholder="Title, path or text" type="search" value={wikiQueryInput} onChange={(event) => setWikiQueryInput(event.target.value)} /><button disabled={!selectedAgent || wikiLoading} type="submit">Search</button></div>
-            {wikiQuery && <button className="wiki-search-clear" onClick={() => { setWikiQueryInput(''); setWikiQuery('') }} type="button">Show all pages</button>}
+            {wikiQuery && <button className="wiki-search-clear" onClick={() => {
+              setWikiQueryInput(''); setWikiQuery('')
+              document.getElementById('wiki-search')?.focus()
+            }} type="button">Show all pages</button>}
           </form>
           <nav aria-busy={wikiLoading} aria-label="Wiki topics" className="wiki-topic-navigator">
-            <div className="wiki-topic-heading"><strong>{wikiQuery ? 'Search results' : 'Topics'}</strong><small>{wikiPages.length} {wikiPages.length === 1 ? 'page' : 'pages'}{wikiNext || wikiAfter ? ' on this page' : ''}</small></div>
+            <div className="wiki-topic-heading"><strong>{wikiQuery ? 'Search results' : 'Topics'}</strong><small role="status">{wikiPages.length} {wikiPages.length === 1 ? 'page' : 'pages'}{wikiNext || wikiAfter ? ' on this page' : ''}</small></div>
             <div className={`${workspaceClasses.list} wiki-topic-list`}>
               {!selectedAgent && !loadingAgents && <p className="muted">{noAgents ? 'No agents yet.' : agentsLoadFailed ? 'The agent list could not be read.' : 'Select an agent to browse its Wiki.'}</p>}
               {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
-              <WikiTopicTree pages={wikiPages} selected={shownPageId} select={selectPage} />
+              <WikiTopicTree searching={Boolean(wikiQuery)} pages={wikiPages} selected={shownPageId} select={selectPage} />
               {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more pages.' : wikiQuery ? 'No page matches this search.' : 'No Wiki pages yet.'}</p>}
             </div>
             <div className="wiki-topic-footer">
@@ -116,7 +121,7 @@ export function MemoryWikiPanel({
                 <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => showPreviousWikiTopics(paging)}>Previous topics</button>
                 <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => showNextWikiTopics(paging)}>Next topics</button>
               </div>
-              {selectedAgent && <small>Folders are derived from page paths.</small>}
+              {selectedAgent && <small>{wikiQuery ? 'Each result shows its full page path.' : 'Open a folder to browse its pages.'}</small>}
             </div>
           </nav>
         </WorkspaceRail>
@@ -157,8 +162,10 @@ export function MemoryWikiPanel({
             <button onClick={() => setStatusShown(true)} type="button">Open Memory status</button>
           </WorkspaceEmptyState>
           : <WorkspaceEmptyState
-            description={selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
-            title={selectedAgent ? 'No Wiki page selected' : loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
+            description={selectedAgent && wikiPages.length === 0 ? (wikiAfter ? 'Use Previous topics to go back.' : 'Try a different search or choose Show all pages.')
+              : selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
+            title={selectedAgent && wikiPages.length === 0 ? (wikiAfter ? 'No more pages' : 'No matching pages')
+              : selectedAgent ? 'No Wiki page selected' : loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
           </>}
       </WorkspaceContent>
     </WorkspaceFrame>

@@ -57,12 +57,11 @@ export function McpAccountPanel({ request = api }: { request?: typeof api }) {
 
   return <section aria-labelledby="account-mcp-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader title="Your MCP sign-ins" titleId="account-mcp-title"
-      description="Servers an Administrator set to per-account credentials: your agents reach each one only with what you enter here, and nobody else’s is ever used for you. Values are stored encrypted and never shown again." />
+      description="Your agents use only your credentials for these servers. Harness stores them encrypted and never displays them again." />
     {error && <div className="error" role="alert"><span>{error}</span>
       <button onClick={() => lifetime.current && void load(lifetime.current.signal)} type="button">Retry</button></div>}
     {servers === null && !error && <p className="muted" role="status">Loading your MCP servers…</p>}
-    {servers?.length === 0 && <p className="muted">No MCP server uses per-account credentials. Servers with one shared credential need nothing from you;
-      you switch their tools on per conversation from the conversation’s MCP control.</p>}
+    {servers?.length === 0 && <p className="muted">No MCP server needs your own credentials. To choose tools from shared servers, open MCP in a conversation.</p>}
     {servers && servers.length > 0 && <ul className="mcp-account-servers" aria-label="MCP servers with per-account credentials">
       {servers.map(server => <McpAccountServerRow key={server.serverId} onChanged={adopt} request={request} server={server}
         onReload={() => lifetime.current && void load(lifetime.current.signal)} />)}
@@ -97,7 +96,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   const cancelled = useRef(false)
   useEffect(() => {
     if (wasPending.current && !pending) {
-      setPasting(false); setAuthorizationUrl(null)
+      setPasting(false); setPasted(''); setFieldError(null); setAuthorizationUrl(null)
       if (cancelled.current) cancelled.current = false
       else setNotice(configured ? { text: `Signed in to ${server.name}.`, failed: false }
         : { text: `The sign-in to ${server.name} did not finish${server.lastError ? `: ${server.lastError}` : '.'}`, failed: true })
@@ -107,11 +106,11 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending !== null])
 
-  async function run(action: () => Promise<void>, fallback: string) {
+  async function run(action: () => Promise<void>, fallback: string, fieldSubmission = false) {
     setBusy(true); setNotice(null); setFieldError(null)
     try { await action() } catch (failure) {
       const text = failureText(failure, fallback)
-      if (failure instanceof ApiError && failure.status === 400) setFieldError(text)
+      if (failure instanceof ApiError && failure.status === 400 && fieldSubmission) setFieldError(text)
       else setNotice({ text, failed: true })
       // The server changed under this row (its revision is stale): read it again, so the next save is made against what is there now.
       if (failure instanceof ApiError && failure.status === 409) onReload()
@@ -128,7 +127,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountCredential(server.serverId), jsonRequest({ ...built.body, expectedRevision: server.revision }, 'PUT')), server.serverId))
       setEditing(false); setHeaders(emptyCredentialHeaders())
       setNotice({ text: `Your ${noun(server)} for ${server.name} ${configured ? 'was replaced' : 'is saved'}. Your agents use it from their next call.`, failed: false })
-    }, 'Your credential was not saved.')
+    }, 'Your credential was not saved.', true)
   }
   const remove = () => void run(async () => {
     await request<void>(mcpPaths.accountCredential(server.serverId), { method: 'DELETE' })
@@ -165,7 +164,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     void run(async () => {
       onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountOAuthComplete(server.serverId), jsonRequest({ callbackUrl })), server.serverId))
       setPasted(''); setPasting(false)
-    }, 'Sign-in could not be completed.')
+    }, 'Sign-in could not be completed.', true)
   }
 
   const showForm = server.authKind !== 'oauth' && (editing || !configured)
@@ -187,19 +186,20 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     {configured && server.lastError && <p className="mcp-panel-warning">{server.lastError}</p>}
     {server.oauth?.stepUpScope && <p className="mcp-panel-warning">The service asked for more permission (<code>{server.oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
     {server.oauth?.unavailableReason && <p className="mcp-panel-warning">Sign-in is unavailable: {server.oauth.unavailableReason}</p>}
-    {pending && <div className="mcp-signin-waiting" role="status">
-      <p><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time>;
+    {pending && <div className="mcp-signin-waiting">
+      <p role="status"><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time>;
         this page updates when it finishes.</p>
       <div className="settings-actions">
         {authorizationUrl && <button className="secondary-button" disabled={busy} type="button" onClick={() => openMcpBrowserPage(authorizationUrl)}>Open the sign-in page again</button>}
-        <button className="secondary-button" disabled={busy} type="button" onClick={() => setPasting(value => !value)}>Paste the address instead</button>
+        <button aria-controls={pasting ? `${id}-paste` : undefined} aria-expanded={pasting} className="secondary-button" disabled={busy}
+          type="button" onClick={() => setPasting(value => !value)}>{pasting ? 'Hide address field' : 'Paste the address instead'}</button>
       </div>
-      {pasting && <form className="mcp-account-form" noValidate onSubmit={event => { event.preventDefault(); complete() }}>
+      {pasting && <form className="mcp-account-form" id={`${id}-paste`} noValidate onSubmit={event => { event.preventDefault(); complete() }}>
         <div className="mcp-field"><label htmlFor={`${id}-address`}>Address after sign-in</label>
           <textarea aria-describedby={fieldError ? `${id}-error` : `${id}-address-help`} aria-invalid={fieldError ? true : undefined} autoCapitalize="none"
-            autoComplete="off" id={`${id}-address`} rows={3} spellCheck={false} value={pasted} onChange={event => { setPasted(event.target.value); setFieldError(null) }} />
+            autoComplete="off" autoFocus id={`${id}-address`} rows={3} spellCheck={false} value={pasted} onChange={event => { setPasted(event.target.value); setFieldError(null) }} />
           <small id={`${id}-address-help`}>If the sign-in tab ended on an error or an unreachable page, copy its whole address and paste it here.</small></div>
-        {fieldError && <span className="field-error" id={`${id}-error`}>{fieldError}</span>}
+        {fieldError && <span className="field-error" id={`${id}-error`} role="alert">{fieldError}</span>}
         <div className="settings-actions"><button disabled={busy} type="submit">{busy ? 'Completing…' : 'Complete sign-in'}</button></div>
       </form>}
     </div>}
@@ -214,7 +214,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
         <CredentialHeaderRows firstNameId={`${id}-header`} headers={headers} id={id} invalid={Boolean(fieldError)}
           onChange={next => { setHeaders(next); setFieldError(null) }} />
       </fieldset>}
-      {fieldError && <span className="field-error" id={`${id}-error`}>{fieldError}</span>}
+      {fieldError && <span className="field-error" id={`${id}-error`} role="alert">{fieldError}</span>}
       <div className="settings-actions">
         <button disabled={busy} type="submit">{busy ? 'Saving…' : configured ? `Replace ${noun(server)}` : `Save ${noun(server)}`}</button>
         {configured && <button disabled={busy} type="button" onClick={() => { setEditing(false); setToken(''); setHeaders(emptyCredentialHeaders()); setFieldError(null) }}>Cancel</button>}

@@ -831,7 +831,7 @@ try {
       await page.getByText('No messages yet.').waitFor()
       await page.waitForTimeout(300)
       assert.deepEqual(requested(/execution-scopes/).slice(before).map((request) => request.path), [`/api/conversations/${empty}/execution-scopes`])
-      assert.equal(await page.getByRole('button', { name: 'Clear Ctx' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Clear context' }).isDisabled(), true)
       assert.equal(await page.getByRole('button', { name: 'Compact' }).isDisabled(), true)
       await page.getByRole('button', { name: 'Alpha conversation' }).click()
       await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -1202,7 +1202,7 @@ try {
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
 
     await check('clearing model context is confirmed inline before any request', async () => {
-      const clear = page.getByRole('button', { name: 'Clear Ctx', exact: true })
+      const clear = page.getByRole('button', { name: 'Clear context', exact: true })
       await clear.click()
       const confirm = page.getByRole('button', { name: 'Confirm clear', exact: true })
       await confirm.waitFor()
@@ -1215,7 +1215,7 @@ try {
       assert.ok((await armed.boundingBox()).height < 48, 'the armed control stays one line')
       assert.match(await confirm.getAttribute('title'), /next message starts with no prior conversation context/)
       await confirm.click()
-      await page.waitForFunction(() => document.querySelector('.manual-compaction')?.textContent === 'Clear Ctx')
+      await page.waitForFunction(() => document.querySelector('.manual-compaction')?.textContent === 'Clear context')
       assert.equal(writes('POST', /context-reset$/).length, 1)
     })
 
@@ -1277,7 +1277,7 @@ try {
     })
 
     await check('an armed confirmation cancels by Escape, by Cancel or by pressing elsewhere, and a double-click never confirms', async () => {
-      const clear = page.getByRole('button', { name: 'Clear Ctx', exact: true })
+      const clear = page.getByRole('button', { name: 'Clear context', exact: true })
       const confirm = page.getByRole('button', { name: 'Confirm clear', exact: true })
       const resets = writes('POST', /context-reset$/).length
       const composer = page.locator('.composer-actions')
@@ -3247,6 +3247,10 @@ try {
       assert.equal(await nav.isVisible(), false)
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('nav-menu-toggle')), true, 'Escape returns focus to the menu button')
       await cronToggle.click()
+      await page.locator('.system-status summary').click()
+      assert.equal(await nav.isVisible(), false, 'status replaces the open menu')
+      await cronToggle.click()
+      assert.equal(await page.locator('.system-status').evaluate(status => status.open), false)
       await page.mouse.click(195, 600)
       assert.equal(await cronToggle.getAttribute('aria-expanded'), 'false', 'a press outside the header closes the menu')
       await cronToggle.click()
@@ -3301,6 +3305,8 @@ try {
       // Every view this role has is offered before anything is typed.
       assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
         ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help'])
+      await search.fill('schedule')
+      assert.equal(await selected(), 'Cron')
       await search.fill('cron')
       assert.equal(await selected(), 'Cron')
       assert.equal(await search.getAttribute('aria-activedescendant'), await palette.locator('[aria-selected="true"]').getAttribute('id'))
@@ -3325,6 +3331,11 @@ try {
       assert.equal(await results.getByText('Messages', { exact: true }).count(), 1)
       assert.match(await hit.textContent(), /^Beta conversationBeta agent · reply · .*Here is the «itinerary» for Lisbon$/)
       assert.equal(await results.getByRole('alert').count(), 0)
+      await box.press('ArrowDown')
+      assert.equal(await hit.evaluate(button => document.activeElement === button), true)
+      await hit.press('Escape')
+      assert.equal(await box.inputValue(), '')
+      assert.equal(await box.evaluate(input => document.activeElement === input), true)
       // A word of a title: the title group; no message holds it.
       await box.fill('empty')
       await results.getByRole('button', { name: /^Empty conversation/ }).waitFor()

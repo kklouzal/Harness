@@ -9,6 +9,7 @@ import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
 import { PaneError } from './CodingBar.tsx'
 import { decodeExecutionEnvironment, quarantineNotice } from './codingModel.ts'
+import { rememberFocus } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 
 /**
@@ -73,6 +74,9 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const openCount = (views ?? []).length
   const atLimit = openCount >= MAX_CODING_TERMINALS
   const baseId = useId()
+  const toolbar = useRef<HTMLDivElement>(null)
+  const restoreAfterAction = () => rememberFocus(() =>
+    toolbar.current?.querySelector<HTMLButtonElement>('button:enabled:not([tabindex="-1"])'))
   const tabRefs = useRef(new Map<string, HTMLButtonElement>())
   // The tabs follow the tab pattern: one Tab stop on the shown terminal, arrows, Home and End move and show.
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -86,6 +90,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   }
 
   const open = async () => {
+    const restore = restoreAfterAction()
     setBusy('opening')
     setError(null)
     try {
@@ -99,13 +104,16 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       setError(failureText(failure, 'The terminal could not be opened.'))
     } finally {
       setBusy(null)
+      restore()
     }
   }
 
   const close = async (terminal: CodingTerminal) => {
+    const restore = restoreAfterAction()
     setError(null)
     if (endedCurrent && endedCurrent.terminal.id === terminal.id && !(views ?? []).some(view => view.id === terminal.id)) {
       setEnded(items => items.filter(item => item.terminal.id !== terminal.id))
+      restore()
       return
     }
     setBusy('closing')
@@ -117,6 +125,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       setError(failureText(failure, 'The terminal could not be closed.'))
     } finally {
       setBusy(null)
+      restore()
     }
   }
 
@@ -124,7 +133,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
     setEnded(items => items.some(item => item.terminal.id === terminal.id) ? items : [...items, { terminal, final }]), [])
 
   return <div className="coding-pane-content coding-terminal-pane">
-    <div className="coding-pane-toolbar coding-terminal-toolbar">
+    <div className="coding-pane-toolbar coding-terminal-toolbar" ref={toolbar}>
       {shown.length > 0 && <div aria-label="Terminals" className="coding-terminal-tabs" role="tablist">
         {shown.map((terminal, index) => <button aria-controls={`${baseId}-panel-${terminal.id}`} aria-selected={terminal.id === current?.id}
           id={`${baseId}-tab-${terminal.id}`} key={terminal.id} onClick={() => setSelected(terminal.id)} onKeyDown={onTabKey}
@@ -135,15 +144,20 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
           {ended.some(item => item.terminal.id === terminal.id) && <span className="coding-terminal-badge">Ended</span>}
         </button>)}
       </div>}
-      <button className="secondary-button" disabled={busy !== null || atLimit || views === null || offline} onClick={() => { void open() }}
+      <button aria-describedby={atLimit && !offline ? `${baseId}-limit` : undefined} className="secondary-button"
+        disabled={busy !== null || atLimit || views === null || offline} onClick={() => { void open() }}
         title={offline ? 'The worktree is on the offline share.' : atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined}
         type="button">
         <Icon name="plus" />{busy === 'opening' ? 'Opening…' : 'New terminal'}
       </button>
-      {current && <button className="secondary-button" disabled={busy !== null} onClick={() => { void close(current) }} type="button">
-        <Icon name="close" />{endedCurrent && !(views ?? []).some(view => view.id === current.id) ? 'Dismiss' : 'Close'}
+      {current && <button aria-describedby={`${baseId}-tab-${current.id}`} className="secondary-button" disabled={busy !== null}
+        key={current.id} onClick={() => { void close(current) }} type="button">
+        <Icon name="close" />{busy === 'closing' ? 'Closing…' : endedCurrent && !(views ?? []).some(view => view.id === current.id) ? 'Dismiss' : 'Close'}
       </button>}
     </div>
+    {atLimit && !offline && <p className="muted coding-terminal-hint" id={`${baseId}-limit`} role="status">
+      Limit of {MAX_CODING_TERMINALS} open terminals reached. Close one to start another.
+    </p>}
     <ExecutionQuarantineNotice after={refusals} />
     {error && <PaneError message={error} retry={() => { setError(null); setAttempt(value => value + 1) }} />}
     {views === null && !error && <p className="muted pane-status" role="status">Reading terminals…</p>}
@@ -156,8 +170,8 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       onEnded={onEnded} panel={{ id: `${baseId}-panel-${terminal.id}`, 'aria-labelledby': `${baseId}-tab-${terminal.id}`, role: 'tabpanel' }}
       terminal={terminal} />)}
     <p className="muted coding-terminal-hint">
-      Your input is not checked by deny rules; the sandbox still applies. A terminal closes after 15 minutes without input
-      while no page shows it, after one hour, and on a server restart. Esc then Tab moves focus out of the terminal.
+      The sandbox applies, but deny rules do not check your input. Terminals close after 15 minutes without input
+      while no page shows them, after one hour, or when the server restarts. Press Esc then Tab to move focus out of the terminal.
     </p>
   </div>
 }

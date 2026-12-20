@@ -73,7 +73,7 @@ function Axes({ width, ticks, y, format, timeAxis }: {
 /** The readout for one bucket: values lead, names follow, each keyed by a short stroke of its colour. */
 function Tooltip({ left, width, title, rows }: { left: number; width: number; title: string; rows: { key: string; color?: string; label: string; value: string }[] }) {
   const flip = left > width * 0.6
-  return <div aria-hidden="true" className="usage-chart-tooltip" style={flip ? { right: width - left + 10 } : { left: left + 10 }}>
+  return <div role="status" aria-atomic="true" className="usage-chart-tooltip" style={flip ? { right: width - left + 10 } : { left: left + 10 }}>
     <p>{title}</p>
     {rows.map((row) => <div key={row.key}>
       {row.color ? <span className="usage-line-key" style={{ background: row.color }} /> : <span className="usage-line-key empty" />}
@@ -88,6 +88,12 @@ function useActivePoint(count: number) {
   const shown = active !== null && active < count ? active : null
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
     if (count === 0) return
+    if (event.key === 'Escape' && shown !== null) {
+      event.preventDefault()
+      event.stopPropagation()
+      setActive(null)
+      return
+    }
     const current = shown ?? count - 1
     const next = event.key === 'ArrowLeft' ? Math.max(0, current - 1) : event.key === 'ArrowRight' ? Math.min(count - 1, current + 1)
       : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : null

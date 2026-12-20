@@ -97,30 +97,31 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
 
   const visible = directory?.identity === identity ? directory.value : null
   if (!active) return null
+  const canSearch = !disabled && !loading && Boolean(accountId && scopeId.trim()) && validChannelMemberQuery(query)
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} channel-member-search`}>
     <WorkspaceSurfaceHeader title="Find server members" titleId={`${id}-title`} headingLevel="h4"
       description={action?.description ?? 'Search by the start of a username, display name or nickname, then add the person. What is saved is their Cloak user ID.'} />
     <div className={workspaceClasses.toolbar}>
       <label htmlFor={`${id}-query`}>Member name prefix</label>
-      <input id={`${id}-query`} value={query} maxLength={256} disabled={disabled}
+      <input id={`${id}-query`} type="search" enterKeyHint="search" placeholder="Start typing a name" value={query} maxLength={256} disabled={disabled}
         aria-describedby={`${id}-help`} onChange={event => changeQuery(event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void search() } }} />
-      <button type="button" disabled={disabled || loading || !accountId || !scopeId.trim() || !validChannelMemberQuery(query)}
+        onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); if (canSearch) void search() } }} />
+      <button type="button" disabled={!canSearch}
         onClick={() => { void search() }}>Search members</button>
     </div>
-    <small id={`${id}-help`}>The first letters of a name. Up to 25 matching members are shown.</small>
+    <small id={`${id}-help`}>{!scopeId.trim() ? 'Enter the server ID before searching.' : 'Press Enter or choose Search members to see up to 25 matches.'}</small>
     {loading && <p role="status">Searching members…</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {visible && <>
       <p className="muted">Observed <time dateTime={visible.observedAt}>{formatDateTime(visible.observedAt)}</time></p>
       {visible.users.length === 0 && <p role="status">No members matched this name prefix.</p>}
-      <ul className={workspaceClasses.list}>{visible.users.map(user => <li className={workspaceClasses.row} key={user.nativeUserId}>
-        <div><strong>{channelMemberLabel(user) || 'Profile name unavailable'}</strong> <code>{user.nativeUserId}</code>
+      <ul className={workspaceClasses.list}>{visible.users.map((user, index) => <li className={workspaceClasses.row} key={user.nativeUserId}>
+        <div><strong id={`${id}-member-${index}`}>{channelMemberLabel(user) || 'Profile name unavailable'}</strong> <code>{user.nativeUserId}</code>
           {user.username && <small>Username: {user.username}</small>}
           {user.nickname && <small>Nickname: {user.nickname}</small>}
           {user.isBot && <small>Bot account</small>}</div>
-        <button type="button" aria-label={`${action?.label ?? 'Add'} member ${user.nativeUserId}`} disabled={disabled || adding || loading}
+        <button type="button" aria-describedby={`${id}-member-${index}`} aria-label={`${action?.label ?? 'Add'} member ${user.nativeUserId}`} disabled={disabled || adding || loading}
           onClick={() => { void add(user) }}>{action?.label ?? 'Add'}</button>
       </li>)}</ul>
     </>}

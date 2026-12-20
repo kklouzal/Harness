@@ -108,7 +108,7 @@ export const ChatComposer = memo(function ChatComposer({
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
-  // Why Clear Ctx and Compact are unavailable right now, for their tooltips; null when nothing blocks them.
+  // Why Clear context and Compact are unavailable right now, for their tooltips; null when nothing blocks them.
   const idleActionBlocked = idleContextActionBlocked({ working: Boolean(activeRun), compacting: Boolean(pendingCompaction) || manualCompacting,
     queued: queueBlocksIdleActions })
   const slashMenu = useSlashCommandMenu({
@@ -175,6 +175,10 @@ export const ChatComposer = memo(function ChatComposer({
   const displayOptionsId = useId()
   const displayButton = useRef<HTMLButtonElement>(null)
   const displayPanel = useRef<HTMLDivElement>(null)
+  const closeDisplayOptions = () => {
+    setDisplayOptionsFor(null)
+    displayButton.current?.focus()
+  }
   useEffect(() => {
     if (!displayOptionsOpen) return
     displayPanel.current?.querySelector('input')?.focus()
@@ -191,13 +195,16 @@ export const ChatComposer = memo(function ChatComposer({
       <label htmlFor="message">{messageLabel}</label>
       {/* Top right, on the label's row. */}
       <div className="composer-skill-attach" onBlur={(event) => {
-        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setDisplayOptionsFor(null)
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+          setDisplayOptionsFor(null)
+          setSkillPickerFor(null)
+        }
       }}>
         <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
           data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
           onClick={() => { setDisplayOptionsFor(null); setSkillPickerFor(skillPickerOpen ? null : selectedConversationId) }}
           title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
-          <Icon name="sparkles" />{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
+          <Icon name="sparkles" /><span className="composer-skill-label">Skills</span>{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
         </button>
         {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
           returnFocus={textarea} staged={stagedSkills} />}
@@ -211,9 +218,12 @@ export const ChatComposer = memo(function ChatComposer({
             if (event.key !== 'Escape') return
             event.preventDefault()
             event.stopPropagation()
-            setDisplayOptionsFor(null)
-            displayButton.current?.focus()
+            closeDisplayOptions()
           }}>
+          <div className="composer-popover-heading">
+            <strong>Display options</strong>
+            <button className="link-button" type="button" onClick={closeDisplayOptions}>Done</button>
+          </div>
           <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
             expandTools={expandTools} setExpandTools={setExpandTools} setShowInjections={setShowInjections} showInjections={showInjections} />
         </div>}
@@ -270,6 +280,7 @@ export const ChatComposer = memo(function ChatComposer({
         aria-keyshortcuts="Enter"
         id="message"
         maxLength={COMPOSER_MAX_LENGTH}
+        placeholder={editedTurn || editedQueuedTurn ? 'Edit your message' : 'Write a message or type / for commands'}
         rows={2}
         value={messageContent}
         onChange={(event) => {
@@ -309,6 +320,7 @@ export const ChatComposer = memo(function ChatComposer({
         />
         <button
           disabled={attachDisabled}
+          title={`Attach files · ${attachmentLimitsText}`}
           onClick={() => attachmentInputRef.current?.click()}
           type="button"
         >
@@ -317,6 +329,7 @@ export const ChatComposer = memo(function ChatComposer({
         {resourceServers.length > 0 && <button
           aria-haspopup="dialog"
           disabled={attachDisabled}
+          title="Attach MCP resource"
           onClick={() => setResourcePickerFor(selectedConversationId)}
           type="button"
         >
@@ -445,8 +458,8 @@ export const ChatComposer = memo(function ChatComposer({
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
         <button aria-expanded={moreShown} className="composer-more" onClick={() => setMoreShown((shown) => !shown)}
-          onMouseDown={(event) => event.preventDefault()} title="Show the top bar, channel options, the Runtime strip and the way back to the list while typing" type="button">
-          More
+          onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide navigation while typing' : 'Show navigation, channel options and runtime while typing'} type="button">
+          {moreShown ? 'Less' : 'More'}
         </button>
         {showChatter !== null && <div className="composer-view-toggles"><label className="reasoning-expand-toggle"
           title="Show other channel messages and the agent’s reply decisions.">
@@ -462,7 +475,7 @@ export const ChatComposer = memo(function ChatComposer({
             queueHold && queuedTurns.length > 0 ? ' The queued messages stay queued and are sent after your next message.' : ''}`}
           onConfirm={clearConversationContext}
           title={idleActionBlocked ?? 'Keep the transcript but remove all earlier context from the next model turn.'}
-        >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</ConfirmButton>
+        >{clearingContext ? 'Clearing…' : 'Clear context'}</ConfirmButton>
         <button
           className="manual-compaction"
           disabled={contextEmpty || clearingContext || idleActionBlocked !== null}

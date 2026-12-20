@@ -1445,9 +1445,15 @@ try {
       await expired.getByRole('alert').getByText('The request is no longer pending. The server stopped waiting; nothing was sent.').waitFor()
     })
     await check('Decline and Cancel send only their action', async () => {
-      state.elicitations = [elicitation(declinedRequest, { message: 'Decline me.' }), elicitation(cancelledRequest, { message: 'Cancel me.' })]
+      const priority = elicitationField('priority', { type: 'enum', title: 'Priority', required: true,
+        options: [{ value: 'low', title: 'Low' }, { value: 'high', title: 'High' }] })
+      state.elicitations = [elicitation(declinedRequest, { message: 'Decline me.', fields: [priority] }), elicitation(cancelledRequest, { message: 'Cancel me.' })]
       await publish()
-      await card('Decline me.').getByRole('button', { name: 'Decline' }).click()
+      const declined = card('Decline me.')
+      await declined.getByRole('button', { name: 'Review answer' }).click()
+      await declined.getByText('Choose an option.').waitFor()
+      await declined.locator('input[type="radio"][aria-invalid="true"]:focus').waitFor()
+      await declined.getByRole('button', { name: 'Decline' }).click()
       await card('Decline me.').getByText('Declined', { exact: true }).waitFor()
       await card('Cancel me.').getByRole('button', { name: 'Cancel', exact: true }).focus()
       await page.keyboard.press('Enter')
@@ -1640,7 +1646,10 @@ try {
       assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/oauth/start')).map(item => [item.path, item.body]),
         [[`/api/account/mcp-credentials/${desk}/oauth/start`, {}]])
       await row.getByRole('button', { name: 'Paste the address instead' }).click()
-      await row.getByLabel('Address after sign-in').waitFor()
+      const address = row.getByLabel('Address after sign-in')
+      await address.waitFor()
+      assert.equal(await address.evaluate(field => field === document.activeElement), true)
+      assert.equal(await row.getByRole('button', { name: 'Hide address field' }).getAttribute('aria-expanded'), 'true')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`${size}-account-mcp-waiting`)
       // Cancelling a sign-in that stored nothing needs no confirmation and is not reported as a failure.

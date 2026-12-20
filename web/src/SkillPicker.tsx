@@ -38,7 +38,8 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
 
   useEffect(() => {
     const controller = new AbortController()
-    setListing(current => current.state === 'ready' ? current : { state: 'loading' })
+    // Never attach a result from the previous filter while the new lookup is pending.
+    setListing({ state: 'loading' })
     const timer = window.setTimeout(() => {
       api<unknown>(skillPickerPath(query, origin), { signal: controller.signal }).then(value => {
         const page = decodeSkillPage(value, null)
@@ -76,9 +77,10 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   }
   useEffect(() => {
     if (active >= 0) document.getElementById(optionId(active))?.scrollIntoView({ block: 'nearest' })
-  })
+  }, [active, listing])
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return }
     if (event.target !== search.current) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -96,6 +98,10 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   const full = staged.length >= MAX_ATTACHED_SKILLS
   const tooLarge = heldBackWarning(staged)
   return <div aria-label="Attach a skill" aria-modal="false" className="skill-picker" onKeyDown={onKeyDown} ref={panel} role="dialog">
+    <div className="composer-popover-heading">
+      <strong role="status">Skills · {staged.length} of {MAX_ATTACHED_SKILLS} attached</strong>
+      <button className="link-button" type="button" onClick={close}>Done</button>
+    </div>
     <div className="skill-picker-head">
       <label className="visually-hidden" htmlFor={`${listId}-search`}>Search skills to attach</label>
       <input aria-activedescendant={active >= 0 && skills[active] ? optionId(active) : undefined} aria-autocomplete="list"
@@ -131,6 +137,6 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
       <button onClick={() => setAttempt(value => value + 1)} type="button">Try again</button></p>}
     {listing.state === 'ready' && skills.length === 0 && <p className="skill-picker-note" role="status">{query.trim() || origin !== 'all'
       ? 'No skills match.' : 'No skills to attach yet. Write one in the Skill Library (Mine), or let your agents learn some.'}</p>}
-    {listing.state === 'ready' && listing.more && <p className="skill-picker-note">Showing the first {skills.length}; search to find others.</p>}
+    {listing.state === 'ready' && listing.more && <p className="skill-picker-note">Showing the first {skills.length}. Narrow your search to see more.</p>}
   </div>
 }

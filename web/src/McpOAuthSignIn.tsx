@@ -50,12 +50,12 @@ export function McpSignInWaiting({ server, flow, disabled, onPaste }: {
   const pending = server.oauth?.pendingFlow
   if (!pending) return null
   const reopen = flow?.serverId === server.id && flow.flowId === pending.flowId ? flow.authorizationUrl : null
-  return <div className="mcp-signin-waiting" role="status">
-    <p><strong>Waiting for sign-in in the other tab.</strong> The sign-in expires at <time dateTime={pending.expiresAt}>{time(pending.expiresAt)}</time>;
+  return <div className="mcp-signin-waiting">
+    <p role="status"><strong>Waiting for sign-in in the other tab.</strong> The sign-in expires at <time dateTime={pending.expiresAt}>{time(pending.expiresAt)}</time>;
       this page updates when it finishes.</p>
     <div className="settings-actions">
       {reopen && <button className="secondary-button" disabled={disabled} type="button" onClick={() => openMcpBrowserPage(reopen)}>Open the sign-in page again</button>}
-      <button className="secondary-button" disabled={disabled} type="button" onClick={onPaste}>Paste the address instead</button>
+      <button aria-haspopup="dialog" className="secondary-button" disabled={disabled} type="button" onClick={onPaste}>Paste the address instead</button>
     </div>
   </div>
 }
@@ -123,7 +123,7 @@ export function McpOAuthCallbackDialog({ server, request, onClose, onCompleted }
         <textarea aria-describedby={fieldError ? `${id}-error` : undefined} aria-invalid={fieldError ? true : undefined} autoCapitalize="none"
           autoComplete="off" data-autofocus id={`${id}-address`} rows={3} spellCheck={false} value={value}
           onChange={event => { setValue(event.target.value); setFieldError(null) }} />
-        {fieldError && <span className="field-error" id={`${id}-error`}>{fieldError}</span>}
+        {fieldError && <span className="field-error" id={`${id}-error`} role="alert">{fieldError}</span>}
       </div>
     </form>
   </Dialog>

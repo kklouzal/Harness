@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import { Icon } from './icons.tsx'
 import type { MemoryWikiPageSummary } from './appTypes.ts'
 import { wikiTopics, type WikiTopic } from './wikiNavigation.ts'
 
@@ -24,10 +25,11 @@ function withAncestors(expanded: ReadonlySet<string>, path: string | null): Read
  * user may collapse any folder, and a change of the selected page reveals its
  * ancestors once (including selections made outside this tree).
  */
-export function WikiTopicTree({ pages, selected, select }: {
+export function WikiTopicTree({ pages, selected, select, searching }: {
+  searching: boolean
   pages: readonly MemoryWikiPageSummary[]; selected: string | null; select: (id: string) => void
 }) {
-  const selectedPath = selected === null ? null : pages.find((page) => page.id === selected)?.path ?? null
+  const selectedPath = searching || selected === null ? null : pages.find((page) => page.id === selected)?.path ?? null
   const [revealedPath, setRevealedPath] = useState(selectedPath)
   const [expandedTopics, setExpandedTopics] = useState<ReadonlySet<string>>(() => withAncestors(new Set(), selectedPath))
   if (revealedPath !== selectedPath) {
@@ -45,18 +47,21 @@ export function WikiTopicTree({ pages, selected, select }: {
     })
   }
 
-  function group(topic: WikiTopic): ReactNode {
+  function group(items: readonly MemoryWikiPageSummary[], children: readonly WikiTopic[]): ReactNode {
     return <ul className="wiki-topics">
-      {topic.pages.map(page => <li className="wiki-topic-page" key={page.id}><button aria-current={selected === page.id ? 'page' : undefined}
+      {items.map(page => <li className="wiki-topic-page" key={page.id}><button aria-current={selected === page.id ? 'page' : undefined}
         className={selected === page.id ? 'selected' : undefined} onClick={() => select(page.id)} title={page.path} type="button">
-        <strong>{page.title}</strong>{page.title === pageLabel(page) ? null : <small>{pageLabel(page)}</small>}
+        <strong>{page.title}</strong>{searching ? <small>{page.path}</small> : page.title === pageLabel(page) ? null : <small>{pageLabel(page)}</small>}
       </button></li>)}
       {/* React clears event.currentTarget after dispatch, so read it before a deferred updater runs. */}
-      {topic.children.map(child => <li className="wiki-topic-folder" key={child.path}><details
+      {children.map(child => <li className="wiki-topic-folder" key={child.path}><details
         onToggle={(event) => setTopicOpen(child.path, event.currentTarget.open)} open={expandedTopics.has(child.path)}>
-        <summary><span>{child.name}</span><small>{topicPageCount(child)}</small></summary>{group(child)}
+        <summary><Icon className="wiki-folder-arrow" name="chevronDown" /><span>{child.name}</span><small>{topicPageCount(child)}</small></summary>{group(child.pages, child.children)}
       </details></li>)}
     </ul>
   }
-  return group(wikiTopics(pages))
+  // A search should reveal every hit without changing the user's folder expansion.
+  if (searching) return group(pages, [])
+  const root = wikiTopics(pages)
+  return group(root.pages, root.children)
 }

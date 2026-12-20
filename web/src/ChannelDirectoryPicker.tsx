@@ -39,13 +39,19 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
   const [nameFilter, setNameFilter] = useState('')
   const [typeFilter, setTypeFilter] = useState<ChannelDirectoryKind | 'all'>('all')
   const [visibleCount, setVisibleCount] = useState(pageSize)
+  const filterInput = useRef<HTMLInputElement>(null)
+  function clearFilters() {
+    setNameFilter('')
+    setTypeFilter('all')
+    setVisibleCount(pageSize)
+  }
   useLayoutEffect(() => {
     current.current = identity
     generation.current++
     pending.current?.abort()
     pending.current = null
     setDirectory(null); setError(null); setLoading(false)
-    setNameFilter(''); setTypeFilter('all'); setVisibleCount(pageSize)
+    clearFilters()
     return () => { generation.current++; pending.current?.abort(); pending.current = null }
   }, [identity, request])
 
@@ -98,7 +104,7 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
       <p className="muted">Observed <time dateTime={visible.observedAt}>{formatDateTime(visible.observedAt)}</time></p>
       <div className={workspaceClasses.toolbar}>
         <label htmlFor={`${id}-filter`}>Filter channel names or IDs</label>
-        <input id={`${id}-filter`} value={nameFilter} maxLength={500} disabled={disabled || loading}
+        <input ref={filterInput} id={`${id}-filter`} type="search" placeholder="Channel name or ID" value={nameFilter} maxLength={500} disabled={disabled || loading}
           onChange={event => { setNameFilter(event.target.value); setVisibleCount(pageSize) }}
           onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} />
         <label htmlFor={`${id}-type`}>Channel type</label>
@@ -107,6 +113,8 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
           <option value="all">All types</option>
           {groups.map(group => <option value={group.kind} key={group.kind}>{group.label}</option>)}
         </select>
+        {(nameFilter || typeFilter !== 'all') && <button type="button" className="secondary-button" disabled={disabled || loading}
+          onClick={() => { clearFilters(); filterInput.current?.focus() }}>Clear filters</button>}
       </div>
       <p role="status">Showing {Math.min(visibleCount, filtered.length)} of {filtered.length} matching channels · {visible.channels.length} total.</p>
       {visible.channels.length === 0 && <p role="status">No channels were returned for this server.</p>}
@@ -117,14 +125,14 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
         if (!entries?.length) return null
         return <section aria-labelledby={`${id}-${kind}`} key={kind}>
           <h4 id={`${id}-${kind}`}>{label}</h4>
-          <ul className={workspaceClasses.list}>{entries.map(channel => <li className={workspaceClasses.row} key={channel.nativeConversationId}>
-            <div><strong>{channel.name || 'Channel name unavailable'}</strong> <code>{channel.nativeConversationId}</code>
+          <ul className={workspaceClasses.list}>{entries.map((channel, index) => <li className={workspaceClasses.row} key={channel.nativeConversationId}>
+            <div><strong id={`${id}-${kind}-${index}`}>{channel.name || 'Channel name unavailable'}</strong> <code>{channel.nativeConversationId}</code>
               <small>{channel.kind}{channel.parentId ? ` · Parent: ${channel.parentId}` : ''}</small>
               {channel.availabilityNote && <p className="muted">{channel.availabilityNote}</p>}</div>
             <button type="button" aria-label={`Select channel ${channel.nativeConversationId}`}
-              aria-pressed={selectedChannelId === channel.nativeConversationId}
+              aria-describedby={`${id}-${kind}-${index}`} aria-pressed={selectedChannelId === channel.nativeConversationId}
               disabled={disabled || loading || !channel.canBind || kind === 'unsupported'}
-              onClick={() => { if (current.current === identity) onSelect(channel) }}>Select</button>
+              onClick={() => { if (current.current === identity) onSelect(channel) }}>{selectedChannelId === channel.nativeConversationId ? 'Selected' : 'Select'}</button>
           </li>)}</ul>
         </section>
       })}

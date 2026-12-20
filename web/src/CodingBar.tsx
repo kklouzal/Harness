@@ -109,7 +109,7 @@ export const CodingBar = memo(function CodingBar({
           <Icon name="file" /><span>Plan file</span>
         </button>
         <div className="coding-bar-actions">
-          {issueCount > 0 && <button aria-controls={issuesId} aria-expanded={issuesOpen} className="issue-chip"
+          {issueCount > 0 && <button aria-controls={issuesOpen ? issuesId : undefined} aria-expanded={issuesOpen} className="issue-chip"
             onClick={() => setIssuesOpen(open => !open)} type="button">
             <Icon name="warning" />{issueCount} {issueCount === 1 ? 'issue' : 'issues'}
           </button>}
@@ -317,7 +317,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   // CI of the head commit, for an open pull request (a merged or closed one's checks no longer matter here).
   const checks = known.state === 'open' && known.checks ? checksPresentation(known.checks) : null
   return <div className="pr-control">
-    <button aria-controls={detailsId} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
+    <button aria-controls={detailsOpen ? detailsId : undefined} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
       onClick={() => setDetailsOpen(open => !open)} ref={chip} type="button">
       <Icon name="pullRequest" /><span>PR {presentation.label}</span>
       {(known.pushError || known.pollError) && <Icon className="pr-chip-warning" name="warning" />}
@@ -352,9 +352,9 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
       <div className="pr-popover-actions">
         {known.url && <a className="button-link" href={known.url} rel="noopener noreferrer" target="_blank">
           <Icon name="external" />View on GitHub</a>}
-        {known.state === 'open' && <button className="secondary-button" disabled={action?.busy || offline} onClick={() => setDialog(true)} type="button">
+        {known.state === 'open' && <button aria-haspopup="dialog" className="secondary-button" disabled={action?.busy || offline} onClick={() => setDialog(true)} type="button">
           Push latest turn</button>}
-        {known.state === 'closed' && <button className="secondary-button" disabled={offline} onClick={() => setDialog(true)} type="button">
+        {known.state === 'closed' && <button aria-haspopup="dialog" className="secondary-button" disabled={offline} onClick={() => setDialog(true)} type="button">
           Open a new pull request</button>}
       </div>
     </div>}

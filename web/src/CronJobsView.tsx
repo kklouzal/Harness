@@ -223,6 +223,11 @@ export function CronJobsView({
   onHistoryShown,
 }: Props) {
   const [jobs, setJobs] = useState<CronJob[]>([])
+  const [jobQuery, setJobQuery] = useState('')
+  const searchTerm = jobQuery.trim().toLocaleLowerCase()
+  const visibleJobs = useMemo(() => searchTerm ? jobs.filter(job =>
+    job.prompt.toLocaleLowerCase().includes(searchTerm) || cronJobStatus(job).toLocaleLowerCase().includes(searchTerm)
+  ) : jobs, [jobs, searchTerm])
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const [editRevision, setEditRevision] = useState<EditRevision | null>(null)
   const [formMode, setFormMode] = useState<'closed' | 'create' | 'edit'>('closed')
@@ -363,6 +368,7 @@ export function CronJobsView({
   useEffect(() => {
     loadGenerationRef.current += 1
     setJobs([])
+    setJobQuery('')
     editorGenerationRef.current += 1
     setEditRevision(null)
     setSelectedJobId(null)
@@ -552,6 +558,7 @@ export function CronJobsView({
   useEffect(() => { if (createRequested) requestCreate() }, [createRequested, requestCreate])
 
   function openCreate() {
+    setJobQuery('')
     editorGenerationRef.current += 1
     setUnconfirmedWrite(false)
     setEditRevision(null)
@@ -997,13 +1004,20 @@ export function CronJobsView({
         {agent && eligibleProviders.length === 0 && <p className="muted" id="cron-provider-required">{administrator
           ? 'Connect your own Codex or Claude Code in Account → Providers, or enable a shared chat-capable provider in Settings, before scheduling jobs.'
           : 'Connect your own Codex or Claude Code in Account → Providers, or ask an Administrator to set up a shared chat service, before scheduling jobs.'}</p>}
+        {agent && (jobs.length > 1 || jobQuery) && <div className="cron-job-search">
+          <label htmlFor="cron-job-search">Find a job</label>
+          <input id="cron-job-search" type="search" maxLength={500} value={jobQuery}
+            onChange={event => setJobQuery(event.target.value)} placeholder="Prompt or status" />
+        </div>}
         <div className={workspaceClasses.list} aria-busy={loading}>
           {!agent && (agentsLoadFailed
             ? <WorkspaceEmptyState description="The agent list could not be read. Check the connection and reload the page." headingLevel="h3" title="Agents could not be loaded" />
             : <WorkspaceEmptyState description="Create an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>)}
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
-          {jobs.map((job) => (
+          {searchTerm && jobs.length > 0 && <p className="muted" role="status">{visibleJobs.length === 0
+            ? 'No jobs match this search.' : `Showing ${visibleJobs.length} of ${jobs.length} jobs`}</p>}
+          {visibleJobs.map((job) => (
             <button aria-current={job.id === (historyJobId ?? selectedJobId) ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => confirmDiscard(draftAtRisk, () => openEdit(job))} type="button">
               <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)}</small><small>{cronScheduleSummary(job, rowNextRun)}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
             </button>
@@ -1026,7 +1040,7 @@ export function CronJobsView({
             <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
           </div>
         ) : loading && jobs.length === 0 && formMode === 'closed' ? (
-          <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
+          <WorkspaceEmptyState description="Getting the schedules for this agent." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
             description={agent ? 'Choose a job or add one from the list.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Create an agent in Agents first.'}

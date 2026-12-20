@@ -106,7 +106,7 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
     setChecked(true)
     const problems = validateMcpElicitation(fields, draft)
     setErrors(problems)
-    if (Object.keys(problems).length > 0) { focusLater('[aria-invalid="true"]'); return }
+    if (Object.keys(problems).length > 0) { focusLater('input[aria-invalid="true"], select[aria-invalid="true"]'); return }
     setPhase('review')
     focusLater('.mcp-elicitation-review h4')
   }
@@ -199,7 +199,7 @@ function ElicitationField({ field, id, value, error, onChange }: {
   </>
   const invalid = error ? true : undefined
   if (field.type === 'boolean') return <div className="mcp-elicitation-field mcp-check">
-    <input aria-describedby={described} checked={value === true} id={id} type="checkbox" onChange={event => onChange(event.target.checked)} />
+    <input aria-describedby={described} aria-invalid={invalid} checked={value === true} id={id} type="checkbox" onChange={event => onChange(event.target.checked)} />
     <div><label htmlFor={id}>{label}{marker}</label>{notes}</div>
   </div>
   const options = field.options ?? []

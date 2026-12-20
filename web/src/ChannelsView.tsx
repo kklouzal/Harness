@@ -1284,25 +1284,30 @@ export function ChannelSettings({
     setBindingDraft((current) => ({ ...current, allowedUsers: [current.allowedUsers.trim(), line].filter(Boolean).join('\n') }))
   }
 
+  const bindingKind = (binding: ChannelBinding) => binding.channelMode === 'voice' ? 'Voice' : binding.routingMode === 'subconversation' ? 'Forum' : 'Text'
+  const bindingState = (binding: ChannelBinding) => binding.enabled ? binding.nativeAvailable ? 'Enabled' : 'Unavailable' : 'Disabled'
   const query = bindingQuery.trim().toLocaleLowerCase()
   const filteredBindings = bindings.filter((binding) => {
     return !query || [binding.displayName, binding.accountName, binding.agentName, binding.nativeConversationId,
-      binding.nativeScopeId ?? '', binding.nativeConversationName ?? '', binding.channelType, binding.channelMode, binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
+      binding.nativeScopeId ?? '', binding.nativeConversationName ?? '', binding.channelType, binding.channelMode, bindingKind(binding), bindingState(binding), binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
   })
   const bindingRail = <>
-    <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
+    <button aria-label="Add binding" className="rail-action"
+      aria-describedby={!loading && (accounts.length === 0 || agents.length === 0) ? 'binding-prerequisite' : undefined} disabled={mutation || accounts.length === 0 || agents.length === 0}
       onClick={() => confirmBindingSwitch(openNewBinding)} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
+    {!loading && (accounts.length === 0 || agents.length === 0) && <p className="muted" id="binding-prerequisite">{accounts.length === 0
+      ? 'Add an account in Settings → Channels first.' : 'Create an agent in Agents first.'}</p>}
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
-      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent, project or channel" /></div>
+      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, agent, channel or status" /></div>
     <div className={workspaceClasses.list} aria-label="Channel bindings" aria-busy={loading}>
       {loading && bindings.length === 0 && <p className="muted" role="status">Loading bindings…</p>}
       {filteredBindings.map((binding) => <button key={binding.id} type="button" className={workspaceClasses.row}
         disabled={mutation} aria-current={binding.id === selectedBindingId ? 'true' : undefined} onClick={() => selectBinding(binding)}>
-        <span><strong>{binding.displayName}</strong><small>{plugins.find((plugin) => plugin.type === binding.channelType)?.displayName ?? binding.channelType} · {binding.channelMode === 'voice' ? 'Voice' : binding.routingMode === 'subconversation' ? 'Forum' : 'Text'} · {binding.agentName}{binding.projectName ? ` · ${binding.projectName}` : ''}</small><small>{binding.accountName}</small></span>
-        <span className={`status-chip ${binding.enabled && binding.nativeAvailable ? 'reachable' : 'unavailable'}`}>{binding.enabled ? binding.nativeAvailable ? 'Enabled' : 'Unavailable' : 'Disabled'}</span>
+        <span><strong>{binding.displayName}</strong><small>{plugins.find((plugin) => plugin.type === binding.channelType)?.displayName ?? binding.channelType} · {bindingKind(binding)} · {binding.agentName}{binding.projectName ? ` · ${binding.projectName}` : ''}</small><small>{binding.accountName}</small></span>
+        <span className={`status-chip ${binding.enabled && binding.nativeAvailable ? 'reachable' : 'unavailable'}`}>{bindingState(binding)}</span>
       </button>)}
-      {!loading && filteredBindings.length === 0 && <p className="muted">{bindingQuery ? 'No matching bindings.' : 'No bindings yet. Add one to get started.'}</p>}
+      {!loading && filteredBindings.length === 0 && <p className="muted" role="status">{query ? 'No matching bindings.' : 'No bindings yet.'}</p>}
     </div>
   </>
   const rail = bindingsActive ? bindingRail : accountRail
@@ -1435,7 +1440,7 @@ export function ChannelSettings({
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Show token usage in replies" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Show token usage in replies<small id="channel-binding-usage-embed-help">Adds the context and token use of the turn at the bottom of its replies in the channel.</small></span></label>
               </>}
               {bindingDraft.channelMode === 'text' && bindingDraft.projectId && <label className="checkbox-label"><input aria-describedby="channel-binding-diff-help" aria-label="Attach diff" checked={bindingDraft.attachDiff} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, attachDiff: event.target.checked })} /><span>Attach diff<small id="channel-binding-diff-help">Replies after a turn that changed files always end with a short change summary. With this on they also carry the turn’s patch as a .diff file (cut at 256 KiB).</small></span></label>}
-              <BindingToolsField disabled={bindingDraft.disabledTools} error={toolCatalogError} onChange={(disabledTools) => setBindingDraft({ ...bindingDraft, disabledTools })} retry={() => setToolCatalogAttempt((attempt) => attempt + 1)} tools={toolCatalog} />
+              <BindingToolsField key={editingBindingId ?? selectedAccountId} disabled={bindingDraft.disabledTools} error={toolCatalogError} onChange={(disabledTools) => setBindingDraft({ ...bindingDraft, disabledTools })} retry={() => setToolCatalogAttempt((attempt) => attempt + 1)} tools={toolCatalog} />
               <BindingActiveMemoryField activeMemory={bindingDraft.activeMemory} allowMemoryLookups={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser && bindingDraft.allowMemoryLookups} disabledTools={bindingDraft.disabledTools} multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(value) => setBindingDraft({ ...bindingDraft, ...value })} summarize={bindingDraft.activeMemorySummarize} />
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Binding enabled</span></label>
               <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>

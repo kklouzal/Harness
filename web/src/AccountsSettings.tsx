@@ -147,7 +147,7 @@ function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedI
   return <section aria-labelledby="accounts-create-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="The new account gets its own empty space and private default agent, and a link to choose its password." title="Create an account" titleId="accounts-create-title" />
     <form onSubmit={(event) => void submit(event)}>
-      <label>Username<input autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
+      <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
       <label>Display name<input autoComplete="off" disabled={busy} maxLength={128} onChange={(event) => setDisplayName(event.target.value)} value={displayName} /></label>
       <label>Role
         <select disabled={busy} onChange={(event) => setRole(event.target.value as ManagedAccount['role'])} value={role}>
@@ -517,7 +517,7 @@ function MailSettingsForm({ request }: { request: typeof api }) {
     <form onSubmit={submit}>
       <label>SMTP host<input autoComplete="off" disabled={busy} onChange={(event) => setHost(event.target.value)} required value={host} /></label>
       <label>Port<input disabled={busy} max={65535} min={1} onChange={(event) => setPort(event.target.value)} required type="number" value={port} /></label>
-      <label>Username<input autoComplete="off" disabled={busy} onChange={(event) => setUsername(event.target.value)} value={username} /></label>
+      <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="off" disabled={busy} onChange={(event) => setUsername(event.target.value)} value={username} /></label>
       <label>Password<input autoComplete="new-password" disabled={busy} onChange={(event) => setPassword(event.target.value)} placeholder={settings?.hasPassword ? 'Saved. Leave blank to keep it.' : undefined} type="password" value={password} /></label>
       <label>Sender address<input autoComplete="off" disabled={busy} onChange={(event) => setFromAddress(event.target.value)} required type="email" value={fromAddress} /></label>
       <FormStatus status={status} />

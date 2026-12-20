@@ -189,7 +189,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         eyebrow={sshPane ? 'SSH' : voicePane ? 'Voice' : 'Devices'}
         title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : voicePane ? voicePaneTitle(voicePane, voice.devices) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
         titleId="devices-content-title"
-        meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
+        meta={pane.kind === 'list' ? 'Computers running the Harness companion. Select a device name for details.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
         {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setFormDirty} state={ssh} />}

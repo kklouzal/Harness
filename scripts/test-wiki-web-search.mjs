@@ -114,6 +114,8 @@ try {
   await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
   await page.getByLabel('Search pages').fill('systems')
   await page.getByRole('button', {name:'Search',exact:true}).click()
+  await page.getByRole('navigation', { name: 'Wiki topics' }).getByRole('button', { name: /Database.*systems\/database/ }).waitFor()
+  checks.push('Search shows the full path of a matching page without requiring folder navigation')
   await page.getByRole('button', {name:'Next topics',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Previous topics',exact:true}).isEnabled(),true)

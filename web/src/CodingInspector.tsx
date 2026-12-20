@@ -167,7 +167,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           <Icon name="back" /><span>Conversation</span></button>}
         {open && <div aria-label="Inspector panes" className="coding-inspector-tabs" role="tablist">
           {tabs.map(item => <button
-            aria-controls={`${baseId}-${item.id}`}
+            aria-controls={tab === item.id ? `${baseId}-${item.id}` : undefined}
             aria-selected={tab === item.id}
             id={`${baseId}-tab-${item.id}`}
             key={item.id}
@@ -195,7 +195,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
         >{open ? '›' : <span>Inspector <b>{checkpointCount}</b></span>}</button>
       </header>
       {open && <div aria-labelledby={`${baseId}-tab-${tab}`} className="jobs-inspector-body coding-pane" id={`${baseId}-${tab}`}
-        key={`${conversationId}:${tab}`} role="tabpanel">
+        key={`${conversationId}:${tab}`} role="tabpanel" tabIndex={0}>
         <StorageReport.Provider value={props.reportStorageFailure}><OpenFile.Provider value={openFile}>
           {offline && tab !== 'runtime' && <div className="coding-pane-content storage-offline-pane">
             <StorageOfflineNotice check={props.checkStorage} compact storage={offline} />
@@ -283,13 +283,13 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState, mode }: 
             + `${branch.unmerged.files} ${branch.unmerged.files === 1 ? 'file' : 'files'} +${branch.unmerged.insertions} −${branch.unmerged.deletions}`
             : 'Unmerged work'} · parked {formatDateTime(branch.parkedAt)}</small>
         </div>
-        <div className="parked-branch-actions">
+        <div aria-label={`Actions for ${branch.handle}`} className="parked-branch-actions" role="group">
           <button aria-expanded={inspected === branch.conversationId} className="secondary-button" type="button"
             onClick={() => setInspected(current => current === branch.conversationId ? null : branch.conversationId)}>
             {inspected === branch.conversationId ? 'Hide changes' : 'Inspect'}</button>
-          <button aria-describedby={plan ? planId : undefined} className="secondary-button" disabled={busy || plan}
+          <button aria-describedby={plan ? planId : undefined} aria-haspopup="dialog" className="secondary-button" disabled={busy || plan}
             onClick={() => setConfirm({ kind: 'merge', branch })} type="button">Merge…</button>
-          <button className="secondary-button danger" disabled={busy} onClick={() => setConfirm({ kind: 'delete', branch })} type="button">Delete…</button>
+          <button aria-haspopup="dialog" className="secondary-button danger" disabled={busy} onClick={() => setConfirm({ kind: 'delete', branch })} type="button">Delete…</button>
         </div>
         {inspected === branch.conversationId && <div className="parked-branch-diff">
           {diff.state.status === 'loading' && <p className="muted pane-status" role="status">Reading the branch…</p>}
@@ -305,8 +305,8 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState, mode }: 
     {confirm && <Dialog busy={busy} onClose={() => setConfirm(null)} size="small"
       title={confirm.kind === 'merge' ? `Merge ${confirm.branch.handle} into this conversation` : `Delete ${confirm.branch.handle}'s branch`}
       footer={<>
-        <button className="secondary-button" disabled={busy} onClick={() => setConfirm(null)} type="button">Cancel</button>
-        <button className={confirm.kind === 'merge' ? 'primary-button' : 'danger-button'} data-autofocus disabled={busy} onClick={() => void act()} type="button">
+        <button className="secondary-button" data-autofocus disabled={busy} onClick={() => setConfirm(null)} type="button">Cancel</button>
+        <button className={confirm.kind === 'merge' ? 'primary-button' : 'danger-button'} disabled={busy} onClick={() => void act()} type="button">
           {busy ? (confirm.kind === 'merge' ? 'Merging…' : 'Deleting…') : confirm.kind === 'merge' ? 'Merge' : 'Delete branch'}</button>
       </>}>
       <p>{confirm.kind === 'merge'
@@ -636,7 +636,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
   const label = title ?? checkpointLabel(checkpoint, group)
   const filesOnly = conversationRewindUnavailable(checkpoint)
   return <li className="checkpoint-item" data-open={open || undefined}>
-    <button aria-controls={detailsId} aria-expanded={open} className={`checkpoint-row${title ? ' lone' : ''}`} onClick={toggle} type="button">
+    <button aria-controls={open ? detailsId : undefined} aria-expanded={open} className={`checkpoint-row${title ? ' lone' : ''}`} onClick={toggle} type="button">
       <span aria-hidden="true" className={`checkpoint-dot small ${kindTone[checkpoint.kind]}`} />
       <span className="checkpoint-row-copy">
         <strong>{label} <span className="checkpoint-sequence">#{checkpoint.sequence}</span></strong>
@@ -649,9 +649,9 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        {filesOnly === null && <button className="primary-button" disabled={runActive || blocked || !checkpoint.available}
+        {filesOnly === null && <button aria-haspopup="dialog" className="primary-button" disabled={runActive || blocked || !checkpoint.available}
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
-        <button className="secondary-button" disabled={runActive || blocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
+        <button aria-haspopup="dialog" className="secondary-button" disabled={runActive || blocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
           type="button">Rewind files only</button>
         <button aria-haspopup="dialog" className="ghost-button" disabled={blocked || !checkpoint.available} onClick={() => fork(checkpoint)} type="button">
           <Icon name="branch" />Fork new conversation</button>

@@ -1074,6 +1074,7 @@ try {
       await link.getByLabel('Repeat it').fill('different')
       await link.getByRole('button', { name: action }).click()
       await link.getByRole('alert').filter({ hasText: 'The two passwords differ.' }).waitFor()
+      assert.equal(await link.getByLabel('Repeat it').evaluate(input => input === document.activeElement), true)
       await link.getByLabel('Repeat it').fill('a-long-enough-password-1')
       await link.getByRole('button', { name: action }).click()
       await link.getByRole('alert').filter({ hasText: 'invalid or has expired' }).waitFor()

@@ -464,6 +464,8 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                 {counts && <span className="count-badge">{(value === null ? total! : counts[value]).toLocaleString()}</span>}
               </button>)}
             </div>
+            {(filtered || queryText.trim() !== '') && <button type="button" disabled={busy}
+              onClick={() => { setQueryText(''); showFirstPage(noSkillFilter) }}>Clear search and filter</button>}
           </form>
           {messages('content')}
           {newResults && <p className="skill-library-notice" role="status">Mining finished more conversations. Refresh to see any new skills.</p>}
@@ -477,7 +479,6 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
             {!refreshNeeded && after === null && !filtered && !own && <p className="muted">{learningOff
               ? 'Skill use is Disabled. In the library controls, choose Shadow to learn procedures without changing what agents see, or Active to learn and use them.'
               : 'Skills appear here as your agents finish work worth repeating. You can also mine past conversations from the library controls.'}</p>}
-            {!refreshNeeded && after === null && filtered && <button type="button" disabled={busy} onClick={() => { setQueryText(''); showFirstPage(noSkillFilter) }}>Clear search and filter</button>}
           </div>}
           <ul className="skill-library-list">{skills.map(skill => {
             const retention = describeSkillRetention(skill, now, formatDate)

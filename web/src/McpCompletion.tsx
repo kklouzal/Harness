@@ -94,7 +94,7 @@ export function useMcpArgumentMenu({ catalog, conversationId, draft, caret, enab
   request?: typeof api
 }): {
   /** Combobox attributes while suggestions are offered, else null (the slash menu's apply). */
-  comboboxProps: { 'aria-controls': string; 'aria-expanded': boolean; 'aria-activedescendant': string | undefined } | null
+  comboboxProps: { 'aria-controls': string | undefined; 'aria-expanded': boolean; 'aria-activedescendant': string | undefined } | null
   onFocus: () => void
   onBlur: (event: FocusEvent) => void
   handleKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean
@@ -164,7 +164,7 @@ export function useMcpArgumentMenu({ catalog, conversationId, draft, caret, enab
   </>
   return {
     comboboxProps: open && offered ? {
-      'aria-controls': listboxId,
+      'aria-controls': values.length > 0 ? listboxId : undefined,
       'aria-expanded': values.length > 0,
       'aria-activedescendant': cursor.activeIndex >= 0 ? `${listboxId}-${cursor.activeIndex}` : undefined,
     } : null,

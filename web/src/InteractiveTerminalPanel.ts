@@ -153,6 +153,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
 
         if (interactive) {
           const current = terminal
+          current.textarea?.setAttribute('aria-description', 'To move focus out of the terminal, press Escape then Tab or Shift+Tab within one second. Escape also reaches the shell.')
           let lastEscapeAt: number | null = null
           current.attachCustomKeyEventHandler((event) => {
             if (event.type !== 'keydown') return true

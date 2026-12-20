@@ -86,12 +86,12 @@ test('a held queue says what it waits for and what sends it', () => {
   assert.match(queueHoldExplanation('stopped'), /sent in order after the next message you send/)
 })
 
-test('Clear Ctx and Compact say why they wait, and a held queue is no reason', () => {
+test('Clear context and Compact say why they wait, and a held queue is no reason', () => {
   const idle = { working: false, compacting: false, queued: false }
   assert.equal(idleContextActionBlocked(idle), null)
   assert.match(idleContextActionBlocked({ ...idle, working: true, queued: true })!, /agent is working/)
   assert.match(idleContextActionBlocked({ ...idle, compacting: true })!, /being compacted/)
   assert.match(idleContextActionBlocked({ ...idle, queued: true })!, /wait to be sent/)
   // The hold text names what still works while the queue is held.
-  assert.match(queueHoldExplanation('stopped'), /edit and send again counts.*Clear Ctx and Compact leave them queued/)
+  assert.match(queueHoldExplanation('stopped'), /edit and send again counts.*Clear context and Compact leave them queued/)
 })

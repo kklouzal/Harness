@@ -4001,7 +4001,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               // First use: what is missing (a provider, an agent) and where to add it, then the first conversation.
               : setup ? <ChatSetupNotice administrator={administrator} need={setup} open={openSetup} />
                 : selectedAgent && !loadingConversations && ordinaryConversations.length === 0
-                  ? <WorkspaceEmptyState description="Its first message becomes its title. You can change the provider and model of each conversation at its top."
+                  ? <WorkspaceEmptyState description="Your first message becomes the title. You can change the provider and model at the top of the conversation."
                     title={`No conversations with ${selectedAgent.name} yet`}>
                     <button disabled={creatingConversation || selectedAgentMutating} onClick={stableCreateQuickConversation} type="button"><Icon name="plus" />Start a conversation</button>
                   </WorkspaceEmptyState>
@@ -4015,7 +4015,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               && visibleToolCallStarts.length === 0 && !hasOlderHistory
               && (historyUnavailableFor === selectedConversation.id
                 ? <p className="muted" role="status">This conversation’s messages could not be loaded. <button onClick={stableReloadConversation} type="button">Reload conversation</button></p>
-                : <p className="muted">No messages yet. Write a message below to start; type <kbd>/</kbd> for commands.</p>)}
+                : <p className="muted">No messages yet. Write your first message below. Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line.</p>)}
             <ChatTranscript
               activeQuestionId={activeQuestionId}
               answerQuestion={stableAnswerQuestion}

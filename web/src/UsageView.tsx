@@ -124,10 +124,9 @@ function PricingPanel({ rows, saved }: { rows: readonly ProviderPricingRow[]; sa
   </Section>
 }
 
-function UsageReportBody({ report, filter, now, pricingSaved }: { report: UsageReport; filter: UsageFilter; now: Date; pricingSaved: () => void }) {
+function UsageReportBody({ report, totals, filter, now, pricingSaved }: { report: UsageReport; totals: ReturnType<typeof filteredTotals>; filter: UsageFilter; now: Date; pricingSaved: () => void }) {
   const subject = report.subject.kind
   const points = useMemo(() => foldSeries(report.series, filter), [report, filter])
-  const totals = useMemo(() => filteredTotals(report.series, filter), [report, filter])
   const providers = useMemo(() => providerSummaries(report, filter.kind), [report, filter.kind])
   const purposes = useMemo(() => purposeRows(report.byPurpose, filter.kind), [report, filter.kind])
   const calls = useMemo(() => filterCalls(report.recentCalls, filter), [report, filter])
@@ -279,7 +278,7 @@ const sectionLinks = [
   { id: 'usage-cost', title: 'Cost', summary: 'Estimated, in USD' },
   { id: 'usage-providers', title: 'By provider', summary: 'Tokens, cost and speed' },
   { id: 'usage-purposes', title: 'By purpose', summary: 'Your work and System' },
-  { id: 'usage-recent', title: 'Recent calls', summary: 'Last 90 days' },
+  { id: 'usage-recent', title: 'Recent calls', summary: 'Latest recorded activity' },
 ] as const
 
 export function UsageView({ administrator }: { administrator: boolean }) {
@@ -331,6 +330,9 @@ export function UsageView({ administrator }: { administrator: boolean }) {
   const refresh = useCallback(() => setReload((value) => value + 1), [])
 
   const shownReport = scope && report.key === key ? report.value : null
+  const totals = useMemo(() => shownReport && filteredTotals(shownReport.series, filter), [shownReport, filter])
+  const hasUsage = totals !== null && totals.calls > 0
+  const hasPricing = shownReport?.subject.kind === 'self' && Boolean(shownReport.pricing)
   const providerOptions = shownReport ? reportProviders(shownReport) : []
   const subjectKind = shownReport?.subject.kind ?? (pane.kind === 'harness' ? 'harness' : pane.kind === 'user' ? 'user' : 'self')
   const title = pane.kind === 'users' ? 'All accounts' : pane.kind === 'harness' ? 'Whole Harness'
@@ -350,10 +352,10 @@ export function UsageView({ administrator }: { administrator: boolean }) {
         <button aria-current={pane.kind === 'harness' ? 'true' : undefined} className={workspaceClasses.row} onClick={() => choose({ kind: 'harness' })} type="button">
           <span><strong>Whole Harness</strong><small>Every call, everyone</small></span></button>
       </>}
-      {scope && <>
+      {(hasUsage || hasPricing) && <>
         <p className="eyebrow usage-rail-group">Sections</p>
-        {sectionLinks.map((link) => <a className={workspaceClasses.row} href={`#${link.id}`} key={link.id}><span><strong>{link.title}</strong><small>{link.summary}</small></span></a>)}
-        {pane.kind === 'self' && <a className={workspaceClasses.row} href="#usage-pricing"><span><strong>Pricing</strong><small>USD per million tokens</small></span></a>}
+        {hasUsage && sectionLinks.map((link) => <a className={workspaceClasses.row} href={`#${link.id}`} key={link.id}><span><strong>{link.title}</strong><small>{link.summary}</small></span></a>)}
+        {hasPricing && <a className={workspaceClasses.row} href="#usage-pricing"><span><strong>Pricing</strong><small>USD per million tokens</small></span></a>}
       </>}
     </nav>
   </WorkspaceRail>
@@ -388,28 +390,34 @@ export function UsageView({ administrator }: { administrator: boolean }) {
             <label className="usage-filter-select" htmlFor={ids.provider}><span>Provider</span>
               <select id={ids.provider} onChange={(event) => setFilter({ ...filter, providerId: event.target.value || null })} value={filter.providerId ?? ''}>
                 <option value="">All providers</option>
+                {filter.providerId && !providerOptions.some(provider => provider.id === filter.providerId) &&
+                  <option value={filter.providerId}>Selected provider (no calls in range)</option>}
                 {providerOptions.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
               </select>
             </label>
             <SegmentedControl label="Kind of work" onChange={(kind: KindFilter) => setFilter({ ...filter, kind })}
               options={[{ value: 'all', label: 'All' }, { value: 'user', label: ownWorkLabel(subjectKind) }, { value: 'system', label: 'System', title: 'Background work Harness does for the account' }]}
               value={filter.kind} />
+            {(filter.providerId !== null || filter.kind !== 'all') && <button type="button" onClick={() => {
+              setFilter({ providerId: null, kind: 'all' })
+              document.getElementById(ids.provider)?.focus()
+            }}>Clear filters</button>}
           </>}
-          <button disabled={loading} onClick={refresh} type="button">Refresh</button>
+          <button disabled={loading} onClick={refresh} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>
         </div>
         {rangeError && <p className="error" role="alert">{rangeError}</p>}
         {error && <div className="error" role="alert"><span>{error}</span><button onClick={refresh} type="button">Retry</button></div>}
         <div aria-busy={loading} className={`usage-content${loading ? ' usage-refreshing' : ''}`}>
           {scope
-            ? shownReport
-              ? <UsageReportBody filter={filter} now={now} pricingSaved={refresh} report={shownReport} />
-              : !error && <p className="muted" role="status">Loading usage…</p>
+            ? shownReport && totals
+              ? <UsageReportBody totals={totals} filter={filter} now={now} pricingSaved={refresh} report={shownReport} />
+              : !error && !rangeError && <p className="muted" role="status">Loading usage…</p>
             : users.value
               ? users.value.length === 0 ? <WorkspaceEmptyState title="No accounts" /> : <section aria-labelledby="usage-users-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Totals include each account’s System work. Estimated cost covers priced calls only." title="Accounts" titleId="usage-users-title" />
                 <UsersTable open={(userId) => choose({ kind: 'user', userId })} users={users.value} />
               </section>
-              : !error && <p className="muted" role="status">Loading accounts…</p>}
+              : !error && !rangeError && <p className="muted" role="status">Loading accounts…</p>}
         </div>
       </WorkspaceBody>
     </WorkspaceContent>
