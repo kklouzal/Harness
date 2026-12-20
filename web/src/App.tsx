@@ -5,10 +5,11 @@ import {
   encodeComposerSession,
   normalizeComposerSession,
   recoverComposerSession,
+  recoverQueueEdit,
   type ComposerSessionState,
 } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
-import { turnEditStore } from './turnEdit.ts'
+import { TURN_EDIT_KEY, type TurnEdit } from './turnEdit.ts'
 import {
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
@@ -185,7 +186,8 @@ export function App({ session }: { session: AccountSession }) {
       return { failed: true, session: decodeComposerSession(null) }
     }
   })
-  const [turnEdits] = useState(() => turnEditStore(() => scopedStorage(sessionStorage, session.scope)))
+  const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(() => composerRecovery.session.sentEdit ?? null)
+  const cleanLegacyEdit = useRef(!composerRecovery.failed)
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -325,6 +327,7 @@ export function App({ session }: { session: AccountSession }) {
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => composerRecovery.session.queues,
   )
+  const [editingQueuedTurn, setEditingQueuedTurn] = useState(() => recoverQueueEdit(composerRecovery.session))
   const [composerConversations, setComposerConversations] = useState(
     () => composerRecovery.session.conversations,
   )
@@ -375,7 +378,11 @@ export function App({ session }: { session: AccountSession }) {
     queues: queuedTurnsByConversation,
     conversations: composerConversations,
     skills: composerSkills,
+    ...(editingTurn ? { sentEdit: editingTurn } : {}),
+    ...(editingQueuedTurn?.original.serverEntryId ? { serverEdit: editingQueuedTurn } : {}),
   }, conversations), [
+    editingTurn,
+    editingQueuedTurn,
     composerConversations,
     composerDrafts,
     composerSkills,
@@ -418,7 +425,7 @@ export function App({ session }: { session: AccountSession }) {
   const latestToast = toasts.at(-1)
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const unsentWork = summarizeUnsentWork(
-    { drafts: composerDrafts, queues: queuedTurnsByConversation, conversations: composerConversations },
+    composerSession,
     selectedConversationId,
     conversations,
     reconciledConversationAgentId,
@@ -460,7 +467,12 @@ export function App({ session }: { session: AccountSession }) {
 
   useEffect(() => {
     try {
-      scopedStorage(sessionStorage, session.scope).setItem(COMPOSER_SESSION_KEY, composerSessionFingerprint)
+      const storage = scopedStorage(sessionStorage, session.scope)
+      storage.setItem(COMPOSER_SESSION_KEY, composerSessionFingerprint)
+      if (cleanLegacyEdit.current) {
+        storage.removeItem(TURN_EDIT_KEY)
+        cleanLegacyEdit.current = false
+      }
       setComposerStorageWarning(null)
     } catch {
       setComposerStorageWarning('Same-tab reload recovery is unavailable because browser session storage could not be updated. Keep this tab open; composing and sending still work.')
@@ -520,10 +532,13 @@ export function App({ session }: { session: AccountSession }) {
         drafts: composerDrafts,
         queues: queuedTurnsByConversation,
         conversations: current,
+        skills: composerSkills,
+        ...(editingTurn ? { sentEdit: editingTurn } : {}),
+        ...(composerSession.serverEdit ? { serverEdit: composerSession.serverEdit } : {}),
       }, conversations).conversations
       return JSON.stringify(next) === JSON.stringify(current) ? current : next
     })
-  }, [composerDrafts, queuedTurnsByConversation, conversations])
+  }, [composerDrafts, queuedTurnsByConversation, composerSkills, conversations, composerSession.serverEdit, editingTurn])
 
   const bootstrapError = relevantError(errors.bootstrap, selectedAgentId, selectedConversationId)
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
@@ -1147,6 +1162,8 @@ export function App({ session }: { session: AccountSession }) {
   }, [activeView])
 
   function removeOrphanedUnsentWork(conversationId: string) {
+    setEditingTurn(current => current?.conversationId === conversationId ? null : current)
+    setEditingQueuedTurn(current => current?.conversationId === conversationId ? null : current)
     chatRef.current?.discardPendingAttachments(conversationId)
     setComposerDrafts((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, drafts: current }, [conversationId],
@@ -1286,7 +1303,7 @@ export function App({ session }: { session: AccountSession }) {
     selectedAgentIdRef, selectedConversationIdRef, agentsRef, conversationsRef, composerSessionRef,
     explicitNavigationGenerationRef, pendingUnsentNavigationRef, unsentNavigationGenerationRef,
     setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
-    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setComposerSkills, invalidateAttention, setPendingAttachmentWork,
+    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setComposerSkills, setEditingQueuedTurn, setEditingTurn, invalidateAttention, setPendingAttachmentWork,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
     tryAcquireAgentMutation, releaseAgentMutation,
     agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,
@@ -1403,8 +1420,7 @@ export function App({ session }: { session: AccountSession }) {
         contextControlRevision={contextControlRevision}
         controls={controls}
         conversations={conversations}
-        initialQueues={composerRecovery.session.queues}
-        turnEdits={turnEdits}
+        editingQueuedTurn={editingQueuedTurn}
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}

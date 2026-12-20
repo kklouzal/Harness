@@ -9,6 +9,7 @@ import {
   encodeComposerSession,
   normalizeComposerSession,
   recoverComposerSession,
+  recoverQueueEdit,
 } from './composerSession.ts'
 
 test('turn requests reuse the stable queued-turn identity', () => {
@@ -251,4 +252,22 @@ test('a turn whose send a reload interrupted is sent again: its id is the reques
     { id: 'stable-one', content: 'possibly sent', attachmentIds: ['file-1'], phase: 'pending' },
     { id: 'stable-two', content: 'next', phase: 'pending' },
   ])
+})
+
+test('a server edit survives reload separately from dispatchable work', () => {
+  const serverEdit = { conversationId: 'chat', original: { id: 'request', content: 'original', phase: 'pending' as const,
+    serverEntryId: 'entry', queueVersion: 'a'.repeat(64), attachmentIds: ['file'] } }
+  const saved = encodeComposerSession({ drafts: { chat: 'my edit' }, conversations: {}, queues: {}, serverEdit })
+  const decoded = decodeComposerSession(saved)
+  assert.deepEqual(recoverQueueEdit(decoded), serverEdit)
+  assert.equal(decoded.drafts.chat, 'my edit')
+  assert.deepEqual(decoded.queues, {})
+  assert.equal(recoverQueueEdit(decodeComposerSession(saved.replace('a'.repeat(64), 'bad'))), null)
+})
+
+test('a server-origin steering attempt retains its exact condition and request ID across reload', () => {
+  const turn = { id: 'same', content: 'steer', phase: 'dispatching' as const, steerRunId: 'run', queueVersion: 'b'.repeat(64) }
+  const saved = encodeComposerSession({ drafts: {}, conversations: {}, queues: { chat: [turn] } })
+  assert.deepEqual(decodeComposerSession(saved).queues.chat, [{ ...turn, phase: 'failed', error: AMBIGUOUS_DISPATCH_ERROR }])
+  assert.deepEqual(decodeComposerSession(saved.replace('b'.repeat(64), 'bad')).queues, {})
 })

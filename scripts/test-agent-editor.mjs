@@ -37,9 +37,13 @@ function Fixture() {
   const [active, setActive] = useState(true)
   const [acknowledgements, setAcknowledgements] = useState(0)
   const [navigation, setNavigation] = useState([])
+  const [editingQueuedTurn, setEditingQueuedTurn] = useState(window.recover === 'queued' ? { conversationId: 'beta-chat' } : null)
+  const [editingTurn, setEditingTurn] = useState(window.recover === 'sent' ? { conversationId: 'beta-chat' } : null)
   const controls = useMemo(() => ({
     selectedAgentIdRef: { current: window.initialAgents[0].id },
-    conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } },
+    conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {},
+      conversations: window.recover ? { 'beta-chat': { agentId: window.initialAgents[1].id } } : {} } },
+    setEditingQueuedTurn, setEditingTurn,
     agentMutationsRef, setAgents,
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {},
@@ -62,6 +66,7 @@ function Fixture() {
     h('button', { type: 'button', onClick: () => setActive(value => !value) }, 'Toggle Agents visibility'),
     h('pre', { id: 'fixture-agents', hidden: true }, JSON.stringify(agents)),
     h('output', { id: 'fixture-acknowledgements', hidden: true }, acknowledgements),
+    h('output', { id: 'fixture-recovery', hidden: true }, (editingTurn ?? editingQueuedTurn)?.conversationId ?? ''),
     h('output', { id: 'fixture-navigation', hidden: true }, navigation.join(' ')),
     h('main', { id: 'workspace' }, h(AgentsWorkspace, { active, controls, agents, loadingAgents: false, agentMutations,
       conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null })))
@@ -88,7 +93,7 @@ function scenario(...args) {
   scenarios.add(() => runScenario(index, ...args))
 }
 
-async function runScenario(index, name, body) {
+async function runScenario(index, name, body, recover = null) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
   page.setDefaultTimeout(10_000)
   const errors = [], writes = [], owned = new Set()
@@ -100,7 +105,7 @@ async function runScenario(index, name, body) {
   page.on('console', message => {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) errors.push(message.text())
   })
-  await page.addInitScript(value => { window.initialAgents = value }, initialAgents)
+  await page.addInitScript(data => { window.initialAgents = data.agents; window.recover = data.recover }, { agents: initialAgents, recover })
   await page.route(fixtureRoutes(origin), async route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`External request: ${url.origin}`); return route.abort() }
@@ -439,7 +444,7 @@ try {
     assert.equal(writes.length, 1)
   })
 
-  await scenario('deleting an agent, also one already deleted elsewhere, removes it here; the warning names what goes with it', async ({ page, goneNext, writes, cache }) => {
+  for (const kind of ['queued', 'sent']) await scenario(`agent deletion clears only its own recovered ${kind} edit, including after another deletion elsewhere`, async ({ page, goneNext, writes, cache }) => {
     const zone = page.getByRole('region', { name: 'Delete Alpha agent' })
     assert.match(await zone.textContent(), /Removes its conversations and history, its memory \(wiki pages and saved memories\), its Cron jobs and its channel bindings\. Shared skills stay in the Skill Library\./)
     await zone.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
@@ -449,12 +454,14 @@ try {
     await page.locator('#edit-agent-name').and(page.locator('[value="Beta agent"]')).waitFor()
     assert.deepEqual((await cache()).map(agent => agent.name), ['Beta agent'])
     assert.equal(await page.getByRole('alert').count(), 0)
+    assert.equal(await page.locator('#fixture-recovery').textContent(), 'beta-chat')
     const beta = page.getByRole('region', { name: 'Delete Beta agent' })
     await beta.getByRole('button', { name: 'Delete Beta agent', exact: true }).click()
     await beta.getByRole('button', { name: 'Confirm delete', exact: true }).click()
     await page.getByText('No agents yet.', { exact: false }).waitFor()
+    assert.equal(await page.locator('#fixture-recovery').textContent(), '')
     assert.deepEqual(writes.map(write => write.method + ' ' + write.path), [`DELETE /api/agents/${agentA}`, `DELETE /api/agents/${agentB}`])
-  })
+  }, kind)
 
   await scenario('Open Memory status targets the edited agent and preserves its draft', async ({ page, select, writes }) => {
     await select('Beta agent')

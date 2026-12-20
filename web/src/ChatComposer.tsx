@@ -4,7 +4,8 @@ import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, sh
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { QUEUE_EXPLANATION, STEER_EXPLANATION, idleContextActionBlocked, queueHoldExplanation, type QueueHold } from './serverQueue.ts'
+import { QUEUE_EXPLANATION, STEER_EXPLANATION, idleContextActionBlocked, queueHoldExplanation, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
+import { KeyboardScrollable } from './messageBody.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
@@ -32,6 +33,8 @@ type ChatComposerProps = {
   switchingProvider: boolean
   resumeRuns: Record<string, string>
   editedQueuedTurn: QueuedTurn | null
+  queuedEditBusy: string | null
+  queuedEditProblem: { message: string; latest?: ServerQueuedTurn } | null
   /** A sent user message being edited (edit and resend), or null. */
   editedTurn: TurnEdit | null
   sendingTurnEdit: boolean
@@ -86,13 +89,13 @@ type ChatComposerProps = {
   showChatter: boolean | null
   setShowChatter: (value: boolean) => void
   postMessage: (event: FormEvent) => void
-  cancelQueuedTurnEdit: () => void
+  cancelQueuedTurnEdit: (keepDraft?: boolean) => void
   uploadAttachments: (files: Iterable<File> | null) => void
   removeStagedAttachment: (attachmentId: string) => void
   retryFailedQueuedTurn: () => void
-  steerQueuedHead: () => void
+  steerQueuedHead: (turn: QueuedTurn) => void
   beginQueuedTurnEdit: (turn: QueuedTurn) => void
-  discardQueuedTurn: (turnId: string) => void
+  discardQueuedTurn: (turn: QueuedTurn) => void
   clearConversationContext: () => void
   compactConversation: () => void
 }
@@ -101,6 +104,7 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, switchingProvider, resumeRuns, editedQueuedTurn,
+  queuedEditBusy, queuedEditProblem,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
@@ -109,6 +113,16 @@ export const ChatComposer = memo(function ChatComposer({
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
+  const [discard, setDiscard] = useState<{ conversationId: string | null; turn: QueuedTurn; editOnly: boolean } | null>(null)
+  const savingEdit = queuedEditBusy !== null || Boolean(editedTurn && sendingTurnEdit)
+  const editedPosition = editedQueuedTurn ? queuedTurns.findIndex(turn => turn.id === editedQueuedTurn.id) + 1 : 0
+  const latestQueued = queuedEditProblem?.latest
+  const closeDiscard = () => setDiscard(null)
+  const editingDiscarded = discard && editedQueuedTurn?.id === discard.turn.id
+  useEffect(() => {
+    if (discard && (discard.conversationId !== selectedConversationId
+      || (!discard.editOnly && !discard.turn.serverEntryId && !queuedTurns.includes(discard.turn)))) closeDiscard()
+  }, [discard, selectedConversationId, queuedTurns])
   // Why Clear context and Compact are unavailable right now, for their tooltips; null when nothing blocks them.
   const idleActionBlocked = switchingProvider ? 'Wait for the selection to finish saving.' : idleContextActionBlocked({ working: Boolean(activeRun), compacting: Boolean(pendingCompaction) || manualCompacting,
     queued: queueBlocksIdleActions })
@@ -205,7 +219,7 @@ export const ChatComposer = memo(function ChatComposer({
   }, [moreShown])
   // The skill picker belongs to the conversation it was opened in. A queued message being edited keeps its skills.
   const [skillPickerFor, setSkillPickerFor] = useState<string | null>(null)
-  const skillPickerOpen = skillPickerFor !== null && skillPickerFor === selectedConversationId && !editedQueuedTurn
+  const skillPickerOpen = skillPickerFor !== null && skillPickerFor === selectedConversationId && !editedQueuedTurn && !savingEdit
   const [displayOptionsFor, setDisplayOptionsFor] = useState<string | null>(null)
   const displayOptionsOpen = displayOptionsFor !== null && displayOptionsFor === selectedConversationId
   const displayOptionsId = useId()
@@ -237,7 +251,7 @@ export const ChatComposer = memo(function ChatComposer({
         }
       }}>
         <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
-          data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn)}
+          data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn) || savingEdit}
           onClick={() => { setDisplayOptionsFor(null); setSkillPickerFor(skillPickerOpen ? null : selectedConversationId) }}
           title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
           <Icon name="sparkles" /><span className="composer-skill-label">Skills</span>{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
@@ -277,10 +291,21 @@ export const ChatComposer = memo(function ChatComposer({
         </label>
       )}
       {editedQueuedTurn && (
-        <div className="queue-edit-banner" role="status">
-          Editing queued message {queuedTurns.findIndex((turn) =>
-            turn.id === editedQueuedTurn.id) + 1}; saving keeps its queue position.
-          <button onClick={cancelQueuedTurnEdit} type="button">Cancel edit</button>
+        <div className="queue-edit-banner">
+          <span role="status">{queuedEditBusy ? `${queuedEditBusy} queued message…`
+            : queuedEditProblem?.message ?? `Editing queued message ${editedPosition}; saving keeps its queue position.`}</span>
+          {latestQueued && <details className="queue-latest" key={latestQueued.queueVersion}>
+            <summary>Review the current message</summary>
+            <KeyboardScrollable as="div" className="queue-latest-content" label="Current queued message" contentKey={latestQueued.queueVersion}>
+              <p>{latestQueued.content}</p>
+              {latestQueued.attachments.map(file => <p key={file.id}>File · {file.fileName}</p>)}
+              {latestQueued.skills?.map(skill => <p key={skill.id}>Skill · {skill.title}</p>)}
+            </KeyboardScrollable>
+          </details>}
+          {queuedEditProblem && <button type="button" onClick={() => cancelQueuedTurnEdit(true)}
+            title="Keep just your text. This does not send it or transfer queued files or skills.">Use text as draft</button>}
+          <button disabled={savingEdit} onClick={() => setDiscard({ conversationId: selectedConversationId, turn: editedQueuedTurn, editOnly: true })}
+            type="button">Cancel edit</button>
         </div>
       )}
       {editedTurn && (
@@ -294,7 +319,7 @@ export const ChatComposer = memo(function ChatComposer({
           {stagedSkills.map((skill) => (
             <li key={skill.id} title={skill.origin === 'user' ? 'Your skill' : 'A learned skill'}>
               <span>Skill: {skill.title}</span>
-              <button aria-label={`Remove skill ${skill.title}`} disabled={Boolean(editedQueuedTurn)} onClick={() => {
+              <button aria-label={`Remove skill ${skill.title}`} disabled={Boolean(editedQueuedTurn) || savingEdit} onClick={() => {
                 removeStagedSkill(skill.id)
                 textarea.current?.focus()
               }} type="button">×</button>
@@ -315,6 +340,7 @@ export const ChatComposer = memo(function ChatComposer({
         aria-describedby="message-queue-status"
         aria-keyshortcuts="Enter"
         id="message"
+        readOnly={savingEdit}
         maxLength={COMPOSER_MAX_LENGTH}
         placeholder={editedTurn || editedQueuedTurn ? 'Edit your message' : 'Message or / for commands'}
         rows={2}
@@ -420,9 +446,13 @@ export const ChatComposer = memo(function ChatComposer({
         )}
       </div>
       {queuedTurns.length > 0 && activeRun && (
-        <p className="queue-explanation" id="queue-explanation">
-          {QUEUE_EXPLANATION}{activeRun.status === 'running' && !steerInterrupts ? ` ${STEER_EXPLANATION}` : ''}
-        </p>
+        <details className="queue-explanation" id="queue-explanation">
+          <summary>{queuedTurns.some(turn => !turn.serverEntryId)
+            ? 'Keep this tab open for unsent messages.'
+            : 'Messages run in order. Stop keeps the queue.'}</summary>
+          <p>{QUEUE_EXPLANATION}
+            {activeRun.status === 'running' && !steerInterrupts ? ` ${STEER_EXPLANATION}` : ''}</p>
+        </details>
       )}
       {queuedTurns.length > 0 && !activeRun && queueHold && (
         <p className="queue-explanation" id="queue-explanation" role="status">{queueHoldExplanation(queueHold)}</p>
@@ -430,7 +460,7 @@ export const ChatComposer = memo(function ChatComposer({
       {queuedTurns.length > 0 && (
         <ol aria-describedby={activeRun || queueHold ? 'queue-explanation' : undefined} aria-label="Queued turns" className="queued-turn-list">
           {queuedTurns.map((turn, index) => (
-            <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.id}>
+            <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.queueVersion ? `${turn.id}:${turn.queueVersion}` : turn.id}>
               <span className="queued-turn-preview">
                 {index + 1}. {queuedTurnPreview(turn.content)}{(turn.attachmentIds?.length ?? 0) > 0
                   ? ` · ${turn.attachmentIds!.length} file${turn.attachmentIds!.length === 1 ? '' : 's'}`
@@ -461,7 +491,7 @@ export const ChatComposer = memo(function ChatComposer({
                         className="queue-steer"
                         disabled={Boolean(steeringQueuedTurnId)
                           || (turn.attachmentIds?.length ?? 0) > 0}
-                        onClick={() => void steerQueuedHead()}
+                        onClick={() => steerQueuedHead(turn)}
                         title={(turn.attachmentIds?.length ?? 0) > 0
                           ? 'Queued messages with files run as normal turns so attachments are preserved.'
                           : steerInterrupts
@@ -479,11 +509,12 @@ export const ChatComposer = memo(function ChatComposer({
                     >Edit</button>
                   )}
                   <button
-                    aria-label={`Delete queued turn ${index + 1}`}
+                    aria-label={turn.steerRunId ? `Forget steering attempt ${index + 1}` : `Delete queued turn ${index + 1}`}
                     className="queue-discard"
-                    onClick={() => discardQueuedTurn(turn.id)}
+                    disabled={Boolean(turn.phase === 'editing' && queuedEditProblem)}
+                    onClick={() => setDiscard({ conversationId: selectedConversationId, turn, editOnly: false })}
                     type="button"
-                  >Delete</button>
+                  >{turn.steerRunId ? 'Forget' : 'Delete'}</button>
                 </span>
               )}
               {turn.id === failedQueuedTurn?.id && turn.error && (
@@ -509,16 +540,34 @@ export const ChatComposer = memo(function ChatComposer({
           blocked={idleActionBlocked ?? (contextEmpty ? 'Available once the conversation has loaded messages.' : null)}
           held={Boolean(queueHold && queuedTurns.length)} status={contextStatus} />
         <button aria-describedby={switchingProvider ? 'selection-pending' : waitingForContext ? 'conversation-context-status' : undefined}
-          className="message-submit" disabled={switchingProvider || (editedTurn
+          className="message-submit" disabled={switchingProvider || savingEdit || Boolean(queuedEditProblem) || (editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
           : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0))} type="submit">
           <Icon name={waitingForContext || switchingProvider ? 'clock' : 'send'} />
-          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? queuedEditBusy ? `${queuedEditBusy}…` : 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
             // Behind a stopped run the next message is sent at once (and the held queue follows it).
             queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}
         </button>
       </div>
     </form>
+    {discard && discard.conversationId === selectedConversationId && <Dialog
+      title={discard.editOnly ? 'Discard queued message edit?' : discard.turn.steerRunId ? 'Forget this steering attempt?' : 'Delete queued message?'}
+      size="small" onClose={closeDiscard}
+      footer={<>
+        <button data-autofocus onClick={closeDiscard} type="button">{discard.editOnly ? 'Keep editing' : 'Cancel'}</button>
+        <button className="danger-button" disabled={Boolean(editingDiscarded && savingEdit)}
+          onClick={() => {
+            closeDiscard()
+            if (discard.editOnly) {
+              if (discard.turn === editedQueuedTurn) cancelQueuedTurnEdit()
+            } else discardQueuedTurn(discard.turn)
+          }} type="button">{discard.editOnly ? 'Discard edit' : discard.turn.steerRunId ? 'Forget attempt' : 'Delete message'}</button>
+      </>}>
+      <p>{discard.editOnly ? 'Your edits will be lost. This does not change the queue.'
+        : discard.turn.steerRunId ? 'This removes the local retry. It does not cancel delivery or remove a message from the server.'
+        : `This removes the queued message${discard.turn.attachmentIds?.length ? ' and its attached files' : ''}${editingDiscarded ? ' and discards your edit' : ''}.`}</p>
+      <p>{queuedTurnPreview(discard.editOnly ? messageContent : discard.turn.content, 240)}</p>
+    </Dialog>}
     {fileLimitsFor && fileLimitsFor === selectedConversationId && <Dialog title="File limits" size="small" onClose={() => setFileLimitsFor(null)}>
       <p>{attachmentLimitsText}</p>
       <p>Choose Attach files or paste files into the message box.</p>

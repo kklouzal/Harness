@@ -2016,11 +2016,18 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form > * { grid-column: 1 / -1; margin-inline: var(--space-3); }
 .message-form > label:first-of-type { order: 1; grid-column: 1 / -2; margin: var(--space-3) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; }
 .message-form > label:not(:first-of-type) { order: 2; margin-top: var(--space-2); }
-.message-form textarea { order: 4; width: auto; min-height: 2.75rem; max-height: min(40dvh, 18rem); margin-top: 0.125rem; margin-bottom: 0; padding: var(--space-1); border: 0; border-radius: 0; background: transparent; font-size: 0.9375rem; line-height: 1.6; resize: none; field-sizing: content; box-shadow: none; }
+.message-form textarea { order: 4; width: auto; min-height: 2.75rem; max-height: min(40dvh, 18rem); margin-top: 0.125rem; margin-bottom: 0; padding: var(--space-1); border: 0; background: transparent; font-size: 0.9375rem; line-height: 1.6; resize: none; field-sizing: content; box-shadow: none; }
 .message-form textarea:focus { box-shadow: none; }
-.message-form textarea:focus-visible { outline: none; }
-.queue-edit-banner { order: 3; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-attention-border); border-radius: var(--radius-control); color: var(--color-warning); background: var(--color-attention-bg); font-size: var(--text-xs); }
-.queue-edit-banner button { flex: none; min-height: 1.625rem; padding: 0 var(--space-2); font-size: var(--text-xs); }
+/* The composer shadow disappears in forced colors. Keep the field ring inside the dense toolbar. */
+.message-form textarea:focus-visible { outline-offset: -2px; }
+.queue-edit-banner, .turn-edit-banner { order: 3; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-2); padding: var(--space-2); border: 1px solid var(--color-attention-border); border-radius: var(--radius-control); color: var(--color-warning); background: var(--color-attention-bg); font-size: var(--text-xs); }
+:is(.queue-edit-banner, .turn-edit-banner) > span { flex: 1 1 15rem; overflow-wrap: anywhere; }
+:is(.queue-edit-banner, .turn-edit-banner) button { min-height: 2rem; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.queue-latest { width: 100%; min-width: 0; }
+:is(.queue-latest, .queue-explanation) summary { cursor: pointer; padding-block: var(--space-1); font-weight: 600; }
+.queue-latest-content { max-height: min(10rem, 30dvh); overflow: auto; padding: var(--space-2); border-radius: var(--radius-control); color: var(--color-text); background: var(--color-surface); white-space: pre-wrap; overflow-wrap: anywhere; }
+.queue-latest-content p, .queue-explanation p { margin: 0; }
+.queue-latest-content p + p { margin-top: var(--space-1); }
 .staged-attachments, .message-attachments { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .message-form > .staged-attachments { order: 5; }
 /* Skills attached to the message: pills above the box. */
@@ -2194,8 +2201,6 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .side-answer-body { min-width: 0; max-height: min(24rem, 40dvh); overflow-y: auto; overflow-wrap: anywhere; }
 .slash-command-notice .side-answer-label { color: var(--color-role-label); font-size: var(--text-xs); font-weight: 600; }
 .slash-command-notice .side-answer-body .side-answer-question { margin-block: var(--space-1) var(--space-2); color: var(--color-muted-strong); white-space: pre-wrap; }
-.turn-edit-banner { order: 3; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-attention-border); border-radius: var(--radius-control); color: var(--color-warning); background: var(--color-attention-bg); font-size: var(--text-xs); }
-.turn-edit-banner button { flex: none; min-height: 1.625rem; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .messages article .message-header .message-actions { display: inline-flex; align-items: center; gap: var(--space-1); margin-left: auto; }
 .messages article .message-header .message-edit, .messages article .message-header .message-copy { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
 /* Copy stays out of the way until its message is pointed at or it has focus; touch screens have no hover, so it shows dimmed. */
@@ -3566,9 +3571,16 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   /* Beside Stop the settings button is its icon (its name stays for assistive technology), so the title keeps some room. */
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-settings-toggle > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-mcp-button { max-width: 5.5rem; }
-  /* Below a phone's normal portrait height, give the title its own line
-     until typing. While typing keep the timer and the settings icon together. */
+  /* While typing the controls stay on the same row. Put the timer under the
+     title so it cannot shrink the name to a single letter beside Stop. */
   @media (max-width: 420px) {
+    :root[data-viewport-short] [data-view="chat"] .workspace-content:has(.message-form[data-composing]) .conversation-title-with-timer {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+      line-height: 1.15;
+    }
+    :root[data-viewport-short] .workspace-content:has(.message-form[data-composing]) .conversation-title-with-timer .turn-timer { justify-self: start; padding-block: 0; }
     :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header { flex-wrap: wrap; gap: var(--space-1); }
     :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header > .workspace-heading-copy { flex-basis: 100%; }
     :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header > .workspace-toolbar { width: 100%; max-width: none; }

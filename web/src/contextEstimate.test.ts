@@ -110,6 +110,8 @@ test('composer status combines readiness, durable occupancy, queue exclusion, an
 test('draft token label appears only for an accepted estimate of the current nonblank draft', () => {
   const estimate = { contextMaximum: 8192, promptTokens: 1234, currentPromptTokens: 1200, candidateMessageTokens: 34, availableTokens: 6958 }
   assert.equal(candidateMessageLabel(true, true, estimate), 'New user message (34 tokens)')
+  assert.equal(candidateMessageLabel(true, true, estimate, 'Edit sent message'), 'Edit sent message (34 tokens)')
+  assert.equal(candidateMessageLabel(true, false, estimate, 'Edit queued message'), 'Edit queued message')
   assert.equal(candidateMessageLabel(true, false, estimate), 'New user message')
   assert.equal(candidateMessageLabel(false, true, estimate), 'New user message')
   assert.equal(candidateMessageLabel(true, true, null), 'New user message')

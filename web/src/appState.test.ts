@@ -39,6 +39,10 @@ import { dispatchableHead, transitionQueuedTurn, type QueuedTurn } from './compo
 test('only closed steering acknowledgements can choose a new-turn disposition', () => {
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'steered' }), { disposition: 'steered' })
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'restart' }), { disposition: 'restart' })
+  for (const queueRetained of [true, false])
+    assert.deepEqual(decodeSteerRunResponse({ disposition: 'restart', queueRetained }, true), { disposition: 'restart', queueRetained })
+  for (const queueRetained of [undefined, null, 'yes', 1])
+    assert.throws(() => decodeSteerRunResponse({ disposition: 'restart', queueRetained }, true), /did not confirm/)
   // Harness-owned boundary delivery and its next-turn promotion are closed values too.
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'pending' }), { disposition: 'pending' })
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'next_turn', runId: 'r2' }), { disposition: 'next_turn' })

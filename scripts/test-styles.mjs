@@ -361,6 +361,24 @@ try {
     })
     assert.deepEqual(layout, { context: true, formFits: true, statusWide: true, transcript: true })
   })
+  await check('typing focus stays inside the message field when forced colors remove the composer shadow', async () => {
+    const field = chatPage.locator('#message')
+    for (const forcedColors of ['none', 'active']) {
+      await chatPage.emulateMedia({ forcedColors })
+      await chatPage.locator('.attachment-controls button').focus()
+      await chatPage.keyboard.press('Shift+Tab')
+      const focus = await field.evaluate(element => {
+        const style = getComputedStyle(element)
+        return {
+          focused: element.matches(':focus-visible'),
+          ring: style.outlineStyle,
+          width: style.outlineWidth,
+          inside: parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) <= 0,
+        }
+      })
+      assert.deepEqual(focus, { focused: true, ring: 'solid', width: '2px', inside: true })
+    }
+  })
   await chatPage.close()
 } finally { await browser.close() }
 console.log(JSON.stringify({ checks, failures, node: process.version, chromium: browser.version(),

@@ -1,6 +1,9 @@
-import { isSkillChip } from './skillChips.ts'
+import { isSkillChip, isSkillChips } from './skillChips.ts'
+import { decodeTurnEdit, TURN_EDIT_KEY, type TurnEdit } from './turnEdit.ts'
+import { isQueueVersion } from './serverQueue.ts'
+import { isRecord } from './jsonValues.ts'
 import type { SkillChip } from './appTypes.ts'
-import type { QueuedTurn } from './composerQueue.ts'
+import { restoreEditingQueuedTurn, type QueuedTurn } from './composerQueue.ts'
 
 // Keep the deployed key stable; payload versions migrate in decodeComposerSession.
 export const COMPOSER_SESSION_KEY = 'harness.composer-session.v1'
@@ -14,7 +17,11 @@ const phases = new Set<QueuedTurn['phase']>([
 ])
 
 export type ComposerConversationMetadata = { agentId: string; title: string }
+export type QueueEdit = { conversationId: string; original: QueuedTurn }
 export type ComposerSessionState = {
+  /** The edited entry is owned by the server. Never restore it as a local send. */
+  serverEdit?: QueueEdit
+  sentEdit?: TurnEdit
   drafts: Record<string, string>
   queues: Record<string, QueuedTurn[]>
   conversations: Record<string, ComposerConversationMetadata>
@@ -51,12 +58,19 @@ const validKey = (value: unknown): value is string => {
   }
 }
 
-function hasComposerUnsentWork(
-  state: Pick<ComposerSessionState, 'drafts' | 'queues'>,
-  conversationId: string,
-): boolean {
-  return (Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim()))
-    || (Object.hasOwn(state.queues, conversationId) && (state.queues[conversationId]?.length ?? 0) > 0)
+// An empty message can still have selected skills or an editor holding the draft it displaced.
+export function hasComposerDraft(state: ComposerSessionState, conversationId: string): boolean {
+  return state.serverEdit?.conversationId === conversationId || state.sentEdit?.conversationId === conversationId
+    || (state.skills !== undefined && Object.hasOwn(state.skills, conversationId) && (state.skills[conversationId]?.length ?? 0) > 0)
+    || Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
+}
+
+export function composerWorkIds(state: ComposerSessionState): Set<string> {
+  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
+  if (state.skills) for (const [id, skills] of Object.entries(state.skills)) if (skills.length) ids.add(id)
+  if (state.serverEdit) ids.add(state.serverEdit.conversationId)
+  if (state.sentEdit) ids.add(state.sentEdit.conversationId)
+  return ids
 }
 
 export function normalizeComposerSession(
@@ -65,9 +79,9 @@ export function normalizeComposerSession(
 ): ComposerSessionState {
   const known = new Map(knownConversations.map((conversation) => [conversation.id, conversation]))
   const conversations: Record<string, ComposerConversationMetadata> = {}
-  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
-  for (const conversationId of ids) {
-    if (!hasComposerUnsentWork(state, conversationId)) continue
+  for (const conversationId of composerWorkIds(state)) {
+    if (!hasComposerDraft(state, conversationId) && !(Object.hasOwn(state.queues, conversationId)
+      && (state.queues[conversationId]?.length ?? 0) > 0)) continue
     const current = known.get(conversationId)
     const metadata = current
       ? { agentId: current.agentId, title: current.title }
@@ -77,20 +91,45 @@ export function normalizeComposerSession(
   const skills: Record<string, SkillChip[]> = {}
   for (const [conversationId, staged] of Object.entries(state.skills ?? {}))
     if (staged.length > 0) setOwnEntry(skills, conversationId, staged)
-  return { drafts: state.drafts, queues: state.queues, conversations, ...(Object.keys(skills).length ? { skills } : {}) }
+  return { drafts: state.drafts, queues: state.queues, conversations, ...(Object.keys(skills).length ? { skills } : {}),
+    ...(state.serverEdit ? { serverEdit: state.serverEdit } : {}), ...(state.sentEdit ? { sentEdit: state.sentEdit } : {}) }
 }
 
-export function decodeComposerSession(raw: string | null): ComposerSessionState {
+export function recoverQueueEdit(state: ComposerSessionState): QueueEdit | null {
+  if (state.serverEdit) return state.serverEdit
+  for (const [conversationId, queue] of Object.entries(state.queues)) {
+    const original = queue.find(turn => turn.phase === 'editing')
+    if (original) return { conversationId, original: restoreEditingQueuedTurn(original) }
+  }
+  return null
+}
+
+function decodeServerEdit(value: unknown): QueueEdit | undefined {
+  if (!isRecord(value) || !validKey(value.conversationId) || !isRecord(value.original)) return
+  const row = value.original
+  if (!validKey(row.id) || !validKey(row.serverEntryId) || !isQueueVersion(row.queueVersion)
+    || typeof row.content !== 'string' || !row.content.length || row.content.length > MAX_CONTENT_LENGTH
+    || row.attachmentIds !== undefined && (!Array.isArray(row.attachmentIds) || row.attachmentIds.length > 6
+      || !row.attachmentIds.every(validKey))
+    || row.skills !== undefined && !isSkillChips(row.skills, 3)) return
+  return { conversationId: value.conversationId, original: {
+    id: row.id, serverEntryId: row.serverEntryId, queueVersion: row.queueVersion, phase: 'pending', content: row.content,
+    ...(row.attachmentIds ? { attachmentIds: row.attachmentIds } : {}), ...(row.skills ? { skills: row.skills } : {}),
+  } }
+}
+
+export function decodeComposerSession(raw: string | null, legacy?: ComposerSessionStorage): ComposerSessionState {
   if (raw === null) return emptyComposerSession()
   let value: unknown
   try { value = JSON.parse(raw) } catch { return emptyComposerSession() }
   if (!value || typeof value !== 'object' || ![1, 2].includes((value as { version?: number }).version ?? 0)) return emptyComposerSession()
-  const record = value as { drafts?: unknown; queues?: unknown; conversations?: unknown; skills?: unknown }
+  const record = value as { version: number; drafts?: unknown; queues?: unknown; conversations?: unknown; skills?: unknown; serverEdit?: unknown; sentEdit?: unknown }
+  const serverEdit = decodeServerEdit(record.serverEdit)
   const drafts: Record<string, string> = {}
   if (record.drafts && typeof record.drafts === 'object' && !Array.isArray(record.drafts))
     for (const [id, content] of Object.entries(record.drafts)) if (validKey(id) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH) setOwnEntry(drafts, id, content)
   const queues: Record<string, QueuedTurn[]> = {}
-  let editingTurnRecovered = false
+  let editingTurnRecovered = Boolean(serverEdit)
   if (record.queues && typeof record.queues === 'object' && !Array.isArray(record.queues)) for (const [id, candidate] of Object.entries(record.queues)) {
     if (!validKey(id) || !Array.isArray(candidate)) continue
     const queue: QueuedTurn[] = []
@@ -104,6 +143,8 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
       if (turn.steerRunId !== undefined && !validKey(turn.steerRunId)) continue
+      if (turn.queueVersion !== undefined && (!isQueueVersion(turn.queueVersion) || !turn.steerRunId
+          || (turn.phase !== 'failed' && turn.phase !== 'dispatching'))) continue
       if (turn.resumeRunId !== undefined && !validKey(turn.resumeRunId)) continue
       if (turn.answerToQuestionId !== undefined && !validKey(turn.answerToQuestionId)) continue
       if (turn.waitForInternalWake !== undefined && turn.waitForInternalWake !== true) continue
@@ -122,7 +163,8 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
           phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined
         } else editingTurnRecovered = true
       }
-      queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(skills.length ? { skills } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
+      queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(skills.length ? { skills } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}),
+        ...(turn.queueVersion !== undefined ? { queueVersion: turn.queueVersion } : {}) })
     }
     if (queue.length) setOwnEntry(queues, id, queue)
   }
@@ -137,15 +179,25 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
   if (record.skills && typeof record.skills === 'object' && !Array.isArray(record.skills))
     for (const [id, staged] of Object.entries(record.skills))
       if (validKey(id) && Array.isArray(staged)) setOwnEntry(skills, id, staged.filter(isSkillChip).slice(0, 3))
-  return normalizeComposerSession({ drafts, queues, conversations, skills })
+  let sentEdit = record.sentEdit
+  if (legacy && record.version === 2 && !('sentEdit' in record) && !editingTurnRecovered) {
+    const previous = legacy.getItem(TURN_EDIT_KEY)
+    if (previous) {
+      try { sentEdit = JSON.parse(previous) } catch { sentEdit = null }
+    }
+  }
+  const edit = editingTurnRecovered ? null : decodeTurnEdit(sentEdit)
+  return normalizeComposerSession({ drafts, queues, conversations, skills,
+    ...(serverEdit ? { serverEdit } : {}), ...(edit ? { sentEdit: edit } : {}) })
 }
 
 type ComposerSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
 export function recoverComposerSession(storage: ComposerSessionStorage): ComposerSessionState {
-  return decodeComposerSession(storage.getItem(COMPOSER_SESSION_KEY))
+  return decodeComposerSession(storage.getItem(COMPOSER_SESSION_KEY), storage)
 }
 
 export function encodeComposerSession(state: ComposerSessionState): string {
-  return JSON.stringify({ version: 2, ...normalizeComposerSession(state) })
+  // Explicit null prevents a leftover legacy key from reviving a discarded edit.
+  return JSON.stringify({ version: 2, sentEdit: null, ...normalizeComposerSession(state) })
 }

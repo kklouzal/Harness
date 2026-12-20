@@ -1,8 +1,9 @@
 import { useCallback, useLayoutEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import type { Agent, Conversation, ProviderStatus, RuntimeSettings } from './appTypes.ts'
 import type { ErrorChannel, ErrorScope, RequestGuard } from './appState.ts'
-import type { ComposerSessionState } from './composerSession.ts'
+import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
+import type { TurnEdit } from './turnEdit.ts'
 import type { PendingAttachmentWork, UnsentNavigationRequest } from './unsentWork.ts'
 import type { WorkspaceViewId } from './viewArchitecture.ts'
 
@@ -43,6 +44,8 @@ export type WorkspaceControls = Readonly<{
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>
   setQueuedTurnsByConversation: Dispatch<SetStateAction<Record<string, QueuedTurn[]>>>
   setComposerConversations: Dispatch<SetStateAction<ComposerSessionState['conversations']>>
+  setEditingQueuedTurn: Dispatch<SetStateAction<QueueEdit | null>>
+  setEditingTurn: Dispatch<SetStateAction<TurnEdit | null>>
   setComposerSkills: Dispatch<SetStateAction<NonNullable<ComposerSessionState['skills']>>>
   /** Rereads the bounded attention page (after a dismissal the server also invalidates it). */
   invalidateAttention: () => void

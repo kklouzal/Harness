@@ -178,7 +178,7 @@ try {
       const body = request.postDataJSON()
       queued.push(body)
       return route.fulfill({ status: 202, json: { disposition: 'queued', entry: { id: '5a000000-0000-4000-8000-000000000001', requestId: body.requestId,
-        runId: currentRunId, content: body.content, attachments: [], createdAt: stamp } } })
+        runId: currentRunId, content: body.content, attachments: [], createdAt: stamp, queueVersion: 'a'.repeat(64) } } })
     }
     if (pathname === `/api/conversations/${conversationId}/turns`) { turnCount++; return route.fulfill({ status: 409, json: { error: 'Unexpected automatic replay', code: 'run_active' } }) }
     if (pathname === '/api/providers/model-catalog') {
@@ -310,7 +310,7 @@ try {
   await page.locator('.queued-turn-phase').filter({ hasText: 'Failed' }).waitFor()
   assert.equal(steering.length, 1)
   // The steering request is the queued message itself: its text under its request ID, which the server turns into steering.
-  assert.deepEqual(steering[0], { content: 'one ambiguous steering request', requestId: queued[0].requestId })
+  assert.deepEqual(steering[0], { content: 'one ambiguous steering request', requestId: queued[0].requestId, expectedQueueVersion: 'a'.repeat(64) })
   assert.equal(queued.length, 1)
   runStatus = 'succeeded'; await emit(); await page.waitForTimeout(750)
   assert.equal(turnCount, 0)

@@ -143,17 +143,19 @@ function queueFixture(conversationId, activeRun) {
       const index = fixture.entries.findIndex((entry) => entry.id === entryId)
       if (entryId !== null && index < 0)
         return route.fulfill({ status: 404, json: { error: 'This queued message is no longer waiting: it was already sent, steered or deleted.', code: 'queue_entry_gone' } })
+      if (entryId !== null && new URL(request.url()).searchParams.get('expectedQueueVersion') !== fixture.entries[index].queueVersion)
+        return route.fulfill({ status: 409, json: { code: 'queue_entry_changed', error: 'The queued message changed.' } })
       if (request.method() === 'POST') {
         fixture.posts.push(body)
         let entry = fixture.entries.find((item) => item.requestId === body.requestId)
         if (!entry) {
-          entry = { id: uuid(900 + fixture.posts.length), requestId: body.requestId, runId: activeRun.id, content: body.content || 'Attached file(s) for review.',
+          entry = { id: uuid(900 + fixture.posts.length), queueVersion: 'a'.repeat(64), requestId: body.requestId, runId: activeRun.id, content: body.content || 'Attached file(s) for review.',
             attachments: (body.attachmentIds ?? []).map((id) => fixture.files.get(id)), createdAt: stamp(40 + fixture.posts.length) }
           fixture.entries = [...fixture.entries, entry]
         }
         await route.fulfill({ status: 202, json: { disposition: 'queued', entry } })
       } else if (request.method() === 'PUT') {
-        const entry = { ...fixture.entries[index], content: body.content }
+        const entry = { ...fixture.entries[index], content: body.content, queueVersion: 'b'.repeat(64) }
         fixture.entries = fixture.entries.map((item) => item.id === entryId ? entry : item)
         await route.fulfill({ status: 200, json: entry })
       } else {
@@ -3934,6 +3936,86 @@ try {
   })
 
   sections.add(async () => {
+    const { context, page, requested } = await open()
+    const originals = [0, 1].map(index => ({ id: uuid(110 + index), runId: uuid(300 + index),
+      runSequence: 0, role: 'user', conversationId: alpha, createdAt: stamp(index + 1), content: 'Original ' + index }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route =>
+      route.fulfill({ json: [...messages[alpha], ...originals] }))
+    await page.goto(origin)
+    await check('clearing a sent edit and reloading preserves the editor, replacement guard and displaced draft', async () => {
+      const box = page.locator('#message')
+      const edit = index => page.locator(`[data-transcript-key="message:${originals[index].id}"] .message-edit`)
+      await edit(0).waitFor()
+      await box.fill('My original draft')
+      await edit(0).click()
+      await box.fill('')
+      await page.waitForFunction(([key, id]) => {
+        const saved = JSON.parse(sessionStorage.getItem(key) ?? '{}')
+        return saved.sentEdit?.previousDraft === 'My original draft' && !saved.drafts[id]
+      }, [COMPOSER_SESSION_KEY, alpha])
+      await page.reload()
+      await edit(1).waitFor()
+      await page.getByText('Edit sent message', { exact: true }).waitFor()
+      assert.equal(await box.inputValue(), '')
+      await edit(1).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await box.inputValue(), '')
+      await edit(1).click()
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      assert.equal(await box.inputValue(), 'Original 1')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      assert.equal(await box.inputValue(), 'My original draft')
+      assert.equal(requested(/\/(edit-turn|turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    // An earlier tab may have saved the skill selection before learning the conversation title.
+    const storage = encodeComposerSession({ drafts: {}, queues: {}, conversations: {},
+      skills: { [alpha]: [{ id: uuid(343), title: 'Only attachment', origin: 'user' }] } })
+    const { context, page, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, storage]] })
+    await page.goto(origin)
+    await check('an unsent skill alone keeps its conversation across agent changes and can be removed without sending', async () => {
+      await page.getByRole('button', { name: 'Remove skill Only attachment' }).waitFor()
+      await page.locator('#chat-agent').selectOption(agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+      const work = page.getByRole('navigation', { name: 'Unsent work in other conversations' })
+      await work.getByRole('button', { name: /Alpha conversation · Draft/ }).waitFor()
+      assert.doesNotMatch(await work.innerText(), /Only attachment/)
+      await work.getByRole('button', { name: 'Remove local unsent work for Alpha conversation' }).click()
+      await work.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      await work.waitFor({ state: 'detached' })
+      await page.waitForFunction(([key, id]) => !JSON.parse(sessionStorage.getItem(key)).skills?.[id], [COMPOSER_SESSION_KEY, alpha])
+      assert.equal(requested(/\/(turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const deleted = uuid(338)
+    const storage = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'review', phase: 'failed', content: 'Review this' }] },
+      conversations: { [deleted]: { agentId: agentA, title: 'Gone chat' } },
+      sentEdit: { conversationId: deleted, runId: uuid(339), messageId: uuid(340), requestId: uuid(341),
+        createdAt: stamp(1), hiddenTurns: 1, attachments: 0, coding: false, previousDraft: 'Do not revive',
+        previousSkills: [{ id: uuid(342), title: 'Owned skill', origin: 'user' }] } })
+    const { context, page } = await open({ storage: [[COMPOSER_SESSION_KEY, storage]] })
+    await page.goto(origin)
+    await check('removing a blank orphaned sent edit releases its ownership of the editor', async () => {
+      await page.getByRole('button', { name: 'Remove orphaned unsent work for Gone chat' }).click()
+      await page.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      await page.waitForFunction(key => JSON.parse(sessionStorage.getItem(key) ?? '{}').sentEdit === null, COMPOSER_SESSION_KEY)
+      await page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await page.getByText('Edit queued message', { exact: true }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Review this')
+      const serialized = await page.evaluate(key => sessionStorage.getItem(key), COMPOSER_SESSION_KEY)
+      assert.doesNotMatch(serialized, /Do not revive|Owned skill/)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
     // A restored selection with a turn this tab still held (a queue kept in sessionStorage, as before the server
     // queue): nothing is sent before that conversation's runs are observed; then, with a run running, the turn goes
     // to the server's queue instead of waiting in the tab, and the tab keeps no copy.
@@ -4056,30 +4138,66 @@ try {
       assert.deepEqual((JSON.parse(await first.page.evaluate((key) => sessionStorage.getItem(key), COMPOSER_SESSION_KEY) ?? '{}').queues ?? {})[alpha] ?? [], [])
       // What Queue does, and how Steer differs, is said beside the list in both tabs.
       for (const tab of [first, second]) {
-        const note = await tab.page.locator('.queue-explanation').textContent()
+        const explanation = tab.page.locator('.queue-explanation')
+        const summary = explanation.locator('summary')
+        assert.match(await summary.innerText(), /Stop keeps the queue/)
+        await summary.click()
+        const note = await explanation.innerText()
         assert.match(note, /sent one at a time, each as its own turn, when this work has finished, even if this page is closed/)
         assert.match(note, /Stop ends the current run and leaves the queue in place/)
         const stop = tab.page.getByRole('button', { name: 'Stop', exact: true })
         assert.match(await stop.getAttribute('title'), /The next queued message follows/)
         assert.equal(await stop.getAttribute('aria-describedby'), 'queue-explanation')
         assert.match(note, /Steer puts the first one into the running work now instead/)
+        await summary.click()
         assert.match(await tab.page.getByRole('button', { name: 'Steer active run with first queued turn' }).getAttribute('title'), /instead of leaving it queued for a turn of its own/)
       }
     })
 
     await check('the other tab edits a queued message in place and the first tab shows the new text', async () => {
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await first.page.locator('#message').fill('This edit must survive the other tab')
       await second.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
       assert.equal(await second.page.locator('#message').inputValue(), 'Then run the tests')
       await second.page.getByText('Editing queued message 1; saving keeps its queue position.').waitFor()
       assert.equal(await second.page.evaluate(() => document.activeElement?.id), 'message')
       await second.page.locator('#message').fill('Then run the tests and the linter')
-      await second.page.getByRole('button', { name: 'Update', exact: true }).click()
+      const release = second.gate(/\/queue\/[^/]+$/)
+      try {
+        await second.page.getByRole('button', { name: 'Update', exact: true }).click()
+        await second.page.getByText('Saving queued message…').waitFor()
+        assert.equal(await second.page.getByRole('button', { name: 'Cancel edit' }).isDisabled(), true)
+        assert.equal(await second.page.locator('#message').isEditable(), false)
+        await second.page.locator('#message').press('Enter')
+        assert.equal(mutations(second).length, 1)
+      } finally { release() }
       await rows(first).filter({ hasText: '1. Then run the tests and the linter' }).waitFor()
       await rows(second).filter({ hasText: '1. Then run the tests and the linter' }).filter({ hasText: 'Waiting' }).waitFor()
       assert.deepEqual(mutations(second), [`PUT queue/${server.entries[0].id}`])
       assert.equal(await second.page.locator('#message').inputValue(), '')
       assert.equal(await second.page.getByText('Editing queued message').count(), 0)
       assert.equal(server.entries.length, 1)
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      const originalViewport = first.page.viewportSize()
+      await first.page.setViewportSize({ width: 320, height: 568 })
+      const conflict = first.page.locator('.queue-edit-banner')
+      assert.ok(await conflict.evaluate(row => row.scrollWidth <= row.clientWidth), 'actions fit the narrow edit banner')
+      await conflict.locator('summary').click()
+      await conflict.getByText('Then run the tests and the linter', { exact: true }).waitFor()
+      await conflict.locator('summary').click()
+      assert.equal(await first.page.locator('#message').inputValue(), 'This edit must survive the other tab')
+      await first.page.setViewportSize(originalViewport)
+      assert.equal(await first.page.getByRole('button', { name: 'Update', exact: true }).isDisabled(), true)
+      await first.page.locator('#message').press('Enter')
+      assert.deepEqual(mutations(first), ['POST queue'])
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      const keep = first.page.getByRole('button', { name: 'Keep editing' })
+      await keep.waitFor()
+      assert.equal(await keep.evaluate(button => button === document.activeElement), true)
+      await keep.click()
+      await first.page.getByRole('button', { name: 'Use text as draft' }).click()
+      assert.equal(await first.page.locator('#message').inputValue(), 'This edit must survive the other tab')
+      await first.page.locator('#message').fill('')
     })
 
     await check('a queued message takes its staged files with it, and the other tab deletes it with them', async () => {
@@ -4101,6 +4219,13 @@ try {
 
       const removed = server.entries[1].id
       await second.page.getByRole('button', { name: 'Delete queued turn 2' }).click()
+      const dialog = second.page.getByRole('dialog', { name: 'Delete queued message?' })
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel', exact: true }).evaluate(button => button === document.activeElement), true)
+      await second.page.keyboard.press('Escape')
+      assert.equal(server.entries.length, 2)
+      assert.equal(mutations(second).length, 1)
+      await second.page.getByRole('button', { name: 'Delete queued turn 2' }).click()
+      await dialog.getByRole('button', { name: 'Delete message', exact: true }).click()
       await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
       await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
       // The entry's deletion, then its file's removal, both by the tab that deleted it.
@@ -4131,6 +4256,7 @@ try {
       const stale = server.entries[0].id
       server.entries = []
       await second.page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+      await second.page.getByRole('button', { name: 'Delete message', exact: true }).click()
       await second.page.getByText('That queued message is no longer waiting: it was already sent, steered or deleted.').first().waitFor()
       await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
       assert.deepEqual(mutations(second).at(-1), `DELETE queue/${stale}`)
@@ -4171,6 +4297,75 @@ try {
       await server.setHold(null)
       for (const tab of [first, second]) await tab.page.getByRole('button', { name: 'Queue', exact: true }).waitFor()
       assert.deepEqual([...first.state.errors, ...second.state.errors], [])
+    })
+
+    await check('the conditional write preserves a refused edit and deletion even before the live update arrives', async () => {
+      const box = first.page.locator('#message')
+      await box.fill('Original')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await box.fill('Personal changes')
+      const other = { ...server.entries[0], content: 'Concurrent change', queueVersion: 'c'.repeat(64) }
+      server.entries = [other]
+      await first.page.getByRole('button', { name: 'Update', exact: true }).click()
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      assert.equal(await box.inputValue(), 'Personal changes')
+      assert.equal(server.entries[0].content, 'Concurrent change')
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      await first.page.getByRole('button', { name: 'Discard edit', exact: true }).click()
+      await server.publish()
+      await rows(first).filter({ hasText: 'Concurrent change' }).waitFor()
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await box.fill('Keep my edit')
+      await first.page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+      server.entries = [{ ...other, queueVersion: 'd'.repeat(64), content: 'Latest' }]
+      await first.page.getByRole('button', { name: 'Delete message', exact: true }).click()
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      assert.equal(await box.inputValue(), 'Keep my edit')
+      assert.equal(server.entries[0].content, 'Latest')
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      await first.page.getByRole('button', { name: 'Discard edit', exact: true }).click()
+      await server.publish()
+      await rows(first).filter({ hasText: 'Latest' }).waitFor()
+    })
+
+    await check('a server steer keeps its version across ambiguous replies and never resends a server-owned restart', async () => {
+      const count = server.posts.length
+      const observed = []
+      const entry = server.entries[0]
+      const payload = { requestId: entry.requestId, content: entry.content, expectedQueueVersion: entry.queueVersion }
+      await first.page.route(/\/api\/runs\/[^/]+$/, (route, request) => {
+        const runId = new URL(request.url()).pathname.split('/').at(-1)
+        return route.fulfill({ json: run(runId, alpha, 'running', 95) })
+      })
+      await first.page.route(/\/runs\/[^/]+\/steer$/, (route, request) => {
+        observed.push(request.postDataJSON())
+        if (observed.length === 1)
+          return route.fulfill({ status: 409, json: { error: 'Checking delivery.', code: 'steering_in_progress' } })
+        if (observed.length === 2) return route.fulfill({ status: 202, json: { disposition: 'restart' } })
+        if (observed.length === 3)
+          return route.fulfill({ status: 202, json: { disposition: 'restart', queueRetained: true } })
+        return route.fulfill({ status: 404, json: { error: 'The queued instruction is gone.', code: 'queue_entry_gone' } })
+      })
+      await first.page.locator('.queue-steer').click()
+      const retry = first.page.getByRole('button', { name: 'Retry queued turn 1' })
+      await retry.waitFor()
+      assert.deepEqual(observed, [payload])
+      await retry.click()
+      await first.page.locator('.composer-status-text').filter({ hasText: 'did not confirm who holds' }).waitFor()
+      assert.deepEqual(observed, [payload, payload])
+      await retry.click()
+      await first.page.locator('.queue-steer').waitFor()
+      assert.deepEqual(observed, [payload, payload, payload])
+      assert.equal(server.posts.length, count)
+      // A separate click races deletion by another device. No new instruction.
+      server.entries = []
+      await first.page.locator('.queue-steer').click()
+      await first.page.getByText('The queued instruction is gone.').first().waitFor()
+      await first.page.waitForFunction(() => !document.querySelector('.queued-turn-list li'))
+      assert.deepEqual(observed, [payload, payload, payload, payload])
+      assert.equal(server.posts.length, count)
+      assert.equal(first.requested(/\/turns$/).length, 0)
     })
 
     await check('a conversation with queued messages can be deleted: the confirmation says what is discarded and the request takes the queue along', async () => {
@@ -4683,8 +4878,33 @@ try {
       await person.locator('.message-edit').click()
       assert.equal(await page.locator('#message').inputValue(), 'Unsent edit')
       await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      const abandon = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await abandon.getByRole('button', { name: 'Keep editing' }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent edit')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      await abandon.getByRole('button', { name: 'Discard', exact: true }).click()
       assert.equal(await page.locator('#message').inputValue(), 'Unsent draft')
-      await page.locator('#message').fill('')
+      const held = Promise.withResolvers()
+      const edits = []
+      await page.route(/\/edit-turn$/, (route, request) => {
+        edits.push(request.postDataJSON())
+        return held.promise.then(() => route.fulfill({ status: 200, contentType: 'application/json', body: '{' }))
+      })
+      await person.locator('.message-edit').click()
+      const box = page.locator('#message')
+      await box.fill('Apply once')
+      try {
+        await page.getByRole('button', { name: 'Rewind & send' }).click()
+        await eventually(() => edits.length === 1)
+        assert.equal(await box.isEditable(), false)
+        assert.equal(await page.getByRole('button', { name: 'Cancel edit' }).isDisabled(), true)
+        await box.press('Enter')
+      } finally { held.resolve() }
+      await page.getByText(/The edited message was accepted/).first().waitFor()
+      assert.equal(await box.inputValue(), 'Unsent draft')
+      assert.equal(edits.length, 1)
+      await box.fill('')
       // Steering accepted in another tab (or before a reload) is shown from the state.
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: state1 })
       await page.getByText('2 steering messages (newest: “And update the docs”) reach this run after its current tool step; if the run finishes first, they become the next turn.').waitFor()

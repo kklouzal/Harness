@@ -187,7 +187,8 @@ export function candidateMessageLabel(
   hasCandidate: boolean,
   readyForCurrentDraft: boolean,
   estimate: ContextEstimate | null,
+  label = 'New user message',
 ): string {
-  if (!hasCandidate || !readyForCurrentDraft || !estimate) return 'New user message'
-  return `New user message (${estimate.candidateMessageTokens.toLocaleString()} tokens)`
+  if (!hasCandidate || !readyForCurrentDraft || !estimate) return label
+  return `${label} (${estimate.candidateMessageTokens.toLocaleString()} tokens)`
 }

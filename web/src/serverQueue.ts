@@ -10,7 +10,17 @@ import type { QueuedTurn } from './composerQueue.ts'
 // upload in flight, a failed request, an answer bound to a question, a context choice): composerQueue.ts.
 
 /** A message waiting on the server, as the live state and the queue routes give it. */
+export const isQueueVersion = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+
+export function serverQueuePath(conversationId: string, turn: QueuedTurn): string {
+  if (!turn.serverEntryId || !isQueueVersion(turn.queueVersion))
+    throw new Error('The queued message version is missing. Refresh before changing it.')
+  return `/api/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(turn.serverEntryId)}?expectedQueueVersion=${turn.queueVersion}`
+}
+
 export type ServerQueuedTurn = {
+  queueVersion: string
   id: string
   /** The sender's request ID: a replay of the same request resolves to this entry, or to the turn it became. */
   requestId: string
@@ -61,6 +71,7 @@ export function composeQueueList(
     return {
       id: entry.requestId,
       serverEntryId: entry.id,
+      queueVersion: entry.queueVersion,
       content: entry.content,
       ...(entry.attachments.length ? { attachmentIds: entry.attachments.map((attachment) => attachment.id) } : {}),
       ...(entry.skills?.length ? { skills: entry.skills } : {}),
@@ -69,6 +80,14 @@ export function composeQueueList(
     }
   })
   return [...listed, ...local.filter((turn) => !standingIn.has(turn.id))]
+}
+
+/** A delayed edit receipt may precede a newer live replacement, deletion or promotion.
+ * Never reinsert an edited entry or undo its transfer to another run. */
+export function applyQueueEdit(queue: ServerQueuedTurn[], original: QueuedTurn, saved: ServerQueuedTurn): ServerQueuedTurn[] {
+  const current = queue.find(item => item.id === original.serverEntryId)
+  if (!current || current.requestId !== original.id || current.queueVersion !== original.queueVersion) return queue
+  return queue.map(item => item === current ? { ...current, content: saved.content, queueVersion: saved.queueVersion } : item)
 }
 
 /** The queue after the server accepted, changed or removed one entry, until the next live state lists it. */
@@ -82,7 +101,14 @@ export function withServerEntry(queue: readonly ServerQueuedTurn[], entry: Serve
 export function sameServerQueue(left: readonly ServerQueuedTurn[], right: readonly ServerQueuedTurn[]): boolean {
   return left.length === right.length && left.every((entry, index) => {
     const other = right[index]!
-    return entry.id === other.id && entry.requestId === other.requestId && entry.runId === other.runId && entry.content === other.content
+    return entry.id === other.id && entry.queueVersion === other.queueVersion
+      && entry.skills?.length === other.skills?.length
+      && (entry.skills ?? []).every((skill, position) => {
+        const chip = other.skills![position]!
+        return skill.id === chip.id && skill.title === chip.title && skill.origin === chip.origin
+          && skill.attachable === chip.attachable && skill.bytes === chip.bytes
+      })
+      && entry.requestId === other.requestId && entry.runId === other.runId && entry.content === other.content
       && entry.attachments.length === other.attachments.length
       && entry.attachments.every((attachment, position) => attachment.id === other.attachments[position]!.id)
   })
@@ -96,7 +122,7 @@ export function serverQueuedAttachmentCount(queue: readonly ServerQueuedTurn[]):
 export const QUEUE_ENTRY_GONE = 'That queued message is no longer waiting: it was already sent, steered or deleted.'
 
 /** Shown with the queue while a run is active: what Queue does, and how Steer differs. */
-export const QUEUE_EXPLANATION = 'Queued messages are sent one at a time, each as its own turn, when this work has finished, even if this page is closed. Stop ends the current run and leaves the queue in place.'
+export const QUEUE_EXPLANATION = 'Messages saved on the server are sent one at a time, each as its own turn, when this work has finished, even if this page is closed. Stop ends the current run and leaves the queue in place.'
 export const STEER_EXPLANATION = 'Steer puts the first one into the running work now instead.'
 
 /** Shown with a held queue: why nothing is being sent, and what sends it. */

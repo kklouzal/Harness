@@ -295,6 +295,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         agentId,
         knownAgentConversations,
       )
+      controls.setEditingQueuedTurn(current => current && conversationIds.includes(current.conversationId) ? null : current)
+      controls.setEditingTurn(current => current && conversationIds.includes(current.conversationId) ? null : current)
       setComposerDrafts((current) => removeAgentFromComposerSession(
         { ...composerSessionRef.current, drafts: current }, agentId, knownAgentConversations,
       ).drafts)

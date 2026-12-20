@@ -179,6 +179,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Stop</strong> ends the current run. The next queued message follows. When viewing a subagent, <strong>Stop main</strong> stops the parent run.</li>
             </ul>
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
+            <p>Editing a queued message keeps its place in line. If it changes in another tab, select <strong>Review the current message</strong> to compare it with your text. <strong>Use text as draft</strong> keeps your text without sending it or moving the queued files and skills. <strong>Cancel edit</strong> leaves the queue alone.</p>
             <h4>Handle questions and pauses</h4>
             <p>When an agent asks a question or a device requests approval, look for a card in the conversation and a count on Chat. Answer or dismiss an outstanding question to let earlier queued messages proceed.</p>
             <p>When the queue is on hold and no work is running, <strong>Clear context</strong> and <strong>Compact</strong> leave the queue intact. This can also happen if a deletion stops work and then fails. Editing an earlier message puts the edit first. Deleting the conversation discards the queue after showing how many messages will be lost.</p>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AMBIGUOUS_DISPATCH_ERROR, decodeComposerSession } from './composerSession.ts'
+import { AMBIGUOUS_DISPATCH_ERROR, decodeComposerSession, encodeComposerSession, normalizeComposerSession } from './composerSession.ts'
 import {
   canDeleteConversation,
   conversationQueueDeletionNote,
@@ -81,6 +81,26 @@ test('summary exposes no message bodies and distinguishes exact, unresolved, and
     .find(({ conversationId }) => conversationId === 'draft')
   assert.equal(missing?.routeStatus, 'missing')
   assert.equal(missing?.orphan, true)
+})
+
+test('skill selections alone keep one routable draft and retire with the right agent', () => {
+  const chip = { id: '00112233-0000-4000-8000-111122223333', title: 'Private skill title', origin: 'user' as const }
+  const saved = normalizeComposerSession({
+    drafts: {}, queues: {}, conversations: {}, skills: { draft: [chip], selected: [] },
+  }, knownA)
+  const restored = decodeComposerSession(encodeComposerSession(saved))
+  assert.deepEqual(restored.conversations, { draft: { agentId: 'a', title: 'Draft current' } })
+  const summary = summarizeSessionUnsentWork(restored, null)
+  assert.equal(summary.draftCount, 1)
+  assert.equal(summary.conversationCount, 1)
+  const items = summarizeUnsentWork(restored, 'both', knownB, 'b')
+  assert.equal(items.length, 1)
+  assert.equal(items[0]?.agentId, 'a')
+  assert.equal(items[0]?.draft, true)
+  assert.equal(JSON.stringify(items).includes(chip.title), false)
+  assert.deepEqual(removeAgentFromComposerSession(restored, 'b').skills, restored.skills)
+  assert.equal(removeAgentFromComposerSession(restored, 'a').skills, undefined)
+  assert.equal(removeConversationsFromComposerSession(restored, ['draft']).skills, undefined)
 })
 
 test('safe routing requires an exact live agent and conversation reconciliation', () => {
@@ -256,4 +276,28 @@ test('leaving asks only while queued messages or unsent files would be lost', as
   const files = { agentId: 'agent', conversationId: 'a', title: 'A', fileCount: 2, byteLength: 10 }
   assert.equal(leavingLosesUnsentWork({}, files), true)
   assert.equal(leavingLosesUnsentWork({}, { ...files, fileCount: 0 }), false)
+})
+
+test('a cleared server queue edit stays routable until its own conversation is removed', () => {
+  const serverEdit = { conversationId: 'edit', original: { id: 'request', content: 'text', phase: 'pending' as const,
+    serverEntryId: 'entry', queueVersion: 'a'.repeat(64) } }
+  const session = { drafts: {}, queues: {}, conversations: { edit: { agentId: 'a', title: 'Editing' } }, serverEdit }
+  assert.equal(summarizeSessionUnsentWork(session, null).draftCount, 1)
+  assert.equal(summarizeUnsentWork(session, null)[0]?.draft, true)
+  assert.deepEqual(removeConversationsFromComposerSession(session, ['other']), session)
+  assert.equal(removeAgentFromComposerSession(session, 'a').serverEdit, undefined)
+})
+
+test('a cleared sent edit still owns the previous draft and skills until removal', () => {
+  const sentEdit = { conversationId: 'edit', messageId: 'message', requestId: 'request', runId: 'run',
+    createdAt: '2026-10-26T10:00:00Z', hiddenTurns: 1, attachments: 0, coding: false, previousDraft: 'kept',
+    previousSkills: [{ id: '10000000-0000-4000-8000-000000000001', title: 'Private', origin: 'user' as const }] }
+  const session = { drafts: {}, queues: {}, conversations: { edit: { agentId: 'a', title: 'Editing' } }, sentEdit }
+  assert.equal(summarizeSessionUnsentWork(session, null).draftCount, 1)
+  const [item] = summarizeUnsentWork(session, null)
+  assert.equal(item?.draft, true)
+  assert.doesNotMatch(JSON.stringify(item), /kept|Private/)
+  assert.deepEqual(removeConversationsFromComposerSession(session, ['elsewhere']), session)
+  assert.equal(removeConversationsFromComposerSession(session, ['edit']).sentEdit, undefined)
+  assert.equal(removeAgentFromComposerSession(session, 'a').sentEdit, undefined)
 })

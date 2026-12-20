@@ -137,6 +137,7 @@ type RuntimeInspectorProps = {
   onCancel: (job: ExecJob) => void
   onSettle?: (job: ExecJob) => void
   notice?: string | null
+  actionError?: string | null
 }
 
 export function RuntimeInspector(props: RuntimeInspectorProps) {
@@ -179,6 +180,7 @@ export function RuntimeInspectorBody({
   onCancel,
   onSettle,
   notice,
+  actionError,
 }: Omit<RuntimeInspectorProps, 'open' | 'onToggle'>) {
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const selectedRow = useRef<HTMLButtonElement>(null)
@@ -196,6 +198,7 @@ export function RuntimeInspectorBody({
   const activeInteractiveSessions = interactiveSessions.filter((session) => session.status === 'running').length
   return createElement(Fragment, null,
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
+    actionError && createElement('p', { className: 'job-inspector-error', role: 'alert' }, actionError),
     notice && createElement('p', { className: 'job-inspector-error', role: 'status' }, notice),
     createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
       createElement('h3', { id: 'interactive-sessions-heading' },
