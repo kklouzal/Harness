@@ -478,6 +478,31 @@ try {
     assert.equal(writes.length, 2)
   })
 
+  for (const chooseAnother of [false, true]) {
+    await scenario(`phone creation ${chooseAnother ? 'respects a later selection' : 'opens the new conversation ready to type'}`, 'chat', async ({ page, state, writes, holdNext, release, submit }) => {
+      await page.locator('#message').waitFor()
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      const pending = holdNext()
+      await submit(page.locator('.rail-new-conversation'))
+      await pending.admitted
+      const other = 'Other conversation'
+      if (chooseAnother) {
+        await page.getByRole('complementary', { name: 'Conversations' }).getByRole('button', { name: other, exact: true }).click()
+        await page.getByRole('heading', { name: other, exact: true }).waitFor()
+        await page.locator('#message').fill('Keep this draft')
+      }
+      await release(pending)
+      await page.waitForFunction(() => !document.querySelector('.rail-new-conversation')?.disabled)
+      await page.getByRole('heading', { name: chooseAnother ? other : 'New conversation', exact: true }).waitFor()
+      if (!chooseAnother) await page.waitForFunction(() => document.activeElement?.id === 'message')
+      assert.equal(await page.locator('#message').isVisible(), true)
+      assert.equal(await page.locator('#message').inputValue(), chooseAnother ? 'Keep this draft' : '')
+      assert.deepEqual(state.createdConversations.map(conversation => conversation.id), [ids.newConversation])
+      assert.equal(writes.length, 1)
+    })
+  }
+
   await scenario('acknowledged conversation creation consumes its title without duplicate POST or stale navigation', 'chat', async ({ page, state, writes, holdNext, release, submit }) => {
     await page.getByText('New conversation', { exact: true }).click()
     const title = page.locator('.create-form input')

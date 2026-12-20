@@ -5,6 +5,7 @@ import { scopedStorage } from './accountStorage.ts'
 import {
   lazy,
   memo,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -243,6 +244,7 @@ const INVALID_SNAPSHOT_BACKOFF_MS = 2_000
 export type ChatWorkspaceHandle = {
   reloadConversation(): void
   providerEdited(providerId: string): void
+  revealConversation(focusComposerFor?: string): void
   resetConversationState(): void
   /** Shows a subagent child inside its parent, the conversation being (or about to be) selected. */
   showSubagent(parentConversationId: string, conversationId: string): void
@@ -612,6 +614,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The listed or looked-up child when known; a navigation to a child knows only its conversation.
   const [viewedSubagent, setViewedSubagent] = useState<{ parentConversationId: string; conversationId: string; subagent: Subagent | null } | null>(null)
   const [codingDialog, setCodingDialog] = useState<CodingDialog | null>(null)
+  // Leaving Chat unmounts these forms after the shell's discard check. Returning
+  // must not resurrect an empty form or let an earlier save close a new one.
+  if (!active && codingDialog) setCodingDialog(null)
+  const closeCodingDialog = () => setCodingDialog(current => current === codingDialog ? null : current)
   const [codingNotice, setCodingNotice] = useState<{ tone: 'success' | 'warning'; text: string; details: string[] } | null>(null)
   const [codingInspector, setCodingInspector] = useState<{ open: boolean; tab: CodingInspectorTab }>(() => ({
     open: typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 1101px)').matches, tab: 'changes' }))
@@ -2003,7 +2009,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   /** Opens a conversation the server just created unless the user navigated since requesting it. */
-  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Conversation) {
+  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Pick<Conversation, 'agentId' | 'id'>) {
     const navigation = createdConversationNavigation(
       request,
       selectedAgentIdRef.current,
@@ -2015,6 +2021,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       generation: ++unsentNavigationGenerationRef.current,
       agentId: navigation.agentId,
       conversationId: navigation.conversationId,
+      focusComposer: true,
     }
     if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
     else setSelectedAgentId(navigation.agentId)
@@ -3511,10 +3518,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableDiscardPendingAttachments = useStableCallback((conversationId: string) => {
     if (pendingAttachmentBatchRef.current?.conversationId === conversationId) discardAttachmentBatch()
   })
+  // A phone can still be showing the list after a palette selection, a
+  // notification or a successful New conversation. The directory owner
+  // confirms which selection won before calling this handoff.
+  const [contentRevision, setContentRevision] = useState(0)
+  const focusComposerFor = useRef<string | null>(null)
+  const revealConversation = useCallback((createdId?: string) => {
+    focusComposerFor.current = createdId ?? null
+    setContentRevision(value => value + 1)
+  }, [])
+  useLayoutEffect(() => {
+    const created = focusComposerFor.current
+    if (!created) return
+    focusComposerFor.current = null
+    if (!active || selectedConversationId !== created) return
+    const focused = document.activeElement
+    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch'))
+      document.getElementById('message')?.focus()
+  }, [active, contentRevision, selectedConversationId])
+
   const stableCreateQuickConversation = useStableCallback(createQuickConversation)
   useImperativeHandle(ref, () => ({
     reloadConversation: stableReloadConversation,
     providerEdited,
+    revealConversation,
     resetConversationState: stableResetConversationState,
     confirmConversationDirectory: stableConfirmConversationDirectory,
     conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
@@ -3525,7 +3552,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
     newConversation: stableCreateQuickConversation,
     channelChatterChanged: (change: ChatterChange) => chatterSignals.emit(change),
-  }), [chatterSignals, stableCreateQuickConversation, stableReloadConversation, providerEdited, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
+  }), [chatterSignals, stableCreateQuickConversation, stableReloadConversation, providerEdited, revealConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3589,15 +3616,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       selectConversation(conversation.conversationId)
     else openChannelConversation(conversation.agentId, conversation.conversationId)
   })
-  const [codingContentRevision, setCodingContentRevision] = useState(0)
-  const codingConversationCreated = useStableCallback((result: CodingConversationCreated) => {
-    codingProjects.reloadConversations(result.conversation.projectId)
-    // On phones the rail stays shown under a dialog it opened; the new conversation is the content.
-    setCodingContentRevision(value => value + 1)
+  const codingConversationCreated = useStableCallback((
+    owner: Extract<CodingDialog, { kind: 'new-conversation' }>,
+    request: { agentId: string; explicitNavigationGeneration: number },
+    result: CodingConversationCreated | null,
+  ) => {
+    // The project still gained a branch even if the user went elsewhere while the POST was in flight.
+    codingProjects.reloadConversations(owner.project.id)
+    if (!result) {
+      setChannelError('mutation', `The conversation was created, but its details could not be confirmed. Check the conversation list in “${owner.project.name}” before creating another.`)
+      return
+    }
+    if (owner !== codingDialog || !active || request.explicitNavigationGeneration !== explicitNavigationGenerationRef.current) return
     setCodingNotice(result.worktreeError ? { tone: 'warning', details: [],
       text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
-    // The new conversation is not in the agent's loaded list yet: route through a list reload.
-    openChannelConversation(result.conversation.agentId, result.conversation.conversationId)
+    openCreatedConversation(request, { id: result.conversation.conversationId, agentId: result.conversation.agentId })
   })
   const openCreateProject = useStableCallback(() => setCodingDialog({ kind: 'create-project' }))
   const openProjectSettings = useStableCallback((project: CodingProject, tab: ProjectSettingsTab = 'general') =>
@@ -3784,7 +3817,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     active ? <><WorkspaceFrame
       labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
       railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
-      contentRevision={codingContentRevision}
+      contentRevision={contentRevision}
       selectionEmpty={chatMode !== 'coding' && !selectedConversation && !loadingConversations && !loadingAgents}
       view="chat"
       rail={chatMode === 'coding' ? <LazyView label="Projects" wrap={content => <WorkspaceRail className="project-rail" labelledBy="projects-title">
@@ -4278,17 +4311,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       />}
     </WorkspaceFrame>
     {codingDialog && <LazyView label="Coding dialog">
-    {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={() => setCodingDialog(null)}
+    {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={closeCodingDialog}
       storageObserved={codingProjects.storageObserved}
       created={(result, summary) => {
         codingProjects.upsertProject(result.project)
         setRevealedProjectId(result.project.id)
         setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
       }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
-    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog agents={agents} close={() => setCodingDialog(null)}
-      created={codingConversationCreated} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
+    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog agents={agents} close={closeCodingDialog}
+      beginCreation={agentId => {
+        const request = { agentId, explicitNavigationGeneration: explicitNavigationGenerationRef.current }
+        return result => codingConversationCreated(codingDialog, request, result)
+      }}
+      defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
       project={codingDialog.project} />}
-    {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
+    {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={closeCodingDialog}
       conversations={codingProjects.conversations[settingsProject.id]} conversationsDeleted={deleted => projectConversationsDeleted(settingsProject.id, deleted)}
       reloadConversations={() => codingProjects.reloadConversations(settingsProject.id)}
       deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}

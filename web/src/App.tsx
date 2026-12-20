@@ -851,6 +851,9 @@ export function App({ session }: { session: AccountSession }) {
         } else if (target) {
           setChatMode(conversationMode(target.conversation))
           showTarget(target)
+          // A mode switch leaves the phone directory open. A direct destination
+          // reveals the conversation only after the matching list has arrived.
+          if (matchingPendingLoad && !pendingRequest.mode) chatRef.current?.revealConversation(pendingRequest.focusComposer ? target.conversation.id : undefined)
         } else if (restoredTarget) {
           showTarget(restoredTarget)
         } else if (!matchingPendingLoad || unlisted) {
@@ -885,6 +888,7 @@ export function App({ session }: { session: AccountSession }) {
     if (conversation && !navigation) return
     if (navigation) setChatMode(conversationMode(navigation.conversation))
     setSelectedConversationId(navigation?.conversation.id ?? conversationId)
+    chatRef.current?.revealConversation()
     if (navigation?.subagentConversationId) chatRef.current?.showSubagent(navigation.conversation.id, navigation.subagentConversationId)
   }
 
@@ -949,6 +953,7 @@ export function App({ session }: { session: AccountSession }) {
       const conversation = conversations.find((item) => item.id === route.conversationId)
       if (conversation) setChatMode(conversationMode(conversation))
       setSelectedConversationId(route.conversationId)
+      chatRef.current?.revealConversation()
       return
     }
     if (agentId === reconciledConversationAgentId) return

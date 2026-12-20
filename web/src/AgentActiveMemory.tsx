@@ -255,7 +255,7 @@ export function AgentActiveMemory({ agentId, agentName, override, onOverride }: 
         </>}
 
       <h4>Calibrations</h4>
-      <small>Once a week Harness samples this agent’s recent messages, has the compaction model judge the matches, and refits the thresholds so notes stay precise. Nothing leaves this server.</small>
+      <small>Once a week Harness samples recent messages and uses the configured providers to find matching notes. The compaction provider receives sample text and candidate passages to judge their relevance.</small>
       {nextCalibration && <p className="muted" role={inProgress ? 'status' : undefined}>{nextCalibration}</p>}
       {view.calibrationRequestedAt !== undefined && <div className={workspaceClasses.toolbar} ref={calibrationToolbar}>
         <button aria-describedby={`${id}-calibrate-help`} disabled={busy || !canRequestCalibration(view)} type="button"

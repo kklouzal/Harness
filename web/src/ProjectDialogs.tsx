@@ -424,12 +424,13 @@ function importSummary(result: ProjectCreated): string {
 
 // New coding conversation ----------------------------------------------------------------------
 
-export function CodingConversationDialog({ project, agents, defaultAgentId, fork, created, close }: {
+export function CodingConversationDialog({ project, agents, defaultAgentId, fork, beginCreation, close }: {
   project: CodingProject
   agents: readonly Agent[]
   defaultAgentId: string
   fork: { checkpoint: CodingCheckpoint; conversationTitle: string } | null
-  created: (result: CodingConversationCreated) => void
+  /** Bind the navigation intent at submission. A null receipt means the creation was acknowledged but unreadable. */
+  beginCreation: (agentId: string) => (result: CodingConversationCreated | null) => void
   close: () => void
 }) {
   const [title, setTitle] = useState('')
@@ -445,15 +446,26 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     let body: ReturnType<typeof codingConversationBody>
     try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null }) }
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
+    if (busy) return
     setBusy(true)
+    const created = beginCreation(body.agentId)
+    let acknowledged = false
+    let result: CodingConversationCreated | null = null
     try {
-      const result = decodeCodingConversationCreated(await api<unknown>(codingPaths.conversations(project.id), jsonRequest(body)), project.id)
-      created(result)
-      close()
+      const response = await api<unknown>(codingPaths.conversations(project.id), jsonRequest(body), () => { acknowledged = true })
+      const receipt = decodeCodingConversationCreated(response, project.id)
+      if (receipt.conversation.agentId === body.agentId && receipt.conversation.forkedFromCheckpointId === body.forkFromCheckpointId)
+        result = receipt
     } catch (failure) {
-      setError(failureText(failure, 'The conversation was not created.'))
-      setBusy(false)
+      if (!acknowledged) {
+        setError(failureText(failure, 'The conversation could not be confirmed. Check the project before trying again.'))
+        setBusy(false)
+        return
+      }
     }
+    // A 201 created a branch. Never offer to resubmit it just because its details were unreadable.
+    created(result)
+    close()
   }
   return <><Dialog busy={busy} description={`In ${project.name}`} size="small"
     onClose={() => leave(close)}

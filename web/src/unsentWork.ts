@@ -49,6 +49,8 @@ export type UnsentNavigationRequest = {
   agentId: string
   conversationId: string | null
   mode?: ChatMode
+  /** The server just created this conversation for the person to write in. */
+  focusComposer?: true
 }
 
 type UnsentConversationLoadIdentity = {

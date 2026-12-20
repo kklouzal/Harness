@@ -502,11 +502,13 @@ async function route(state, request) {
     }
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
+      if (state.holdCreation) await state.holdCreation
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
         { forkedFromCheckpointId: request.forkFromCheckpointId })
       state.projectConversations[id].unshift(value)
       state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title, id))
       state.checkpoints[created] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
+      if (state.unreadableCreation) return { status: 201, contentType: 'application/json', body: '{' }
       return json({ conversation: value, worktreeError: null }, 201)
     }
     if (tail === 'upstream' && method === 'GET') return json(upstreamView(state, id))
@@ -2605,6 +2607,48 @@ try {
       await inspector.getByText('Changes are read from the worktree on the share.', { exact: false }).waitFor()
     })
     await check('storage: no unexpected requests or page errors (offline and recovery)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // A POST is not canceled by leaving the view. It still updates its project, never a later selection or dialog.
+  for (const leave of [false, true]) sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: coding })
+    await check(leave ? 'late creation respects leaving Coding and a newer dialog' : 'an unreadable creation receipt refreshes the project without reoffering a duplicate', async () => {
+      const group = page.locator('.project-rail .project-group', { hasText: 'Harness web' })
+      const create = group.getByRole('button', { name: 'New conversation' })
+      const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
+      const url = `/api/projects/${p1}/conversations`
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await group.locator('.coding-row[aria-current="true"]', { hasText: 'Add the coding UI' }).waitFor()
+      const response = Promise.withResolvers()
+      state.holdCreation = response.promise
+      state.unreadableCreation = !leave
+      try {
+        await create.click()
+        await dialog.getByLabel('Title').fill('First branch')
+        const posted = page.waitForRequest(request => request.url().endsWith(url) && request.method() === 'POST')
+        await dialog.getByRole('button', { name: 'Create conversation' }).click()
+        await posted
+        if (leave) {
+          await page.evaluate(() => { location.hash = '#/help' })
+          await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+          await page.locator('#help-content-title').waitFor()
+          await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+          await create.click()
+          await dialog.getByLabel('Title').fill('Another branch')
+        }
+      } finally { response.resolve() }
+      await group.locator('.coding-row', { hasText: 'First branch' }).waitFor()
+      if (leave) assert.equal(await dialog.getByLabel('Title').inputValue(), 'Another branch')
+      else {
+        await dialog.waitFor({ state: 'detached' })
+        await page.getByRole('alert').filter({ hasText: 'The conversation was created, but its details could not be confirmed.' }).waitFor()
+      }
+      assert.match(await page.locator('#messages-title').innerText(), /Add the coding UI/)
+      assert.equal(state.requests.filter(r => r.method === 'POST' && r.path === url).length, 1)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
 
