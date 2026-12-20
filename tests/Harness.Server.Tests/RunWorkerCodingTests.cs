@@ -225,7 +225,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("Worker: Second user", System.Text.Encoding.UTF8.GetString(subject.Stdout).Trim());
 
                 // Plan mode: one notice frame at the input, writes refused except in the plan directory.
-                await rig.Store.SetModeAsync(fixture.UserId, fixture.ConversationId, CodingMode.Plan, null, false, token);
+                await rig.Store.SetModeAsync(fixture.UserId, fixture.ConversationId, CodingMode.Plan, null, token);
                 var planRun = await QueueRunAsync(fixture, "Plan the parser");
                 var planPath = CodingOverlay.PlanPath(fixture.ConversationId);
                 var planRequests = await RunCodingTurnAsync(fixture, rig, new ToolCallPolicyChain([new PlanModeToolPolicy()]),

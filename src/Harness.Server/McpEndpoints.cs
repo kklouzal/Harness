@@ -497,34 +497,35 @@ internal static class McpEndpoints
     }
 
     /// <summary>
-    /// The callback's page for a browser authorization refused (no Harness session, or a User's): what happened and
+    /// The callback's page for a browser without a matching session. The refusal must not imply
+    /// that a shared or a personal flow exists for this state. It explains what happened and
     /// the two ways on, the paste fallback in the session that started the sign-in or a new sign-in from this browser.
     /// Nothing ran: the flow is neither read nor used up, and the page repeats nothing from the address.
     /// </summary>
     internal static IResult CallbackRefusedPage(HttpContext context, bool signedIn) => CallbackPage(context,
         signedIn ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized,
-        signedIn ? "An Administrator must finish this sign-in" : "Not signed in to Harness",
-        "The MCP sign-in was not completed: this browser is " + (signedIn ? "signed in to Harness with an account that is not an Administrator."
-            : "not signed in to Harness.") + " Nothing was stored.",
-        "If you started the sign-in in another browser or window: copy this page’s whole address from the address bar, go back there, and under "
-            + "Settings → MCP servers → Sign-in choose “Paste the address instead”. That works until the sign-in expires, ten minutes after it was started.",
-        $"Otherwise sign in to Harness {(signedIn ? "as an Administrator " : "")}in this browser and start the sign-in again from Settings → MCP servers.");
+        signedIn ? "Return to the session that started sign-in" : "Not signed in to Harness",
+        (signedIn ? "This browser session has no matching MCP sign-in." : "Sign-in requires a Harness session.") + " Nothing was stored.",
+        "If Harness is waiting in another window, copy this page’s full address and choose “Paste the address instead” in that window. "
+            + "Keep the address private. The sign-in expires after ten minutes.",
+        signedIn ? "If that window is gone, start the sign-in again in this browser."
+            : "Otherwise sign in to Harness in this browser and start the sign-in again.",
+        "For your own sign-in, open Account → MCP servers. An Administrator manages shared sign-ins under Settings → MCP servers.");
 
     // Every callback page: no scripts, never cached, and no referrer (the address carries the authorization response).
     private static IResult CallbackPage(HttpContext context, int status, string title, string message, params ReadOnlySpan<string> steps)
     {
         context.Response.Headers.CacheControl = "no-store";
         context.Response.Headers["Referrer-Policy"] = "no-referrer";
-        context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+        // Self-contained like the session refusal page. The web proxy also blocks inline styles.
+        context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'";
         var encoder = System.Text.Encodings.Web.HtmlEncoder.Default;
         var list = new StringBuilder();
         foreach (var step in steps) list.Append("<li>").Append(encoder.Encode(step)).Append("</li>");
         var html = $$$"""
             <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>{{{encoder.Encode(title)}}} · Harness</title>
-            <style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem;color:#1d2330;background:#fff}
-            li{margin:.5rem 0}@media (prefers-color-scheme:dark){body{color:#e6e9ef;background:#14171d}a{color:#8ab4ff}}</style></head>
-            <body><h1>{{{encoder.Encode(title)}}}</h1><p>{{{encoder.Encode(message)}}}</p>{{{(list.Length > 0 ? $"<ul>{list}</ul>" : "")}}}<p><a href="/">{{{(status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Back to Harness")}}}</a></p></body></html>
+            <meta name="color-scheme" content="light dark"><title>{{{encoder.Encode(title)}}} · Harness</title></head>
+            <body><main><h1>{{{encoder.Encode(title)}}}</h1><p>{{{encoder.Encode(message)}}}</p>{{{(list.Length > 0 ? $"<ul>{list}</ul>" : "")}}}<p><a href="/">{{{(status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Back to Harness")}}}</a></p></main></body></html>
             """;
         return Results.Content(html, "text/html; charset=utf-8", Encoding.UTF8, status);
     }

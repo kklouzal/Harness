@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { captureEditRevision, latestRequestGuard } from './appState.ts'
 import {
-  acknowledgedCronJobPath, cronAgentRequestIsCurrent, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, localDateTimeInputValue,
+  acknowledgedCronJobPath, cronAgentRequestIsCurrent, cronJobIsActive, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, localDateTimeInputValue,
   mergeCronJobSnapshot, validateCronNextRun,
 } from './cronJobs.ts'
 import { AcknowledgedResponseError, ApiError, type ApiResponseAcknowledgement } from './appApi.ts'
@@ -19,14 +19,14 @@ assert.ok(start >= 0 && end > start && editStart >= 0 && editEnd > editStart)
 const names = [
   'agent', 'saving', 'unconfirmedWrite', 'formMode', 'editRevision', 'formError', 'selection', 'promptError',
   'cadenceError', 'maximumDurationError', 'selectionErrorTarget', 'prompt', 'cadence',
-  'maximumDuration', 'isolated', 'oneShot', 'nodeId', 'selectedJob', 'nodeWriteField', 'mutatingJobId', 'request',
+  'maximumDuration', 'isolated', 'oneShot', 'nodeId', 'selectedJob', 'cronJobIsActive', 'nodeWriteField', 'mutation', 'request',
   'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef', 'draftGenerationRef',
   'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog', 'jobsRef',
   'durationSeconds', 'durationParts', 'cronAgentRequestIsCurrent', 'jsonRequest',
   'AcknowledgedResponseError', 'acknowledgedCronJobPath', 'decodeCronJob', 'decodeCronJobs', 'mergeCronJobSnapshot',
   'captureEditRevision', 'latestRequestGuard', 'window', 'document',
   'setSaving', 'setUnconfirmedWrite', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading',
-  'setMutatingJobId', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
+  'setMutation', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
   'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setNodeId', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
   'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryJobId',
@@ -34,7 +34,12 @@ const names = [
   'calendar', 'calendarError', 'scheduleKind', 'localTime', 'weekdays', 'destination',
   'setScheduleKind', 'setLocalTime', 'setWeekdays', 'setDestination', 'CRON_WEEKDAYS', 'destinationOf', 'destinationBinding',
 ]
+const busy = source.match(/^  const busy = .+$/m)
+const defaultCadence = source.match(/^const DEFAULT_CADENCE_SECONDS = .+$/m)
+assert.ok(busy && defaultCadence)
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
+${defaultCadence[0]}
+${busy[0]}
 ${source.slice(editStart, editEnd)}
 ${source.slice(start, end)}
 return { save, cancel, remove, refreshJobs, runNow, setPaused };
@@ -67,7 +72,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
   }
   const state: Record<string, any> = {
     saving: false, unconfirmedWrite: false, error: null, notice: null, jobs: mode === 'edit' ? [job(selected)] : [],
-    loadError: null, loading: false, mutatingJobId: null,
+    loadError: null, loading: false, mutation: null,
     selectedJobId: mode === 'edit' ? selected : null, formMode: mode,
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
@@ -83,7 +88,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
       item.deliveryBinding ? `binding:${item.deliveryBinding.id}` : item.deliverToOrigin ? 'origin' : 'none',
     destinationBinding: (value: string) => value.startsWith('binding:') ? value.slice('binding:'.length) : null,
     validateCronNextRun, localDateTimeInputValue,
-    selectedJob: mode === 'edit' ? job(selected) : null, nodeWriteField,
+    selectedJob: mode === 'edit' ? job(selected) : null, cronJobIsActive, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
     AcknowledgedResponseError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
     jsonRequest: (body: unknown, method: string) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -197,7 +202,7 @@ test('cron delete: confirmed removal survives a failed refresh', async () => {
   assert.match(f.state.notice, /deleted/)
   assert.match(f.state.loadError, /deleted.*could not be refreshed/)
   assert.equal(f.state.error, null)
-  assert.equal(f.state.mutatingJobId, null)
+  assert.equal(f.state.mutation, null)
 })
 
 test('cron delete: removing another row does not close the current editor', async () => {
@@ -455,12 +460,15 @@ test('cron next run: sent as an instant only after the user changed the field; R
     mergeCronJobSnapshot, request: (path: string, init?: RequestInit) => new Promise((resolve, reject) => {
       run.pending.push({ path, init, acknowledgement: { status: 204, location: null }, resolve, reject })
     }),
-    ...Object.fromEntries(['setMutatingJobId', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading'].map((name) => [name, (value: unknown) => {
+    ...Object.fromEntries(['setMutation', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading'].map((name) => [name, (value: unknown) => {
       const key = name[3].toLowerCase() + name.slice(4)
       run.state[key] = typeof value === 'function' ? (value as (current: unknown) => unknown)(run.state[key]) : value
     }])) }) as unknown as { runNow(job: Record<string, unknown>): Promise<void> }
   const requested = handlers.runNow(job('job-a'))
-  assert.deepEqual([run.pending[0].path, run.pending[0].init?.method, run.state.mutatingJobId], ['/api/cron-jobs/job-a/run', 'POST', 'job-a'])
+  assert.deepEqual([run.pending[0].path, run.pending[0].init?.method, run.state.mutation], ['/api/cron-jobs/job-a/run', 'POST', { jobId: 'job-a', action: 'run' }])
+  await run.render().save({ preventDefault() {} })
+  await run.render().remove(job('job-a'))
+  assert.equal(run.pending.length, 1, 'a requested run blocks both Save and Delete while held')
   run.pending[0].resolve(undefined)
   await flush()
   assert.equal(run.state.notice, 'Run requested. It starts within a few seconds; the schedule is unchanged.')
@@ -468,7 +476,7 @@ test('cron next run: sent as an instant only after the user changed the field; R
   assert.equal(run.pending[1].path, '/api/agents/agent-a/cron-jobs')
   run.pending[1].resolve([{ ...job('job-a'), pending: true }])
   await requested
-  assert.deepEqual([run.state.jobs[0].pending, run.state.mutatingJobId, run.state.error], [true, null, null])
+  assert.deepEqual([run.state.jobs[0].pending, run.state.mutation, run.state.error], [true, null, null])
 })
 
 test('a calendar schedule is sent as a time of day and weekdays, without a chosen next run; the destination as chosen', async () => {
@@ -483,14 +491,18 @@ test('a calendar schedule is sent as a time of day and weekdays, without a chose
   const channelBody = JSON.parse(String(channel.pending[0]!.init!.body))
   assert.deepEqual([channelBody.deliveryBindingId, 'deliverToOrigin' in channelBody], ['0b5c1c3e-7a51-4c35-9b8f-2d9c6f1e4a10', false])
 
+  const newCalendar = fixture('create')
+  void create({ ...calendarEnv(newCalendar), calendar: true, scheduleKind: 'calendar', cadence: durationParts(0) })
+    .save({ preventDefault() {} })
+  assert.equal(JSON.parse(String(newCalendar.pending[0]!.init!.body)).intervalSeconds, 86_400)
+
   const calendar = fixture('edit')
   // The user had also typed a next run before switching to a time of day: it is not sent.
-  const handlers = calendar.render()
   void create({ ...calendarEnv(calendar), calendar: true, scheduleKind: 'calendar', localTime: '18:30', weekdays: 96, destination: 'origin',
     nextRun: '2099-01-01T09:00', nextRunEdited: true, selectedJob: { ...job('job-a'), origin: { kind: 'conversation', title: 'Planning', available: true } } })
     .save({ preventDefault() {} })
-  void handlers
   const body = JSON.parse(String(calendar.pending[0]!.init!.body))
+  assert.equal(body.intervalSeconds, job('job-a').intervalSeconds)
   assert.deepEqual([body.schedule, body.localTime, body.weekdays, body.deliverToOrigin, body.deliveryBindingId, 'nextRunAt' in body],
     ['calendar', '18:30', 96, true, null, false])
 
@@ -514,7 +526,7 @@ test('pause and resume post to the job and re-read the list; a refusal is shown 
   await pausing
   assert.match(view.state.notice, /^Job paused\./)
   assert.equal(view.state.jobs[0].pausedAt, '2026-11-11T12:00:00Z')
-  assert.equal(view.state.mutatingJobId, null)
+  assert.equal(view.state.mutation, null)
 
   const refused = fixture('edit')
   const resuming = refused.handlers.setPaused(job('job-a'), false)

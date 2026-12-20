@@ -117,9 +117,10 @@ export const ConversationRail = memo(function ConversationRail({
       <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
       {selectedAgent && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversation ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
       {selectedAgent && !providerNeeded && !directoryUnavailable && <div className="conversation-start">
-        <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={loadingConversations || creatingConversation || selectedAgentMutating}
+        <button className="rail-new-conversation" disabled={loadingConversations || creatingConversation || selectedAgentMutating}
           onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
-          <Icon name="plus" /><span>New conversation</span><span aria-hidden="true" className="compact-new-chat">New chat</span>
+          <Icon name="plus" /><span>New conversation</span><span className="compact-new-chat">New chat</span>
+          <span className="visually-hidden"> with {selectedAgent.name}</span>
         </button>
         <details className="conversation-controls">
           <summary aria-label="New conversation options" title="Choose an agent and optional title">

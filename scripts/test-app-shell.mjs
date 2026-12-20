@@ -2780,7 +2780,6 @@ try {
       await model.waitFor()
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
-      // Replace only await model.selectOption('secondary-model'); await savedModel (keep savedModel declaration and subsequent value check).
       const holdSelection = gate(/\/provider-selection$/)
       const submissionCount = () => state.requests.filter(request => /\/(turns|edit-turn|queue)$/.test(request.path) && request.method === 'POST').length
       const sentBefore = submissionCount()
@@ -4724,6 +4723,52 @@ try {
       await page.getByRole('alert').filter({ hasText: 'Live updates returned invalid responses and were stopped' }).waitFor()
       assert.equal(await sourcesFor(), initial + 4)
       assert.equal(await page.getByRole('button', { name: 'Reload conversation' }).count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+  for (const earlier of [false, true]) sections.add(async () => {
+    const { context, page, state, gate } = await open({ channels: channelFixture(),
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    const question = toolRow(702, 8, {
+      status: 'succeeded', providerToolName: 'ask_user', command: null, stdout: '', exitCode: null,
+      question: { id: uuid(702).replaceAll('-', ''), prompt: 'Choose a route', allowCustomResponse: true, allowMultiple: false,
+        choices: [{ id: 'a', label: 'Route A', description: null }, { id: 'b', label: 'Route B', description: null }] },
+    })
+    await page.route(url => url.pathname === '/api/notifications/state/v2', route => route.fulfill({
+      json: attentionPage(new URL(route.request().url()), [{ conversationId: alpha, agentId: agentA, runId: question.runId,
+        executionId: question.id, conversationTitle: 'Alpha conversation', agentName: 'Alpha agent', createdAt: stamp(8), reminderDueAt: stamp(28) }]),
+    }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/pending-question`, route => route.fulfill({ json: { question } }))
+    if (!earlier) {
+      await page.route(url => url.pathname === `/api/conversations/${alpha}/tool-executions`,
+        route => route.fulfill({ json: [listedTool(question)] }))
+      await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route => route.fulfill({
+        json: [...messages[alpha], { ...messages[alpha].at(-1), id: uuid(107), runId: question.runId,
+          runSequence: question.runSequence + 1, createdAt: stamp(9), content: question.question.prompt }],
+      }))
+    }
+    await page.goto(origin)
+    await check(`a held model selection blocks the ${earlier ? 'earlier' : 'transcript'} question without losing its draft`, async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
+      const submit = card.getByRole('button', { name: 'Submit response' })
+      const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
+      await typed.fill('Keep these directions')
+      assert.equal(await card.evaluate(el => Boolean(el.closest('.earlier-question'))), earlier)
+      const release = gate(/\/provider-selection$/)
+      try {
+        await page.locator('#conversation-model').selectOption('secondary-model')
+        await card.getByText('Waiting for conversation settings…').waitFor()
+        for (const control of [typed, card.getByRole('radio', { name: 'Route A' }), submit, dismiss])
+          assert.equal(await control.isDisabled(), true)
+        await card.locator('form').evaluate(form => form.requestSubmit())
+      } finally { release() }
+      await card.getByText('Awaiting your response').waitFor()
+      assert.equal(await typed.inputValue(), 'Keep these directions')
+      for (const control of [typed, submit, dismiss]) assert.equal(await control.isEnabled(), true)
+      assert.deepEqual(state.requests.filter(item => item.method === 'DELETE' ||
+        item.method === 'POST' && /\/(turns|queue)$/.test(item.path)), [])
       assert.deepEqual(state.errors, [])
     })
     await context.close()

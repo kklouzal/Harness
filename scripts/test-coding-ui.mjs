@@ -1182,6 +1182,11 @@ try {
       await shot('desktop-rail-activity')
     })
     await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
+      const bar = page.locator('.coding-bar')
+      const plan = bar.getByRole('button', { name: 'Plan', exact: true })
+      await plan.click()
+      const stopJobs = bar.getByRole('button', { name: 'Cancel 1 job and switch' })
+      await stopJobs.waitFor()
       const before = listReads()
       state.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
         content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
@@ -1194,6 +1199,14 @@ try {
       for (let attempt = 0; attempt < 50 && listReads() === before; attempt++) await page.waitForTimeout(50)
       await page.waitForTimeout(300)
       assert.equal(listReads(), before + 1, 'the run start re-reads the project rows once, with no polling')
+      assert.equal(await plan.isDisabled(), true)
+      assert.equal(await stopJobs.count(), 0, 'a new turn withdraws the previous cancellation offer')
+      state.transcripts[c1].runs[0] = { ...state.transcripts[c1].runs[0], status: 'succeeded', completedAt: stamp(12) }
+      await emitState(c1, agentA)
+      await page.waitForFunction(() => !document.querySelector('.coding-bar .mode-toggle button')?.disabled)
+      assert.equal(await stopJobs.count(), 0)
+      assert.equal(state.bodies.some(item => item.path.endsWith('/coding/mode') && item.body.cancelRunning), false)
+
     })
     await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1552,7 +1565,7 @@ try {
       await notice.getByRole('button', { name: 'Cancel 1 job and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       const modes = state.bodies.filter(item => item.path === `/api/conversations/${c1}/coding/mode`).map(item => item.body)
-      assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true }])
+      assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true, expectedRunningJobs: [job], expectedOpenTerminals: [] }])
       assert.equal(await bar.getByRole('button', { name: 'Plan', exact: true }).getAttribute('aria-pressed'), 'true')
       assert.equal(await bar.getByRole('alert').count(), 0)
       // Plan mode changes no files: the sync says so instead of being refused.
@@ -1871,6 +1884,46 @@ try {
     await context.close()
   })
 
+  // An early live Build update removes the special action while its PUT is still in flight.
+  // The ordinary reply controls must stay blocked. A later Plan update supersedes the PUT.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 },
+      setup: value => planQuestion(value, c2, agentB) })
+    await emitState(c2, agentB)
+    await check('a superseded Build receipt cannot approve the plan or re-enable the question early', async () => {
+      const path = `/api/conversations/${c2}/coding/mode`
+      const hold = Promise.withResolvers()
+      let writes = 0
+      await page.route(url => url.pathname === path, async route => {
+        writes++
+        await hold.promise
+        await route.fulfill({ json: { mode: 'build', revision: 3 } })
+      })
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const approve = card.getByRole('button', { name: 'Switch to Build and approve' })
+      const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
+      try {
+        await Promise.all([page.waitForRequest(r => new URL(r.url()).pathname === path), approve.click()])
+        state.modes[c2] = { mode: 'build', revision: 3 }
+        await emitState(c2, agentB)
+        await page.locator('.coding-bar[data-mode=build]').waitFor()
+        assert.equal(await approve.count(), 0)
+        assert.equal(await dismiss.isDisabled(), true)
+        assert.equal(await card.getByRole('radio', { name: 'Keep planning' }).isDisabled(), true)
+        state.modes[c2] = { mode: 'plan', revision: 4 }
+        await emitState(c2, agentB)
+        await page.locator('.coding-bar[data-mode=plan]').waitFor()
+        assert.equal(await dismiss.isDisabled(), true)
+      } finally { hold.resolve() }
+      await page.getByRole('alert').filter({ hasText: 'The mode change could not be verified.' }).waitFor()
+      assert.equal(await dismiss.isEnabled(), true)
+      assert.equal(writes, 1)
+      assert.equal(state.bodies.some(item => item.path.endsWith('/turns')), false)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
@@ -1915,6 +1968,11 @@ try {
       await page.waitForFunction(() => document.activeElement?.matches('.ask-user-custom textarea'))
       assert.equal(await typed.inputValue(), 'Please explain the final step.')
       assert.equal(await choice.isChecked(), false)
+      await card.getByRole('button', { name: 'Switch to Build and approve', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirm approval', exact: true }).waitFor()
+      await card.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await page.locator('.coding-bar').getAttribute('data-mode'), 'plan')
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
       await card.getByRole('button', { name: 'Dismiss', exact: true }).click()
       await card.getByRole('button', { name: 'Confirm dismissal' }).waitFor()
       await card.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -2199,11 +2257,15 @@ try {
       await bar.getByRole('button', { name: 'Plan', exact: true }).click()
       const notice = bar.getByRole('alert')
       await notice.getByText('1 terminal is open with write access.', { exact: false }).waitFor()
+      const confirmedTerminal = state.terminals[c1][0].id
       await shot('desktop-plan-refusal-terminal')
       await notice.getByRole('button', { name: 'Close 1 terminal and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       await emitState(c1, agentA)
       await inspector.getByText('Plan mode: new terminals have a read-only worktree.').waitFor()
+      const confirmation = state.bodies.filter(item => item.path.endsWith('/coding/mode')).at(-1).body
+      assert.deepEqual(confirmation.expectedRunningJobs, [])
+      assert.deepEqual(confirmation.expectedOpenTerminals, [confirmedTerminal])
       await inspector.getByRole('button', { name: 'New terminal' }).click()
       await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
       const planTerminal = state.terminals[c1][0]
@@ -3381,6 +3443,13 @@ try {
     await check('subagents forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  const historyHasRoom = async page => {
+    const space = await page.locator('[data-view="chat"] .messages').evaluate(el => {
+      const style = getComputedStyle(el)
+      return el.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+    })
+    assert.ok(space > 0, 'coding notices must leave space inside the transcript padding')
+  }
   for (const width of [390, 320]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
@@ -3396,7 +3465,14 @@ try {
       await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
       await bar.locator('.sync-notice').getByText(/2 files conflict with the latest main\. Nothing was changed\./).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await historyHasRoom(page)
+      const files = bar.getByRole('list', { name: 'Conflicting files' })
+      const summary = bar.locator('.sync-notice summary')
+      assert.equal(await files.count(), 0)
       await shot(`phone-${width}-sync-conflicts`)
+      await summary.click()
+      assert.deepEqual(await files.locator('li').allTextContents(), state.syncConflicts[c1])
+      await summary.click()
       await bar.locator('.sync-notice').getByRole('button', { name: 'Dismiss' }).click()
       await bar.locator('.sync-notice').waitFor({ state: 'detached' })
     })
@@ -3415,6 +3491,13 @@ try {
       const inspector = page.locator('.coding-inspector.open')
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByText('Coder: Wire the inspector panes').waitFor()
+      const names = await inspector.locator('.coding-inspector-tabs .coding-tab-label').evaluateAll(labels => labels.map(label => {
+        const rect = label.getBoundingClientRect()
+        const tab = label.closest('[role="tab"]').getBoundingClientRect()
+        return rect.width >= label.scrollWidth - 1 && rect.left >= tab.left && rect.right <= tab.right
+          && rect.left >= 0 && rect.right <= innerWidth && rect.height > 1 ? label.textContent : null
+      }))
+      assert.deepEqual(names, ['Changes', 'Checkpoints', 'Files', 'Problems', 'Terminal', 'Runtime'], 'every pane is named on touch screens')
       assert.equal(await page.locator('[data-view="chat"] > .workspace-content').isVisible(), false, 'the inspector replaces the conversation')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await inspector.getByLabel('Milestone name').fill('Snapshot before parser changes')
@@ -3430,6 +3513,14 @@ try {
       await inspector.getByRole('tab', { name: /^Problems/ }).click()
       await inspector.getByRole('list', { name: 'Problems in src/big.py' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      const filters = inspector.getByRole('group', { name: 'Show', exact: true }).getByRole('button')
+      assert.deepEqual(await filters.allTextContents(), ['All', 'Errors & warnings', 'Errors'])
+      assert.deepEqual(await filters.evaluateAll(buttons => buttons.filter(button => {
+        const text = document.createRange()
+        text.selectNodeContents(button)
+        const label = text.getBoundingClientRect(), box = button.getBoundingClientRect()
+        return label.left < box.left || label.right > box.right || label.top < box.top || label.bottom > box.bottom
+      }).map(button => button.textContent)), [], 'the text of every severity choice is readable')
       await shot(`phone-${width}-problems`)
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       assert.equal(await inspector.getByLabel('Milestone name').inputValue(), 'Snapshot before parser changes')
@@ -3468,7 +3559,15 @@ try {
       await check(`phone ${width}px: the offline notice, the rail badge and the share form fit one pane`, async () => {
         await page.locator('.coding-bar .storage-offline').getByText('The share did not answer a probe within 5 s.').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await historyHasRoom(page)
+        const notice = page.locator('.coding-bar .storage-offline')
+        await notice.getByRole('button', { name: 'Check now' }).waitFor()
+        const details = notice.getByText(/checks every 10 seconds/)
+        assert.equal(await details.isVisible(), false)
         await shot(`phone-${width}-storage-offline`)
+        await notice.locator('summary').click()
+        await details.waitFor()
+        await notice.locator('summary').click()
         await page.getByRole('button', { name: /open the coding inspector/ }).click()
         await page.locator('.coding-inspector.open .storage-offline').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })

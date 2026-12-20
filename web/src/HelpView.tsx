@@ -389,7 +389,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
               <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
-              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.</li>
+              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.
+                For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
+                Sign out removes the shared tokens and closes every account’s connections to that server.</li>
               <li><strong>Web Search</strong> and <strong>eBay</strong> hold the keys for web and listing searches.</li>
               <li><strong>Feedback</strong> lets administrators read, answer and sort reports. The count shows how many await review.</li>
             </ul>

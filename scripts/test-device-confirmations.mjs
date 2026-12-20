@@ -77,6 +77,9 @@ function fixture() {
     memoryRequests: [],
     /** Answers to these ids are refused with 409 (the card stopped waiting elsewhere). */
     stale: new Set(),
+    answerRefusals: new Map(),
+    answerReceipts: new Map(),
+    confirmedStatuses: new Map(),
     folders: {
       // A small limit, so the editor's refusal at the limit is reachable.
       [linuxDevice]: { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 4, revision: 1,
@@ -169,10 +172,14 @@ async function route(state, request) {
   if (conversationMatch) {
     const [, , tail] = conversationMatch
     const answer = /^device-confirmations\/([^/]+)$/.exec(tail)
+    if (answer && method === 'GET' && state.confirmedStatuses.has(answer[1]))
+      return json({ id: answer[1], status: state.confirmedStatuses.get(answer[1]) })
     if (answer && method === 'POST') {
       const request = body()
       const pending = state.confirmations.find((item) => item.id === answer[1])
       if (!pending) return json({ error: 'No such confirmation.' }, 404)
+      if (state.answerRefusals.has(pending.id)) return state.answerRefusals.get(pending.id)
+      if (state.answerReceipts.has(pending.id)) return state.answerReceipts.get(pending.id)
       if (state.stale.has(pending.id)) return json({ error: 'This confirmation is no longer waiting: it was answered in Cloak.' }, 409)
       state.confirmations = state.confirmations.filter((item) => item !== pending)
       return json({ id: pending.id, status: statusOf[request.decision] })
@@ -355,11 +362,101 @@ try {
       await gone.getByRole('alert').getByText('This confirmation is no longer waiting: it was answered in Cloak.').waitFor()
       assert.equal(await gone.getByRole('button', { name: 'Approve once' }).isDisabled(), false, 'the card stays answerable until the snapshot drops it')
     })
-    await check('an expired card says nothing was run and offers no action', async () => {
+    await check('400 and folder_limit keep the narrower decline choice and never retry an approval', async () => {
+      for (const [id, status, body] of [
+        [uuid(609), 400, { field: 'folder', error: 'This folder cannot be approved.' }],
+        [uuid(610), 409, { code: 'folder_limit', error: 'This device already has 64 approved folders.' }],
+      ]) {
+        state.confirmations = [confirmation(id)]
+        state.answerRefusals.set(id, { status, json: body })
+        await publish()
+        const target = card('Delete outside approved folders on dev-01')
+        await target.getByRole('button', { name: 'Add folder', exact: true }).click()
+        await target.getByRole('button', { name: 'Add folder and approve' }).click()
+        await target.getByRole('alert').filter({ hasText: body.error }).waitFor()
+        assert.equal(await target.getByRole('button', { name: 'Check status' }).count(), 0)
+        state.answerRefusals.delete(id)
+        await target.getByRole('button', { name: 'Deny', exact: true }).click()
+        await target.getByText('Denied; nothing was run').waitFor()
+        assert.deepEqual(answers().filter(([key]) => key === id), [
+          [id, { decision: 'folder', folder: choices.at(-1) }], [id, { decision: 'decline' }],
+        ])
+        await publish()
+        await target.waitFor({ state: 'detached' })
+      }
+    })
+    await check('a typed closed refusal retires approval until a status read reports the actual outcome', async () => {
+      const id = uuid(611)
+      state.confirmations = [confirmation(id, { node: 'closed-box' })]
+      state.answerRefusals.set(id, { status: 409, json: { code: 'confirmation_closed', error: 'This confirmation is no longer pending.' } })
+      state.confirmedStatuses.set(id, 'expired')
+      await publish()
+      const target = card('Delete outside approved folders on closed-box')
+      await target.getByRole('button', { name: 'Approve once' }).click()
+      await target.getByText('Closed', { exact: true }).waitFor()
+      assert.equal(await target.locator('.device-confirmation-actions').count(), 0)
+      await target.getByRole('button', { name: 'Check status' }).click()
+      await target.getByText('Expired', { exact: true }).waitFor()
+      assert.equal(await target.locator('.device-confirmation-actions').count(), 0)
+      assert.deepEqual(state.requests.filter(item => item.path.endsWith('/device-confirmations/' + id)).map(item => item.method), ['POST', 'GET'])
+    })
+    await check('an unreadable or mismatched successful answer stays fenced and verifies by GET without replay', async () => {
+      for (const [id, receipt] of [
+        [uuid(612), { status: 200, contentType: 'application/json', body: '{' }],
+        [uuid(613), { status: 200, json: { id: uuid(614), status: 'approved_once' } }],
+      ]) {
+        const node = 'pending-' + id
+        state.confirmations = [confirmation(id, { node })]
+        state.answerReceipts.set(id, receipt)
+        state.confirmedStatuses.set(id, 'approved_once')
+        await publish()
+        const target = card('Delete outside approved folders on ' + node)
+        await target.getByRole('button', { name: 'Approve once' }).click()
+        await target.getByText('Answer unconfirmed', { exact: true }).waitFor()
+        assert.equal(await target.locator('.device-confirmation-actions').count(), 0)
+        const requests = () => state.requests.filter(item => item.path === `/api/conversations/${chat}/device-confirmations/${id}`).map(item => item.method)
+        assert.deepEqual(requests(), ['POST'])
+        await publish()
+        await target.getByRole('button', { name: 'Check status' }).click()
+        await target.getByText('Approved once', { exact: true }).waitFor()
+        assert.equal(await target.locator('.device-confirmation-actions').count(), 0)
+        assert.deepEqual(requests(), ['POST', 'GET'])
+      }
+    })
+    await check('server time expires an idle neighbor without overriding a sent answer or stealing focus', async () => {
+      const id = uuid(615)
+      const held = Promise.withResolvers()
+      state.confirmations = [confirmation(id, { node: 'sent-box' }), confirmation(uuid(616), { node: 'idle-box' })]
+      state.answerReceipts.set(id, held.promise)
+      await publish()
+      const sent = card('Delete outside approved folders on sent-box')
+      const idle = card('Delete outside approved folders on idle-box')
+      const serverTime = offset => page.evaluate(([match, offset]) => window.__emit(match, 'server-time',
+        { now: new Date(Date.now() + offset).toISOString() }), [`/conversations/${chat}/events`, offset])
+      try {
+        await sent.getByRole('button', { name: 'Approve once' }).click()
+        await sent.getByText('Sending…', { exact: true }).waitFor()
+        await idle.focus()
+        assert.equal(await serverTime(12 * 60_000), true)
+        await idle.getByText('Expired', { exact: true }).waitFor()
+        assert.equal(await idle.getByRole('button').count(), 0)
+        assert.equal(await sent.getByRole('button', { name: 'Approving…' }).isDisabled(), true)
+        assert.doesNotMatch(await sent.innerText(), /expired|nothing was run/i)
+        held.resolve({ status: 200, json: { id, status: 'approved_once' } })
+        await sent.getByText('Approved once', { exact: true }).waitFor()
+        assert.equal(await idle.evaluate(element => element === document.activeElement), true)
+        assert.deepEqual(answers().filter(([key]) => key === id), [[id, { decision: 'once' }]])
+      } finally {
+        held.resolve({ status: 500, json: { error: 'Test ended before receipt.' } })
+        await serverTime(0)
+      }
+    })
+    await check('a local deadline offers no action and does not assert an execution outcome', async () => {
       state.confirmations = [confirmation(expiredCard, { expiresAt: new Date(Date.now() - 60_000).toISOString() })]
       await publish()
       const expired = card('Delete outside approved folders on dev-01')
-      await expired.getByText('This request expired; nothing was run.').waitFor()
+      await expired.getByText('The time to answer has passed. Check the conversation for the outcome.').waitFor()
+      assert.doesNotMatch(await expired.innerText(), /nothing was run/i)
       assert.equal(await expired.locator('.device-confirmation-header [role="status"]').textContent(), 'Expired')
       assert.equal(await expired.getByRole('button').count(), 0)
       assert.match(await expired.getAttribute('class'), /settled/)
@@ -371,7 +468,7 @@ try {
     await context.close()
   })
 
-  // 1b. Jump to latest is pinned over the transcript's bottom edge while the reader is scrolled away: a card action
+  // 1b. Jump to latest appears beside the transcript while the reader is scrolled away: a card action
   // reached with the keyboard is scrolled clear of it, at a wide page and on a phone.
   for (const [label, viewport] of [['desktop 1440×900', { width: 1440, height: 900 }], ['phone 390×844', { width: 390, height: 844 }]]) sections.add(async () => {
     const { context, page, state, shot, publish, card } = await openChat({ viewport })
@@ -384,6 +481,9 @@ try {
       await page.locator('.messages').first().hover()
       await page.mouse.wheel(0, -4000)
       await jump.waitFor()
+      const scroller = await page.locator('.messages').first().boundingBox()
+      const jumper = await jump.boundingBox()
+      assert.ok(jumper.y >= scroller.y + scroller.height, 'the jump button cannot cover a pointer target anywhere in the transcript')
       // Settled: focus scrolling is done, and at the transcript's end the pill has gone (a render after the scroll).
       const clear = () => page.waitForFunction(() => {
         const pill = document.querySelector('.jump-to-latest button')?.getBoundingClientRect(), focused = document.activeElement.getBoundingClientRect()

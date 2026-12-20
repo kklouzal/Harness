@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, conversationRewindUnavailable, diffBlocks, effectiveMode,
-  gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
+  confirmsModeChange, gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
   decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
@@ -80,21 +80,35 @@ test('a confirmed mode switch shows until the snapshot reaches its revision', ()
   assert.deepEqual(effectiveMode({ mode: 'plan', modeRevision: 1 }, null), { mode: 'plan', revision: 1 })
 })
 
+test('a mode receipt must prove the requested transition and still agree with live state', () => {
+  const previous = { mode: 'plan' as const, revision: 7 }
+  const applied = { mode: 'build' as const, revision: 8 }
+  assert.equal(confirmsModeChange(previous, 'build', applied, previous), true)
+  assert.equal(confirmsModeChange(previous, 'build', applied, applied), true)
+  assert.equal(confirmsModeChange(previous, 'plan', previous, previous), true)
+  assert.equal(confirmsModeChange(previous, 'build', { ...previous, revision: 8 }, previous), false)
+  assert.equal(confirmsModeChange(previous, 'build', { ...applied, revision: 9 }, previous), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, { ...previous, revision: 9 }), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, { ...previous, revision: 8 }), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, null), false)
+})
+
 test('switching to Plan with running jobs asks once, then cancels them', () => {
   let state: ModeSwitch = { status: 'idle' }
   state = modeSwitchReducer(state, { type: 'request', target: 'plan' })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: false })
   assert.equal(modeSwitchReducer(state, { type: 'request', target: 'build' }), state, 'one switch at a time')
-  state = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5), id(6)], terminals: [id(7)] })
-  assert.deepEqual(state, { status: 'jobs', target: 'plan', jobs: [id(5), id(6)], terminals: [id(7)] })
+  state = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [id(5), id(6)], terminals: [id(7)] })
+  assert.deepEqual(state, { status: 'jobs', target: 'plan', revision: 4, jobs: [id(5), id(6)], terminals: [id(7)] })
   state = modeSwitchReducer(state, { type: 'request', target: 'plan', cancelRunning: true })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: true })
-  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5)], terminals: [] })
+  assert.deepEqual(modeSwitchReducer(state, { type: 'conversation_changed' }), { status: 'idle' })
+  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [id(5)], terminals: [] })
   assert.equal(refusedAgain.status, 'failed')
-  const reopened = modeSwitchReducer(state, { type: 'running_jobs', jobs: [], terminals: [id(8)] })
+  const reopened = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [], terminals: [id(8)] })
   assert.deepEqual(reopened, { status: 'failed', target: 'plan', message: 'A terminal was opened meanwhile; switching was refused again.' })
   assert.deepEqual(modeSwitchReducer(state, { type: 'succeeded' }), { status: 'idle' })
-  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', jobs: [], terminals: [] }, { type: 'dismiss' }), { status: 'idle' })
+  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', revision: 4, jobs: [], terminals: [] }, { type: 'dismiss' }), { status: 'idle' })
   assert.deepEqual(modeSwitchReducer(modeSwitchReducer({ status: 'idle' }, { type: 'request', target: 'build' }),
     { type: 'failed', message: 'A turn is running.' }), { status: 'failed', target: 'build', message: 'A turn is running.' })
   assert.deepEqual(modeSwitchReducer({ status: 'idle' }, { type: 'succeeded' }), { status: 'idle' }, 'stale completions are ignored')

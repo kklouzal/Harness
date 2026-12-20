@@ -247,7 +247,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
           {usage && <span>{usage}</span>}
         </div>
         <span className="message-actions">
-        <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />
+        {message.content && <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />}
         {onEdit && !notice && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
         </span>

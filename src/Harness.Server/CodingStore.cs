@@ -1161,13 +1161,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// Switches the mode under the conversation lock; refused while a turn is active or queued, and to Plan while a
     /// subagent of the conversation is unsettled. Returns the unchanged mode with the running
-    /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
-    /// terminals that block a switch to Plan; terminals always block, because their sandbox
-    /// cannot be narrowed and closing them is the caller's confirmed step.
+    /// background jobs and open Build-mode terminals that block a switch to Plan. Check the
+    /// caller's confirmation on the first pass, then the actual cancellations on the second.
+    /// Terminals always block until their closure has been confirmed.
     /// </summary>
     internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs, IReadOnlyList<Guid> OpenTerminals)> SetModeAsync(
-        Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, bool allowRunningJobs,
-        CancellationToken cancellationToken)
+        Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, CancellationToken cancellationToken,
+        CodingPlanConfirmation? confirmation = null, IReadOnlySet<Guid>? cancelledJobs = null)
     {
         await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -1192,11 +1192,15 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         if (expectedRevision is { } expected && expected != revision)
             throw new CodingConflictException("The conversation's mode changed since it was read; reload and retry.");
         var target = CodingModes.Name(mode);
-        if (current == target) return (mode, revision, [], []);
+        if (current == target)
+        {
+            if (confirmation is not null) throw new CodingConflictException("Plan mode is already active. No jobs or terminals were stopped.");
+            return (mode, revision, [], []);
+        }
         await using (var active = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running')),
                 EXISTS(SELECT 1 FROM subagent_tasks WHERE parent_conversation_id = @id AND settled_at IS NULL);
-            SELECT id FROM exec_jobs WHERE conversation_id = @id
+            SELECT id, status FROM exec_jobs WHERE conversation_id = @id
                 AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
             ORDER BY created_at, id;
             SELECT id FROM coding_terminals WHERE conversation_id = @id AND mode = 'build' ORDER BY created_at, id;
@@ -1215,12 +1219,26 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                     "A subagent of this conversation is still working with the Build-mode access it started with. Wait for it to finish or stop it, then switch to Plan.");
             await reader.NextResultAsync(cancellationToken);
             var jobs = new List<Guid>();
-            while (await reader.ReadAsync(cancellationToken)) jobs.Add(reader.GetGuid(0));
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = reader.GetGuid(0);
+                if (cancelledJobs?.Contains(id) == true && reader.GetString(1) == "cancelled") continue;
+                jobs.Add(id);
+            }
             await reader.NextResultAsync(cancellationToken);
             var terminals = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken)) terminals.Add(reader.GetGuid(0));
-            if (mode == CodingMode.Plan && (jobs.Count > 0 && !allowRunningJobs || terminals.Count > 0))
-                return (CodingModes.Parse(current), revision, allowRunningJobs ? [] : jobs, terminals);
+            // Check even when all the work disappeared. A stale agreement must not change mode.
+            if (confirmation is not null && (!confirmation.Jobs.SetEquals(jobs) || !confirmation.Terminals.SetEquals(terminals)))
+                throw new CodingConflictException(
+                    "The background jobs or terminals changed. Nothing was stopped. Choose Plan again to review the current work.");
+            if (mode == CodingMode.Plan && (jobs.Count > 0 || terminals.Count > 0))
+            {
+                if (cancelledJobs is not null)
+                    throw new CodingConflictException(
+                        "The mode is unchanged. Jobs or terminals still block Plan after cleanup. Review the current work before switching again.");
+                return (CodingModes.Parse(current), revision, jobs, terminals);
+            }
         }
         await using (var update = new NpgsqlCommand("""
             UPDATE coding_conversations SET mode = @mode, mode_revision = mode_revision + 1, mode_changed_at = clock_timestamp()

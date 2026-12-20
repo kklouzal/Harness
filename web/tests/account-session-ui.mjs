@@ -214,6 +214,8 @@ async function handle(server, route, labels) {
     server.account.displayName = request.postDataJSON().displayName
     return empty()
   }
+  if (pathname === '/api/account/password' && method === 'POST')
+    return reply({ error: 'The current password is incorrect.', code: 'PasswordMismatch' }, 400)
   if (pathname === '/api/account/sessions' && method === 'GET') return reply([
     { id: 'eeeeeeee-0000-4000-8000-000000000001', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36', current: true },
     { id: 'eeeeeeee-0000-4000-8000-000000000002', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: false },
@@ -514,6 +516,31 @@ try {
     assert.doesNotMatch(await prompt.innerText(), /ALICE-SECRET-DRAFT/)
     assert.equal(await prompt.getByRole('button', { name: 'Stay signed in' }).evaluate(el => el === document.activeElement), true)
     await second.keyboard.press('Escape')
+    const form = second.getByRole('region', { name: 'Password', exact: true })
+    const current = form.getByLabel('Current password', { exact: true })
+    const next = form.getByLabel('New password', { exact: true })
+    const repeat = form.getByLabel('Repeat the new password', { exact: true })
+    const change = form.getByRole('button', { name: 'Change password', exact: true })
+    const writes = () => server.log.filter(entry => entry.pathname === '/api/account/password').length
+    const proposed = 'local only proposed password'
+    await current.fill('wrong')
+    await next.fill(proposed)
+    await repeat.fill(proposed)
+    await change.click()
+    const warning = second.getByRole('dialog', { name: 'Change password and discard unsaved work?' })
+    await warning.waitFor()
+    assert.match(await warning.innerText(), /1 draft/)
+    assert.doesNotMatch(await warning.innerText(), /ALICE-SECRET-DRAFT|local only|Unsaved changes in Account/)
+    await warning.getByRole('button', { name: 'Stay signed in' }).click()
+    assert.equal(writes(), 0)
+    assert.equal(await next.inputValue(), proposed)
+    await change.click()
+    await warning.getByRole('button', { name: 'Discard and change password' }).click()
+    await form.getByRole('alert').filter({ hasText: 'The current password is incorrect.' }).waitFor()
+    assert.equal(writes(), 1)
+    await current.fill('')
+    await next.fill('')
+    await repeat.fill('')
     await second.getByRole('button', { name: /^Sessions/ }).click()
     await second.getByRole('region', { name: 'Active sessions' }).getByRole('button', { name: 'Sign out', exact: true }).click()
     await prompt.getByRole('button', { name: 'Stay signed in' }).click()
@@ -896,7 +923,7 @@ try {
   await check('Account saves the person’s own Cloak user id normalized, after a password check, refuses one another account holds, and clears it', async () => {
     await nav(first, 'Account').click()
     const form = first.getByRole('region', { name: 'Cloak user id' })
-    await form.getByText('recognise you in group channels', { exact: false }).waitFor()
+    await form.getByText('recognize your messages in group channels and treat them as owner instructions for memory', { exact: false }).waitFor()
     const field = form.getByLabel('Your Cloak user id')
     const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/cloak-user-id')
     await field.fill('FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF')
@@ -905,7 +932,7 @@ try {
     await form.getByText('already uses that Cloak user id', { exact: false }).waitFor()
     await field.fill('not an id')
     await form.getByRole('button', { name: 'Save Cloak user id' }).click()
-    await form.getByText('32 hexadecimal digits', { exact: false }).waitFor()
+    await form.getByRole('alert').filter({ hasText: '32 hexadecimal digits' }).waitFor()
     assert.equal(puts().length, 1, 'An id that is not one is refused before it is sent')
     server.fresh = false
     await field.fill(' 0F8FAD5B-D9CB-469F-A165-70867728950E ')

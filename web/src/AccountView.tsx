@@ -21,7 +21,7 @@ import { RulesSettings } from './RulesSettings.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { useDiscardConfirmation, useLeaveGuard, useSessionDraft } from './DiscardChangesDialog.tsx'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { formatDateTime } from './dateTime.ts'
@@ -44,11 +44,12 @@ export function AccountView({ active, onProvidersChanged, signOutWarning }: {
   const unsaved = useRef(new Set<string>())
   const setUnsaved = useCallback((form: string, dirty: boolean) => { if (dirty) unsaved.current.add(form); else unsaved.current.delete(form) }, [])
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
-  const [signOutRequest, setSignOutRequest] = useState<{ warning: string; proceed: () => void } | null>(null)
-  useSessionDraft('Account', () => unsaved.current.size > 0)
-  const requestSignOut = (proceed: () => void) => {
-    const warning = signOutWarning()
-    if (warning) setSignOutRequest({ warning, proceed })
+  const [signOutRequest, setSignOutRequest] = useState<{ warning: string; proceed: () => void; passwordChange: boolean } | null>(null)
+  const requestSignOut: RequestSignOut = (proceed, passwordChange = false) => {
+    // The password being submitted is the one edit this action will save.
+    const accountEdits = [...unsaved.current].some(form => !passwordChange || form !== 'password')
+    const warning = [signOutWarning(), accountEdits ? 'Unsaved changes in Account will be lost.' : ''].filter(Boolean).join(' ')
+    if (warning) setSignOutRequest({ warning, proceed, passwordChange })
     else proceed()
   }
   useEffect(() => { if (!active) setSignOutRequest(null) }, [active])
@@ -73,11 +74,15 @@ export function AccountView({ active, onProvidersChanged, signOutWarning }: {
   const showing = (id: LinkedAccountPanel) => active && panel === id
   useAccountPanelRequest(select)
   return <>{discardDialog}
-    {active && signOutRequest && <Dialog onClose={() => setSignOutRequest(null)} size="small" title="Sign out and discard unsaved work?"
-      description="This signs you out of every tab in this browser and removes unsent drafts. Work already running on the server continues."
+    {active && signOutRequest && <Dialog onClose={() => setSignOutRequest(null)} size="small"
+      title={signOutRequest.passwordChange ? 'Change password and discard unsaved work?' : 'Sign out and discard unsaved work?'}
+      description={signOutRequest.passwordChange ? 'Changing your password signs you out on every device and removes unsent drafts.'
+        : 'This signs you out of every tab in this browser and removes unsent drafts. Work already running on the server continues.'}
       footer={<>
         <button data-autofocus onClick={() => setSignOutRequest(null)} type="button">Stay signed in</button>
-        <button className="danger-button" onClick={() => { setSignOutRequest(null); signOutRequest.proceed() }} type="button">Discard and sign out</button>
+        <button className="danger-button" onClick={() => { setSignOutRequest(null); signOutRequest.proceed() }} type="button">
+          {signOutRequest.passwordChange ? 'Discard and change password' : 'Discard and sign out'}
+        </button>
       </>}>
       <p>{signOutRequest.warning}</p>
     </Dialog>}
@@ -110,7 +115,7 @@ export function AccountView({ active, onProvidersChanged, signOutWarning }: {
 }
 
 type SetUnsaved = (form: string, dirty: boolean) => void
-type RequestSignOut = (proceed: () => void) => void
+type RequestSignOut = (proceed: () => void, passwordChange?: boolean) => void
 
 /** Reports whether a form holds something typed and not saved; a form that is gone holds nothing. */
 function useUnsavedReport(setUnsaved: SetUnsaved, form: string, dirty: boolean) {
@@ -162,7 +167,7 @@ function ProfilePanel({ setUnsaved, requestSignOut }: { setUnsaved: SetUnsaved; 
     }} />
     <DisplayNameForm current={session.user.displayName} role={session.user.role} setUnsaved={setUnsaved} username={session.user.username} />
     <AppearanceSection />
-    <ChangePasswordForm setUnsaved={setUnsaved} username={session.user.username} />
+    <ChangePasswordForm requestSignOut={requestSignOut} setUnsaved={setUnsaved} username={session.user.username} />
     {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} setUnsaved={setUnsaved} />}
     {profile && <CloakUserIdForm current={profile.cloakUserId} onSaved={(cloakUserId) => setProfile({ ...profile, cloakUserId })} setUnsaved={setUnsaved} />}
     {/* Without email recovery there is nothing to set up here, and the person should know before the day they need it. */}
@@ -234,7 +239,7 @@ function AppearanceChoice({ controller }: { controller: ThemeController }) {
   </section>
 }
 
-function ChangePasswordForm({ username, setUnsaved }: { username: string; setUnsaved: SetUnsaved }) {
+function ChangePasswordForm({ username, setUnsaved, requestSignOut }: { username: string; setUnsaved: SetUnsaved; requestSignOut: RequestSignOut }) {
   const { controller } = useAccountSession()
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
@@ -259,17 +264,19 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
       return
     }
     const restoreFocus = rememberFocus()
-    setBusy(true)
-    setError(null)
-    try {
-      await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }), undefined, binding)
-      // The server ended every session of this account, this one included.
-      await controller.sessionEndedByServer(binding, 'Your password changed, and every session ended. Sign in with the new one.')
-    } catch (failure) {
-      setBusy(false)
-      setError(failureText(failure, 'Your password could not be changed.'))
-      restoreFocus()
-    }
+    requestSignOut(async () => {
+      if (sessionTransport.current() !== binding) return
+      setBusy(true)
+      setError(null)
+      try {
+        await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }), undefined, binding)
+        await controller.sessionEndedByServer(binding, 'Your password changed, and every session ended. Sign in with the new one.')
+      } catch (failure) {
+        setBusy(false)
+        setError(failureText(failure, 'Your password could not be changed.'))
+        restoreFocus()
+      }
+    }, true)
   }
   return <section aria-labelledby="account-password-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Changing it signs you out everywhere, this browser included." title="Password" titleId="account-password-title" />
@@ -351,10 +358,10 @@ function CloakUserIdForm({ current, onSaved, setUnsaved }: { current: string | n
     }
   }
   return <section aria-labelledby="account-cloak-title" className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader description="Harness uses this to recognise you in group channels; your statements there then carry owner authority for memory. Without it you are a participant like anyone else. Paste your Cloak account’s user id, with or without hyphens; saving may ask for your password again."
+    <WorkspaceSurfaceHeader description="Link your own Cloak account so Harness can recognize your messages in group channels and treat them as owner instructions for memory. Paste the 32 hexadecimal digits with or without hyphens. You may need to confirm your password."
       title="Cloak user id" titleId="account-cloak-title" />
     <form onSubmit={(event) => void submit(event)}>
-      <label>Your Cloak user id<input autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setValue(event.target.value)} placeholder="0f8fad5b-d9cb-469f-a165-70867728950e" spellCheck={false} value={value} /></label>
+      <label>Your Cloak user id<input autoCapitalize="none" autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setValue(event.target.value)} placeholder="32 hex digits" spellCheck={false} value={value} /></label>
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || !changed} type="submit">{busy ? 'Saving…' : normalized === '' ? 'Remove' : 'Save Cloak user id'}</button></div>
     </form>

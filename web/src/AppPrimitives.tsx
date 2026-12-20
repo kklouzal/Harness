@@ -1,4 +1,4 @@
-import { Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { createContext, Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -819,6 +819,10 @@ function ToolProgress({ progress }: { progress: McpToolProgress }) {
 
 type QuestionInteractionState = 'active' | 'queued' | 'closed'
 
+// A question can be rendered in a memoized tool group, a terminal message or
+// above the composer. Update the card without rebuilding the transcript cache.
+export const QuestionWaitingForSelection = createContext<string | null>(null)
+
 /**
  * A one-step answer a surface offers for one question, beside its choices: Coding mode's
  * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
@@ -852,7 +856,9 @@ export function UserQuestionCard({
   const card = useRef<HTMLElement>(null)
   const promptId = useId()
   const state = submitted ? 'queued' : interaction
-  const busy = dismissing || Boolean(action?.questionId === tool.id && action.busy)
+  const waitingForSelection = useContext(QuestionWaitingForSelection) === tool.id
+  const switchingMode = action?.questionId === tool.id && action.busy
+  const busy = dismissing || waitingForSelection || switchingMode
   // Choosing an option replaces what would be sent, but does not erase a typed answer.
   const heldResponse = selectedIds.length > 0 && customResponse.trim().length > 0
   const answer = userQuestionAnswer(question, selectedIds, selectedIds.length ? '' : customResponse)
@@ -893,7 +899,9 @@ export function UserQuestionCard({
         <div className="ask-user-header">
           <strong>Assistant question</strong>
           <span>
-            <span role="status">{state === 'active' ? dismissing ? 'Dismissing…' : 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
+            <span role="status">{state === 'closed' ? 'Closed' : state === 'queued' ? 'Response queued'
+              : dismissing ? 'Dismissing…' : switchingMode ? 'Switching to Build…'
+                : waitingForSelection ? 'Waiting for conversation settings…' : 'Awaiting your response'}</span>
             {contextLabel && <> · {contextLabel}</>}
             {timestamp && <> · <time dateTime={timestamp}>{formatDateTime(timestamp)}</time></>}
           </span>
@@ -943,9 +951,12 @@ export function UserQuestionCard({
         </fieldset>
         {state === 'active' && action?.questionId === tool.id && (
           <div className="ask-user-actions ask-user-quick-action">
-            <button className="primary-button" disabled={busy} onClick={action.run} type="button">
-              {action.busy ? 'Switching…' : action.label}
-            </button>
+            {customResponse.trim()
+              ? <ConfirmButton className="primary-button" confirmLabel="Confirm approval" disabled={busy}
+                message="Approve the plan and switch to Build without sending your typed response?" onConfirm={action.run}>{action.label}</ConfirmButton>
+              : <button className="primary-button" disabled={busy} onClick={action.run} type="button">
+                {action.busy ? 'Switching…' : action.label}
+              </button>}
             <small>{action.detail}</small>
           </div>
         )}
@@ -1133,10 +1144,8 @@ export function attachmentKindLabel(kind: Attachment['kind']): string {
   }[kind]
 }
 
-/** "Jump to latest" for a transcript the reader has scrolled away from (useChatHistory `following`). It sits in a
- * zero-height sticky row at the end of the scroller's content, so showing it never changes the transcript's height. */
+/** Outside the scroller so even a newly arrived approval or a tall answer form has no actions under this button. */
 export function JumpToLatest({ following, jump }: { following: boolean; jump: () => void }) {
   if (following) return null
-  // The words leave the layout on phones (styles.css), where a centred pill would cover a card's action; the name stays.
   return <div className="jump-to-latest"><button onClick={jump} type="button"><span>Jump to latest</span> <span aria-hidden="true">↓</span></button></div>
 }

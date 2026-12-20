@@ -1,5 +1,6 @@
 import { createContext, useContext, useSyncExternalStore } from 'react'
 import { api } from './appApi.ts'
+import { createAnswerExchange } from './answerExchange.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import {
   applyMcpToolProgress,
@@ -17,6 +18,7 @@ import {
  * transcript) owns one store.
  */
 export type McpLiveStore = {
+  answers: ReturnType<typeof createAnswerExchange>
   subscribe: (listener: () => void) => () => void
   progress: (toolExecutionId: string) => McpToolProgress | null
   /** The pending elicitations of a tool execution the transcript shows. */
@@ -27,9 +29,6 @@ export type McpLiveStore = {
   deviceConfirmations: (toolExecutionId: string) => readonly DeviceConfirmation[]
   /** Pending device confirmations whose tool execution the transcript does not show. */
   unhostedDeviceConfirmations: () => readonly DeviceConfirmation[]
-  /** The conversation the cards belong to (answers are posted to it). */
-  conversationId: () => string | null
-  request: typeof api
   applyProgress: (event: McpToolProgress) => void
   /** Drops progress of calls the snapshot shows finished, and of runs no longer active. */
   retainProgress: (tools: readonly { id: string; status: string }[], runs: readonly { id: string; status: string }[]) => void
@@ -80,34 +79,47 @@ export function createMcpLiveStore(request: typeof api = api): McpLiveStore {
   let elicitations: Placement<McpElicitation> = { byTool: new Map(), unhosted: NONE }
   let devices: Placement<DeviceConfirmation> = { byTool: new Map(), unhosted: NONE }
   const notify = () => { for (const listener of [...listeners]) listener() }
+  const answers = createAnswerExchange(request, notify)
+  // The two kinds of cards arrive in the same snapshot but can be published
+  // separately. Never let the other kind retain a previous conversation's ID.
+  const changeConversation = (id: string | null) => {
+    if (id === conversation) return false
+    conversation = id
+    elicitations = { byTool: new Map(), unhosted: NONE }
+    devices = { byTool: new Map(), unhosted: NONE }
+    answers.retain('mcp', null, [])
+    answers.retain('device', null, [])
+    return true
+  }
   const setProgress = (next: McpToolProgressMap) => {
     if (next === progress) return
     progress = next
     notify()
   }
   return {
+    answers,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
     progress: id => progress.get(id) ?? null,
     elicitations: id => elicitations.byTool.get(id) ?? NONE,
     unhosted: () => elicitations.unhosted,
     deviceConfirmations: id => devices.byTool.get(id) ?? NONE,
     unhostedDeviceConfirmations: () => devices.unhosted,
-    conversationId: () => conversation,
-    request,
     applyProgress: event => setProgress(applyMcpToolProgress(progress, event)),
     retainProgress: (tools, runs) => setProgress(retainMcpToolProgress(progress, tools, runs)),
     clearProgress: () => setProgress(progress.size === 0 ? progress : new Map()),
     setElicitations: (conversationId, items, hosted) => {
+      const changed = changeConversation(conversationId)
       const next = place(elicitations, items, hosted)
-      if (next === elicitations && conversation === conversationId) return
-      conversation = conversationId
+      if (!changed && next === elicitations) return
+      answers.retain('mcp', conversationId, items)
       elicitations = next
       notify()
     },
     setDeviceConfirmations: (conversationId, items, hosted) => {
+      const changed = changeConversation(conversationId)
       const next = place(devices, items, hosted)
-      if (next === devices && conversation === conversationId) return
-      conversation = conversationId
+      if (!changed && next === devices) return
+      answers.retain('device', conversationId, items)
       devices = next
       notify()
     },

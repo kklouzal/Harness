@@ -1,4 +1,4 @@
-import { createElement, useEffect, useState } from 'react'
+import { createElement, useEffect, useState, type MouseEvent } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
 import { GeneratedToolImage } from './generatedToolImage.ts'
@@ -37,29 +37,36 @@ const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view',
 
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null
-  if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { tool, expanded })
+  if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
   if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }
 
 function ViewedMediaPreview({ id }: { id: string }) {
-  const [media, setMedia] = useState<ViewedMedia | null>(null)
-  const [note, setNote] = useState('Loading viewed media…')
+  const [media, setMedia] = useState<ViewedMedia | 'loading' | 'failed' | null>('loading')
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
     let active = true
     const timeout = setTimeout(() => controller.abort(), 15_000)
     void loadViewedMedia(id, controller.signal).then((result) => {
-      if (!active) return
-      setMedia(result)
-      setNote(result ? '' : 'No saved preview is available for this call.')
+      if (active) setMedia(controller.signal.aborted ? 'failed' : result)
     }).catch(() => {
-      if (active) setNote('Media preview could not be loaded. Reopen the bubble to retry.')
+      if (active) setMedia('failed')
     }).finally(() => clearTimeout(timeout))
     return () => { active = false; clearTimeout(timeout); controller.abort() }
-  }, [id])
-  return media ? createElement(ViewedMediaContent, { id, media })
-    : createElement('p', { className: 'tool-phase-note', role: 'status' }, note)
+  }, [id, attempt])
+  const retry = (event: MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.parentElement?.focus({ preventScroll: true })
+    setMedia('loading')
+    setAttempt(value => value + 1)
+  }
+  return createElement('div', { tabIndex: -1 },
+    media && typeof media === 'object'
+      ? createElement(ViewedMediaContent, { id, media })
+      : createElement('p', { className: 'tool-phase-note', role: 'status' }, media === 'loading'
+          ? 'Loading viewed media…' : media === 'failed' ? 'Media preview could not be loaded.' : 'No saved preview is available for this call.'),
+    media === 'failed' && createElement('button', { type: 'button', className: 'secondary-button', onClick: retry }, 'Retry preview'))
 }
 
 export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMedia }) {
@@ -75,6 +82,10 @@ export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMed
           preload: 'metadata', src: source, onError: () => setFailed(true) })
         : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
           preload: 'metadata', src: source, onError: () => setFailed(true) })
-  return createElement('div', null, content,
+  return createElement('div', { tabIndex: -1 }, content,
+    failed && createElement('button', { className: 'secondary-button', type: 'button', onClick: (event: MouseEvent<HTMLButtonElement>) => {
+      event.currentTarget.parentElement?.focus({ preventScroll: true })
+      setFailed(false)
+    } }, 'Retry preview'),
     createElement('a', { href: sessionResourceUrl(`${path}?download=true`), download: true }, 'Download viewed media'))
 }

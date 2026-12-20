@@ -19,7 +19,7 @@ import {
 } from './mcp.ts'
 
 type Listing = { serverId: string; resources: McpResource[]; templates: McpResourceTemplate[]; nextCursor: string | null; loading: boolean; error: string | null }
-type TemplateDraft = { uriTemplate: string; values: Readonly<Record<string, string>> }
+type TemplateDraft = { item: McpResourceTemplate; values: Readonly<Record<string, string>> }
 
 /** The server's unreadable acknowledgement still staged the files; the conversation's next read shows them. */
 const unreadAttachment = 'The server attached the resource, but its response could not be read. Reopen the conversation to see the staged file.'
@@ -104,11 +104,20 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
 
   const current = listing?.serverId === shownId ? listing : null
   const busy = attaching !== null
+  // The form belongs to the exact row, including when pages repeat a URI template.
+  const selected = current && template ? template.item : null
+  const formId = `${id}-template`
+  const nameId = `${id}-template-name`
   const empty = current !== null && !current.loading && current.error === null && current.resources.length === 0 && current.templates.length === 0
     && current.nextCursor === null
   return <><Dialog busy={busy} className="mcp-resource-dialog" onClose={() => leave(onClose)} size="large" title="Attach MCP resource"
     description="Harness reads the resource from the server and stages it as a file for your next message. Its content is third-party data."
-    footer={<button disabled={busy} onClick={onClose} type="button">Cancel</button>}>
+    footer={<>
+      {selected && <span className="mcp-template-name" id={nameId}>Template · {selected.title ?? selected.name}</span>}
+      <button disabled={busy} onClick={() => leave(onClose)} type="button">Cancel</button>
+      {selected && <button aria-describedby={nameId} autoFocus={selected.variables.length === 0} className="primary-button"
+        disabled={busy} form={formId} type="submit">{busy ? 'Attaching…' : 'Attach'}</button>}
+    </>}>
     {servers.length > 1 && <div className="mcp-field mcp-resource-server">
       <label htmlFor={`${id}-server`}>Server</label>
       <select disabled={busy} id={`${id}-server`} value={shownId} onChange={event => {
@@ -152,12 +161,15 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
             {item.mimeType && <small>{item.mimeType}</small>}
             {item.description && <p>{item.description}</p>}
           </div>
-          {template?.uriTemplate === item.uriTemplate
-            ? <TemplateForm busy={busy} conversationId={conversationId} draft={template} onCancel={() => setTemplate(null)} onChange={setTemplate}
-              onSubmit={values => void attach({ serverId: server.serverId, template: item.uriTemplate, arguments: values }, `template:${item.uriTemplate}`)}
-              request={request} server={server} template={item} />
+          {template?.item === item
+            ? <>
+              <button className="secondary-button" disabled={busy} onClick={() => leave(() => setTemplate(null))} type="button">Cancel template</button>
+              <TemplateForm busy={busy} conversationId={conversationId} draft={template} formId={formId} onChange={setTemplate}
+                onSubmit={values => void attach({ serverId: server.serverId, template: item.uriTemplate, arguments: values }, `template:${item.uriTemplate}`)}
+                request={request} server={server} />
+            </>
             : <button aria-label={`Fill in ${item.title ?? item.name}`} className="secondary-button" disabled={busy} type="button"
-              onClick={() => leave(() => setTemplate({ uriTemplate: item.uriTemplate, values: {} }))}>Fill in</button>}
+              onClick={() => leave(() => setTemplate({ item, values: {} }))}>Fill in</button>}
         </li>)}
       </ul>
     </section>}
@@ -169,31 +181,27 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   </Dialog>{dialog}</>
 }
 
-function TemplateForm({ conversationId, server, template, draft, busy, request, onChange, onSubmit, onCancel }: {
+function TemplateForm({ conversationId, server, formId, draft, busy, request, onChange, onSubmit }: {
   conversationId: string
   server: McpConversationServer
-  template: McpResourceTemplate
+  formId: string
   draft: TemplateDraft
   busy: boolean
   request: typeof api
   onChange: (draft: TemplateDraft) => void
   /** Variables left empty are not sent. */
   onSubmit: (values: Record<string, string>) => void
-  onCancel: () => void
 }) {
+  const template = draft.item
   const submit = (event: FormEvent) => {
     event.preventDefault()
     onSubmit(Object.fromEntries(template.variables.flatMap(name => (draft.values[name] ?? '') === '' ? [] : [[name, draft.values[name]!]])))
   }
-  return <form aria-label={`${template.title ?? template.name} variables`} className="mcp-template-form" onSubmit={submit}>
+  return <form aria-label={`${template.title ?? template.name} variables`} className="mcp-template-form" id={formId} onSubmit={submit}>
     {template.variables.length === 0 && <p className="muted">This template has no variables.</p>}
     {template.variables.map((variable, index) => <TemplateVariableField autoFocus={index === 0} conversationId={conversationId} disabled={busy}
       key={variable} onChange={value => onChange({ ...draft, values: { ...draft.values, [variable]: value } })} request={request} server={server}
       template={template} values={draft.values} variable={variable} />)}
-    <div className="settings-actions">
-      <button autoFocus={template.variables.length === 0} className="primary-button" disabled={busy} type="submit">{busy ? 'Attaching…' : 'Attach'}</button>
-      <button disabled={busy} onClick={onCancel} type="button">Cancel template</button>
-    </div>
   </form>
 }
 

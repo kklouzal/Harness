@@ -259,6 +259,7 @@ public sealed partial class AccountSessionPostgreSqlTests
         Assert.Equal("no-store", cacheControl);
         Assert.Equal("default-src 'none'; base-uri 'none'; form-action 'none'", policy);
         Assert.StartsWith("<!doctype html>", html, StringComparison.Ordinal);
+        Assert.Contains("<main>", html, StringComparison.Ordinal);
         Assert.Contains(text, html, StringComparison.Ordinal);
         Assert.Contains($"<a href=\"/\">{link}</a>", html, StringComparison.Ordinal);
         foreach (var forbidden in new[] { "<script", "<style", "style=", "<link", "<img", "src=", "http", "zzprobe" })

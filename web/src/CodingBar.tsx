@@ -10,7 +10,7 @@ import {
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
-import { MessageBody } from './messageBody.ts'
+import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
 import { formatDateTime } from './dateTime.ts'
 
@@ -159,7 +159,7 @@ export const CodingBar = memo(function CodingBar({
         </div>
       </div>}
       {modeSwitch.status === 'failed' && <div className="coding-notice danger" role="alert">
-        <p>{modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode was not set: {modeSwitch.message}</p>
+        <p><strong>Switch to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'}</strong> · {modeSwitch.message}</p>
         <div className="coding-notice-actions"><button className="secondary-button" onClick={dismissModeSwitch} type="button">Dismiss</button></div>
       </div>}
       {pending && <p className="visually-hidden" role="status">Switching to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode…</p>}
@@ -169,6 +169,16 @@ export const CodingBar = memo(function CodingBar({
     </section>
   )
 })
+
+/** Preserve the outcome and actions on small screens. Only the supporting details start collapsed. */
+function NoticeDetails({ label, children }: { label: string; children: ReactNode }) {
+  const [compact] = useState(() => typeof globalThis.matchMedia === 'function'
+    && globalThis.matchMedia('(max-width: 720px), (max-height: 480px)').matches)
+  return compact ? <details className="coding-notice-details">
+    <summary>{label}</summary>
+    <KeyboardScrollable as="div" label={label}>{children}</KeyboardScrollable>
+  </details> : children
+}
 
 /** A finished sync: what happened, the conflicted files when it stopped on them, and the hand-over to the agent. */
 function SyncNotice({ outcome, base, dismiss, askAgent }: {
@@ -182,15 +192,17 @@ function SyncNotice({ outcome, base, dismiss, askAgent }: {
   return <div className={`coding-notice sync-notice ${outcome.status === 'conflicts' ? 'attention' : outcome.status === 'failed' ? 'danger' : 'success'}`}
     data-sync={outcome.status} role={failed ? 'alert' : 'status'}>
     <p>{syncOutcomeText(outcome, base)}</p>
-    {conflicts.length > 0 && <ul aria-label="Conflicting files">
-      {conflicts.slice(0, SYNC_CONFLICTS_SHOWN).map(path => <li key={path}><code>{path}</code></li>)}
-      {conflicts.length > SYNC_CONFLICTS_SHOWN && <li>and {conflicts.length - SYNC_CONFLICTS_SHOWN} more</li>}
-    </ul>}
     <div className="coding-notice-actions">
       {outcome.status === 'conflicts' && <button className="primary-button" onClick={askAgent} type="button"
         title="Writes a request in the message box: the agent syncs and resolves the conflicts. Nothing is sent until you send it.">Ask the agent to sync</button>}
       <button className="secondary-button" onClick={dismiss} type="button">Dismiss</button>
     </div>
+    {conflicts.length > 0 && <NoticeDetails label="Conflicting files">
+      <ul aria-label="Conflicting files">
+        {conflicts.slice(0, SYNC_CONFLICTS_SHOWN).map(path => <li key={path}><code>{path}</code></li>)}
+        {conflicts.length > SYNC_CONFLICTS_SHOWN && <li>and {conflicts.length - SYNC_CONFLICTS_SHOWN} more</li>}
+      </ul>
+    </NoticeDetails>}
   </div>
 }
 
@@ -219,9 +231,11 @@ export function StorageOfflineNotice({ storage, check, compact = false }: { stor
     <div className="storage-offline-copy">
       <p><strong>Project storage is offline.</strong> {storage.reason ?? 'The share does not answer.'}</p>
       {/* The inspector's copy is short: the coding bar above it says what waits and when it is checked. */}
-      {!compact && <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again;
-        Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
-        ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>}
+      {!compact && <NoticeDetails label="Storage check details">
+        <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again.
+          Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
+          ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>
+      </NoticeDetails>}
       {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
     </div>
     <div className="coding-notice-actions">

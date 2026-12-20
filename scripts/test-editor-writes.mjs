@@ -372,8 +372,11 @@ async function runScenario(index, name, view, body, configure = () => {}) {
   await page.route('**/api/conversations/*/pending-wake', (route) => route.fulfill({ json: { wake: null } }))
   const holdNext = () => { const pending = ownedGate(); state.nextWrite = pending; return pending }
   const submit = async button => {
-    const dispatched = page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname))
-    await button.click(); await dispatched
+    // Observe both failures even when the control never becomes clickable.
+    await Promise.all([
+      page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname)),
+      button.click(),
+    ])
   }
   const release = async pending => {
     const response = page.waitForResponse(response => isWrite(response.request().method(), new URL(response.url()).pathname))

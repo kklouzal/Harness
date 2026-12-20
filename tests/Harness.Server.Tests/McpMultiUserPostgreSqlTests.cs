@@ -840,7 +840,7 @@ public sealed class McpMultiUserPostgreSqlTests
         foreach (var (browser, status, title, advice) in new[]
         {
             (signedOut, HttpStatusCode.Unauthorized, "Not signed in to Harness", "Otherwise sign in to Harness in this browser and start the sign-in again"),
-            (userClient, HttpStatusCode.Forbidden, "An Administrator must finish this sign-in", "Otherwise sign in to Harness as an Administrator in this browser"),
+            (userClient, HttpStatusCode.Forbidden, "Return to the session that started sign-in", "start the sign-in again in this browser"),
             (otherClient, HttpStatusCode.Conflict, "Sign-in failed", "otherwise start the sign-in again"),
         })
         {
@@ -852,6 +852,14 @@ public sealed class McpMultiUserPostgreSqlTests
             Assert.Contains($"<h1>{title}</h1>", html, StringComparison.Ordinal);
             Assert.Contains("Paste the address instead", html, StringComparison.Ordinal);
             Assert.Contains(advice, html, StringComparison.Ordinal);
+            if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                Assert.Contains("For your own sign-in, open Account", html, StringComparison.Ordinal);
+                Assert.Contains("An Administrator manages shared sign-ins under Settings", html, StringComparison.Ordinal);
+                Assert.Contains("Keep the address private.", html, StringComparison.Ordinal);
+            }
+            Assert.Contains("<main>", html, StringComparison.Ordinal);
+            Assert.DoesNotContain("<style", html, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(first.State, html, StringComparison.Ordinal);
             Assert.DoesNotContain(first.Code, html, StringComparison.Ordinal);
             Assert.DoesNotContain("<script", html, StringComparison.OrdinalIgnoreCase);

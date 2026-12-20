@@ -135,13 +135,14 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { JumpToLatest, SegmentedControl, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionWaitingForSelection, SegmentedControl, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { isMcpToolProgress, mcpPaths, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { AnswerClock } from './answerDeadline.ts'
 import type {
   Agent,
   Attachment,
@@ -812,6 +813,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationId: selectedCoding ? selectedConversationId : null,
     agentId: selectedConversation?.agentId ?? null,
     snapshot: selectedCoding,
+    runActive: activeRun !== null,
     upstream: codingUpstream?.status === 'loaded' ? codingUpstream.value : null,
     storageRecoveries: codingStorage?.recoveries ?? 0,
     storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
@@ -926,7 +928,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Provider, model, thinking, node and MCP choices apply to the next run, so they wait while messages are about to
   // be sent; a held queue (queueBlocksIdleActions) follows the person's next turn, which then uses the new choice.
   const selectionBusy = Boolean(activeRun) || queueBlocksIdleActions
-  const [switchingToBuild, setSwitchingToBuild] = useState(false)
+  const switchingToBuild = codingSession.modeSwitch.status === 'pending' && codingSession.modeSwitch.target === 'build'
   const conversationSelectionLocked = switchingProvider || selectionBusy || switchingToBuild || sendingTurnEdit
     || clearingContext || manualCompacting || Boolean(pendingCompaction) || Boolean(commandNotice?.pending)
   const conversationNode = useConversationNode({
@@ -3622,20 +3624,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // control switches the mode, then answers the question so the agent continues in Build mode.
   const buildRequestId = selectedCoding?.buildRequested?.questionId ?? null
   const switchToBuild = useStableCallback(async (questionId: string) => {
-    if (selectionInFlight()) return
-    setSwitchingToBuild(true)
-    try {
-      if (await codingSession.setMode('build'))
-        answerQuestion(questionId, 'Switched to Build mode. Go ahead and make the planned changes.')
-    } finally {
-      setSwitchingToBuild(false)
-    }
+    if (selectionInFlight() || switchingToBuild || questionId !== activeQuestionId || dismissingQuestionsRef.current.has(questionId)) return
+    if (await codingSession.setMode('build'))
+      stableAnswerQuestion(questionId, 'Switched to Build mode. Go ahead and make the planned changes.')
   })
   const buildQuestionAction = useMemo(() => buildRequestId && codingSession.mode?.mode === 'plan' ? {
-    questionId: buildRequestId, label: 'Switch to Build', busy: switchingToBuild || switchingProvider,
-    detail: 'Switches this conversation to Build mode and answers that you approve the plan.',
+    questionId: buildRequestId, label: 'Switch to Build and approve', busy: switchingToBuild,
+    detail: 'Approves the plan and starts work in Build mode. Submit response sends only your answer and keeps Plan mode.',
     run: () => void switchToBuild(buildRequestId),
-  } : null, [buildRequestId, codingSession.mode?.mode, switchToBuild, switchingToBuild, switchingProvider])
+  } : null, [buildRequestId, codingSession.mode?.mode, switchToBuild, switchingToBuild])
   const stablePostMessage = useStableCallback(postMessage)
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
@@ -3970,9 +3967,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         modeSwitch={chatModeSwitch}
       />}
     >
+      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}>
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
-          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : chatMode === 'coding' ? 'Coding' : 'Messages'}
+          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : chatMode === 'coding' ? 'Coding' : selectedAgent?.name ?? 'Messages'}
           title={<span className="conversation-title-with-timer">
             <span title={selectedConversation?.title}>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
@@ -4117,7 +4115,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} />
-        : <McpLiveContext.Provider value={mcpLive}><div
+        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
           className="messages"
           ref={chatHistory.scrollerRef}
         >
@@ -4193,9 +4191,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               serverClockOffset={serverClockOffset}
               toolCallStarts={visibleToolCallStarts}
             />
-            <JumpToLatest following={chatHistory.following} jump={chatHistory.forceBottom} />
           </div>
-        </div></McpLiveContext.Provider>}
+        </div>
+        <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
+        </McpLiveContext.Provider></AnswerClock>}
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">Loading conversation contexts…</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
@@ -4344,6 +4343,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </section>}
       </WorkspaceContent>
+      </QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         key={selectedConversationId}

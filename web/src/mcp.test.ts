@@ -1053,6 +1053,7 @@ test('a url is shown with its host emphasized and its risks named', () => {
 test('the remaining time counts down to the expiry', () => {
   const expires = '2026-10-26T09:10:00Z', at = (seconds: number) => Date.parse(expires) - seconds * 1_000
   assert.equal(remainingText(expires, at(35)), '35 s left')
+  assert.equal(remainingText(expires, at(0) - 1), '1 s left')
   assert.equal(remainingText(expires, at(245)), '4 min 05 s left')
   assert.equal(remainingText(expires, at(3_900)), '1 h 05 min left')
   assert.equal(remainingText(expires, at(0)), 'Expired')

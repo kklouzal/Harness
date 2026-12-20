@@ -1,5 +1,5 @@
 import type { MaintenanceFailure } from './appTypes.ts'
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 
 const text = (value: unknown, maximum: number): value is string =>
@@ -12,6 +12,7 @@ export function isMaintenanceFailures(value: unknown): value is MaintenanceFailu
   const keys = new Set<string>()
   for (const row of value) {
     if (!isRecord(row) || !text(row.executionScopeId, 128) ||
+        ('failureId' in row && !isUuid(row.failureId)) ||
         !['conversation', 'toolPair'].includes(row.kind as string) ||
         !['failed', 'resolved'].includes(row.state as string) ||
         !['measurement', 'preparation', 'summarization', 'persistence'].includes(row.phase as string) ||
@@ -29,4 +30,9 @@ export function isMaintenanceFailures(value: unknown): value is MaintenanceFailu
     keys.add(key)
   }
   return true
+}
+
+export function maintenanceDismissPath(conversationId: string, failure: MaintenanceFailure): string {
+  const path = `/api/conversations/${encodeURIComponent(conversationId)}/maintenance-failures/${encodeURIComponent(failure.executionScopeId)}/${failure.kind}`
+  return failure.failureId === undefined ? path : `${path}?expectedFailureId=${encodeURIComponent(failure.failureId)}`
 }

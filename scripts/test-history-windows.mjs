@@ -775,6 +775,7 @@ try {
       await view.page.getByRole('button', { name: 'Jump to latest', exact: true }).click()
       await view.page.waitForFunction(() => { const element = document.querySelector('.messages'); return element.scrollHeight - element.clientHeight - element.scrollTop < 2 })
       assert.equal(await view.page.getByRole('button', { name: 'Jump to latest', exact: true }).count(), 0)
+      assert.equal(await messages.evaluate(element => element === document.activeElement), true, 'jumping returns keyboard focus to the transcript')
     })
 
     await check('a hit inside the held history is shown without a read', async () => {

@@ -34,6 +34,7 @@ import { conversationSelectionLockedNote } from './providerSelection.ts'
 import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 import { openAccountMcpServers } from './accountPanelLink.ts'
+import { viewRouteHash } from './viewRoute.ts'
 
 /** The header control's latest read of the conversation's selection. */
 export type McpSelectionLoad = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }
@@ -50,6 +51,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   /** Re-reads the selection (a sign-in finished, or a read failed and is retried). */
   onRefresh: () => void
 }) {
+  const administrator = useIsAdministrator()
   const selection = loaded.selection
   const [draft, setDraft] = useState<McpSelectionDraft>({})
   const [base, setBase] = useState<McpConversationSelection | null>(null)
@@ -119,8 +121,9 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}{' '}
       <button className="link-button" disabled={loaded.loading} onClick={onRefresh} type="button">Retry</button></p>}
     {!view && loaded.loading && <p className="muted" role="status">Loading MCP servers…</p>}
-    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. An Administrator adds one in Settings → MCP servers; it then
-      appears here for every conversation.</p>}
+    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured.{' '}
+      {administrator ? <a href={viewRouteHash('settings', 'mcp')}>Open Settings → MCP servers</a>
+        : 'Ask an Administrator to add a server before choosing tools.'}</p>}
     {view && view.servers.length > 0 && <ul className="mcp-panel-servers" aria-label="MCP servers">
       {view.servers.map(server => <McpPanelServer disabled={!editable} draft={draft} expanded={expanded.has(server.serverId)} key={server.serverId}
         onChange={setDraft} onToggle={() => toggleExpanded(server.serverId)} server={server} signIn={signIn.state?.serverId === server.serverId ? signIn.state : null}
@@ -128,7 +131,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
         onPaste={() => signIn.setPasting(true)} onOpenAccount={saving ? null : () =>
           leave(() => { onClose(); openAccountMcpServers() })} />)}
     </ul>}
-    {waiting && signIn.pasting && <McpOAuthCallbackDialog onClose={() => signIn.setPasting(false)} onCompleted={signIn.finish} request={request}
+    {waiting?.pasting && <McpOAuthCallbackDialog key={waiting.flow.flowId} onClose={() => signIn.setPasting(false)} onCompleted={signIn.finish} request={request}
       server={waiting.server} />}
   </Dialog>{dialog}</>
 }
@@ -190,7 +193,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
         : `${server.lastError ?? (ownSignsIn ? 'Your sign-in to this server needs renewing.' : 'Your credential for this server needs entering again.')} Its tools cannot be called until then.`}</p>
       <button className="secondary-button" disabled={!onOpenAccount} type="button" onClick={onOpenAccount ?? undefined}
         aria-label={`Open Account → MCP servers to ${ownSignsIn ? 'sign in to' : 'enter your credential for'} ${server.name}`}>
-        {needsOwn ? `${ownSignsIn ? 'Sign in' : 'Enter it'} under Account → MCP servers` : 'Open Account → MCP servers'}</button>
+        {needsOwn ? `${ownSignsIn ? 'Sign in' : 'Enter your credential'} under Account → MCP servers` : 'Open Account → MCP servers'}</button>
     </div>}
     {!perAccount && (signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>

@@ -495,9 +495,12 @@ function McpServerStatus({ server, busy, onConnect }: {
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
     {server.accountCredentials && <p className="muted mcp-own-credential-note">This server uses per-account credentials, so a test or refresh connects once with
       <strong> your own</strong> {server.authKind === 'oauth' ? 'sign-in' : 'credential'} and closes again{server.accountCredentials.own ? '.' : '; you have not entered it yet (Account → MCP servers).'}</p>}
-    {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
-      {server.accountCredentials ? ' Open Account → MCP servers to update your own credential.'
-        : server.authKind === 'oauth' ? ' Sign in under Sign-in below.' : ' Check its credential below.'}</p>}
+    {server.status === 'sign_in_required' && <p className="storage-warning">
+      {server.accountCredentials ? 'Open Account → MCP servers to update your own credential.'
+        : server.oauth?.pendingFlow ? 'Finish the pending sign-in below.'
+          : server.oauth?.unavailableReason ? 'See Sign-in below for the setup needed to connect.'
+            : server.authKind === 'oauth' ? 'Connect this server in the Sign-in section below.' : 'Check the saved credential below.'}
+      {(!server.oauth || server.accountCredentials) && server.lastError && <> {server.lastError}</>}</p>}
     {server.status === 'disabled' && <>
       <p className="storage-warning" role="note">Disabled for every account: no conversation can use this server. Turn on “Enabled for every account” in the
         server settings below to allow it. You can still test the connection here.</p>
@@ -565,7 +568,7 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
     onLed()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lead, busy])
-  const pending = oauth.pendingFlow !== null
+  const pending = oauth.pendingFlow
   const chip = pending ? <span className="status-chip checking">Waiting for sign-in</span>
     : oauth.signedIn && server.status !== 'sign_in_required' ? <span className="status-chip reachable">Signed in</span>
       : <span className="status-chip checking">Sign-in required</span>
@@ -573,16 +576,33 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
     <WorkspaceSurfaceHeader title="Sign-in" titleId="mcp-oauth-title" meta={chip}
       description="OAuth: you approve access in the server’s own sign-in page; Harness keeps the tokens encrypted and refreshes them."
       actions={<>
-        <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
-          {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn || pending ? 'Sign in again' : 'Sign in'}</button>
-        {pending && <button className="secondary-button" disabled={busy !== null} type="button" onClick={onCancelSignIn}>
-          {busy === 'cancel-sign-in' ? 'Cancelling…' : 'Cancel sign-in'}</button>}
-        {(oauth.signedIn || pending) && <button disabled={busy !== null} type="button" onClick={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</button>}
+        {pending
+          ? <button className="secondary-button" disabled={busy !== null} type="button" onClick={onCancelSignIn}>
+            {busy === 'cancel-sign-in' ? 'Cancelling…' : 'Cancel sign-in'}</button>
+          : <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
+            {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn ? 'Sign in again' : 'Sign in'}</button>}
+        {oauth.signedIn && <ConfirmButton key={`sign-out:${server.revision}:${oauth.pendingFlow?.flowId ?? ''}`}
+          className="danger-button" confirmLabel="Confirm sign out" disabled={busy !== null}
+          message={`Sign out of ${server.name} for every account? This removes the shared tokens, closes all sessions for this server and cancels any pending sign-in. A pre-registered client stays configured.`}
+          onConfirm={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</ConfirmButton>}
       </>} />
     {!available && <p className="storage-warning" role="note">Sign-in is unavailable: {oauth.unavailableReason}</p>}
-    {oauth.stepUpScope && <p className="storage-warning">The server asks for more access (<code>{oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
-    {!pending && server.status === 'sign_in_required' && !oauth.stepUpScope && <p className="error">{server.lastError ?? 'Sign in to use this server’s tools.'}</p>}
-    {pending && <McpSignInWaiting disabled={busy !== null} flow={flow} onPaste={onPaste} server={server} />}
+    {oauth.stepUpScope && <p className="storage-warning">The server asks for more access (<code>{oauth.stepUpScope}</code>).
+      {available && !pending && ' Sign in again to grant it.'}</p>}
+    {oauth.signedIn && <p className="muted mcp-oauth-hint">Signing out removes the shared tokens and closes every account’s sessions on this server.
+      {pending && ' Cancel sign-in stops only the new attempt.'}</p>}
+    {available && !pending && server.status === 'sign_in_required' && !oauth.stepUpScope && <p className="error">{server.lastError ?? 'Sign in to use this server’s tools.'}</p>}
+    {pending && <>
+      <McpSignInWaiting disabled={busy !== null} flow={flow} onPaste={onPaste} server={server} />
+      <div className="settings-actions">
+        <small>Restarting replaces the waiting sign-in and invalidates its link.</small>
+        <ConfirmButton key={pending.flowId} className="secondary-button" disabled={busy !== null || !available}
+          confirmLabel="Confirm restart" onConfirm={onSignIn}
+          message="Restart sign-in? The current attempt will stop and its link will no longer work.">
+          {busy === 'sign-in' ? 'Restarting…' : 'Restart sign-in'}
+        </ConfirmButton>
+      </div>
+    </>}
     <dl className="provider-detail-grid mcp-facts">
       <div><dt>Issuer</dt><dd>{oauth.issuer ?? (oauth.signedIn ? 'Unknown' : 'Not signed in')}</dd></div>
       <div><dt>Granted scope</dt><dd>{oauth.scope ? <code>{oauth.scope}</code> : oauth.signedIn ? 'None reported' : 'Not signed in'}</dd></div>

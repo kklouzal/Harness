@@ -40,6 +40,7 @@ import { JumpToLatest } from './AppPrimitives.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { AnswerClock } from './answerDeadline.ts'
 
 type ListEntry = {
   key: string; title: string; handle: string | null; status: MainStatus; rate: number | null
@@ -637,7 +638,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <McpLiveContext.Provider value={mcpLive}><div
+    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
       ref={history.scrollerRef}
@@ -689,8 +690,9 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           serverClockOffset={serverClockOffset}
           toolCallStarts={visibleToolCallStarts}
         />
-        <JumpToLatest following={history.following} jump={history.forceBottom} />
       </div>
-    </div></McpLiveContext.Provider>
+    </div>
+    <JumpToLatest following={history.following} jump={history.jumpToLatest} />
+    </McpLiveContext.Provider></AnswerClock>
   </>
 }

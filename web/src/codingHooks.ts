@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingConversations, decodeCodingState, decodeModeResult, decodeProjects, decodePullRequestOpened,
@@ -7,7 +7,7 @@ import {
   type CodingCheckpoint, type CodingConversationRow, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type PullRequest, type RewindScope, type StorageLocation, type UpstreamView,
 } from './codingApi.ts'
-import { effectiveMode, modeSwitchReducer, observeStorage, type MilestoneAction, type ProjectStorageView, type StorageObservation,
+import { confirmsModeChange, effectiveMode, modeSwitchReducer, observeStorage, type MilestoneAction, type ProjectStorageView, type StorageObservation,
   type SyncOutcome } from './codingModel.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
@@ -214,10 +214,11 @@ export type CodingStorageReporter = {
  * actions. Every read and action belongs to one conversation: switching aborts reads and ignores
  * late results.
  */
-export function useCodingConversation({ conversationId, agentId, snapshot, upstream, storageRecoveries, storage, treeReadable }: {
+export function useCodingConversation({ conversationId, agentId, snapshot, runActive, upstream, storageRecoveries, storage, treeReadable }: {
   conversationId: string | null
   agentId: string | null
   snapshot: CodingSnapshot | null
+  runActive: boolean
   upstream: UpstreamView | null
   storageRecoveries: number
   storage: CodingStorageReporter
@@ -230,6 +231,11 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   const [pullRequest, setPullRequest] = useState<{ conversationId: string; value: PullRequest | null; error: string | null } | null>(null)
   const [confirmedMode, setConfirmedMode] = useState<{ conversationId: string; mode: CodingMode; revision: number } | null>(null)
   const [modeSwitch, dispatchModeSwitch] = useReducer(modeSwitchReducer, { status: 'idle' })
+  const modeRequest = useRef<{ canConfirm: boolean } | null>(null)
+  useLayoutEffect(() => () => { modeRequest.current = null }, [conversationId])
+  useLayoutEffect(() => {
+    if (runActive && modeRequest.current) modeRequest.current.canConfirm = false
+  }, [runActive])
   /** A rewind this tab redid: its banner hides at once, before the snapshot reports it gone. */
   const [redoneRewindId, setRedoneRewindId] = useState<string | null>(null)
   const [action, setAction] = useState<{ kind: 'rewind' | 'redo' | 'pull-request'; error: string | null; busy: boolean } | null>(null)
@@ -263,7 +269,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     setAction(null)
     setSyncOutcome(null)
     setMilestone(null)
-    dispatchModeSwitch({ type: 'dismiss' })
+    dispatchModeSwitch({ type: 'conversation_changed' })
   }
 
   useEffect(() => {
@@ -320,26 +326,46 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   const shown = snapshot ? effectiveMode(snapshot, confirmed) : null
   // Identity follows the values, so memoized controls keep their props between snapshot frames.
   const mode = useMemo(() => shown ? { mode: shown.mode, revision: shown.revision } : null, [shown?.mode, shown?.revision])
+  const observedMode = useRef(mode)
+  useLayoutEffect(() => { observedMode.current = mode }, [mode])
+  // The list was offered for the previous idle branch. Even a short intervening
+  // turn withdraws the offer, and a later click must obtain a fresh list.
+  if (modeSwitch.status === 'jobs' && (runActive || mode?.mode !== 'build' || modeSwitch.revision !== mode.revision))
+    dispatchModeSwitch({ type: 'dismiss' })
 
   /** True when the server confirmed the switch. */
   const setMode = useCallback(async (target: CodingMode, cancelRunning = false) => {
-    if (!conversationId || !mode) return false
+    if (!conversationId || !mode || runActive || modeRequest.current || modeSwitch.status === 'pending') return false
+    const confirmation = cancelRunning && target === 'plan' && modeSwitch.status === 'jobs' && modeSwitch.revision === mode.revision
+      ? { expectedRunningJobs: modeSwitch.jobs, expectedOpenTerminals: modeSwitch.terminals } : null
+    if (cancelRunning && !confirmation) return false
+    const attempt = { canConfirm: true }
+    modeRequest.current = attempt
     dispatchModeSwitch({ type: 'request', target, cancelRunning })
+    const unconfirmed = 'The mode change could not be verified. Check the current mode before trying again.'
     try {
       const result = decodeModeResult(await api<unknown>(codingPaths.mode(conversationId),
-        jsonRequest({ mode: target, revision: mode.revision, cancelRunning }, 'PUT')))
-      if (conversationRef.current !== conversationId) return false
+        jsonRequest({ mode: target, revision: mode.revision, cancelRunning, ...confirmation }, 'PUT')))
+      if (modeRequest.current !== attempt) return false
+      if (!confirmsModeChange(mode, target, result, observedMode.current)) {
+        dispatchModeSwitch({ type: 'failed', message: unconfirmed })
+        return false
+      }
       setConfirmedMode({ conversationId, ...result })
       dispatchModeSwitch({ type: 'succeeded' })
-      return true
+      return attempt.canConfirm
     } catch (failure) {
-      if (conversationRef.current !== conversationId) return false
+      if (modeRequest.current !== attempt) return false
       storageRef.current.report(failure)
       const busy = failure instanceof ApiError && failure.status === 409 ? runningJobsRefusal(failure.details) : null
-      dispatchModeSwitch(busy ? { type: 'running_jobs', ...busy } : { type: 'failed', message: failureText(failure, 'The mode could not be changed.') })
+      if (busy && attempt.canConfirm) dispatchModeSwitch({ type: 'running_jobs', revision: mode.revision, ...busy })
+      else dispatchModeSwitch({ type: 'failed', message: busy ? 'A new turn started. Wait for it to finish and choose Plan again.'
+        : failure instanceof ApiError ? failureText(failure, unconfirmed) : unconfirmed })
       return false
+    } finally {
+      if (modeRequest.current === attempt) modeRequest.current = null
     }
-  }, [conversationId, mode])
+  }, [conversationId, mode, modeSwitch, runActive])
 
   const rewind = useCallback(async (checkpoint: CodingCheckpoint, scope: RewindScope) => {
     if (!conversationId) return false

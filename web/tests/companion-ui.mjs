@@ -1158,7 +1158,8 @@ try {
     await check(`${label}: a root transition shows the banner everywhere, with the new root and fingerprint`, async () => {
       const s = state()
       s.https.trust = { ...trustStable, phase: 'staging', transitionGeneration: 2, transitionStartedAt: stamp, transitionCutoverAt: '2027-11-02T00:00:00Z', downloadableGenerations: [1, 2] }
-      s.support = { ...supportOk, roots: [{ generation: 1, sha256: rootPrint }, { generation: 2, sha256: newRootPrint }] }
+      const staged = { ...supportOk, roots: [{ generation: 1, sha256: rootPrint }, { generation: 2, sha256: newRootPrint }] }
+      s.support = staged
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
       const banner = page.locator('.root-transition-banner')
@@ -1171,12 +1172,33 @@ try {
       assert.equal(await noPageOverflow(page), true)
       await shot(page, `${label}-banner-staging`)
       if (phone) assert.ok((await page.getByText('Details and fingerprint').boundingBox()) !== null)
+      // A bootstrap can be successful even if its bounded HTTPS read timed out.
+      // Keep the notice, never the old download or fingerprint, until fresh facts arrive.
+      await page.route('**/api/client/bootstrap', route => route.fulfill({ json: clientBootstrap({ https: null }) }), { times: 1 })
+      await forcePoll(page)
+      await banner.getByText(/previously reported a root certificate change/).waitFor()
+      assert.equal(await banner.getByRole('link').count(), 0)
+      assert.doesNotMatch(await banner.innerText(), new RegExp(newRootPrint))
+      s.support = { ...s.support, roots: [{ generation: 1, sha256: rootPrint }] }
+      const retry = banner.getByRole('button', { name: 'Check certificate status' })
+      await retry.click()
+      await banner.getByText(/not available together/).waitFor()
+      assert.equal(await banner.getByRole('link').count(), 0)
+      s.support = staged
+      s.https.trust = { ...s.https.trust, phase: 'cutover', generation: 2 }
+      await retry.click()
+      await banner.getByText(/Harness has moved to a new root certificate/).waitFor()
+      assert.equal(await retry.count(), 0)
+      assert.equal(await banner.getByRole('link', { name: 'Download new root' }).getAttribute('href'), withContext('/api/https/ca-certificate?generation=2'))
+      s.https.trust = { ...trustStable, generation: 2, downloadableGenerations: [2] }
+      await forcePoll(page)
+      await banner.waitFor({ state: 'detached' })
       await context.close()
       assert.deepEqual(s.errors, [])
 
       const blocked = state()
       blocked.https.trust = { ...trustStable, phase: 'blocked', transitionGeneration: 2, failure: 'Certificate harness-tls did not become ready.', rotatorFailure: 'Job failed.', downloadableGenerations: [1, 2] }
-      blocked.support = s.support
+      blocked.support = staged
       const second = await open(browser, origin, width, height, blocked)
       await second.page.goto(origin)
       const alert = second.page.locator('.root-transition-banner')

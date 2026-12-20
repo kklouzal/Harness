@@ -31,7 +31,7 @@ const stamp = (minutes) => new Date(Date.UTC(2026, 9, 26, 9, minutes)).toISOStri
 const agentA = uuid(1), chat = uuid(11), busy = uuid(12), runBusy = uuid(41)
 const github = uuid(201), docs = uuid(202), created = uuid(203), linear = uuid(204), jira = uuid(205), tickets = uuid(206), desk = uuid(207)
 const toolRunning = uuid(301), formRequest = uuid(311), urlRequest = uuid(312), refusedRequest = uuid(313), declinedRequest = uuid(314),
-  cancelledRequest = uuid(315), expiredRequest = uuid(316)
+  cancelledRequest = uuid(315), expiredRequest = uuid(316), malformedRequest = uuid(317), closedRequest = uuid(318)
 const providerId = uuid(62)
 const sha = (c) => c.repeat(64)
 const SECRET = 'fixture-secret-token-7f3a', HEADER_SECRET = 'fixture-header-value-91c2', CLIENT_SECRET = 'fixture-client-secret-5d0e'
@@ -532,12 +532,25 @@ async function route(state, request) {
     if (tail === 'attachments' && method === 'GET') return json(state.staged[id] ?? [])
     if (state.receipts && id === chat && (tail === 'runs' || tail === 'tool-executions')) return json(receiptRows()[tail === 'runs' ? 'runs' : 'toolExecutions'])
     const answer = /^mcp\/elicitations\/([^/]+)$/.exec(tail)
+    if (answer && method === 'GET' && id === chat) {
+      if (answer[1] === malformedRequest) {
+        if (state.failAnswerRead) return json({ error: 'Status temporarily unavailable.' }, 503)
+        return json({ id: malformedRequest, status: state.pendingAnswerRead ? 'pending' : 'accepted' })
+      }
+      if (answer[1] === closedRequest) return json({ id: closedRequest, status: 'declined' })
+      return json({ error: 'No such request.', code: 'elicitation_not_found' }, 404)
+    }
     if (answer && method === 'POST') {
       const request = body()
       const pending = state.elicitations.find(item => item.id === answer[1])
       if (!pending) return json({ error: 'No such request.' }, 404)
       if (pending.id === refusedRequest && request.action === 'accept') return json({ error: 'That repository does not exist.', field: 'content.repo' }, 400)
       if (pending.id === expiredRequest) return json({ error: 'The request is no longer pending.' }, 409)
+      if (pending.id === closedRequest) return json({ error: 'The request is no longer pending.', code: 'elicitation_closed' }, 409)
+      if (pending.id === malformedRequest) {
+        await state.holdAnswer
+        return json({ id: uuid(999), status: 'accepted' })
+      }
       state.elicitations = state.elicitations.filter(item => item !== pending)
       return json({ id: pending.id, status: { accept: 'accepted', decline: 'declined', cancel: 'cancelled' }[request.action] })
     }
@@ -1180,7 +1193,7 @@ try {
       await section.getByText(REDIRECT_URI).waitFor()
       assert.equal(await section.getByRole('button', { name: 'Sign in', exact: true }).isDisabled(), false)
       assert.equal(await section.getByRole('button', { name: 'Sign out' }).count(), 0)
-      await content.getByRole('region', { name: 'Connection', exact: true }).getByText(/This server needs sign-in: Sign in to use this server’s tools\. Sign in under Sign-in below\./).waitFor()
+      await content.getByRole('region', { name: 'Connection', exact: true }).getByText('Connect this server in the Sign-in section below.').waitFor()
       assert.equal(await content.getByText(/later update/).count(), 0)
     })
     await check('Sign in starts the flow, opens the authorization page in a new tab without opener or referrer and waits', async () => {
@@ -1194,7 +1207,15 @@ try {
       await section.getByRole('button', { name: 'Open the sign-in page again' }).click()
       assert.equal((await opened()).length, 2)
       assert.deepEqual(external(), [], 'the authorization page is never fetched')
+      assert.equal(await section.getByRole('button', { name: 'Sign out' }).count(), 0, 'no stored shared sign-in to remove')
+      assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/start')).length, 1, 'reopening uses the existing flow')
       await shot('desktop-settings-oauth-waiting')
+      await section.getByRole('button', { name: 'Restart sign-in' }).click()
+      assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/start')).length, 1)
+      await section.getByRole('button', { name: 'Confirm restart' }).click()
+      await page.waitForFunction(() => window.__opened.length === 3)
+      assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/start')).length, 2)
+      await section.getByRole('button', { name: 'Open the sign-in page again' }).waitFor()
     })
     await check('the waiting state polls the server until the sign-in finishes and then shows the granted access', async () => {
       state.signInReads = 2
@@ -1222,6 +1243,9 @@ try {
     })
     await check('Sign out deletes the tokens and returns to sign-in required', async () => {
       await section.getByRole('button', { name: 'Sign out' }).click()
+      await section.getByText(/Signing out removes the shared tokens and closes every account/).waitFor()
+      assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/sign-out')).length, 0)
+      await section.getByRole('button', { name: 'Confirm sign out' }).click()
       await content.getByText('linear: signed out. Its tools cannot be used until you sign in again.').waitFor()
       await section.locator('.status-chip', { hasText: 'Sign-in required' }).waitFor()
       assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/oauth/sign-out')).map(item => item.body), [{ expectedRevision: 2 }])
@@ -1467,6 +1491,12 @@ try {
       await form.getByRole('checkbox', { name: 'Notify watchers' }).check()
       await form.getByRole('button', { name: 'Review answer' }).click()
       await shot('desktop-chat-elicitation-review')
+      const cancel = form.getByRole('button', { name: 'Cancel', exact: true })
+      await cancel.scrollIntoViewIfNeeded()
+      assert.equal(await cancel.evaluate(button => {
+        const rect = button.getBoundingClientRect()
+        return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      }), true, 'Cancel remains clickable when viewing a request above the latest message')
       await form.getByRole('button', { name: 'Accept and send' }).click()
       await form.getByText('Answer sent').waitFor()
       assert.deepEqual(answers(), [[formRequest, { action: 'accept', content: { repo: 'harness/web', count: 3, priority: 'high', labels: ['bug'], notify: true } }]])
@@ -1476,6 +1506,17 @@ try {
     await check('opening a url request happens only on click, in a new tab without opener or referrer, and consents', async () => {
       const url = card('Approve the GitHub device login.')
       assert.deepEqual(await page.evaluate(() => window.__opened), [])
+      // The displayed seconds have not ticked yet. Opening the third-party page
+      // is subject to the same actual deadline as sending the answer.
+      await url.getByRole('button', { name: 'Open and consent' }).evaluate(button => {
+        const now = Date.now
+        try {
+          Date.now = () => Date.UTC(2090, 0)
+          button.click()
+        } finally { Date.now = now }
+      })
+      assert.deepEqual(await page.evaluate(() => window.__opened), [])
+      assert.equal(answers().filter(([id]) => id === urlRequest).length, 0)
       await url.getByRole('button', { name: 'Open and consent' }).click()
       await url.getByText('Answer sent').waitFor()
       assert.deepEqual(await page.evaluate(() => window.__opened), [{ url: 'https://xn--gthub-n2e.com/login/device?code=WXYZ', target: '_blank', features: 'noopener,noreferrer' }])
@@ -1483,7 +1524,7 @@ try {
       await publish()
       await url.waitFor({ state: 'detached' })
     })
-    await check('a refused value returns to the form at its field; an expired request reports that it stopped waiting', async () => {
+    await check('a refused value returns to its field and a legacy conflict makes no delivery claim', async () => {
       state.elicitations = [elicitation(refusedRequest, { message: 'Pick a repository (refused).', fields: [elicitationField('repo', { title: 'Repository', required: true })] }),
         elicitation(expiredRequest, { message: 'This one is no longer pending.', fields: [elicitationField('note', { title: 'Note' })] })]
       await publish()
@@ -1495,7 +1536,57 @@ try {
       assert.equal(await refused.getByLabel(/^Repository/).getAttribute('aria-invalid'), 'true')
       const expired = card('This one is no longer pending.')
       await expired.getByRole('button', { name: 'Decline' }).click()
-      await expired.getByRole('alert').getByText('The request is no longer pending. The server stopped waiting; nothing was sent.').waitFor()
+      await expired.getByRole('alert').filter({ hasText: /^The request is no longer pending\.$/ }).waitFor()
+      assert.equal(await expired.getByText(/nothing was sent/i).count(), 0)
+    })
+    await check('a malformed acknowledgement stays locked across failed reads and resolves without a second submission', async () => {
+      state.elicitations = [
+        elicitation(malformedRequest, { message: 'Send the repository?', fields: [elicitationField('repo', { title: 'Repository', required: true })] }),
+        elicitation(closedRequest, { message: 'An answer from another client.', fields: [elicitationField('note', { title: 'Note' })] }),
+      ]
+      await publish()
+      const target = card('Send the repository?')
+      const closed = card('An answer from another client.')
+      const elsewhere = closed.getByLabel('Note')
+      const history = id => state.requests.filter(item => item.path === `/api/conversations/${chat}/mcp/elicitations/${id}`).map(item => item.method)
+      await target.getByLabel('Repository').fill('acme/web')
+      await target.getByRole('button', { name: 'Review answer' }).click()
+      const hold = Promise.withResolvers()
+      state.holdAnswer = hold.promise
+      try {
+        await target.getByRole('button', { name: 'Accept and send' }).evaluate(button => { button.click(); button.click() })
+        await target.locator('.mcp-elicitation-header').getByText('Sending…').waitFor()
+        await elsewhere.focus()
+      } finally { hold.resolve() }
+      const read = target.getByRole('button', { name: 'Check status' })
+      await read.waitFor()
+      await target.getByText('Answer unconfirmed', { exact: true }).waitFor()
+      assert.equal(await elsewhere.evaluate(input => input === document.activeElement), true)
+      assert.equal(await target.locator('.mcp-elicitation-actions button').count(), 0)
+      assert.deepEqual(history(malformedRequest), ['POST'])
+      state.failAnswerRead = true
+      const failed = page.waitForResponse(response => response.url().endsWith(`/mcp/elicitations/${malformedRequest}`) && response.status() === 503)
+      await read.click()
+      await failed
+      await target.getByRole('alert').filter({ hasText: 'The status could not be verified.' }).waitFor()
+      assert.equal(await target.getByRole('button', { name: 'Accept and send' }).count(), 0)
+      state.failAnswerRead = false
+      state.pendingAnswerRead = true
+      await read.click()
+      await target.getByText('Pending', { exact: true }).waitFor()
+      await target.getByRole('button', { name: 'Review choices' }).waitFor()
+      assert.equal(await target.locator('.mcp-elicitation-actions button').count(), 0)
+      state.pendingAnswerRead = false
+      await read.click()
+      await target.getByText('Answer sent', { exact: true }).waitFor()
+      assert.deepEqual(history(malformedRequest), ['POST', 'GET', 'GET', 'GET'])
+      assert.deepEqual(answers().filter(([id]) => id === malformedRequest), [[malformedRequest, { action: 'accept', content: { repo: 'acme/web' } }]])
+      await closed.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await closed.getByText('Closed', { exact: true }).waitFor()
+      await closed.getByRole('button', { name: 'Check status' }).click()
+      await closed.getByText('Declined', { exact: true }).waitFor()
+      assert.equal(await closed.getByText('Cancelled', { exact: true }).count(), 0, 'the stored outcome supersedes local intent')
+      assert.deepEqual(history(closedRequest), ['POST', 'GET'])
     })
     await check('Decline and Cancel send only their action', async () => {
       const priority = elicitationField('priority', { type: 'enum', title: 'Priority', required: true,
@@ -2135,8 +2226,14 @@ try {
       assert.deepEqual(template.find(item => item.argument === 'number' && item.value === '42'), { serverId: github, ref, argument: 'number', value: '42',
         context: { owner: 'acme', name: 'web' } })
       assert.equal(template.some(item => item.value === 'a'), false, 'typing is debounced')
+      const submit = dialog.getByRole('button', { name: 'Attach', exact: true })
+      assert.equal(await submit.evaluate(button => {
+        const box = button.getBoundingClientRect()
+        return button.form?.getAttribute('aria-label') === 'Issue variables'
+          && button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+      }), true, 'the selected template’s submit is visible and targets that form without scrolling')
       await shot('desktop-chat-resource-template')
-      await dialog.getByRole('button', { name: 'Attach', exact: true }).click()
+      await submit.click()
       await dialog.waitFor({ state: 'detached' })
       assert.deepEqual(attachBodies().at(-1), { serverId: github, template: issueTemplate, arguments: { owner: 'acme', name: 'web', number: '42' } })
       assert.deepEqual(await staged.locator('strong').allTextContents(), ['README.md', 'issue-42.json'])
@@ -2172,6 +2269,102 @@ try {
       await panel.waitFor({ state: 'detached' })
     })
     await check('M3 chat: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  for (const role of ['Administrator', 'User']) sections.add(async () => {
+    const { context, page, state } = await open({ navigation: chatNavigation, role, setup: value => { value.servers = [] } })
+    await check(`${role}: the empty MCP selection offers configuration only to administrators`, async () => {
+      await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+      await page.locator('.conversation-mcp-button').click()
+      const dialog = page.getByRole('dialog', { name: 'MCP tools' })
+      await dialog.getByText(/No MCP servers are configured/).waitFor()
+      if (role === 'Administrator') {
+        const settings = dialog.getByRole('link', { name: 'Open Settings → MCP servers' })
+        assert.equal(await settings.getAttribute('href'), '#/settings/mcp')
+        await settings.click()
+        await dialog.waitFor({ state: 'detached' })
+        await page.locator('[data-view="settings"] .workspace-content').getByRole('heading', { name: 'MCP servers', level: 3 }).waitFor()
+        assert.equal(new URL(page.url()).hash, '#/settings/mcp')
+      } else {
+        await dialog.getByText(/Ask an Administrator/).waitFor()
+        assert.equal(await dialog.locator('a[href*="settings"]').count(), 0)
+        assert.equal(state.requests.some(item => item.path.startsWith('/api/mcp/servers')), false)
+      }
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: chatNavigation, setup: withOAuthServers })
+    await check('header OAuth paste owns its flow through late poll failures and a held completion', async () => {
+      await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+      await emitState(chat)
+      await page.locator('.conversation-mcp-button').click()
+      const panel = page.getByRole('dialog', { name: 'MCP tools' })
+      await loaded(panel)
+      const row = panel.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'linear' })
+      const start = row.getByRole('button', { name: 'Sign in to linear' })
+      const paste = row.getByRole('button', { name: 'Paste the address instead' })
+      const form = page.getByRole('dialog', { name: 'Paste the address' })
+      const address = form.getByLabel('Address after sign-in')
+      const path = `/api/mcp/servers/${linear}`
+      const server = state.servers.find(item => item.id === linear)
+      const startAndWaitForPoll = async () => {
+        server.oauth.pendingFlow = null
+        await Promise.all([page.waitForRequest(request => request.url().endsWith(path) && !!server.oauth.pendingFlow), start.click()])
+      }
+      const reads = [Promise.withResolvers(), Promise.withResolvers()]
+      const completion = Promise.withResolvers()
+      let readCount = 0
+      await page.route('**' + path, async route => {
+        if (!server.oauth.pendingFlow) return route.fallback()
+        const index = readCount++
+        if (index === 0) {
+          server.oauth.pendingFlow.flowId = uuid(9999)
+          return route.fulfill({ json: server })
+        }
+        if (index === 2) return route.fulfill({ status: 503, json: { error: 'Current status read failed.' } })
+        const held = reads[index === 1 ? 0 : 1]
+        await held.promise
+        await route.fulfill({ status: 503, json: { error: 'Retired status read failed.' } }).catch(() => {})
+      })
+      await page.route('**' + path + '/oauth/complete', async route => {
+        await completion.promise
+        return route.fallback()
+      })
+      const callback = `${REDIRECT_URI}?code=fixture-code&state=fixture-state`
+      try {
+        await startAndWaitForPoll()
+        await row.getByText(/Another sign-in replaced this one/).waitFor()
+        assert.equal(await paste.count(), 0)
+        await startAndWaitForPoll()
+        await paste.click()
+        await address.fill(callback)
+        assert.equal(readCount, 2)
+        reads[0].resolve()
+        await form.getByRole('button', { name: 'Cancel' }).click()
+        await row.getByText('Current status read failed.').waitFor()
+        await startAndWaitForPoll()
+        await paste.waitFor()
+        assert.equal(await form.count(), 0)
+        await paste.click()
+        assert.equal(await address.inputValue(), '')
+        await address.fill(callback)
+        await Promise.all([page.waitForRequest(request => request.url().endsWith(path + '/oauth/complete')),
+          form.getByRole('button', { name: 'Complete sign-in' }).click()])
+        assert.equal(readCount, 4)
+        reads[1].resolve()
+        await form.getByRole('button', { name: 'Completing…' }).waitFor()
+        assert.equal(await address.inputValue(), callback)
+        completion.resolve()
+        await row.getByText('linear: signed in and connected.').waitFor()
+        assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/oauth/complete')).map(item => item.body.callbackUrl), [callback])
+        assert.deepEqual(state.errors, [])
+      } finally {
+        for (const held of reads) held.resolve()
+        completion.resolve()
+      }
+    })
     await context.close()
   })
   await sections.settle()
