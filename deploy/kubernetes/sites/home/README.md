@@ -47,8 +47,10 @@ The server container uses the node's time zone: the `node-localtime` volume moun
 
 ## Native provider state
 
-The images use .NET 10 LTS (runtime/ASP.NET 10.0.14, SDK 10.0.403); the
-[server Dockerfile](../../../../src/Harness.Server/Dockerfile) is authoritative.
+Harness uses .NET 10 LTS and SDK 10.0.403. The API server and its Bash parser use
+the ASP.NET 10.0.16 base image. The execution, native worker and storage helper
+images use runtime 10.0.14. See the [server Dockerfile](../../../../src/Harness.Server/Dockerfile)
+and [storage helper Dockerfile](../../../../src/Harness.StorageHelper/Dockerfile) for the pinned versions.
 
 Each owner's native accounts and sessions live beneath `/srv/harness/native/<owner>` (`codex/`, `claude/`), mounted
 only in that owner's native-worker container ([Native worker](../../../../docs/execution.md#owner-pods)). The earlier
