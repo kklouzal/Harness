@@ -1148,7 +1148,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .settings-navigation strong, .settings-navigation small { display: block; }
 .settings-navigation strong { overflow-wrap: anywhere; font-size: var(--text-sm); font-weight: 550; }
 .settings-navigation small { margin-top: 0.125rem; overflow: hidden; color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 450; text-overflow: ellipsis; white-space: nowrap; }
-.workspace-rail :is(.workspace-row, .settings-navigation button)[aria-current="true"] { box-shadow: inset 3px 0 var(--color-accent-border); }
+.workspace-rail :is(.workspace-row, .settings-navigation button)[aria-current="true"] { border-inline-start: 3px solid var(--color-accent-border); padding-inline-start: calc(0.625rem - 2px); }
 .settings-navigation button[aria-current="true"] .row-arrow { color: var(--color-accent-soft); opacity: 1; }
 .settings-registry-tabs { display: flex; flex-wrap: wrap; gap: 0.125rem; margin: var(--space-3) var(--space-2) 0; padding: 0.1875rem; border: 1px solid var(--color-border); border-radius: 0.625rem; background: var(--color-inset); }
 .settings-registry-tabs button { min-width: 0; min-height: 1.875rem; flex: 1 1 auto; padding: 0.125rem 0.375rem; line-height: 1.2; white-space: nowrap; border-color: transparent; border-radius: var(--radius-xs); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); font-weight: 550; }
@@ -1869,7 +1869,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form {
   display: grid;
   position: relative;
-  isolation: isolate;
+  z-index: 0; /* Keep the composer backdrop inside its stack in both the page and feedback captures. */
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 0 var(--space-2);
@@ -1883,8 +1883,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form::after { content: ""; position: absolute; bottom: 100%; left: 0; right: 0.5rem; height: 1.25rem; background: linear-gradient(to bottom, transparent, var(--color-frame)); pointer-events: none; }
 .message-form:focus-within::before { border-color: var(--color-border-interactive); box-shadow: var(--highlight), 0 0 0 3px rgba(var(--rgb-accent), 0.1), var(--shadow-composer); }
 .message-form > * { grid-column: 1 / -1; margin-inline: var(--space-3); }
-.message-form > label:first-child { order: 1; grid-column: 1 / -2; margin: var(--space-3) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; }
-.message-form > label:not(:first-child) { order: 2; margin-top: var(--space-2); }
+.message-form > label:first-of-type { order: 1; grid-column: 1 / -2; margin: var(--space-3) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; }
+.message-form > label:not(:first-of-type) { order: 2; margin-top: var(--space-2); }
 .message-form textarea { order: 4; width: auto; min-height: 2.75rem; max-height: min(40dvh, 18rem); margin-top: 0.125rem; margin-bottom: 0; padding: var(--space-1); border: 0; border-radius: 0; background: transparent; font-size: 0.9375rem; line-height: 1.6; resize: none; field-sizing: content; box-shadow: none; }
 .message-form textarea:focus { box-shadow: none; }
 .message-form textarea:focus-visible { outline: none; }
@@ -2805,7 +2805,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .message-form > .composer-actions { display: contents; }
   /* The Skills label must not force the Send column to the width of both controls. */
   .message-form > .composer-skill-attach { grid-area: 1 / 1 / 2 / -1; }
-  .message-form > label:first-child { grid-area: 1 / 1 / 2 / -1; margin-right: 9rem; }
+  .message-form > label:first-of-type { grid-area: 1 / 1 / 2 / -1; margin-right: 9rem; }
   .message-form .manual-compaction { padding-inline: 0.375rem; }
   .message-form .composer-actions > .message-submit { padding-inline: 0.5rem; }
 
