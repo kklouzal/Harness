@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Npgsql;
 
 internal enum RunSteeringRequestStatus
@@ -11,6 +12,9 @@ internal enum RunSteeringRequestStatus
     NotFound,
     Terminal,
     ContentConflict,
+    QueueEntryChanged,
+    QueueEntryGone,
+    DeliveryInProgress,
     TranscriptLimit,
     // The request is a queued message that holds files; it stays queued and is sent as a turn of its own.
     QueuedWithFiles,
@@ -23,7 +27,9 @@ internal sealed record RunSteeringRequestOutcome(
     Guid? ConversationId = null,
     Guid? NextRunId = null,
     // With SkillUnavailable: the skills refused (SkillStore.UnattachableAsync).
-    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null);
+    IReadOnlyList<UnavailableSkill>? UnavailableSkills = null,
+    // On restart the server may still own the next turn through the queue.
+    bool QueueRetained = false);
 
 // Provider-neutral policy for an explicit in-flight user instruction. Native
 // steering is used when the claimed provider advertises it. A provider whose
@@ -51,6 +57,10 @@ internal sealed class RunSteeringService(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    // The server is a single replica. A native request has one writer from the commit that
+    // exposes steer:pending through its final receipt, even if the run ends during delivery.
+    // Entries disappear in finally. An orphan after process restart still uses durable recovery.
+    private readonly ConcurrentDictionary<(Guid Run, string Request), byte> _nativeDeliveries = new();
 
     internal async Task<RunSteeringRequestOutcome> ApplyAsync(
         Guid ownerUserId,
@@ -60,7 +70,8 @@ internal sealed class RunSteeringService(
         CancellationToken cancellationToken,
         // Skills attached to the instruction (a message the web had not yet handed to the server queue). A queued
         // message that is steered keeps the skills it was queued with instead.
-        IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? skillIds = null,
+        string? expectedQueueVersion = null)
     {
         var skills = skillIds?.ToArray() ?? [];
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
@@ -109,9 +120,14 @@ internal sealed class RunSteeringService(
         if (runStatus is "queued" or "running" && !restartOnly)
             await ConversationTurnQueueService.AdoptWaitingAsync(connection, transaction, conversationId, runId, cancellationToken);
 
-        const string replaySql = """
-            SELECT content, disposition, delivery_status, promoted_run_id, cardinality(attachment_ids)
-            FROM run_steering_requests
+        // Sample before reading the receipt. This transaction holds the run lock, so no new
+        // delivery can begin. An earlier delivery can finish while the read is in flight.
+        var deliveryKey = (runId, requestId);
+        var delivering = _nativeDeliveries.ContainsKey(deliveryKey);
+        const string replaySql = $"""
+            SELECT content, disposition, delivery_status, promoted_run_id, cardinality(attachment_ids),
+                   @version IS NULL OR {ConversationTurnQueueService.QueueVersionSql}=@version
+            FROM run_steering_requests s
             WHERE run_id=@run AND request_id=@request_id;
             """;
         string? replayDisposition = null;
@@ -121,17 +137,28 @@ internal sealed class RunSteeringService(
         {
             replay.Parameters.AddWithValue("run", runId);
             replay.Parameters.AddWithValue("request_id", requestId);
+            replay.Parameters.Add("version", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)expectedQueueVersion ?? DBNull.Value;
             await using var reader = await replay.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
+                if (!reader.GetBoolean(5))
+                    return new(RunSteeringRequestStatus.QueueEntryChanged, conversationId);
                 if (!string.Equals(reader.GetString(0), content, StringComparison.Ordinal))
                     return new(RunSteeringRequestStatus.ContentConflict, conversationId);
                 replayDisposition = reader.GetString(1);
                 replayDeliveryStatus = reader.GetString(2);
+                if (delivering && replayDisposition == "steer" && replayDeliveryStatus == "pending")
+                    return new(RunSteeringRequestStatus.DeliveryInProgress, conversationId);
                 promotedRunId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
                 // Files are sent with a turn, never with steering.
                 if (replayDisposition == "queued" && reader.GetInt32(4) > 0)
                     return new(RunSteeringRequestStatus.QueuedWithFiles, conversationId);
+            }
+            else if (expectedQueueVersion is not null)
+            {
+                // Conditional steering names an existing entry. Never turn a stale click into a
+                // new instruction after another client deletes it or it moves to a different run.
+                return new(RunSteeringRequestStatus.QueueEntryGone, conversationId);
             }
         }
         // A waiting queued message (found under the run lock) is accepted like a new request, by changing its row
@@ -229,7 +256,7 @@ internal sealed class RunSteeringService(
                 cancellationCoordinator.Cancel(runId);
             broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             broadcaster.Complete(ownerUserId, conversationId, runId);
-            return new(RunSteeringRequestStatus.Restart, conversationId);
+            return new(RunSteeringRequestStatus.Restart, conversationId, QueueRetained: queued);
         }
 
         if (replayDisposition is null)
@@ -243,8 +270,25 @@ internal sealed class RunSteeringService(
                     connection, transaction, ownerUserId, conversationId, runId,
                     requestId, content, "steer", "pending", cancellationToken, skills);
         }
-        await transaction.CommitAsync(cancellationToken);
+        if (!_nativeDeliveries.TryAdd(deliveryKey, 0))
+            return new(RunSteeringRequestStatus.DeliveryInProgress, conversationId);
+        try
+        {
+            await ownerDb.CommitAsync(cancellationToken);
+            // Release this connection before waiting for the provider. Settlement uses its own.
+            await ownerDb.DisposeAsync();
+            return await DeliverNativeAsync(ownerUserId, conversationId, runId, requestId, content,
+                queued || expectedQueueVersion is not null, pendingQuestionExecutionId);
+        }
+        finally
+        {
+            _nativeDeliveries.TryRemove(deliveryKey, out _);
+        }
+    }
 
+    private async Task<RunSteeringRequestOutcome> DeliverNativeAsync(Guid ownerUserId, Guid conversationId, Guid runId,
+        string requestId, string content, bool queued, Guid? pendingQuestionExecutionId)
+    {
         bool accepted;
         using (var delivery = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
         {
@@ -264,10 +308,10 @@ internal sealed class RunSteeringService(
         {
             using var fallbackCommit =
                 new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await FallbackPendingToRestartAsync(
+            var retained = await FallbackPendingToRestartAsync(
                 ownerUserId, conversationId, runId, requestId, queued,
                 fallbackCommit.Token);
-            return new(RunSteeringRequestStatus.Restart, conversationId);
+            return new(RunSteeringRequestStatus.Restart, conversationId, QueueRetained: retained);
         }
         // The native provider acknowledged the exact active turn. Finish its
         // durable receipt even if the HTTP client disconnected during handoff.
@@ -473,7 +517,7 @@ internal sealed class RunSteeringService(
                 "Pending steering request could not transition to restart fallback.");
     }
 
-    private async Task FallbackPendingToRestartAsync(
+    private async Task<bool> FallbackPendingToRestartAsync(
         Guid ownerUserId,
         Guid conversationId,
         Guid runId,
@@ -499,5 +543,6 @@ internal sealed class RunSteeringService(
             cancellationCoordinator.Cancel(runId);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
         broadcaster.Complete(ownerUserId, conversationId, runId);
+        return queued && cancellation is not null;
     }
 }

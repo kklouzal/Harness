@@ -71,6 +71,66 @@ public sealed class ConversationTurnQueuePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ConditionalActionsNeverOverwriteOrRecreateAQueuedMessageFromAnotherTab()
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-revision");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var run = await fixture.StartRunAsync("Original work");
+        var entry = (await EnqueueAsync(client, conversation.Id, "First draft", "response")).GetProperty("entry");
+        var version = entry.GetProperty("queueVersion").GetString()!;
+        Assert.Matches("^[a-f0-9]{64}$", version);
+        var path = $"/api/conversations/{conversation.Id}/queue/{entry.GetProperty("id").GetGuid()}";
+        var edit = $"{path}?expectedQueueVersion={version}";
+        var steer = $"/api/runs/{run}/steer";
+        using (var invalid = await client.DeleteAsync($"{path}?expectedQueueVersion=incorrect"))
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        using (var invalid = await client.PostAsJsonAsync(steer, new { content = "First draft", requestId = "response", expectedQueueVersion = "" }))
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        var initial = Assert.Single((await fixture.LiveStateAsync()).GetProperty("queuedTurns").EnumerateArray());
+        Assert.Equal(version, initial.GetProperty("queueVersion").GetString());
+
+        // Both requests carry exactly what the editors saw. Only the first under the run lock can commit.
+        var attempts = await Task.WhenAll(client.PutAsJsonAsync(edit, new { content = "Review the plan" }),
+            client.PutAsJsonAsync(edit, new { content = "Review the tests" }));
+        using var accepted = Assert.Single(attempts, response => response.StatusCode == HttpStatusCode.OK);
+        using var refused = Assert.Single(attempts, response => response.StatusCode == HttpStatusCode.Conflict);
+        Assert.Equal("queue_entry_changed", (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        var current = await accepted.Content.ReadFromJsonAsync<JsonElement>();
+        var updated = current.GetProperty("queueVersion").GetString()!;
+        Assert.NotEqual(version, updated);
+        var content = current.GetProperty("content").GetString()!;
+        await ConflictAsync(client.DeleteAsync(edit), "queue_entry_changed");
+        await ConflictAsync(client.PostAsJsonAsync(steer, new { content = "First draft", requestId = "response", expectedQueueVersion = version }),
+            "queue_entry_changed");
+        Assert.Equal(content, await ScalarAsync<string>(cs, "SELECT content FROM run_steering_requests WHERE run_id=@id", run));
+
+        using (var deleted = await client.DeleteAsync($"{path}?expectedQueueVersion={updated}"))
+            Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        var old = new { content, requestId = "response", expectedQueueVersion = updated };
+        using (var gone = await client.PostAsJsonAsync(steer, old))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+            Assert.Equal("queue_entry_gone", (await gone.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        }
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE run_id=@id", run));
+
+        // Even reusing the same request ID and text must not let the old tab act on the replacement.
+        var replacement = (await EnqueueAsync(client, conversation.Id, content, old.requestId)).GetProperty("entry");
+        var fresh = old with { expectedQueueVersion = replacement.GetProperty("queueVersion").GetString()! };
+        Assert.NotEqual(updated, fresh.expectedQueueVersion);
+        await ConflictAsync(client.PostAsJsonAsync(steer, old), "queue_entry_changed");
+        foreach (var expected in new[] { "pending", "pending", "next_turn" })
+        {
+            if (expected == "next_turn")
+                await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", run));
+            using var response = await client.PostAsJsonAsync(steer, fresh);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            Assert.Equal(expected, (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("disposition").GetString());
+        }
+        Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+    }
+
+    [PostgreSqlFact]
     public async Task AMessageCannotBeQueuedBehindAScheduledOccurrence()
     {
         await using var fixture = await Fixture.CreateAsync("queue-isolated");
@@ -225,7 +285,7 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         // Native Claude Code takes no message while it works: steering stops the run.
         var run = await fixture.StartRunAsync("Original work", ProviderTypes.ClaudeCode);
         await EnqueueAsync(client, conversation.Id, "Do this instead", "queue-1");
-        await EnqueueAsync(client, conversation.Id, "And this afterwards", "queue-2");
+        var later = (await EnqueueAsync(client, conversation.Id, "And this afterwards", "queue-2")).GetProperty("entry");
         Assert.Equal("restart", await SteerAsync(client, run, "Do this instead", "queue-1"));
         Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
         // No client sends anything: the stopped run's commit made the message the next turn.
@@ -234,6 +294,13 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         Assert.Equal("queue-1", await ScalarAsync<string>(cs, "SELECT request_id FROM runs WHERE id=@id", next));
         Assert.Equal("queue-2", await ScalarAsync<string>(cs,
             "SELECT request_id FROM run_steering_requests WHERE run_id=@id AND disposition='queued' AND delivery_status='pending'", next));
+        // Run promotion does not invalidate a review of the same waiting message.
+        var movePath = $"/api/conversations/{conversation.Id}/queue/{later.GetProperty("id").GetGuid()}?expectedQueueVersion={later.GetProperty("queueVersion").GetString()}";
+        using (var revised = await client.PutAsJsonAsync(movePath, new { content = "Follow up on this afterwards" }))
+        {
+            Assert.Equal(HttpStatusCode.OK, revised.StatusCode);
+            Assert.Equal(next, (await revised.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("runId").GetGuid());
+        }
         // The client's own follow-up of a restart (the message as a new request) resolves that turn.
         var replay = await EnqueueAsync(client, conversation.Id, "Do this instead", "queue-1");
         Assert.Equal(next, replay.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid());
@@ -244,11 +311,16 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", next));
         var third = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id);
         await fixture.SetRunningAsync(third, "codex");
-        await EnqueueAsync(client, conversation.Id, "Native steering", "queue-3");
+        var native = (await EnqueueAsync(client, conversation.Id, "Native steering", "queue-3")).GetProperty("entry");
         var coordinator = fixture.Factory.Services.GetRequiredService<RunSteeringCoordinator>();
         using (var registration = coordinator.Register(third))
         {
-            var steering = client.PostAsJsonAsync($"/api/runs/{third}/steer", new { content = "Native steering", requestId = "queue-3" });
+            var steering = client.PostAsJsonAsync($"/api/runs/{third}/steer", new
+            {
+                content = "Native steering",
+                requestId = "queue-3",
+                expectedQueueVersion = native.GetProperty("queueVersion").GetString()
+            });
             using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
             await using (var instructions = registration.ReadAllAsync(timeout.Token).GetAsyncEnumerator())
             {
@@ -259,12 +331,60 @@ public sealed class ConversationTurnQueuePostgreSqlTests
                 instructions.Current.Close();
             }
             using var response = await steering;
-            Assert.Equal("restart", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("disposition").GetString());
+            var receipt = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("restart", receipt.GetProperty("disposition").GetString());
+            Assert.True(receipt.GetProperty("queueRetained").GetBoolean());
         }
         Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", third));
         var fourth = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id);
         Assert.Equal("Native steering", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", fourth));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM messages WHERE conversation_id=@id AND content LIKE '%Native steering%'", conversation.Id));
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASecondTabCannotChangeTheOutcomeDuringNativeHandoffEvenAfterRunEnd(bool accept)
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-late-termination");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var run = await fixture.StartRunAsync("Original work", "codex");
+        var entry = (await EnqueueAsync(client, conversation.Id, "Next message", "follow-up")).GetProperty("entry");
+        var request = new { content = "Next message", requestId = "follow-up", expectedQueueVersion = entry.GetProperty("queueVersion").GetString() };
+        var url = $"/api/runs/{run}/steer";
+        var coordinator = fixture.Factory.Services.GetRequiredService<RunSteeringCoordinator>();
+        using var registration = coordinator.Register(run);
+        var steering = client.PostAsJsonAsync(url, request);
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+        await using (var instructions = registration.ReadAllAsync(timeout.Token).GetAsyncEnumerator())
+        {
+            Assert.True(await instructions.MoveNextAsync());
+            await ConflictAsync(client.PostAsJsonAsync(url, request, timeout.Token), "steering_in_progress");
+            await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", run));
+            await ConflictAsync(client.PostAsJsonAsync(url, request, timeout.Token), "steering_in_progress");
+            if (accept) instructions.Current.Accept();
+            else instructions.Current.Close();
+        }
+        using var reply = await steering;
+        using var replay = await client.PostAsJsonAsync(url, request);
+        foreach (var response in new[] { reply, replay })
+        {
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            var receipt = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(accept ? "steered" : "restart", receipt.GetProperty("disposition").GetString());
+            if (!accept) Assert.False(receipt.GetProperty("queueRetained").GetBoolean());
+        }
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+        var sent = await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run);
+        if (accept)
+        {
+            Assert.Equal("Original work\n\n[User steering follow-up]\nNext message", sent);
+            return;
+        }
+        Assert.Equal("Original work", sent);
+        var turn = await EnqueueAsync(client, conversation.Id, request.content, request.requestId);
+        Assert.Equal("turn", turn.GetProperty("disposition").GetString());
+        Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
     }
 
     [PostgreSqlFact]
@@ -410,6 +530,14 @@ public sealed class ConversationTurnQueuePostgreSqlTests
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
         // Files are sent with a turn, never as steering: the entry stays queued.
         await ConflictAsync(client.PostAsJsonAsync($"/api/runs/{run}/steer", new { content = "Look at these", requestId = "queue-1" }), "queued_with_files");
+        // Reordering files alone changes what another tab would remove.
+        var path = $"/api/conversations/{conversation.Id}/queue/{entry.GetProperty("id").GetGuid()}";
+        var version = entry.GetProperty("queueVersion").GetString();
+        using (var reordered = await client.PutAsJsonAsync(path, new { content = "Look at these", attachmentIds = new[] { files[0], files[1], files[2] } }))
+            Assert.Equal(HttpStatusCode.OK, reordered.StatusCode);
+        await ConflictAsync(client.DeleteAsync($"{path}?expectedQueueVersion={version}"), "queue_entry_changed");
+        using (var restored = await client.PutAsJsonAsync(path, new { content = "Look at these", attachmentIds = new[] { files[1], files[0], files[2] } }))
+            Assert.Equal(HttpStatusCode.OK, restored.StatusCode);
         // An edit keeps the files; empty text is allowed only where files remain.
         using (var edited = await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/queue/{entry.GetProperty("id").GetGuid()}", new { content = "Look at these two" }))
         {

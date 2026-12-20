@@ -3320,10 +3320,11 @@ internal static class FeatureEndpoints
 
         if (request.AnswerToQuestionId is not null || request.ResumeRunId is not null)
             return Invalid("Question answers and occurrence follow-ups must be submitted as bound turns, not steering instructions.");
+        if (ConversationTurnQueueEndpoints.VersionError(request.ExpectedQueueVersion) is { } versionError) return versionError;
 
         var outcome = await steeringService.ApplyAsync(
             currentIdentity.User.Id, runId, request.RequestId, request.Content,
-            cancellationToken, request.SkillIds);
+            cancellationToken, request.SkillIds, request.ExpectedQueueVersion);
         return outcome.Status switch
         {
             RunSteeringRequestStatus.Steered => Results.Accepted(
@@ -3334,8 +3335,17 @@ internal static class FeatureEndpoints
                 $"/api/runs/{runId}", new { disposition = "pending" }),
             RunSteeringRequestStatus.NextTurn => Results.Accepted(
                 $"/api/runs/{outcome.NextRunId}", new { disposition = "next_turn", runId = outcome.NextRunId }),
+            RunSteeringRequestStatus.Restart when request.ExpectedQueueVersion is not null => Results.Accepted(
+                $"/api/runs/{runId}", new { disposition = "restart", outcome.QueueRetained }),
             RunSteeringRequestStatus.Restart => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "restart" }),
+            RunSteeringRequestStatus.QueueEntryGone => ConversationTurnQueueEndpoints.EntryGone(),
+            RunSteeringRequestStatus.QueueEntryChanged => ConversationTurnQueueEndpoints.EntryChanged(),
+            RunSteeringRequestStatus.DeliveryInProgress => Results.Conflict(new
+            {
+                error = "Harness is still delivering this message. Wait for it to finish, then retry to check the result.",
+                code = "steering_in_progress"
+            }),
             RunSteeringRequestStatus.NotFound => ApiErrors.NotFound("run"),
             RunSteeringRequestStatus.Terminal => Results.Conflict(new
             {
@@ -3528,7 +3538,7 @@ internal static class FeatureEndpoints
         IReadOnlyList<Guid>? SkillIds = null);
     // SkillIds: skills attached to the instruction (at most three), joined to the run's message when it is delivered.
     internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null,
-        IReadOnlyList<Guid>? SkillIds = null);
+        IReadOnlyList<Guid>? SkillIds = null, string? ExpectedQueueVersion = null);
     internal sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
     internal sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
     internal sealed record ProviderMutationRequest(
