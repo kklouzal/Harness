@@ -60,7 +60,7 @@ function Channels() {
     h('nav', { 'aria-label': 'Fixture channel surface' },
       h('button', { type: 'button', onClick: () => setBindingsActive(false) }, 'Channel account settings'),
       h('button', { type: 'button', onClick: () => setBindingsActive(true) }, 'Channel bindings')),
-    h(ChannelSettings, { active: true, bindingsActive, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,
+    h(ChannelSettings, { active: true, bindingsActive, agents: fixture.agents, agentListState: 'ready', providers: fixture.providers, providerPlugins: fixture.providerPlugins,
       request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
         h('h2', { id: 'channel-title' }, view.title), h('p', { id: 'channel-description' }, view.description),
         h('aside', { 'aria-label': bindingsActive ? 'Channel bindings' : 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
@@ -79,17 +79,17 @@ function CronHost() {
     h('nav', { 'aria-label': 'Fixture shell' },
       h('button', { type: 'button', onClick: () => setShown((value) => !value) }, shown ? 'Leave Cron' : 'Return to Cron'),
       h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
-    shown && h(CronJobsView, { administrator: true, agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }))
+    shown && h(CronJobsView, { administrator: true, agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
 }
 const views = {
   'cron-host': () => h(CronHost),
   wiki: () => h(Wiki),
   channels: () => h(Channels),
-  cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
+  cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }),
   'memory-index': () => h(MemoryIndexPanel, { agentId: fixture.agentId, request: api }),
   'skill-library': () => h(SkillLibraryView),
   'skill-mode': () => h(SkillModeSettings),
-  help: () => h(HelpView),
+  help: () => h(HelpView, { administrator: false }),
   'web-search': () => h(WebSearchSettings),
   ebay: () => h(EbaySettings),
   'language-packs': () => h(LanguagePackSettings, { agents: fixture.agents ?? [] }),
@@ -446,7 +446,8 @@ try {
     })
     await check('a voice binding says what would leave the room silent, and can be started fresh', async () => {
       // The fixture's provider is default for neither speech role.
-      await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Providers.' }).waitFor()
+      await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Connections.' }).waitFor()
+      assert.equal(await page.getByRole('status').getByRole('link', { name: 'Settings → Connections' }).getAttribute('href'), '#/settings/connections')
       // Nobody can say /new in a call: the web offers it for a voice binding too.
       await page.getByRole('button', { name: 'Start fresh conversation for Voice room', exact: true }).waitFor()
       // Why the bot did or did not answer, from the room's recent activity: names and outcomes, nothing that was said.
@@ -2231,6 +2232,8 @@ try {
       assert.equal(await add.isDisabled(), true)
       const reason = await add.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? '')
       assert.match(reason, /own Codex or Claude Code in Account → Providers/)
+      await page.locator('#cron-provider-required').getByRole('button', { name: 'Account → Providers' }).click()
+      assert.equal(await page.evaluate(() => window.setupTarget), 'account')
       assert.match(reason, /ask an Administrator/)
       assert.doesNotMatch(reason, /Settings/)
     })
@@ -2246,7 +2249,11 @@ try {
       // An Administrator has both routes (spec 17.1).
       const reason = await add.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? '')
       assert.match(reason, /own Codex or Claude Code in Account → Providers/)
+      await page.locator('#cron-provider-required').getByRole('button', { name: 'Account → Providers' }).click()
+      assert.equal(await page.evaluate(() => window.setupTarget), 'account')
       assert.match(reason, /shared chat-capable provider in Settings/)
+      await page.locator('#cron-provider-required').getByRole('button', { name: 'Settings' }).click()
+      assert.equal(await page.evaluate(() => window.setupTarget), 'connections')
     })
     await check('a running job explains why it cannot be saved', async () => {
       await page.getByRole('button', { name: /Summarize the fixture inbox/ }).click()
@@ -2388,6 +2395,11 @@ try {
   }, { fakeClock: true })
 
   await scenario('Help', 'help', {}, () => null, async ({ page, check }) => {
+    await check('the guide links to views this user can open', async () => {
+      const guide = page.locator('#help-start')
+      assert.equal(await guide.getByRole('link', { name: 'Chat', exact: true }).getAttribute('href'), '#/chat')
+      assert.equal(await guide.getByRole('link', { name: /Settings|Channel Bindings/ }).count(), 0)
+    })
     await check('every Help section is reachable from Help topics', async () => {
       const sections = await page.locator('.help-content section[id]').evaluateAll((elements) => elements.map((element) => element.id))
       const links = await page.getByRole('navigation', { name: 'Help topics' }).getByRole('link').evaluateAll((elements) => elements.map((element) => element.getAttribute('href')))

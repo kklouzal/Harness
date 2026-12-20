@@ -121,7 +121,7 @@ export function MemoryWikiPanel({
                 <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => showPreviousWikiTopics(paging)}>Previous topics</button>
                 <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => showNextWikiTopics(paging)}>Next topics</button>
               </div>
-              {selectedAgent && <small>{wikiQuery ? 'Each result shows its full page path.' : 'Open a folder to browse its pages.'}</small>}
+              {selectedAgent && wikiPages.length > 0 && <small>{wikiQuery ? 'Each result shows its full page path.' : 'Open a folder to browse its pages.'}</small>}
             </div>
           </nav>
         </WorkspaceRail>

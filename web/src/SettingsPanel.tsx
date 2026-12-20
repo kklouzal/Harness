@@ -79,6 +79,7 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
       active={bindingsActive || active && settingsRegistry === 'channels' && settings.settingsSection === 'channels'}
       bindingsActive={bindingsActive}
       agents={agents}
+      agentListState={settings.agentListState}
       onOpenConversation={openChannelConversation}
       onSelectAccount={() => { if (!bindingsActive) openSettingsSection('channels') }}
       providerPlugins={providerPlugins}

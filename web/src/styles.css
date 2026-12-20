@@ -732,6 +732,8 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 [data-transcript-key][tabindex="-1"]:focus { outline: none; }
 @keyframes found-row { 0%, 60% { outline-color: var(--color-accent); } 100% { outline-color: transparent; } }
 @media (prefers-reduced-motion: reduce) { [data-transcript-key][data-found] > :is(article, details) { animation: none; } }
+.setup-hint { margin: var(--space-2) var(--space-3); font-size: var(--text-sm); }
+.setup-hint button.link-button { font-size: inherit; }
 .chat-setup-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-top: var(--space-4); }
 /* The rail carries the setup hint where it is the one pane shown (phones); wider screens show it in the content,
    unless that shows a conversation (one made before the provider went away), which leaves the rail to say it. */

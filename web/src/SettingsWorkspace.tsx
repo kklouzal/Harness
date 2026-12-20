@@ -124,6 +124,7 @@ type SettingsWorkspaceProps = {
   channelBindingsActive: boolean
   controls: WorkspaceControls
   agents: Agent[]
+  agentListState: 'loading' | 'failed' | 'ready'
   providers: ProviderRecord[]
   /** Instance default roles whose former provider is gone and that have no fallback until one is chosen. */
   unavailableDefaultRoles: string[]
@@ -195,7 +196,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
 export type SettingsController = ReturnType<typeof useSettingsController>
 
 function useSettingsController({
-  active, controls, agents, providers, unavailableDefaultRoles, providerOutages, refreshProviderOutages, providerPlugins, providersLoading, providersReadFailed, setProvidersLoading,
+  active, controls, agents, agentListState, providers, unavailableDefaultRoles, providerOutages, refreshProviderOutages, providerPlugins, providersLoading, providersReadFailed, setProvidersLoading,
   providerLoadGenerationRef, loadProviders, providerError, setProviderError, providerStatus: shellProviderStatus, runtimeSettings,
   settingsSection, setSettingsSection, settingsRegistry, setSettingsRegistry, selectedSettingsProviderId,
   setSelectedSettingsProviderId, selectedSettingsProviderIdRef,
@@ -750,6 +751,7 @@ function useSettingsController({
     skillMode,
     acknowledgeContextControlChange,
     agents,
+    agentListState,
     closeProviderForm,
     configureHttps,
     removeReviewedProvider,

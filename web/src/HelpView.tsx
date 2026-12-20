@@ -9,6 +9,7 @@ import {
 } from './AppPrimitives.tsx'
 import { administrativeViewIds, workspaceClasses, workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { filterPaletteItems, isApplePlatform, paletteShortcutLabel } from './commandPalette.ts'
+import { viewRouteHash } from './viewRoute.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 
 const vllmCore = `--enable-prefix-caching
@@ -111,7 +112,7 @@ const viewPurposes: Record<WorkspaceViewId, string> = {
   help: 'This guide.',
 }
 
-export function HelpView() {
+export function HelpView({ administrator }: { administrator: boolean }) {
   const shortcut = paletteShortcutLabel(applePlatform)
   return (
     <WorkspaceFrame labelledBy="help-title" railLabel="Help topics" view="help" rail={<HelpNavigation />}>
@@ -119,11 +120,14 @@ export function HelpView() {
         <WorkspaceHeader eyebrow="Guide and reference" title="Using Harness" titleId="help-content-title" meta="What each view is for and how to work in it, then the launch reference for model servers." />
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
           <section className={workspaceClasses.surface} id="help-start">
-            <WorkspaceSurfaceHeader title="Getting around" description="The bar at the top is always there: the views, Go to, the system status and Feedback." />
+            <WorkspaceSurfaceHeader title="Getting around" description="Use the top bar to switch views, search, check system status or send feedback." />
             <p>To get started, open <strong>Chat</strong>, choose an agent, then select <strong>Start a conversation</strong>. Type a message and press <kbd>Enter</kbd>. Use <kbd>{shortcut}</kbd> to find a view or return to a conversation.</p>
             <dl className="help-flag-list help-term-list">
               {workspaceViewIds.map((view) => <div key={view}>
-                <dt>{workspaceViews[view].label}{administrativeViewIds.includes(view) && <small> Administrators</small>}</dt>
+                <dt>{view === 'help' || !administrator && administrativeViewIds.includes(view)
+                  ? workspaceViews[view].label
+                  : <a href={viewRouteHash(view)}>{workspaceViews[view].label}</a>}
+                  {administrativeViewIds.includes(view) && <small> Administrators</small>}</dt>
                 <dd>{viewPurposes[view]}</dd>
               </div>)}
             </dl>

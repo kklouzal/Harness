@@ -1,5 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { Icon } from './icons.tsx'
+import { viewRouteHash } from './viewRoute.ts'
 import { NodeSelectField } from './NodeControls.tsx'
 import { BindingActiveMemoryField } from './BindingActiveMemoryField.tsx'
 import { bindingActiveMemoryFields, bindingActiveMemorySummary, type BindingSummarize } from './activeMemory.ts'
@@ -289,6 +290,7 @@ export function ChannelSettings({
   active,
   bindingsActive,
   agents,
+  agentListState,
   children,
   onSelectAccount,
   providers,
@@ -299,6 +301,7 @@ export function ChannelSettings({
   active: boolean
   bindingsActive: boolean
   agents: AgentOption[]
+  agentListState: 'loading' | 'failed' | 'ready'
   children: (view: ChannelSettingsView) => ReactNode
   onSelectAccount: () => void
   providers: ProviderRecord[]
@@ -1291,13 +1294,19 @@ export function ChannelSettings({
     return !query || [binding.displayName, binding.accountName, binding.agentName, binding.nativeConversationId,
       binding.nativeScopeId ?? '', binding.nativeConversationName ?? '', binding.channelType, binding.channelMode, bindingKind(binding), bindingState(binding), binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
   })
+  const bindingPrerequisite = !loading && !error && (accounts.length === 0 || agents.length === 0)
+    ? accounts.length === 0
+      ? <>Add an account in <a href={viewRouteHash('settings', 'channels')}>Settings → Channels</a> first.</>
+      : agentListState === 'loading' ? 'Loading agents…'
+      : agentListState === 'failed' ? 'The agent list could not be loaded. Check the connection and reload the page.'
+      : <>Create an agent in <a href={viewRouteHash('agents')}>Agents</a> first.</>
+    : null
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action"
-      aria-describedby={!loading && (accounts.length === 0 || agents.length === 0) ? 'binding-prerequisite' : undefined} disabled={mutation || accounts.length === 0 || agents.length === 0}
+      aria-describedby={bindingPrerequisite ? 'binding-prerequisite' : undefined} disabled={mutation || accounts.length === 0 || agents.length === 0}
       onClick={() => confirmBindingSwitch(openNewBinding)} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
-    {!loading && (accounts.length === 0 || agents.length === 0) && <p className="muted" id="binding-prerequisite">{accounts.length === 0
-      ? 'Add an account in Settings → Channels first.' : 'Create an agent in Agents first.'}</p>}
+    {bindingPrerequisite && <p className="muted setup-hint" id="binding-prerequisite">{bindingPrerequisite}</p>}
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
       <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, agent, channel or status" /></div>
     <div className={workspaceClasses.list} aria-label="Channel bindings" aria-busy={loading}>
@@ -1323,7 +1332,10 @@ export function ChannelSettings({
     {error && <p className="error workspace-feedback" role="alert">{error}</p>}
     {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
     {loading && !selectedAccount && <WorkspaceEmptyState description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
-    {!selectedAccount && !loading && <WorkspaceEmptyState description={bindingsActive ? "Configure a channel account in Settings → Channels before adding bindings." : "Channel traffic remains denied until an account and exact routing binding are configured."} headingLevel="h3" title="No channel account selected" />}
+    {!selectedAccount && !loading && !error && <WorkspaceEmptyState
+      description={bindingsActive ? bindingPrerequisite ?? 'Choose a binding or select Add binding from the list.'
+        : 'Channel traffic remains denied until an account and exact routing binding are configured.'}
+      headingLevel="h3" title={bindingsActive && accounts.length === 0 ? 'Connect a channel account' : 'No channel account selected'} />}
     {selectedAccount && <section aria-label={`${selectedAccount.name} ${bindingsActive ? 'channel bindings' : 'channel account settings'}`} className="channel-settings-selected-account channels-body">
           {!bindingsActive && <>
           {supportsAuthentication && <section aria-labelledby="channel-auth-title" className={`${workspaceClasses.surface} channel-auth-card`}>
@@ -1393,11 +1405,11 @@ export function ChannelSettings({
               title={editingBindingId ? 'Edit binding' : 'New binding'}
             />}
             {!selectedAccount.enabled || !accountAuthenticationReady(selectedAccount)
-              ? <p className="muted">Authenticate and enable this account before adding routing.</p>
+              ? <p className="muted">Authenticate and enable this account in <a href={viewRouteHash('settings', 'channels')}>Settings → Channels</a> before adding routing.</p>
               : eligibleProviders.length === 0
-                ? <p className="muted">Configure and enable a chat-capable provider before adding routing.</p>
+                ? <p className="muted">Configure and enable a <a href={viewRouteHash('settings', 'connections')}>chat-capable provider</a> before adding routing.</p>
                 : !canBind && <p className="muted">This adapter cannot accept inbound conversation bindings.</p>}
-            {runtime && runtime.status !== 'ready' && selectedAccount.enabled && <p className="error" role="status">The “{selectedAccount.name}” account is not connected ({runtime.status}), so its bindings receive and send nothing until it is. See Settings → Channels.</p>}
+            {runtime && runtime.status !== 'ready' && selectedAccount.enabled && <p className="error" role="status"><span>The “{selectedAccount.name}” account is not connected ({runtime.status}), so its bindings receive and send nothing until it is. See <a href={viewRouteHash('settings', 'channels')}>Settings → Channels</a>.</span></p>}
             {runtime?.lastError && <p className="error" role="status">{selectedAccount.name}: {runtime.lastError}</p>}
             <div hidden={!showBindingForm} id="channel-binding-panel">
             {bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
@@ -1482,7 +1494,7 @@ export function ChannelSettings({
             {selectedBindings.some((binding) => binding.routingMode === 'subconversation') && <p className="muted">Each forum post becomes its own conversation when its first allowed message arrives. It appears in Chat under this agent, and /new inside a post restarts only that post. “Open defaults” shows the settings new posts start with.</p>}
             {voiceError && <p className="error" role="status">Voice session status could not be refreshed: {voiceError}</p>}
             {selectedBindings.some((binding) => binding.channelMode === 'voice') && <>
-              {missingSpeechRoles.length > 0 && <p className="error" role="status">No default {missingSpeechRoles.join(' or ')} provider is set, so the agent cannot {missingSpeechRoles.length === 2 ? 'hear or answer in' : missingSpeechRoles[0] === 'speech-to-text' ? 'hear' : 'answer aloud in'} this voice channel. Choose {missingSpeechRoles.length === 2 ? 'them' : 'one'} in Settings → Providers.</p>}
+              {missingSpeechRoles.length > 0 && <p className="error" role="status"><span>No default {missingSpeechRoles.join(' or ')} provider is set, so the agent cannot {missingSpeechRoles.length === 2 ? 'hear or answer in' : missingSpeechRoles[0] === 'speech-to-text' ? 'hear' : 'answer aloud in'} this voice channel. Choose {missingSpeechRoles.length === 2 ? 'them' : 'one'} in <a href={viewRouteHash('settings', 'connections')}>Settings → Connections</a>.</span></p>}
               <p className="muted">The agent hears the room through the default speech-to-text provider (when the Cloak server grants the bot <code>voice_listen</code>) and answers through the default text-to-speech provider. Only allowed speakers get an answer.</p>
             </>}
             <p className="muted">Only new messages from allowed users reach the agent. Harness never imports or searches a channel’s earlier history.</p>

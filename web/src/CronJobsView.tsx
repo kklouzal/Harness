@@ -131,6 +131,7 @@ type Props = {
   providerPlugins: ProviderPluginDescriptor[]
   request: ApiRequest
   onOpenAgents: () => void
+  openSetup: (target: 'account' | 'connections') => void
   /** Shows this job's run history (a notification or Needs input entry named its conversation); `token` distinguishes
    * repeated requests for the same job. */
   /** Opens the Add cron job form once (the "Go to" action); `onCreateHandled` then clears the request. */
@@ -217,6 +218,7 @@ export function CronJobsView({
   providerPlugins,
   request,
   onOpenAgents,
+  openSetup,
   createRequested = false,
   onCreateHandled,
   showHistory = null,
@@ -1001,9 +1003,11 @@ export function CronJobsView({
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
           <span className="row-arrow" aria-hidden="true">›</span>
         </button>
-        {agent && eligibleProviders.length === 0 && <p className="muted" id="cron-provider-required">{administrator
-          ? 'Connect your own Codex or Claude Code in Account → Providers, or enable a shared chat-capable provider in Settings, before scheduling jobs.'
-          : 'Connect your own Codex or Claude Code in Account → Providers, or ask an Administrator to set up a shared chat service, before scheduling jobs.'}</p>}
+        {agent && eligibleProviders.length === 0 && <p className="muted setup-hint" id="cron-provider-required">
+          Connect your own Codex or Claude Code in <button className="link-button" type="button" onClick={() => openSetup('account')}>Account → Providers</button>
+          {administrator ? <>, or enable a shared chat-capable provider in <button className="link-button" type="button" onClick={() => openSetup('connections')}>Settings</button>, </>
+            : ', or ask an Administrator to set up a shared chat service, '}before scheduling jobs.
+        </p>}
         {agent && (jobs.length > 1 || jobQuery) && <div className="cron-job-search">
           <label htmlFor="cron-job-search">Find a job</label>
           <input id="cron-job-search" type="search" maxLength={500} value={jobQuery}

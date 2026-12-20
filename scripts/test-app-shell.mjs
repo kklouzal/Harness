@@ -2475,6 +2475,24 @@ try {
   }
 
   sections.add(async () => {
+    const channels = { ...channelFixture(), accounts: [], bindings: [] }
+    const { context, page } = await open({ channels })
+    await check('empty bindings lead to channel setup, including a fresh link to the registry', async () => {
+      await page.goto(origin + '/#/channel-bindings')
+      await page.locator('.workspace-content').getByRole('link', { name: 'Settings → Channels' }).click()
+      await page.waitForURL('**/#/settings/channels')
+      const selected = page.locator('.settings-registry-tabs [aria-current="true"]')
+      await selected.filter({ hasText: 'Channels' }).waitFor()
+      const fresh = await open({ channels })
+      try {
+        await fresh.page.goto(page.url())
+        await fresh.page.locator('.settings-registry-tabs [aria-current="true"]').filter({ hasText: 'Channels' }).waitFor()
+      } finally { await fresh.context.close() }
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
     const channels = channelFixture()
     const { context, page, state, gate } = await open({ channels, providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     const selectBinding = async (name) => {

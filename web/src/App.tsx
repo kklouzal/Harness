@@ -287,7 +287,8 @@ export function App({ session }: { session: AccountSession }) {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
     routeFromHash(window.location.hash)?.settingsSection ?? initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
-    initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
+    settingsSection === 'channels' || settingsSection === 'mcp' ? settingsSection
+      : initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
   // Each Chat page mode's last selection; the shown selection is always the shown mode's.
   const [modeSelections, setModeSelections] = useState<ChatModeSelections>(() =>
@@ -1268,6 +1269,7 @@ export function App({ session }: { session: AccountSession }) {
               agentsLoadFailed={agentsLoadFailed}
               loadingAgents={loadingAgents}
               onOpenAgents={openAgents}
+              openSetup={openSetup}
               onSelectAgent={setCronAgentId}
               providerPlugins={providerPlugins}
               providers={providers}
@@ -1279,7 +1281,7 @@ export function App({ session }: { session: AccountSession }) {
             />
           </LazyView>
         ),
-        help: () => <LazyView label="Help"><HelpView /></LazyView>,
+        help: () => <LazyView label="Help"><HelpView administrator={administrator} /></LazyView>,
         usage: () => <LazyView label="Usage"><UsageView administrator={administrator} /></LazyView>,
         devices: () => <LazyView label="Devices"><DevicesView openConversation={stableOpenDeviceConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
         // Rendered by their always-mounted owners below.
@@ -1352,6 +1354,7 @@ export function App({ session }: { session: AccountSession }) {
           active={activeView === 'settings'}
           channelBindingsActive={activeView === 'channel-bindings'}
           agents={agents}
+          agentListState={loadingAgents ? 'loading' : agentsLoadFailed ? 'failed' : 'ready'}
           controls={controls}
           loadProviders={stableLoadProviders}
           providerError={providerError}
