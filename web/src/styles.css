@@ -2298,6 +2298,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .project-new-conversation:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-accent-hover); background: var(--color-surface-hover); }
 .project-empty { line-height: 1.5; }
 .project-rail .workspace-empty { padding: var(--space-5) var(--space-4); }
+.project-rail > .coding-notice { margin: 0 var(--space-3) var(--space-2); }
 /* Coding mode's empty content pane: the rail's create actions. */
 .coding-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-top: var(--space-4); }
 .coding-empty-actions button { max-width: 100%; overflow-wrap: anywhere; }

@@ -208,8 +208,8 @@ import { channelConversationNote, useChannelConversations } from './channelConve
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
-import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
+import { codingAlternative, codingUnavailable, rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
+import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
@@ -778,6 +778,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // A shown child reads its own record (SubagentTranscript).
   const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,
     `${messages.length}:${toolExecutions.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
+  const inspection = selectedCoding && codingInspector.open && (codingInspector.tab === 'terminal' || codingInspector.tab === 'runtime')
+    ? `${selectedConversationId}:${codingInspector.tab}` : null
+  const execution = useCodingExecution(active && chatMode === 'coding', inspection)
   const codingProjects = useCodingProjects(active && (chatMode === 'coding' || selectedCoding !== null))
   const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
@@ -3725,11 +3728,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
     openCreatedConversation(request, { id: result.conversation.conversationId, agentId: result.conversation.agentId, projectId: owner.project.id })
   })
-  const openCreateProject = useStableCallback(() => setCodingDialog({ kind: 'create-project' }))
+  const openCreateProject = useStableCallback(() => {
+    if (!execution.checking && !execution.unsupported) setCodingDialog({ kind: 'create-project' })
+  })
   const openProjectSettings = useStableCallback((project: CodingProject, tab: ProjectSettingsTab = 'general') =>
     setCodingDialog({ kind: 'settings', projectId: project.id, tab }))
-  const openNewCodingConversation = useStableCallback((project: CodingProject) =>
-    setCodingDialog({ kind: 'new-conversation', project, fork: null }))
+  const openNewCodingConversation = useStableCallback((project: CodingProject) => {
+    if (!execution.checking && !execution.unsupported) setCodingDialog({ kind: 'new-conversation', project, fork: null })
+  })
   const forkCodingConversation = useStableCallback((checkpoint: CodingCheckpoint) => {
     if (codingProject) setCodingDialog({ kind: 'new-conversation', project: codingProject,
       fork: { checkpoint, conversationTitle: selectedConversation?.title ?? 'this conversation' } })
@@ -3752,7 +3758,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [selectedConversationId])
   // Coding mode without a selected coding conversation: the rail's create actions, never a conversation of the other mode.
   const codingEmptyProjects = codingProjects.projects?.status === 'loaded' ? codingProjects.projects.value : null
-  const codingEmptyState = useMemo(() => <WorkspaceEmptyState
+  const codingEmptyState = useMemo(() => execution.unsupported
+    ? <WorkspaceEmptyState title={codingUnavailable} description={codingAlternative}>
+      <button type="button" onClick={() => switchChatMode('conversation')}>Switch to Chat</button>
+    </WorkspaceEmptyState>
+    : execution.checking ? <WorkspaceEmptyState announce title="Checking project availability…" />
+    : <WorkspaceEmptyState
     description="Coding conversations are listed under their project in the Projects rail. Each one works on its own branch and worktree."
     title="Select a coding conversation or create a project">
     <div className="coding-empty-actions">
@@ -3764,7 +3775,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           type="button"><Icon name="plus" />New conversation in {project.name}</button>
       })}
     </div>
-  </WorkspaceEmptyState>, [codingEmptyProjects, codingProjects.storage, openCreateProject, openNewCodingConversation])
+  </WorkspaceEmptyState>, [codingEmptyProjects, codingProjects.storage, execution.checking, execution.unsupported, openCreateProject, openNewCodingConversation, switchChatMode])
   const chatModeSwitch = useMemo(() => <div className="chat-mode-bar">
     <SegmentedControl className="chat-mode-switch" label="Chat page mode" onChange={switchChatMode} options={[
       // Chat mode keeps the id 'conversation': saved navigation (workspaceNavigation.ts) stores it.
@@ -3934,8 +3945,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
       railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
       contentRevision={contentRevision}
+      feedback={chatMode === 'coding' && (execution.failed ? <p className="coding-notice warning compact" role="alert">
+        Could not check project execution.{' '}
+        <button className="link-button" disabled={execution.retrying} onClick={() => execution.refresh?.()} type="button">
+          {execution.retrying ? 'Checking…' : 'Retry execution check'}
+        </button>
+      </p> : !inspection && execution.quarantine && <p className="coding-notice danger compact" role="alert">{execution.quarantine}</p>)}
       paneActions={chatMode === 'coding'
-        ? <button onClick={() => switchChatMode('conversation')} type="button">Chat</button>
+        ? (selectedConversation || !execution.unsupported) && <button onClick={() => switchChatMode('conversation')} type="button">Chat</button>
         : <>
           {selectedConversation && selectedAgent && !setup && directoryStatus === 'ready' && <button
             aria-label={`New chat with ${selectedAgent.name}`} disabled={creatingConversation || selectedAgentMutating}
@@ -3949,6 +3966,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         agents={agents}
         coding={codingProjects}
         createProject={openCreateProject}
+        execution={execution}
         manageControls={codingManageControls}
         modeSwitch={chatModeSwitch}
         newConversation={openNewCodingConversation}
@@ -4391,6 +4409,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         checkpointCount={selectedCoding.checkpointCount}
         conversationId={selectedConversationId}
         diagnostics={selectedCoding.diagnostics}
+        execution={execution}
         fork={forkCodingConversation}
         milestoneAction={codingSession.milestone}
         mode={codingSession.mode?.mode ?? selectedCoding.mode}
@@ -4417,7 +4436,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         violations={codingSession.state?.value?.git?.invariantViolations ?? EMPTY_VIOLATIONS}
         parkedBranches={codingSession.state?.value?.parkedBranches ?? EMPTY_PARKED_BRANCHES}
         refreshState={codingSession.retryState}
-      /></LazyView> : <ChatRuntimeInspector
+      /></LazyView> : selectedConversation && <ChatRuntimeInspector
         cancellingJobId={cancellingExecJobId}
         conversationId={selectedConversationId}
         detail={execJobDetail}
@@ -4437,14 +4456,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     </WorkspaceFrame>
     {replaceEdit.dialog}
     {codingDialog && <LazyView label="Coding dialog">
-    {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={closeCodingDialog}
+    {codingDialog.kind === 'create-project' && <ProjectCreateDialog execution={execution} agents={agents} close={closeCodingDialog}
+      reloadProjects={codingProjects.reloadProjects}
       storageObserved={codingProjects.storageObserved}
       created={(result, summary) => {
         codingProjects.upsertProject(result.project)
         setRevealedProjectId(result.project.id)
         setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
       }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
-    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog agents={agents} close={closeCodingDialog}
+    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog execution={execution} agents={agents} close={closeCodingDialog}
       beginCreation={agentId => {
         const request = { agentId, explicitNavigationGeneration: explicitNavigationGenerationRef.current }
         return result => codingConversationCreated(codingDialog, request, result)

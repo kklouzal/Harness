@@ -7,11 +7,64 @@ import {
   type CodingCheckpoint, type CodingConversationRow, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type PullRequest, type RewindScope, type StorageLocation, type UpstreamView,
 } from './codingApi.ts'
-import { confirmsModeChange, effectiveMode, modeSwitchReducer, observeStorage, type MilestoneAction, type ProjectStorageView, type StorageObservation,
+import { confirmsModeChange, decodeExecutionEnvironment, effectiveMode, executionUnsupported, quarantineNotice, modeSwitchReducer, observeStorage, type MilestoneAction, type ProjectStorageView, type StorageObservation,
   type SyncOutcome } from './codingModel.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { retryWhileSettling } from './settlingRetry.ts'
+
+type ExecutionCheck = { unsupported: boolean; quarantine: string | null; failed: boolean; retrying?: boolean }
+
+/**
+ * The signed-in application is keyed by session. Each visible Coding visit owns one passive
+ * check, shared by the project controls and the inspector. A failed read cannot revoke a
+ * known refusal. Checking availability never starts a runtime.
+ */
+export function useCodingExecution(enabled: boolean, inspection: string | null) {
+  const [check, setCheck] = useState<ExecutionCheck | null>(null)
+  const [visit, setVisit] = useState<{ refresh: (failure?: unknown) => void } | null>(null)
+
+  useLayoutEffect(() => {
+    if (!enabled) { setCheck(null); setVisit(null); return }
+    let active = true
+    let request: AbortController | null = null
+    function refresh(failure?: unknown) {
+      if (!active) return
+      request?.abort()
+      if (failure instanceof ApiError && failure.code === 'execution_unsupported') {
+        setCheck({ unsupported: true, quarantine: null, failed: false })
+        return
+      }
+      setCheck(previous => previous?.failed || previous?.unsupported ? { ...previous, retrying: true } : previous)
+      const controller = new AbortController()
+      request = controller
+      // Bound the initial wait for project actions just like the other passive account reads.
+      api<unknown>('/api/account/execution', { signal: controller.signal, timeoutMilliseconds: 60_000 })
+        .then(value => {
+          if (controller.signal.aborted) return
+          const environment = decodeExecutionEnvironment(value)
+          if (!environment) throw new Error('Invalid execution status.')
+          setCheck({ unsupported: executionUnsupported(environment), quarantine: quarantineNotice(environment), failed: false })
+        })
+        .catch(() => {
+          if (!controller.signal.aborted)
+            setCheck(previous => ({ unsupported: previous?.unsupported ?? false, quarantine: null, failed: true }))
+        })
+    }
+    setVisit({ refresh })
+    return () => { active = false; request?.abort() }
+  }, [enabled])
+  const previousVisit = useRef<typeof visit>(null)
+  useEffect(() => {
+    if (enabled && visit && (visit !== previousVisit.current || inspection)) visit.refresh()
+    previousVisit.current = visit
+  }, [enabled, inspection, visit])
+
+  return useMemo(() => ({ checking: check === null, retrying: check?.retrying === true, unsupported: check?.unsupported === true,
+    quarantine: check?.quarantine ?? null, failed: check?.failed === true, refresh: visit?.refresh }), [check, visit])
+}
+
+export type CodingExecution = ReturnType<typeof useCodingExecution>
 
 export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T } | { status: 'failed'; error: string }
 

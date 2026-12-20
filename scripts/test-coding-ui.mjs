@@ -431,12 +431,22 @@ async function route(state, request) {
 
 
   // Coding projects.
+  if (p === '/api/account/execution' && method === 'GET') {
+    const value = state.environment ?? { state: 'ready', reason: null, operator_action_required: false }
+    if (state.holdEnvironment) await state.holdEnvironment
+    if (state.environmentUnavailable) return json({ error: 'Unable to check this account.' }, 503)
+    return json({ environment: value })
+  }
   if (p === '/api/projects' && method === 'GET') {
     if (state.projectsUnavailable) return json({ error: 'Projects are unavailable while the database restarts.' }, 503)
     return json(state.projects)
   }
   if (p === '/api/projects' && method === 'POST') {
     const request = body()
+    if (state.refuseNewProject) {
+      state.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      return json({ error: 'This installation has no execution environments.', code: 'execution_unsupported' }, 503)
+    }
     if (state.projects.some(item => item.name.toLowerCase() === request.name.toLowerCase()))
       return json({ error: 'A project with that name already exists.' }, 409)
     const storage = request.storage
@@ -456,6 +466,10 @@ async function route(state, request) {
         storageKind: storage?.kind ?? 'local', storage: settings })
     state.projects.push(value)
     state.projectConversations[value.id] ??= []
+    if (state.createReceipt === 'truncated')
+      return { status: 201, contentType: 'application/json', body: '{"project":', headers: { Location: '/api/projects/' + id } }
+    if (state.createReceipt === 'contradictory')
+      return { ...json({ project: value, omittedFiles: [], import: null }, 201), headers: { Location: '/api/projects/' + p1 } }
     return json({ project: value, omittedFiles: request.import ? ['assets/video.mp4'] : [], import: request.import ? { files: 128, directories: 14,
       symbolicLinks: 1, bytes: 2_400_000, skippedSpecial: 0, skippedRuntime: 3, skippedRepositories: 0 } : null }, 201)
   }
@@ -567,8 +581,6 @@ async function route(state, request) {
   }
 
   // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
-  // The caller's execution environment (the Terminal and Runtime panes read it to explain a quarantine).
-  if (p === '/api/runtime') return json({ environment: state.environment ?? { state: 'ready', reason: null, operator_action_required: false } })
   if (p === '/api/commands') return json({ commands: [
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
@@ -2315,7 +2327,7 @@ try {
     })
     await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
       assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
-      state.environment = { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true }
+      state.environment = { state: 'quarantined', reason: null, operator_action_required: true }
       await inspector.getByRole('tab', { name: /Runtime/ }).click()
       const notice = inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' })
       await notice.waitFor()
@@ -3620,6 +3632,201 @@ try {
       await shot('desktop-forced-colors-storage-offline')
     })
     await check('forced colors storage: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // A stopped Kubernetes owner can create a project. A deployment without owner
+  // runtimes can show the existing conversations but cannot run Git.
+  sections.add(async () => {
+    const hold = Promise.withResolvers()
+    const { context, page, state, shot, overflow } = await open({
+      auth: () => authState({ user: { ...authState().user, role: 'User' } }),
+      setup: value => {
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+        value.holdEnvironment = hold.promise
+      },
+    })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const checksOfOwner = () => state.requests.filter(r => r.path === '/api/account/execution')
+    const create = page.getByRole('button', { name: /New project/ })
+    await check('a regular account sees the execution requirement before any new project form or credential field', async () => {
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      assert.equal(checksOfOwner().length, 0, 'ordinary Chat does no extra work')
+      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
+      try {
+        await page.getByText('Checking project availability…', { exact: true }).waitFor()
+        assert.equal(await create.count(), 0)
+      } finally { hold.resolve() }
+      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
+      assert.ok(checksOfOwner().length > 0 && checksOfOwner().every(r => r.method === 'GET'))
+      assert.equal(await create.count(), 0)
+      assert.equal(await page.locator('.project-new-conversation').count(), 0)
+      const project = rail.locator('.project-toggle', { hasText: 'Harness web' })
+      if (await project.getAttribute('aria-expanded') !== 'true') await project.click()
+      await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).waitFor()
+      assert.equal(await rail.locator('.project-new-conversation').count(), 0)
+      await shot('desktop-no-execution')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await page.getByRole('button', { name: 'Switch to Chat' }).click()
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      assert.equal(state.bodies.filter(r => r.path === '/api/projects').length, 0)
+      assert.deepEqual(state.errors, [])
+    })
+    hold.resolve()
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state, shot, overflow } = await open({
+      viewport: { width: 320, height: 568 },
+      navigation: { ...coding, conversationId: null },
+      setup: value => {
+        value.projects = []
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      },
+    })
+    await check('the unsupported phone rail explains why creation is unavailable and keeps Chat reachable', async () => {
+      const rail = page.locator('.project-rail')
+      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
+      await page.getByRole('button', { name: 'Switch to Chat' }).waitFor()
+      assert.equal(await page.locator('.workspace-pane-actions').getByRole('button', { name: 'Chat', exact: true }).count(), 0)
+      assert.equal(await page.locator('.jobs-inspector').count(), 0, 'no runtime panel for an absent conversation')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('phone-320-no-execution-content')
+      await page.getByRole('button', { name: 'Projects', exact: true }).click()
+      await rail.getByText(/Creating projects requires a Kubernetes installation/).waitFor()
+      assert.equal(await rail.getByRole('button', { name: /New project/ }).count(), 0)
+      assert.equal(await rail.getByRole('checkbox', { name: 'Show finished' }).count(), 0)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('phone-320-no-execution')
+      await rail.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('.rail-new-conversation').waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({
+      navigation: coding,
+      setup: value => { value.environmentUnavailable = true },
+    })
+    await check('a failed check can be retried, idle supports creation, and a later refusal keeps the project draft', async () => {
+      const retry = page.getByRole('button', { name: 'Retry execution check' })
+      await retry.waitFor()
+      assert.equal(await page.getByText(/Project creation is unavailable here/).count(), 0)
+      state.environmentUnavailable = false
+      state.environment = { state: 'stopped', reason: null, operator_action_required: false }
+      await retry.click()
+      await retry.waitFor({ state: 'detached' })
+      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      const create = dialog.getByRole('button', { name: 'Create project' })
+      const name = dialog.getByLabel('Name')
+      await name.fill('Keep these settings')
+      state.refuseNewProject = true
+      await create.click()
+      await dialog.getByText(/Project creation is paused/).waitFor()
+      assert.equal(await create.isDisabled(), true)
+      assert.equal(await name.inputValue(), 'Keep these settings')
+      await dialog.locator('form').evaluate(form => form.requestSubmit())
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      state.environmentUnavailable = true
+      await dialog.getByRole('button', { name: 'Retry execution check' }).click()
+      await dialog.getByText(/The last check failed/).waitFor()
+      assert.equal(await create.isDisabled(), true)
+      state.environmentUnavailable = false
+      state.environment = { state: 'ready', reason: null, operator_action_required: false }
+      await dialog.getByRole('button', { name: 'Retry execution check' }).click()
+      await dialog.locator('button[type="submit"]:enabled').waitFor()
+      assert.equal(await name.inputValue(), 'Keep these settings')
+      assert.equal(state.bodies.filter(r => r.path === '/api/projects').length, 1, 'refresh must not replay creation')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({
+      navigation: coding,
+      auth: () => authState({ user: { ...authState().user, role: 'User' } }),
+    })
+    await check('Terminal and Runtime explain this user’s environment without requesting administrator diagnostics', async () => {
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).waitFor()
+      const inspector = page.locator('.coding-inspector')
+      const terminal = inspector.getByRole('tab', { name: /^Terminal/ })
+      const runtime = inspector.getByRole('tab', { name: /^Runtime/ })
+      state.environment = { state: 'quarantined', reason: 'unclaimed_pod', operator_action_required: true }
+      await terminal.click()
+      await inspector.getByRole('alert').filter({ hasText: /Your execution environment is quarantined.*earlier server start/ }).waitFor()
+      state.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      await runtime.click()
+      await inspector.getByText(/This installation cannot run commands or open terminals/).waitFor()
+      await terminal.click()
+      const openTerminal = inspector.getByRole('button', { name: 'New terminal', exact: true })
+      assert.equal(await openTerminal.isDisabled(), true)
+      assert.equal(await page.locator('.project-new-conversation').count(), 0)
+      assert.ok(state.requests.some(r => r.path === '/api/account/execution'))
+      assert.ok(!state.requests.some(r => r.path === '/api/runtime' || r.method === 'POST' && r.path.endsWith('/terminals')))
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const hold = Promise.withResolvers()
+    const { context, page, state } = await open({
+      setup: value => {
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+        value.holdEnvironment = hold.promise
+      },
+    })
+    await check('returning to Coding ignores the previous visit’s late status', async () => {
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      const mode = name => rail.getByRole('button', { name, exact: true })
+      const firstRead = page.waitForRequest('**/api/account/execution')
+      await mode('Coding').click()
+      await firstRead
+      await mode('Chat').click()
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      state.environment = { state: 'stopped', reason: null, operator_action_required: false }
+      delete state.holdEnvironment
+      try {
+        await mode('Coding').click()
+        await rail.getByRole('button', { name: /New project/ }).waitFor()
+      } finally { hold.resolve() }
+      await rail.getByRole('button', { name: /New project/ }).click()
+      await page.getByRole('dialog', { name: 'New project' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Create project' }).isEnabled(), true)
+      assert.deepEqual(state.errors, [])
+    })
+    hold.resolve()
+    await context.close()
+  })
+  for (const receipt of ['truncated', 'contradictory']) sections.add(async () => {
+    const { context, page, state } = await open({ navigation: coding, setup: value => { value.createReceipt = receipt } })
+    const rail = page.locator('.project-rail')
+    await check(`a ${receipt} 201 after a clone retires submitted credentials and refreshes Projects without replay`, async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const create = page.getByRole('dialog', { name: 'New project' })
+      await create.getByLabel('Name').fill('Review project')
+      await create.getByText('A clone of a GitHub repository').click()
+      await create.getByRole('textbox', { name: 'Repository URL' }).fill('https://github.com/example/test-project')
+      await create.getByLabel(/Access token/).fill('fixture-only')
+      const lists = () => state.requests.filter(r => r.method === 'GET' && r.path === '/api/projects').length
+      const before = lists()
+      await create.getByRole('button', { name: 'Create project' }).click()
+      const result = page.getByRole('dialog', { name: 'Project created' })
+      await result.getByText(/could not read the project details/).waitFor()
+      assert.equal(await page.locator('input[type=password]').count(), 0)
+      assert.equal(await result.getByRole('button', { name: 'Create project' }).count(), 0)
+      await result.getByRole('button', { name: 'Done' }).click()
+      await rail.locator('.project-toggle', { hasText: 'Review project' }).waitFor()
+      assert.equal(lists(), before + 1)
+      assert.equal(state.bodies.filter(item => item.path === '/api/projects').length, 1)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
   await sections.settle()

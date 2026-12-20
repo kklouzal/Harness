@@ -4,7 +4,7 @@ import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } 
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, conversationRewindUnavailable, diffBlocks, effectiveMode,
   confirmsModeChange, gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
-  decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
+  decodeExecutionEnvironment, executionUnsupported, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -248,6 +248,19 @@ test('finished conversations are the merged and abandoned ones; the rail remembe
   writeShowFinished(storage, true)
   assert.equal(readShowFinished(storage), true)
   assert.equal(readShowFinished({ getItem: () => { throw new Error('blocked') } }), true)
+})
+
+test('only an explicit unsupported execution status blocks project creation', () => {
+  const stopped = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+  assert.equal(executionUnsupported(decodeExecutionEnvironment({ environment: stopped })), true)
+  for (const environment of [
+    { ...stopped, reason: null }, { ...stopped, reason: 'execution_capacity' },
+    { ...stopped, state: 'unavailable' }, { ...stopped, state: 'ready', reason: null },
+    { ...stopped, state: 'quarantined', reason: 'unclaimed_pod', operator_action_required: true },
+    { ...stopped, state: 'quarantined', reason: null, operator_action_required: true },
+    { state: 'stopped', reason: 'execution_unsupported' }, null,
+  ]) assert.equal(executionUnsupported(decodeExecutionEnvironment({ environment })), false)
+  assert.equal(executionUnsupported(null), false)
 })
 
 test('a quarantined environment says what waits and what an Administrator must do; any other state says nothing', () => {

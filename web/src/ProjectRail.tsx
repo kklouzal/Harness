@@ -1,11 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { branchStatusPresentation, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
+import { branchStatusPresentation, codingAlternative, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import { AheadBehind } from './CodingBar.tsx'
-import type { CodingProjects } from './codingHooks.ts'
+import type { CodingExecution, CodingProjects } from './codingHooks.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -14,6 +14,7 @@ type ProjectRailProps = {
   modeSwitch: ReactNode
   agents: Agent[]
   coding: CodingProjects
+  execution: CodingExecution
   selectedConversationId: string | null
   /** Live state of the selected coding conversation, which its rail row shows instead of a read. */
   selected: {
@@ -40,7 +41,7 @@ type ProjectRailProps = {
  * like ConversationRail so transcript streaming does not re-render it.
  */
 export const ProjectRail = memo(function ProjectRail({
-  modeSwitch, agents, coding, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
+  modeSwitch, agents, coding, execution, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
   manageControls, notice, revealProjectId,
 }: ProjectRailProps) {
   const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
@@ -100,14 +101,16 @@ export const ProjectRail = memo(function ProjectRail({
         titleId="projects-title"
       />
       {modeSwitch}
-      <label className="checkbox-label rail-filter">
+      {count > 0 && <label className="checkbox-label rail-filter">
         <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
         <span>Show finished</span>
-      </label>
-      <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
+      </label>}
+      {execution.unsupported ? <p className="coding-notice compact" role="status">
+        {count > 0 ? 'Open a project below to read its conversations. Creating a new branch requires Kubernetes.' : codingAlternative}
+      </p> : !execution.checking && <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
         <span className="rail-action-icon"><Icon name="plus" /></span>
         <span><strong>New project</strong><small>Empty, copied from an agent workspace, or cloned from GitHub</small></span>
-      </button>
+      </button>}
       {notice}
       {/* Status lines stay outside the list: a list owns only its items. */}
       {projects?.status === 'loading' && <p className="muted" role="status">Loading projects…</p>}
@@ -115,7 +118,7 @@ export const ProjectRail = memo(function ProjectRail({
         <p>{projects.error}</p>
         <button className="secondary-button" onClick={reloadProjects} type="button">Retry</button>
       </div>}
-      {projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
+      {!execution.unsupported && !execution.checking && projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
         description="Choose New project to start from scratch, copy an agent folder or clone from GitHub. Each conversation gets its own Git branch." />}
       <div aria-label="Projects" className={`${workspaceClasses.list} project-list`} role="list">
         {items.map(project => {
@@ -161,11 +164,11 @@ export const ProjectRail = memo(function ProjectRail({
                 <button className="link-button" disabled={share.checking} onClick={() => void checkStorage(project.id, true)} type="button">
                   {share.checking ? 'Checking…' : 'Check now'}</button></p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
-              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
+              {!execution.unsupported && !execution.checking && <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
                 onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
                 type="button">
                 <Icon name="plus" /><span>New conversation</span>
-              </button>
+              </button>}
               {listed?.filter(conversation => showFinished || conversation.conversationId === selectedConversationId
                 || !isFinishedConversation(conversation.status, conversation.pullRequest)).map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}

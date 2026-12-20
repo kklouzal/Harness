@@ -16,7 +16,7 @@ import {
   credentialDraftErrors, smbEchoInterval, smbVersions, storageCredentialBody, StorageDraftError, storageChoiceLabel, storageDraftErrors,
   storageErrorField, type CredentialDraft, type IntegerOption, type RemoteStorageKind, type StorageDraft, type StorageErrors, type StorageField,
 } from './remoteStorage.ts'
-import type { Loadable } from './codingHooks.ts'
+import type { CodingExecution, Loadable } from './codingHooks.ts'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
@@ -29,14 +29,26 @@ import { Icon } from './icons.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { openAccountPanel } from './accountPanelLink.ts'
 
+function PausedCreation({ execution, message }: { execution: CodingExecution; message: string }) {
+  return <p className="coding-notice warning compact" role="alert" ref={reveal}>
+    {message} Your draft stays here while this dialog is open.{' '}
+    {execution.failed && !execution.retrying && 'The last check failed. '}
+    <button className="link-button" disabled={execution.retrying} type="button" onClick={() => execution.refresh?.()}>
+      {execution.retrying ? 'Checking…' : 'Retry execution check'}
+    </button>
+  </p>
+}
+
 // Project creation -----------------------------------------------------------------------------
 
 /** New project: an empty repository, or a copy of a folder of an agent workspace (never moved), on this server or a share. */
-export function ProjectCreateDialog({ agents, defaultAgentId, created, storageObserved, close }: {
+export function ProjectCreateDialog({ execution, agents, defaultAgentId, created, reloadProjects, storageObserved, close }: {
+  execution: CodingExecution
   agents: readonly Agent[]
   defaultAgentId: string
   /** With the notice text describing what was created and copied. */
   created: (result: ProjectCreated, summary: string) => void
+  reloadProjects: () => void
   /** The created remote project's first storage read, shared with the rail and the coding bar. */
   storageObserved: (projectId: string, location: StorageLocation) => void
   close: () => void
@@ -49,7 +61,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
   const [touched, setTouched] = useState<ReadonlySet<StorageField>>(() => new Set())
   const [submitted, setSubmitted] = useState(false)
   const [serverError, setServerError] = useState<{ field: StorageField; message: string } | null>(null)
-  const [done, setDone] = useState<{ project: CodingProject; location: Loadable<StorageLocation> } | null>(null)
+  const [done, setDone] = useState<{ project: CodingProject; location: Loadable<StorageLocation> } | 'unreadable' | null>(null)
   const { leave, dialog } = useDialogDraft(() => !done && (Boolean(draft.cloneToken || draft.storage.password)
     || JSON.stringify(draft) !== JSON.stringify(initial)))
   const set = (change: Partial<ProjectDraft>) => setDraft(current => ({ ...current, ...change }))
@@ -76,6 +88,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (busy || done || execution.unsupported || execution.checking) return
     setError(null)
     setSubmitted(true)
     let body: ReturnType<typeof projectCreateBody>
@@ -87,22 +100,33 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
       return
     }
     setBusy(true)
+    let acknowledged = false
+    let location: string | null = null
+    let result: ProjectCreated
     try {
-      const result = decodeProjectCreated(await api<unknown>(codingPaths.projects, jsonRequest(body)))
-      created(result, importSummary(result))
-      if (result.project.storageKind === 'local') { close(); return }
-      // The share's probed differences and git settings are known only now; the dialog shows them before it closes.
-      setDraft(emptyProjectDraft(defaultAgentId))
-      setDone({ project: result.project, location: { status: 'loading' } })
-      setBusy(false)
-      try {
-        const location = decodeStorageReport(await api<unknown>(codingPaths.storage(result.project.id))).location
-        storageObserved(result.project.id, location)
-        setDone({ project: result.project, location: { status: 'loaded', value: location } })
-      } catch (failure) {
-        setDone({ project: result.project, location: { status: 'failed', error: failureText(failure, 'The share’s details could not be read.') } })
-      }
+      const response = await api<unknown>(codingPaths.projects, jsonRequest(body), receipt => {
+        acknowledged = receipt.status === 201
+        location = receipt.location
+      })
+      result = decodeProjectCreated(response)
+      if (result.project.name !== body.name || result.project.storageKind !== draft.storage.kind
+          || (location !== null && location !== codingPaths.project(result.project.id)))
+        throw new Error('The project details do not match this request.')
     } catch (failure) {
+      if (acknowledged) {
+        // The server has already created a repository. Retire the submitted credentials and
+        // read the owned list instead of inviting a second clone or trusting a response URL.
+        setDraft(initial)
+        setDone('unreadable')
+        setBusy(false)
+        reloadProjects()
+        return
+      }
+      if (failure instanceof ApiError && failure.code === 'execution_unsupported') {
+        execution.refresh?.(failure)
+        setBusy(false)
+        return
+      }
       const field = storageErrorField(failure)
       // A field without an input of the chosen kind (kind, an NFS credential) cannot come from this form; it is shown whole.
       if (field && field !== 'kind' && !(field.startsWith('credential') && draft.storage.kind !== 'smb')) {
@@ -111,10 +135,28 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
         focusField(field)
       } else if (remote && isStorageOffline(failure)) {
         setError(`The share could not be mounted or did not answer, so no project was created. ${failure.message}`)
-      } else setError(failureText(failure, 'The project was not created.'))
+      } else setError(failureText(failure, 'Project creation could not be confirmed. Check Projects before trying again.'))
       setBusy(false)
+      return
+    }
+    created(result, importSummary(result))
+    if (result.project.storageKind === 'local') { close(); return }
+    // The share's probed differences and git settings are known only now; the dialog shows them before it closes.
+    setDraft(initial)
+    setDone({ project: result.project, location: { status: 'loading' } })
+    setBusy(false)
+    try {
+      const share = decodeStorageReport(await api<unknown>(codingPaths.storage(result.project.id))).location
+      storageObserved(result.project.id, share)
+      setDone({ project: result.project, location: { status: 'loaded', value: share } })
+    } catch (failure) {
+      setDone({ project: result.project, location: { status: 'failed', error: failureText(failure, 'The share’s details could not be read.') } })
     }
   }
+  if (done === 'unreadable') return <Dialog onClose={close} title="Project created" size="small"
+    footer={<button className="primary-button" data-autofocus onClick={close} type="button">Done</button>}>
+    <p role="status">Harness could not read the project details. Check the refreshed Projects list before creating another repository.</p>
+  </Dialog>
   if (done) return <Dialog description={`${done.project.name} · ${done.project.storage ? storageSourceLabel(done.project.storage) : ''}`}
     onClose={close} title="Project created"
     footer={<button className="primary-button" data-autofocus onClick={close} type="button">Done</button>}>
@@ -126,12 +168,13 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
   return <><Dialog busy={busy} description="A git repository that Harness manages. Every coding conversation gets its own branch and worktree."
     onClose={() => leave(close)} title="New project"
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} form={formId} type="submit">
+      <button className="secondary-button" disabled={busy} onClick={() => execution.unsupported ? leave(close) : close()} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || execution.checking || execution.unsupported} form={formId} type="submit">
         {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit} ref={form}>
-      <fieldset className="dialog-form plain" disabled={busy}>
+      {execution.unsupported && <PausedCreation execution={execution} message="Project creation is paused. This installation cannot run Git." />}
+      <fieldset className="dialog-form plain" disabled={busy || execution.checking || execution.unsupported}>
         <label>Name
           <input data-autofocus maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })}
             required value={draft.name} /></label>
@@ -426,7 +469,8 @@ function importSummary(result: ProjectCreated): string {
 
 // New coding conversation ----------------------------------------------------------------------
 
-export function CodingConversationDialog({ project, agents, defaultAgentId, fork, beginCreation, close }: {
+export function CodingConversationDialog({ execution, project, agents, defaultAgentId, fork, beginCreation, close }: {
+  execution: CodingExecution
   project: CodingProject
   agents: readonly Agent[]
   defaultAgentId: string
@@ -438,6 +482,7 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
   const [title, setTitle] = useState('')
   const [initialAgent] = useState(project.defaultAgentId ?? defaultAgentId)
   const [agentId, setAgentId] = useState(initialAgent)
+  const paused = !fork && (execution.checking || execution.unsupported)
   const hasAgent = agents.some(agent => agent.id === agentId)
   const { leave, dialog } = useDialogDraft(() => title !== '' || agentId !== initialAgent)
   const [busy, setBusy] = useState(false)
@@ -447,7 +492,7 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     event.preventDefault()
     setError(null)
     let body: ReturnType<typeof codingConversationBody>
-    if (!hasAgent) return
+    if (paused || !hasAgent) return
     try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null }) }
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
     if (busy) return
@@ -462,7 +507,8 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
         result = receipt
     } catch (failure) {
       if (!acknowledged) {
-        setError(failureText(failure, 'The conversation could not be confirmed. Check the project before trying again.'))
+        if (!fork && failure instanceof ApiError && failure.code === 'execution_unsupported') execution.refresh?.(failure)
+        else setError(failureText(failure, 'The conversation could not be confirmed. Check the project before trying again.'))
         setBusy(false)
         return
       }
@@ -475,10 +521,13 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     onClose={() => leave(close)}
     title={fork ? 'Fork a new conversation' : 'New coding conversation'}
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
+      <button className="secondary-button" disabled={busy} onClick={() => paused ? leave(close) : close()} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || paused || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit}>
+      {execution.unsupported && (fork
+        ? <p className="coding-notice warning compact" role="alert">You can save a fork, but its worktree and commands need an installation that can run Git.</p>
+        : <PausedCreation execution={execution} message="This installation cannot start a new branch." />)}
       <label>Title
         <input data-autofocus disabled={busy} maxLength={MAX_CODING_TITLE_LENGTH} onChange={event => setTitle(event.target.value)}
           placeholder="New coding conversation" value={title} /></label>

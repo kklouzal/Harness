@@ -84,6 +84,7 @@ public sealed class EndpointClassificationTests
         "DELETE /api/providers/default-chat",
         "DELETE /api/push/subscriptions/{subscriptionId}",
         "DELETE /api/skills/{skillId}",
+        "GET /api/account/execution",
         "GET /api/account/providers",
         "GET /api/account/remote-roots",
         "GET /api/account/sessions",

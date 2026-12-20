@@ -24,6 +24,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
     private sealed class PerOwner(params (Guid Owner, IExecRuntime Runtime)[] runtimes) : IOwnerRuntimes
     {
         internal List<(Guid, OwnerRuntimePurpose)> Acquired { get; } = [];
+        internal Func<Guid, OwnerRuntimeStatus>? StatusFor { get; init; }
         public IReadOnlyCollection<Guid> RunningOwners => runtimes.Select(item => item.Owner).ToArray();
         public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
         {
@@ -34,7 +35,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         public IExecRuntime? TryRunning(Guid owner) => runtimes.Where(item => item.Owner == owner).Select(item => item.Runtime).FirstOrDefault();
         public INativeWorkerClient? TryRunningNative(Guid owner) => null;
         public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) =>
-            Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
+            Task.FromResult(StatusFor?.Invoke(owner) ?? new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
     }
@@ -536,6 +537,56 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
                 Assert.Null(factory.Services.GetService(launcher));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ExecutionStatusIsPassiveOwnerOnlyAndDoesNotExposeRuntimeDiagnostics()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var name = $"execution-view-{Guid.NewGuid():N}";
+        var account = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, name, "Execution view"));
+        try
+        {
+            var owner = new CurrentUser(account.Id, name, AccountRoles.User);
+            var status = new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, null, false);
+            var owners = new PerOwner
+            {
+                StatusFor = id => id == account.Id ? status
+                    : throw new InvalidOperationException("A different account's status was requested.")
+            };
+            await using var factory = new DatabaseApplicationFactory(cs, owner, _root, services =>
+            {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(owners);
+            });
+            using var client = factory.CreateClient();
+            using var diagnostics = await client.GetAsync("/api/runtime", Token);
+            Assert.Equal(HttpStatusCode.Forbidden, diagnostics.StatusCode);
+
+            async Task CheckAsync(string? expectedReason)
+            {
+                using var response = await client.GetAsync($"/api/account/execution?owner={Guid.NewGuid()}", Token);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Token));
+                var field = Assert.Single(document.RootElement.EnumerateObject());
+                Assert.Equal("environment", field.Name);
+                Assert.Equal(["operator_action_required", "reason", "state"],
+                    field.Value.EnumerateObject().Select(item => item.Name).Order(StringComparer.Ordinal));
+                Assert.Equal(status.State, field.Value.GetProperty("state").GetString());
+                Assert.Equal(expectedReason, field.Value.GetProperty("reason").GetString());
+                Assert.Equal(status.OperatorActionRequired, field.Value.GetProperty("operator_action_required").GetBoolean());
+            }
+
+            await CheckAsync(null);
+            status = status with { ReasonCode = OwnerRuntimeUnavailableException.NoRuntime };
+            await CheckAsync("execution_unsupported");
+            status = new OwnerRuntimeStatus(OwnerRuntimeStates.Quarantined, Guid.NewGuid(), DateTimeOffset.UtcNow, "internal-reason", true);
+            await CheckAsync(null);
+            status = status with { ReasonCode = "unclaimed_pod" };
+            await CheckAsync("unclaimed_pod");
+            Assert.Empty(owners.Acquired);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, account.Id); }
     }
 
     // Spec 13.2: these answer from a stopped environment, and starting one would defeat idle stop.

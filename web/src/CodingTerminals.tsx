@@ -8,28 +8,19 @@ import { MAX_TERMINAL_PENDING_BYTES, TerminalInputQueue, terminalStatusText, typ
 import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
 import { PaneError } from './CodingBar.tsx'
-import { decodeExecutionEnvironment, quarantineNotice } from './codingModel.ts'
+import type { CodingExecution } from './codingHooks.ts'
 import { rememberFocus } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 
-/**
- * Says when the account's execution environment is quarantined and what an Administrator must do. Read once when the
- * pane is shown and again when `after` changes (a request the environment refused); nothing is polled.
- */
-export function ExecutionQuarantineNotice({ after = 0 }: { after?: number }) {
-  const [notice, setNotice] = useState<string | null>(null)
-  useEffect(() => {
-    const controller = new AbortController()
-    api<unknown>('/api/runtime', { signal: controller.signal })
-      .then(value => setNotice(quarantineNotice(decodeExecutionEnvironment(value))))
-      // The notice is an explanation of refusals the pane already shows: without the status there is nothing to add.
-      .catch(() => undefined)
-    return () => controller.abort()
-  }, [after])
-  return notice === null ? null : <p className="coding-notice danger compact" role="alert">{notice}</p>
+export function ExecutionQuarantineNotice({ execution }: { execution: CodingExecution }) {
+  if (execution.unsupported) return <p className="coding-notice compact" role="status">
+    This installation cannot run commands or open terminals. You can still review past activity.
+  </p>
+  return execution.quarantine && <p className="coding-notice danger compact" role="alert">{execution.quarantine}</p>
 }
 
 type TerminalPaneProps = {
+  execution: CodingExecution
   conversationId: string
   mode: CodingMode
   /** The snapshot's open terminals: the set changes when one opens or closes anywhere. */
@@ -47,7 +38,7 @@ type Ended = { terminal: CodingTerminal; final: InteractiveTerminalEvent | null 
  * sessions in the conversation's worktree, typed into here and reattached by output offset after
  * a reload. A terminal whose shell ended stays shown, with its output, until dismissed.
  */
-export function TerminalPane({ conversationId, mode, terminals, offline, reportStorageFailure }: TerminalPaneProps) {
+export function TerminalPane({ execution, conversationId, mode, terminals, offline, reportStorageFailure }: TerminalPaneProps) {
   const [views, setViews] = useState<CodingTerminal[] | null>(null)
   const [ended, setEnded] = useState<Ended[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -56,8 +47,6 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const [readError, setReadError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [reading, setReading] = useState(false)
-  /** Counts refused opens: the quarantine notice reads the environment again after each. */
-  const [refusals, setRefusals] = useState(0)
   const membership = terminals.map(entry => [entry.id, entry.cleanupError])
 
   // Invalidate a read that overlaps a mutation. Only re-read for an interrupted
@@ -106,6 +95,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   }
 
   const open = async () => {
+    if (execution.checking || execution.unsupported) return
     const restore = restoreAfterAction()
     setBusy('opening')
     setError(null)
@@ -116,7 +106,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       setSelected(view.id)
     } catch (failure) {
       reportStorageFailure(failure)
-      setRefusals(value => value + 1)
+      execution.refresh?.(failure)
       setError(failureText(failure, 'The terminal could not be opened.'))
     } finally {
       setBusy(null)
@@ -161,7 +151,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
         </button>)}
       </div>}
       <button aria-describedby={atLimit && !offline ? `${baseId}-limit` : undefined} className="secondary-button"
-        disabled={busy !== null || atLimit || views === null || offline} onClick={() => { void open() }}
+        disabled={busy !== null || atLimit || views === null || offline || execution.checking || execution.unsupported} onClick={() => { void open() }}
         title={offline ? 'The worktree is on the offline share.' : atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined}
         type="button">
         <Icon name="plus" />{busy === 'opening' ? 'Opening…' : 'New terminal'}
@@ -174,14 +164,14 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
     {atLimit && !offline && <p className="muted coding-terminal-hint" id={`${baseId}-limit`} role="status">
       Limit of {MAX_CODING_TERMINALS} open terminals reached. Close one to start another.
     </p>}
-    <ExecutionQuarantineNotice after={refusals} />
+    <ExecutionQuarantineNotice execution={execution} />
     {error && <p className="coding-notice danger compact" role="alert">{error}</p>}
     {!readError && (error || current && current.state !== 'open') && <button className="secondary-button"
       disabled={reading || busy !== null} onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">
       {reading ? 'Refreshing…' : 'Refresh terminals'}</button>}
     {readError && <PaneError message={readError} retry={() => { setReadError(null); setAttempt(value => value + 1) }} />}
     {views === null && !readError && <p className="muted pane-status" role="status">Reading terminals…</p>}
-    {views !== null && shown.length === 0 && <div className="coding-terminal-empty">
+    {!execution.unsupported && views !== null && shown.length === 0 && <div className="coding-terminal-empty">
       <p>No terminal is open. A terminal runs Bash in this conversation's worktree with the agent's command environment.</p>
       {mode === 'plan' && <p className="muted">Plan mode: new terminals have a read-only worktree.</p>}
     </div>}

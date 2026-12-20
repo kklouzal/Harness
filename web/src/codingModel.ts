@@ -117,7 +117,7 @@ export function writeShowFinished(storage: Pick<Storage, 'setItem'>, shown: bool
   try { storage.setItem(SHOW_FINISHED_KEY, String(shown)) } catch { /* The choice then lasts for this page only. */ }
 }
 
-/** GET /api/runtime `environment`: the caller's execution environment as the server's coordinator holds it. */
+/** GET /api/account/execution `environment`: the caller's execution environment as the server's coordinator holds it. */
 export type ExecutionEnvironment = { state: string; reason: string | null; operatorActionRequired: boolean }
 
 export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment | null {
@@ -127,6 +127,14 @@ export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment
   return typeof state === 'string' && (reason === null || typeof reason === 'string') && typeof required === 'boolean'
     ? { state, reason, operatorActionRequired: required } : null
 }
+
+/** Stopped alone is the normal idle state of an on-demand owner. */
+export function executionUnsupported(environment: ExecutionEnvironment | null): boolean {
+  return environment?.state === 'stopped' && environment.reason === 'execution_unsupported'
+}
+
+export const codingUnavailable = 'Project creation is unavailable here'
+export const codingAlternative = 'Creating projects requires a Kubernetes installation. You can still discuss code in Chat.'
 
 /**
  * What a quarantined environment means and who ends it (docs/execution.md "Owner Pods"): Harness admits nothing for

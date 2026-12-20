@@ -17,7 +17,7 @@ import {
   problemTotal, problemTotalsText, relativeAge,
 } from './problemsModel.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import type { Loadable } from './codingHooks.ts'
+import type { CodingExecution, Loadable } from './codingHooks.ts'
 import { parseGitPatch, splitPath, type ParsedPatch, type PatchFile } from './gitPatch.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -40,6 +40,7 @@ const tabs: readonly { id: CodingInspectorTab; label: string; icon: IconName }[]
 ]
 
 type CodingInspectorProps = {
+  execution: CodingExecution
   open: boolean
   toggle: () => void
   tab: CodingInspectorTab
@@ -227,9 +228,9 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           {tab === 'checkpoints' && <CheckpointsPane {...props} milestoneName={milestoneName} setMilestoneName={setMilestoneName} />}
           {tab === 'files' && props.treeWait === null && <FilesPane {...props} key={props.archived ? 'archive' : 'active'} request={requestedFile} />}
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
-          {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
+          {tab === 'terminal' && <TerminalPane execution={props.execution} conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
-          {tab === 'runtime' && <ExecutionQuarantineNotice />}
+          {tab === 'runtime' && <ExecutionQuarantineNotice execution={props.execution} />}
           {tab === 'runtime' && props.runtime}
         </OpenFile.Provider></StorageReport.Provider>
       </div>}
