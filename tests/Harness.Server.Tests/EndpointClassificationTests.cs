@@ -75,6 +75,7 @@ public sealed class EndpointClassificationTests
         "DELETE /api/conversations/{conversationId}/terminals/{terminalId}",
         "DELETE /api/cron-jobs/{jobId}",
         "DELETE /api/devices/{id}",
+        "DELETE /api/devices/{deviceId}/enrollments/{enrollmentId}",
         "DELETE /api/devices/ssh/hosts/{id}",
         "DELETE /api/devices/ssh/keys/{id}",
         "DELETE /api/devices/voice/{id}",

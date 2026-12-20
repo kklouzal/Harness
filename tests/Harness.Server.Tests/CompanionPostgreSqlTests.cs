@@ -788,6 +788,42 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         await AssertRefusedAsync(unknown, HttpStatusCode.NotFound, "registration_required");
     }
 
+    [PostgreSqlFact]
+    public async Task SetupDiscardOnlyAffectsTheMatchedEnrollmentBeforeRegistrationCommits()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var store = fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>();
+        var (setup, device) = await fixture.CreateEnrollmentAsync();
+        var (otherSetup, otherDevice) = await fixture.CreateEnrollmentAsync();
+        var secret = await fixture.DownloadRegistrationAsync(setup);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using (var mismatch = await fixture.Owners.DeleteAsync($"/api/devices/{device}/enrollments/{otherSetup}", Token))
+            Assert.Equal(HttpStatusCode.NotFound, mismatch.StatusCode);
+
+        // Registration wins. The stale setup card can no longer remove this device.
+        using (var enrolled = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(setup, device, Guid.NewGuid(), secret, CompanionTestPki.DeviceCsr(key, device)), Token))
+            Assert.Equal(HttpStatusCode.OK, enrolled.StatusCode);
+        using (var stale = await fixture.Owners.DeleteAsync($"/api/devices/{device}/enrollments/{setup}", Token))
+            Assert.Equal(HttpStatusCode.NotFound, stale.StatusCode);
+        Assert.Equal("active", (await store.GetDeviceAsync(fixture.Owner.Id, device, Token))!.State);
+        Assert.Equal("completed", (await store.GetEnrollmentAsync(fixture.Owner.Id, setup, Token))!.State);
+
+        // Discard wins while the certificate request is in flight.
+        var otherSecret = await fixture.DownloadRegistrationAsync(otherSetup);
+        using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        fixture.Signer.BeforeIssue = async () =>
+        {
+            using var removed = await fixture.Owners.DeleteAsync($"/api/devices/{otherDevice}/enrollments/{otherSetup}", Token);
+            Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        };
+        using var racing = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(otherSetup, otherDevice, Guid.NewGuid(), otherSecret, CompanionTestPki.DeviceCsr(otherKey, otherDevice)), Token);
+        await AssertRefusedAsync(racing, HttpStatusCode.Forbidden, "registration_removed");
+        Assert.Equal("revoked", (await store.GetEnrollmentAsync(fixture.Owner.Id, otherSetup, Token))!.State);
+        Assert.Equal("revoked", (await store.GetDeviceAsync(fixture.Owner.Id, otherDevice, Token))!.State);
+    }
+
     // A17: a removal racing an issuance cannot revive the device.
     [PostgreSqlFact]
     public async Task RevocationDuringEnrollmentAndRenewalPreventsRevival()
@@ -1306,6 +1342,7 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         }
         await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Delete, $"/api/devices/{id}"), foreign.DeviceId);
         await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Delete, $"/api/devices/{id}"), foreignPending);
+        await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Delete, $"/api/devices/{foreignPending}/enrollments/{id}"), foreignEnrollment);
         await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{id}/registration"), foreignEnrollment);
         await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{id}/setup"), foreignEnrollment);
 
