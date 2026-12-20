@@ -617,8 +617,10 @@ internal static class CodingEndpoints
         {
             if (mode != CodingMode.Plan || request.CancelRunning != true)
                 return Invalid("Expected work is only valid when switching to Plan with cancelRunning: true.");
-            var jobs = ExpectedIds(request.ExpectedRunningJobs, "expectedRunningJobs");
-            var terminals = ExpectedIds(request.ExpectedOpenTerminals, "expectedOpenTerminals");
+            // A lower current scheduler setting can coexist with work admitted under
+            // an earlier setting. Use the supported ceiling when bounding the request.
+            var jobs = ExpectedIds(request.ExpectedRunningJobs, "expectedRunningJobs", ExecJobSchedulingPolicy.MaximumOwnerLimit);
+            var terminals = ExpectedIds(request.ExpectedOpenTerminals, "expectedOpenTerminals", CodingTerminalService.PerConversationLimit);
             if (jobs.Count == 0 && terminals.Count == 0)
                 return Invalid("Confirm at least one background job or terminal.");
             confirmation = new(jobs, terminals);
@@ -628,9 +630,10 @@ internal static class CodingEndpoints
         return Results.Ok(new { mode = CodingModes.Name(current), revision });
     });
 
-    private static HashSet<Guid> ExpectedIds(JsonElement value, string field)
+    private static HashSet<Guid> ExpectedIds(JsonElement value, string field, int limit)
     {
-        if (value.ValueKind != JsonValueKind.Array) throw new ArgumentException($"{field} must be an array of IDs.");
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > limit)
+            throw new ArgumentException($"{field} must be an array of at most {limit} IDs.");
         var ids = new HashSet<Guid>();
         foreach (var item in value.EnumerateArray())
             if (item.ValueKind != JsonValueKind.String || !item.TryGetGuid(out var id) || id == Guid.Empty || !ids.Add(id))

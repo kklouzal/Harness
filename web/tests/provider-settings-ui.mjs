@@ -76,7 +76,7 @@ try {
       configurations: [{ id: id(21), name: 'Codex main', model: 'gpt-codex', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isPersonalDefaultChat: false }],
     }
     page.on('pageerror', (error) => state.errors.push(error.message))
-    const flags = { 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'goal-ledger': 'isDefaultGoalLedger', chat: 'isDefaultChat' }
+    const flags = { 'feedback-curation': 'isDefaultFeedbackCuration', compaction: 'isDefaultCompaction', 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'goal-ledger': 'isDefaultGoalLedger', chat: 'isDefaultChat' }
     await page.route('**/*', async (route) => {
       const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method()
       if (url.origin !== origin) { state.errors.push('External request: ' + url.origin); return route.abort() }
@@ -94,6 +94,10 @@ try {
       }
       const role = /^\/api\/(?:admin\/)?providers\/default-([a-z-]+?)(?:\/([0-9a-f-]{36}))?$/.exec(path)
       if (role && flags[role[1]] && method !== 'GET') {
+        if (role[1] === 'feedback-curation' && state.destinationConflict) {
+          state.providers[0].name = 'Changed provider'
+          return json({ code: 'feedback_destination_changed', error: 'Destination changed.' }, 409)
+        }
         for (const item of state.providers) item[flags[role[1]]] = method === 'PUT' && item.id === role[2]
         state.unavailableDefaultRoles = state.unavailableDefaultRoles.filter((name) => name !== role[1].replaceAll('-', '_'))
         return route.fulfill({ status: 204 })
@@ -118,6 +122,13 @@ try {
       const single = /^\/api\/providers\/([0-9a-f-]{36})$/.exec(path)
       if (single && method === 'PUT') {
         const body = request.postDataJSON()
+        const shared = state.providers.find(item => item.id === single[1])
+        const saved = body.expectedFeedbackCuration
+        if (shared && (saved?.assigned !== shared.isDefaultFeedbackCuration
+            || (saved.assigned && (saved.baseUrl !== shared.baseUrl || saved.model !== shared.model))))
+          return json({ code: 'feedback_destination_changed', error: 'Assignment changed.' }, 409)
+        if (shared) Object.assign(shared, { name: body.name, model: body.model, configuration: body.configuration,
+          baseUrl: body.configuration.baseUrl, requestTimeoutSeconds: body.requestTimeoutSeconds })
         const configuration = state.configurations.find((item) => item.id === single[1])
         if (configuration) Object.assign(configuration, { name: body.name, model: body.model, requestTimeoutSeconds: body.requestTimeoutSeconds, enabled: body.enabled })
         return route.fulfill({ status: 204 })
@@ -192,6 +203,131 @@ try {
     await page.getByRole('heading', { name: 'Default providers' }).waitFor()
   }
   const railCard = (page, name) => page.locator('.provider-rail-card', { hasText: name })
+
+  {
+    const { context, page, state } = await open()
+    state.unavailableDefaultRoles = ['compaction']
+    const remote = state.providers[0]
+    remote.baseUrl = remote.configuration.baseUrl = 'https://remote.example/v1'
+    remote.leavesNetwork = true
+    await openSettings(page)
+    const roles = page.getByRole('region', { name: 'Default providers' })
+    await check('blocked compaction can explicitly return to fallback without a provider assignment', async () => {
+      const compaction = roles.getByLabel('Compaction and summaries', { exact: true })
+      await roles.getByText(/Compaction is unavailable/).waitFor()
+      assert.equal(await compaction.locator('option:checked').textContent(), 'Unavailable')
+      await roles.getByRole('button', { name: 'Use shared chat default' }).click()
+      await page.getByRole('status').filter({ hasText: 'Compaction and summaries default cleared.' }).waitFor()
+      assert.equal(await compaction.locator('option:checked').textContent(), 'Use shared chat default')
+      assert.deepEqual(state.writes, [{ method: 'DELETE', path: '/api/providers/default-compaction', body: null }])
+    })
+    await check('outside feedback destinations need confirmation, stale approval refreshes once without replay', async () => {
+      const feedback = roles.getByLabel('Feedback curation', { exact: true })
+      const review = page.getByRole('dialog', { name: 'Send feedback outside your network?' })
+      const writes = () => state.writes.filter(write => write.path.includes('default-feedback-curation'))
+      await feedback.selectOption(id(1))
+      await review.getByText('https://remote.example/v1', { exact: true }).waitFor()
+      assert.equal(await feedback.inputValue(), '')
+      await page.keyboard.press('Escape')
+      await review.waitFor({ state: 'hidden' })
+      assert.equal(writes().length, 0)
+      state.destinationConflict = true
+      const reads = () => state.reads.filter(path => path === '/api/admin/providers').length
+      const before = reads()
+      await feedback.selectOption(id(1))
+      await review.getByRole('button', { name: 'Confirm provider' }).click()
+      await page.getByRole('alert').filter({ hasText: 'The feedback destination changed.' }).waitFor()
+      assert.equal(reads(), before + 1)
+      assert.equal(await feedback.inputValue(), '')
+      assert.deepEqual(writes(), [{ method: 'PUT', path: `/api/providers/default-feedback-curation/${id(1)}`,
+        body: { name: 'Main chat', type: 'vllm', model: 'qwen', baseUrl: 'https://remote.example/v1', leavesNetwork: true } }])
+      state.destinationConflict = false
+      await feedback.selectOption(id(2))
+      await page.getByRole('status').filter({ hasText: 'Feedback curation: Tuned chat.' }).waitFor()
+      assert.deepEqual(writes().at(-1).body, { name: 'Tuned chat', type: 'vllm', model: 'qwen', baseUrl: 'http://192.168.1.50:8002', leavesNetwork: false })
+      await feedback.selectOption('')
+      await page.getByRole('status').filter({ hasText: 'Feedback curation: no provider.' }).waitFor()
+      assert.deepEqual(writes().at(-1), { method: 'DELETE', path: '/api/providers/default-feedback-curation', body: null })
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open()
+    state.providers[0].isDefaultFeedbackCuration = true
+    await openSettings(page)
+    const form = page.getByRole('form', { name: 'Edit provider' })
+    const review = page.getByRole('dialog', { name: 'Change the feedback destination?' })
+    const save = form.getByRole('button', { name: 'Save provider', exact: true })
+    const base = form.getByLabel('Base URL')
+    const model = form.getByLabel('Model', { exact: true })
+    await check('curator changes validate before review, cancel preserves edits and Enter cannot bypass confirmation', async () => {
+      await railCard(page, 'Main chat').locator('.provider-card-select').click()
+      await base.fill('https://invalid:example@host.test')
+      await save.click()
+      await form.getByText(/without credentials, query, or fragment/).waitFor()
+      assert.equal(await review.count(), 0)
+      await base.fill('https://outside.example.test')
+      await base.press('Enter')
+      await review.getByText('https://outside.example.test', { exact: true }).waitFor()
+      await review.getByText(/text and screenshots/).waitFor()
+      await review.getByRole('button', { name: 'Cancel' }).click()
+      assert.equal(await base.inputValue(), 'https://outside.example.test')
+      assert.equal(state.writes.length, 0)
+      await base.fill(state.providers[0].baseUrl)
+      await model.fill('other-model')
+      await save.click()
+      await review.getByText('other-model', { exact: true }).waitFor()
+      assert.equal(state.writes.length, 0)
+      await review.getByRole('button', { name: 'Confirm and save' }).click()
+      await page.getByRole('status').filter({ hasText: 'Provider saved.' }).waitFor()
+      assert.equal(state.writes.length, 1)
+      assert.deepEqual(state.writes[0].body.expectedFeedbackCuration,
+        { assigned: true, baseUrl: state.providers[0].baseUrl, model: 'qwen' })
+      assert.equal(state.writes[0].body.model, 'other-model')
+    })
+    await check('non-destination edits save directly and stale assignment changes are never replayed', async () => {
+      await railCard(page, 'Main chat').locator('.provider-card-select').click()
+      await form.locator('#provider-timeout').fill('600')
+      await save.click()
+      await page.getByRole('status').filter({ hasText: 'Provider saved.' }).waitFor()
+      assert.equal(state.writes.length, 2)
+      assert.deepEqual(state.writes[1].body.expectedFeedbackCuration,
+        { assigned: true, baseUrl: state.providers[0].baseUrl, model: 'other-model' })
+      await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
+      await model.fill('late-change')
+      state.providers[0].isDefaultFeedbackCuration = false
+      state.providers[1].isDefaultFeedbackCuration = true
+      await save.click()
+      await page.getByRole('alert').filter({ hasText: 'The feedback role or destination changed.' }).waitFor()
+      assert.equal(state.writes.length, 3)
+      assert.deepEqual(state.writes[2].body.expectedFeedbackCuration, { assigned: false })
+      assert.equal(await model.inputValue(), 'late-change')
+      await save.click()
+      await review.waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(state.writes.length, 3)
+    })
+    await check('a timeout edit cannot restore a stale destination on the same curator', async () => {
+      const current = state.providers[1]
+      await model.fill(current.model)
+      await form.locator('#provider-timeout').fill('750')
+      current.baseUrl = current.configuration.baseUrl = 'https://current.example.test'
+      await Promise.all([page.waitForResponse('**/api/admin/providers'), save.click()])
+      await page.getByRole('alert').filter({ hasText: 'The feedback role or destination changed.' }).waitFor()
+      assert.equal(state.writes.length, 4)
+      assert.equal(current.requestTimeoutSeconds, 900)
+      assert.equal(await form.locator('#provider-timeout').inputValue(), '750')
+      await save.click()
+      await review.getByText(current.baseUrl, { exact: true }).waitFor()
+      await review.getByText('http://192.168.1.50:8002', { exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(state.writes.length, 4)
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
 
   {
     const { context, page, state } = await open()

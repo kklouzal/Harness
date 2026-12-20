@@ -1,3 +1,25 @@
+import { isRecord, isUuid } from './jsonValues.ts'
+
+export type ConversationDirectoryStatus = 'ready' | 'missing-creation' | 'unavailable'
+
+/** A 201 Location identifies the new row. Never resolve or fetch a URL supplied by a response. */
+export function createdConversationId(location: string | null): string | null {
+  const prefix = '/api/conversations/'
+  if (!location?.startsWith(prefix)) return null
+  const id = location.slice(prefix.length)
+  return isUuid(id) && id !== '00000000-0000-0000-0000-000000000000' ? id.toLowerCase() : null
+}
+
+/** An interrupted body can still name a different conversation or agent.
+ * Only use Location for a missing identity, never to override a contradiction. */
+export function conflictsWithChatCreation(value: unknown, agentId: string, locationId: string | null): boolean {
+  if (!isRecord(value)) return false
+  return (locationId !== null && 'id' in value && value.id !== locationId)
+    || ('agentId' in value && value.agentId !== agentId)
+    || ('projectId' in value && value.projectId !== null)
+    || ('parentConversationId' in value && value.parentConversationId !== null)
+}
+
 type CreatedConversation = {
   id: string
   agentId: string

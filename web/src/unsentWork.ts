@@ -49,8 +49,9 @@ export type UnsentNavigationRequest = {
   agentId: string
   conversationId: string | null
   mode?: ChatMode
-  /** The server just created this conversation for the person to write in. */
-  focusComposer?: true
+  /** The conversation just created must be a root in this project (null for ordinary chat).
+   * Only then may navigation place the cursor in its composer. */
+  createdProjectId?: string | null
 }
 
 type UnsentConversationLoadIdentity = {

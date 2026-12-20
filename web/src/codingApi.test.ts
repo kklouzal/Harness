@@ -249,6 +249,8 @@ test('mode results and running-job refusals', () => {
   assert.equal(runningJobsRefusal({ runningJobs: ['job'] }), null)
   assert.equal(runningJobsRefusal({ runningJobs: [id(7), id(7)] }), null)
   assert.equal(runningJobsRefusal({ runningJobs: [id(7)], openTerminals: [id(9), id(9)] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: [id(5), id(6), id(7)] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: Array.from({ length: 4097 }, (_, index) => id(index + 1)) }), null)
   assert.equal(runningJobsRefusal({ runningJobs: ['00000000-0000-0000-0000-000000000000'] }), null)
   assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: [] }), null)
   assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: ['terminal'] }), null)

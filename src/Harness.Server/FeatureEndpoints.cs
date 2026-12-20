@@ -327,7 +327,7 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_reranking_provider_id, FALSE),
-                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE)
+                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE), p.model
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -376,6 +376,16 @@ internal static class FeatureEndpoints
             isDefaultSoundEffectGeneration = reader.GetBoolean(16);
             isDefaultReranking = reader.GetBoolean(17);
             isDefaultFeedbackCuration = reader.GetBoolean(18);
+            // A full PUT can restore an old destination even on a name-only edit.
+            // Compare the saved snapshot under the same writer lock as assignment.
+            if (request.ExpectedFeedbackCuration is { } expected
+                && (expected.Assigned != isDefaultFeedbackCuration
+                    || (expected.Assigned && (expected.BaseUrl != currentBaseUrl?.OriginalString || expected.Model != reader.GetString(19)))))
+                return Results.Conflict(new
+                {
+                    code = "feedback_destination_changed",
+                    error = "The feedback role or destination changed. Review the current settings before saving again."
+                });
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -613,11 +623,21 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultMusicGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MusicGeneration, c, p, a, t);
     private static Task<IResult> SetDefaultSoundEffectGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SoundEffectGeneration, c, p, a, t);
     private static Task<IResult> SetDefaultRerankingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Reranking, c, p, a, t);
-    private static Task<IResult> SetDefaultFeedbackCurationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, FeedbackCurationWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.FeedbackCuration, c, p, a, t, w.Signal);
+
+    // The administrator sees the saved destination before assigning curation. Compare it under
+    // the registry writer lock so another administrator's edit cannot redirect that approval.
+    internal sealed record FeedbackDestination(string? Name, string? Type, string? Model, string? BaseUrl, bool? LeavesNetwork);
+
+    private static Task<IResult> SetDefaultFeedbackCurationProviderAsync(Guid providerId, FeedbackDestination? destination,
+        IConfiguration configuration, ProviderPluginDescriptorCatalog plugins, ProviderAdapterCatalog adapters,
+        FeedbackCurationWakeSignal wake, CancellationToken token) =>
+        SetDefaultAsync(providerId, ProviderPurpose.FeedbackCuration, configuration, plugins, adapters, token, wake.Signal, destination);
 
     // The instance defaults name shared services with the required capability only (spec 9.2.1). Choosing one
     // also ends an explicit unavailable state for that role.
-    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CancellationToken cancellationToken, Action? afterCommit = null)
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration,
+        ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CancellationToken cancellationToken,
+        Action? afterCommit = null, FeedbackDestination? destination = null)
     {
         var (column, role) = DefaultColumn(purpose);
         await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, null, cancellationToken);
@@ -635,6 +655,14 @@ internal static class FeatureEndpoints
             if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.ProviderNotFound();
             var provider = ProviderConfig.Read(reader);
             if (!provider.Enabled) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
+            if (destination is not null && (provider.Name != destination.Name || provider.Type != destination.Type
+                || provider.Model != destination.Model || provider.BaseUrl?.OriginalString != destination.BaseUrl
+                || FeedbackCurationProvider.LeavesNetwork(provider.BaseUrl?.OriginalString) != destination.LeavesNetwork))
+                return Results.Conflict(new
+                {
+                    code = "feedback_destination_changed",
+                    error = "The feedback provider changed. Review the saved destination and select it again."
+                });
             if (purpose == ProviderPurpose.Embedding)
             {
                 try
@@ -1663,9 +1691,10 @@ internal static class FeatureEndpoints
                 return ApiErrors.NotFound("agent");
             }
 
-            // Dated like a listed row, so the page that created it orders it at once.
-            return Results.Json(ReadConversationResponse(reader) with { LastActivityAt = reader.GetDateTime(10), CreatedAt = reader.GetDateTime(10) },
-                statusCode: StatusCodes.Status201Created);
+            // The browser can select this ID from an authoritative directory read
+            // even if the response body is interrupted after the creation headers.
+            var created = ReadConversationResponse(reader) with { LastActivityAt = reader.GetDateTime(10), CreatedAt = reader.GetDateTime(10) };
+            return Results.Created($"/api/conversations/{created.Id}", created);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.NotNullViolation && exception.ColumnName == "provider_id")
         {
@@ -3507,7 +3536,13 @@ internal static class FeatureEndpoints
         int RequestTimeoutSeconds, [property: System.Text.Json.Serialization.JsonRequired] bool Enabled, int DisplayOrder,
         int? EmbeddingDimensions, JsonElement? Configuration, ProviderCredentialInput? Credential = null,
         // Model discovery only: the provider being edited, whose kept credential is lent to its own origin.
-        Guid? ProviderId = null);
+        Guid? ProviderId = null,
+        // Shared editor only. A concurrent role assignment can turn an ordinary
+        // endpoint edit into a change of destination for submitted feedback.
+        FeedbackCurationExpectation? ExpectedFeedbackCuration = null);
+
+    internal sealed record FeedbackCurationExpectation(
+        [property: System.Text.Json.Serialization.JsonRequired] bool Assigned, string? BaseUrl = null, string? Model = null);
 
     // Only HTTP provider kinds (a base URL field) take a credential.
     private static bool TakesCredential(ProviderPluginDescriptor descriptor) =>

@@ -745,12 +745,13 @@ export function decodeModeResult(value: unknown): ModeResult {
  */
 export function runningJobsRefusal(details: unknown): { jobs: string[]; terminals: string[] } | null {
   if (!isRecord(details)) return null
-  const identities = (value: unknown): value is string[] => Array.isArray(value)
+  const identities = (value: unknown, limit: number): value is string[] => Array.isArray(value) && value.length <= limit
     && value.every(id => isId(id) && id !== '00000000-0000-0000-0000-000000000000')
     && new Set(value.map(id => id.toLowerCase())).size === value.length
-  if (!identities(details.runningJobs)) return null
+  // The installation may have admitted these jobs under an earlier, higher owner limit.
+  if (!identities(details.runningJobs, 4096)) return null
   const terminals = details.openTerminals === undefined ? [] : details.openTerminals
-  if (!identities(terminals) || details.runningJobs.length + terminals.length === 0) return null
+  if (!identities(terminals, MAX_CODING_TERMINALS) || details.runningJobs.length + terminals.length === 0) return null
   return { jobs: details.runningJobs, terminals }
 }
 

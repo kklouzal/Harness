@@ -768,3 +768,37 @@ test('a failed provider-list read is reported as failed, and the next published 
   assert.equal(await loadProviders(), true)
   assert.deepEqual(reads, [true, false])
 })
+
+
+test('feedback edit review sees only validated destination fields and precedes dispatch', async () => {
+  const f = httpFixture(true)
+  f.state.providers[0].isDefaultFeedbackCuration = true
+  typeCredential(f, { action: 'replace', password: SECRET })
+  f.state.providerForm.configuration = { baseUrl: 'https://name:password@host.invalid' }
+  await f.render().saveProvider(event, () => assert.fail('invalid destination shown for review'))
+  assert.equal(f.pending.length, 0)
+  f.state.providerForm.configuration = { baseUrl: 'https://other.invalid/path' }
+  const reviews: unknown[][] = []
+  await f.render().saveProvider(event, (...fields: unknown[]) => { reviews.push(fields); return false })
+  assert.deepEqual(reviews, [['https://other.invalid/path', 'test-model']])
+  assert.equal(f.pending.length, 0)
+  const sent = f.render().saveProvider(event, () => true)
+  assert.deepEqual(bodyOf(f.pending[0]!).expectedFeedbackCuration,
+    { assigned: true, baseUrl: 'http://vllm.invalid', model: 'test-model' })
+  assert.equal(bodyOf(f.pending[0]!).credential.password, SECRET)
+  f.pending[0]!.reject(new Error('Refused'))
+  await sent
+})
+
+test('the role expectation is specific to shared edits and a trailing slash alone is not a destination change', async () => {
+  for (const editing of [true, false]) {
+    const f = httpFixture(editing)
+    f.state.providers[0].isDefaultFeedbackCuration = true
+    f.state.providerForm.configuration = { baseUrl: 'http://vllm.invalid/' }
+    const sent = f.render().saveProvider(event, () => assert.fail('unnecessary review'))
+    const body = bodyOf(f.pending[0]!)
+    assert.equal('expectedFeedbackCuration' in body, editing)
+    f.pending[0]!.reject(new Error('Refused'))
+    await sent
+  }
+})

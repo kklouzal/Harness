@@ -10,6 +10,7 @@ import {
   defaultProviderPath,
   providerDraft,
   providerDraftServesChat,
+  providerModelValue,
   providerSupportsPurpose,
   providerRequest,
   reorderedProviderIds,
@@ -240,7 +241,8 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     refreshRegistryProviderStatus(providerId)
   }
 
-  async function saveProvider(event: FormEvent) {
+  async function saveProvider(event: Pick<FormEvent, 'preventDefault'>,
+    reviewChange?: (baseUrl: string | null, model: string) => boolean) {
     event.preventDefault()
     if (providerMutation !== null || providerMutationPendingRef.current || providerFormMode === 'closed') return
     const editing = providers.find((provider) => provider.id === editingProviderId)
@@ -268,6 +270,19 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       setProviderError('The provider being edited is no longer in the current registry. Refresh the list before saving; no new provider was created.')
       return
     }
+    if (editing?.isDefaultFeedbackCuration) {
+      // Only validated fields are shown. Do not construct or retain the credential
+      // payload for a review. The server adds a trailing slash to the base path.
+      const field = providerPlugins.find(plugin => plugin.type === providerForm.type)
+        ?.configurationFields.find(item => item.projectionName === 'baseUrl')
+      const value = field && providerForm.configuration[field.key]
+      const baseUrl = typeof value === 'string' ? value.trim() || null : null
+      const model = providerModelValue(providerForm.type, providerForm.model)
+      const withSlash = (value: string | null) => value && !value.endsWith('/') ? value + '/' : value
+      if (model !== editing.model || withSlash(baseUrl) !== withSlash(editing.baseUrl)) {
+        if (!reviewChange?.(baseUrl, model)) return
+      }
+    }
     const editorGeneration = providerEditorGenerationRef.current
     const operation = editing ? `edit:${editing.id}` : 'add'
     // The first provider that can chat is what new conversations need, and nothing else could be meant: it becomes
@@ -287,8 +302,11 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       let createdId: string | null = null
       try {
         if (editing) {
+          const expectedFeedbackCuration = editing.scope !== 'instance' ? undefined
+            : editing.isDefaultFeedbackCuration ? { assigned: true, baseUrl: editing.baseUrl, model: editing.model }
+            : { assigned: false }
           await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
-            providerRequest(providerForm, editing.displayOrder, providerPlugins, editing), 'PUT',
+            { ...providerRequest(providerForm, editing.displayOrder, providerPlugins, editing), expectedFeedbackCuration }, 'PUT',
           ))
         } else {
           const response = await api<unknown>('/api/providers', jsonRequest(
@@ -333,6 +351,13 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       if (refreshed.some((result) => result.status === 'rejected'))
         setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')
     } catch (error) {
+      if (editing && error instanceof ApiError && error.status === 409 && error.code === 'feedback_destination_changed') {
+        const refreshed = await loadProviders()
+        setProviderError(refreshed
+          ? 'The feedback role or destination changed. Your edits are still here. Review the current destination before saving again.'
+          : 'The feedback role or destination changed. Your edits were not saved and the list could not be refreshed. Reload providers before saving again.')
+        return
+      }
       const message = error instanceof Error ? error.message : 'Provider could not be saved.'
       setProviderError(providerEditorGenerationRef.current === editorGeneration
         ? message
@@ -393,7 +418,8 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       })
   }
 
-  async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
+  async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string,
+    destination?: Pick<ProviderRecord, 'name' | 'type' | 'model' | 'baseUrl' | 'leavesNetwork'>) {
     if (providerMutation !== null || providerMutationPendingRef.current) return false
     providerMutationPendingRef.current = true
     providerLoadGenerationRef.current += 1
@@ -402,7 +428,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderError(null)
     setProviderNotice(null)
     try {
-      await api<void>(path, { method })
+      await api<void>(path, destination ? jsonRequest(destination, method) : { method })
       acknowledgeContextControlChange()
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       if (method === 'PUT' && operation.startsWith('default-chat:')) {
@@ -415,7 +441,13 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       setProviderNotice(success)
       return true
     } catch (error) {
-      setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
+      if (destination && error instanceof ApiError && error.status === 409 && error.code === 'feedback_destination_changed') {
+        // The server refused this precise target. Read again without retrying the assignment.
+        const refreshed = await loadProviders()
+        setProviderError(refreshed
+          ? 'The feedback destination changed. Nothing was assigned. Review the refreshed provider before choosing again.'
+          : 'The feedback destination changed. Nothing was assigned and the provider list could not be refreshed. Reload the list before choosing again.')
+      } else setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
       return false
     } finally {
       providerMutationPendingRef.current = false

@@ -478,7 +478,10 @@ public sealed class CodingTerminalsPostgreSqlTests
             HttpStatusCode.BadRequest);
         await PutAsync(Confirm([], []), HttpStatusCode.BadRequest);
         await PutAsync(Confirm([Guid.Empty], [first, second]), HttpStatusCode.BadRequest);
-        await PutAsync(Confirm([job], [first, second, first]), HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([job], [first, first]), HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([job], [first, second, Guid.NewGuid()]), HttpStatusCode.BadRequest);
+        var oversized = Enumerable.Range(0, ExecJobSchedulingPolicy.MaximumOwnerLimit + 1).Select(_ => Guid.NewGuid()).ToArray();
+        await PutAsync(Confirm(oversized, [first, second]), HttpStatusCode.BadRequest);
         var wrongJob = await PutAsync(Confirm([later], [first, second]), HttpStatusCode.Conflict);
         var wrongTerminal = await PutAsync(Confirm([job], [first, Guid.NewGuid()]), HttpStatusCode.Conflict);
         Assert.False(wrongJob.TryGetProperty("runningJobs", out _));

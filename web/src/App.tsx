@@ -351,11 +351,16 @@ export function App({ session }: { session: AccountSession }) {
   const [agentsLoadFailed, setAgentsLoadFailed] = useState(false)
   const [loadingConversations, setLoadingConversations] = useState(false)
   // A failed directory read can follow a successful write. Retry only the read, keeping its destination.
-  const [directoryFailure, setDirectoryFailure] = useState<{ agentId: string; message: string } | null>(null)
+  const [directoryFailure, setDirectoryFailure] = useState<{ agentId: string; message: string; missingCreation?: boolean } | null>(null)
   const directoryError = directoryFailure?.agentId === selectedAgentId ? directoryFailure.message : null
   const retryDirectory = useCallback(() => {
     document.getElementById('workspace')?.focus()
     setConversationListRevision(current => current + 1)
+  }, [])
+  const dismissMissingCreation = useCallback(() => {
+    pendingUnsentNavigationRef.current = null
+    setDirectoryFailure(null)
+    document.getElementById('workspace')?.focus()
   }, [])
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
@@ -859,6 +864,16 @@ export function App({ session }: { session: AccountSession }) {
           { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
           conversationListGenerationRef.current,
         )
+        if (matchingPendingLoad && pendingRequest.createdProjectId !== undefined) {
+          // Creation cannot be a scheduled job, a subagent or a conversation in
+          // another project. Keep this route for a deliberate read-only retry.
+          const created = items.find(item => item.id === pendingRequest.conversationId)
+          if (!created || created.parentConversationId !== null || created.projectId !== pendingRequest.createdProjectId) {
+            setDirectoryFailure({ agentId, missingCreation: true,
+              message: 'The new conversation is missing from this list. Retry to look for it again or dismiss to continue.' })
+            return
+          }
+        }
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
         // A scheduled job's conversation is never in this list (Cron shows it): a notification or Needs input entry
         // naming one leads to that job's run history.
@@ -898,7 +913,7 @@ export function App({ session }: { session: AccountSession }) {
           showTarget(target)
           // A mode switch leaves the phone directory open. A direct destination
           // reveals the conversation only after the matching list has arrived.
-          if (matchingPendingLoad && !pendingRequest.mode) chatRef.current?.revealConversation(pendingRequest.focusComposer ? target.conversation.id : undefined)
+          if (matchingPendingLoad && !pendingRequest.mode) chatRef.current?.revealConversation(pendingRequest.createdProjectId !== undefined ? target.conversation.id : undefined)
         } else if (restoredTarget) {
           showTarget(restoredTarget)
         } else if (!matchingPendingLoad || unlisted) {
@@ -910,8 +925,9 @@ export function App({ session }: { session: AccountSession }) {
       })
       .catch((reason: Error) => {
         if (controller.signal.aborted || conversationListGenerationRef.current !== loadGeneration) return
-        const received = pending?.agentId === agentId && pending.focusComposer
-        setDirectoryFailure({ agentId, message: `${received ? 'Conversation created. ' : ''}Could not load conversations. ${reason.message}` })
+        const received = pending === pendingUnsentNavigationRef.current && pending?.agentId === agentId && pending.createdProjectId !== undefined
+        const action = received ? 'Conversation created. Retry to open it.' : 'Could not load conversations.'
+        setDirectoryFailure({ agentId, message: `${action} ${reason.message}` })
       })
       .finally(() => !controller.signal.aborted && setLoadingConversations(false))
 
@@ -931,6 +947,7 @@ export function App({ session }: { session: AccountSession }) {
   function selectConversation(conversationId: string) {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
+    if (directoryFailure?.missingCreation) setDirectoryFailure(null)
     const conversation = conversationsRef.current.find((item) => item.id === conversationId)
     const navigation = conversation ? subagentNavigation(conversationsRef.current, conversation) : null
     if (conversation && !navigation) return
@@ -946,6 +963,7 @@ export function App({ session }: { session: AccountSession }) {
     if (mode === chatMode) return
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
+    if (directoryFailure?.missingCreation) setDirectoryFailure(null)
     const step = modeSwitchStep(modeSelections[mode], mode, {
       agentIds: agents.map((agent) => agent.id),
       agentId: selectedAgentId,
@@ -977,6 +995,7 @@ export function App({ session }: { session: AccountSession }) {
     whenLeaveAllowed(view, () => {
       explicitNavigationGenerationRef.current += 1
       pendingUnsentNavigationRef.current = null
+      if (directoryFailure?.missingCreation) setDirectoryFailure(null)
       setActiveView(view)
       if (view === 'help') setHelpTarget(current => ({ topic, revision: current.revision + 1 }))
       if (view === 'settings' && administrator) {
@@ -996,13 +1015,8 @@ export function App({ session }: { session: AccountSession }) {
       reconciledConversationAgentId,
     )
     if (route) {
-      explicitNavigationGenerationRef.current += 1
-      pendingUnsentNavigationRef.current = null
       setActiveView('chat')
-      const conversation = conversations.find((item) => item.id === route.conversationId)
-      if (conversation) setChatMode(conversationMode(conversation))
-      setSelectedConversationId(route.conversationId)
-      chatRef.current?.revealConversation()
+      selectConversation(route.conversationId)
       return
     }
     if (agentId === reconciledConversationAgentId) return
@@ -1326,6 +1340,7 @@ export function App({ session }: { session: AccountSession }) {
         bootstrapError={bootstrapError}
         retryAgents={retryAgents}
         directoryError={activeView === 'chat' ? directoryError : null}
+        dismissMissingCreation={directoryFailure?.missingCreation ? dismissMissingCreation : null}
         retryDirectory={retryDirectory}
         composerStorageWarning={composerStorageWarning}
         conversationError={conversationError}
@@ -1393,7 +1408,7 @@ export function App({ session }: { session: AccountSession }) {
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
-        directoryUnavailable={directoryError !== null}
+        directoryStatus={directoryError === null ? 'ready' : directoryFailure?.missingCreation ? 'missing-creation' : 'unavailable'}
         setup={chatSetup}
         administrator={administrator}
         openSetup={openSetup}

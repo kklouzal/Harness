@@ -2483,7 +2483,9 @@ try {
     await check('Skill Library opens without any agent', async () => {
       await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
       await page.locator('[data-view="skill-library"]').waitFor()
-      // The Library opens on its Mine tab (the person's own skills).
+      // The frame renders before the effect that fetches the Mine tab.
+      // Wait for the list receipt rather than racing the request observer.
+      await page.getByText('You have not written any skills yet.', { exact: true }).waitFor()
       assert.ok(requested(/^\/api\/skills\?origin=user$/).length >= 1)
       assert.equal(requested(/^\/api\/agents\/.+/).length, 0)
       assert.deepEqual(state.errors, [])
@@ -3035,7 +3037,7 @@ try {
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
         const creation = page.locator('details.conversation-controls:has(summary[aria-label="New conversation options"])')
         await creation.locator('summary').click()
-        const creationAgent = creation.getByRole('combobox', { name: 'Agent', exact: true })
+        const creationAgent = creation.getByRole('combobox', { name: 'Agent for this chat', exact: true })
         await creationAgent.selectOption(agentB)
         const saved = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/agents/${agentB}`)
         release()

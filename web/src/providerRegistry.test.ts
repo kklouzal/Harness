@@ -4,6 +4,7 @@ import {
   decodeProviderStatus,
   decodeRegistryProviderStatus,
   defaultProviderPath,
+  defaultRoleEmptyState,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
   decodeVisibleProviders,
@@ -1051,4 +1052,18 @@ test('the status menu names the default provider, not its type', async () => {
   // Not in the list (not read yet) or no id: the reported type, as before.
   assert.equal(providerStatusName(status, []), status.provider)
   assert.equal(providerStatusName(decodeProviderStatus(globalStatus), [{ id: 'p-1', name: 'GB10 gemma' }]), status.provider)
+})
+
+test('role pickers distinguish fallback, no provider and migration blocks', () => {
+  const empty = (role: string, unavailable: string[] = []) =>
+    defaultRoleEmptyState(providerDefaultRoles.find(item => item.role === role)!, unavailable)
+  assert.equal(empty('compaction').label, 'Use shared chat default')
+  assert.equal(empty('memory-curator').label, 'Use compaction default')
+  assert.equal(empty('sound-effect-generation').label, 'Use music default if supported')
+  assert.equal(empty('speech-to-text').label, 'None')
+  assert.equal(empty('compaction', ['compaction']).label, 'Unavailable')
+  assert.match(empty('memory-curator', ['compaction']).note, /Compaction is unavailable/)
+  assert.equal(empty('memory-curator', ['compaction']).blocked, false)
+  assert.equal(empty('memory-curator', ['memory_curator']).blocked, true)
+  assert.doesNotMatch(empty('sound-effect-generation').cleared, /no provider/)
 })

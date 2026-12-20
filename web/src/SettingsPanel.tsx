@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { Icon } from './icons.tsx'
@@ -22,7 +22,7 @@ import {
   defaultProviderTimeoutSeconds,
   providerDefaultRoleBadges,
   providerDefaultRoles,
-  providerDefaultRoleServerName,
+  defaultRoleEmptyState,
   providerEligibleForRole,
   providerFormFieldGroups,
   registryProviderStatusText,
@@ -55,6 +55,7 @@ import {
   WorkspaceRail,
   WorkspaceSurfaceHeader,
   ConfirmButton,
+  Dialog,
   CountBadge,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -304,8 +305,32 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
   const { primary, advanced } = providerFormFieldGroups(providerFormPlugin)
   const discovers = providerSupports(providerFormPlugin, 'modelCatalog')
-  return (
-    <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={saveProvider}>
+  // An opaque identity, not a retained copy of the form or a closure over its secrets.
+  const version = useMemo(() => Symbol(), [settings.editingProvider, providerForm, providerPlugins])
+  const [review, setReview] = useState<{ version: symbol; baseUrl: string | null; model: string } | null>(null)
+  if (review && version !== review.version) setReview(null)
+  function submit(event: Pick<FormEvent, 'preventDefault'>, confirmed = false) {
+    void saveProvider(event, (baseUrl, model) => {
+      if (confirmed && review?.version === version && review.baseUrl === baseUrl && review.model === model) {
+        setReview(null)
+        return true
+      }
+      setReview({ version, baseUrl, model })
+      return false
+    })
+  }
+  return <>
+    {review && review.version === version && <Dialog size="small" title="Change the feedback destination?"
+      description="This provider receives the text and screenshots of every feedback submission from every account. Changing it may send feedback outside your network."
+      onClose={() => setReview(null)} footer={<>
+        <button type="button" data-autofocus onClick={() => setReview(null)}>Cancel</button>
+        <button type="button" className="primary-button" disabled={providerMutation !== null || settings.providersLoading || settings.providersReadFailed}
+          onClick={event => submit(event, true)}>Confirm and save</button>
+      </>}>
+      <p>Currently using <strong>{settings.editingProvider?.model}</strong> at <strong>{settings.editingProvider?.baseUrl ?? 'Hosted service'}</strong></p>
+      <p>After saving <strong>{review.model}</strong> at <strong>{review.baseUrl ?? 'Hosted service'}</strong></p>
+    </Dialog>}
+    <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={event => submit(event)}>
       <WorkspaceSurfaceHeader
         actions={<button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>}
         description={providerFormMode === 'edit' ? 'Connection, model and options of this provider.' : 'Connect one model server or generation service.'}
@@ -343,7 +368,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
       <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{settings.providerFormSaving ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
-  )
+  </>
 }
 
 type ProviderFormField = ReturnType<typeof providerFormFieldGroups>['primary'][number]
@@ -457,9 +482,39 @@ function ProviderCredentialFieldset({ settings }: { settings: SettingsController
   )
 }
 
+// Both entry points assign the saved record, never the current editor draft.
+// A refreshed catalog invalidates an open review even if the id was reused.
+function useFeedbackAssignment(settings: SettingsController) {
+  const [review, setReview] = useState<ProviderRecord | null>(null)
+  const blocked = settings.providerMutation !== null || settings.providersLoading || settings.providersReadFailed
+  const current = review && !blocked && settings.providers.includes(review)
+  if (review && !current) setReview(null)
+  function assign({ id, name, type, model, baseUrl, leavesNetwork }: ProviderRecord) {
+    void settings.mutateProvider(defaultProviderPath('feedback-curation', id), 'PUT', `default-feedback-curation:${id}`,
+      `Feedback curation: ${name}.`, { name, type, model, baseUrl, leavesNetwork })
+  }
+  function choose(provider: ProviderRecord) {
+    if (blocked || !provider.enabled || !settings.providers.includes(provider)) return
+    if (provider.leavesNetwork) setReview(provider)
+    else assign(provider)
+  }
+  const cancel = () => setReview(null)
+  const dialog = current && review && <Dialog size="small" title="Send feedback outside your network?" onClose={cancel}
+    description="This provider will receive the text and screenshots of every feedback submission from every account."
+    footer={<>
+      <button data-autofocus type="button" onClick={cancel}>Cancel</button>
+      <button type="button" className="primary-button" onClick={() => { cancel(); assign(review) }}>Confirm provider</button>
+    </>}>
+    <p>Saved provider <strong>{review.name}</strong> · {review.model}</p>
+    <p>{review.baseUrl ?? 'Hosted service'}</p>
+  </Dialog>
+  return { blocked, choose, dialog }
+}
+
 function ProviderDetailCard({ settings, provider }: { settings: SettingsController; provider: ProviderRecord }) {
   const { cancelProviderRemoval, mutateProvider, providerMutation, providerPlugins, providerRemovalReview, refreshRegistryProviderStatus,
     registryProviderStatus, registryStatusLoading, removeReviewedProvider, reviewProviderRemoval } = settings
+  const feedback = useFeedbackAssignment(settings)
   // A review belongs to the provider it was read for.
   const review = providerRemovalReview?.providerId === provider.id ? providerRemovalReview : null
   const blocker = review ? providerDeletionBlocker(review) : null
@@ -542,9 +597,11 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking', provider.id), 'PUT', `default-reranking:${provider.id}`, 'Default reranking provider saved.')} type="button">Set reranking default</button>)}
       {supportsFeedbackCuration && (provider.isDefaultFeedbackCuration
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation'), 'DELETE', 'clear-feedback-curation', 'Feedback curation provider cleared; curation stops until another is chosen.')} type="button">Clear feedback curation</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation', provider.id), 'PUT', `default-feedback-curation:${provider.id}`, 'Feedback curation provider saved.')} type="button">Set feedback curation</button>)}
+        : <button disabled={!provider.enabled || feedback.blocked} aria-describedby={provider.leavesNetwork ? 'feedback-network-warning' : undefined}
+          onClick={() => feedback.choose(provider)} type="button">Set feedback curation</button>)}
     </div>
-    {supportsFeedbackCuration && provider.leavesNetwork && <p className="provider-network-warning" role="note">
+    {feedback.dialog}
+    {supportsFeedbackCuration && provider.leavesNetwork && <p id="feedback-network-warning" className="provider-network-warning" role="note">
       <strong>Outside your network.</strong> {provider.isDefaultFeedbackCuration ? 'As the Feedback curation provider, it receives' : 'As the Feedback curation provider, it would receive'} the
       text and screenshots of every feedback submission, so they leave this deployment.
     </p>}
@@ -575,12 +632,13 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
  */
 function ProviderRolesCard({ settings }: { settings: SettingsController }) {
   const { mutateProvider, openProviderForm, providerMutation, providerPlugins, providers, providersLoading, providersReadFailed, unavailableDefaultRoles } = settings
+  const feedback = useFeedbackAssignment(settings)
   const plugin = (provider: ProviderRecord) => providerPlugins.find((item) => item.type === provider.type)
   return (
     <section aria-labelledby="provider-roles-title" className={`${workspaceClasses.surface} provider-roles`}>
       <WorkspaceSurfaceHeader actions={providers.length > 0 && <button className="settings-mobile-add primary-button" type="button"
         onClick={() => openProviderForm()}><Icon name="plus" />Add provider</button>}
-        description="Shared defaults save immediately. Conversations can use another provider." title="Default providers" titleId="provider-roles-title" />
+        description="Changes save immediately. External feedback sharing asks for confirmation." title="Default providers" titleId="provider-roles-title" />
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
       {!providersLoading && providersReadFailed && <div className="settings-actions">
         <p className="muted">{providers.length === 0 ? 'The provider list could not be read, so the roles cannot be shown.' : 'The provider list may be out of date.'}</p>
@@ -590,30 +648,47 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
         <p>No shared providers yet. Add a model server to make it available to accounts on this Harness.</p>
         <button className="primary-button" onClick={() => openProviderForm()} type="button"><Icon name="plus" />Add provider</button>
       </div>}
+      {feedback.dialog}
       {providers.length > 0 && <ul className="provider-roles-list">
         {providerDefaultRoles.map((definition) => {
           const current = providers.find((provider) => provider[definition.flag]) ?? null
-          const options = providers.filter((provider) => provider === current || providerEligibleForRole(provider, plugin(provider), definition))
-          const unavailable = current === null && unavailableDefaultRoles.includes(providerDefaultRoleServerName(definition.role))
+          const eligible = providers.filter(provider => providerEligibleForRole(provider, plugin(provider), definition))
+          const invalid = current && !eligible.includes(current)
+          const empty = defaultRoleEmptyState(definition, unavailableDefaultRoles)
+          const blocked = !current && empty.blocked
           const id = `provider-role-${definition.role}`
-          const note = current && !current.enabled ? `${current.name} is disabled, so this role does not work until it is enabled or another provider is chosen.`
-            : unavailable ? 'Its former provider is no longer available. Nothing takes its place until you choose one.'
-              : current === null ? options.length === 0 ? `${definition.unset} No enabled provider can do this yet.` : definition.unset
-                : definition.role === 'feedback-curation' && current.leavesNetwork ? 'Outside your network: the text and screenshots of every feedback submission are sent there.'
-                  : null
+          const outside = definition.role === 'feedback-curation' && eligible.some(provider => provider.leavesNetwork)
+          const note = invalid ? `${current.name} is ${current.enabled ? 'ineligible' : 'disabled'}. Choose another provider.`
+            : !current ? empty.note + (eligible.length ? '' : ' No enabled provider can do this yet.')
+              : null
+          const locked = providerMutation !== null || providersLoading || providersReadFailed
+          const clear = () => void mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, empty.cleared)
           return <li key={definition.role}>
             <label htmlFor={id}>{definition.label}</label>
-            <select aria-describedby={note ? `${id}-note` : undefined} disabled={providerMutation !== null || options.length === 0} id={id} value={current?.id ?? ''}
-              onChange={(event) => {
-                const chosen = providers.find((provider) => provider.id === event.target.value)
-                void (chosen
-                  ? mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
-                  : mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, `${definition.label}: no provider. ${definition.unset}`))
+            <select aria-describedby={note || outside ? `${id}-note` : undefined}
+              disabled={locked || !eligible.length && !(current && definition.clearable)} id={id} value={current?.id ?? ''}
+              onChange={event => {
+                const value = event.target.value
+                if (!value && current && definition.clearable) return clear()
+                const chosen = eligible.find(provider => provider.id === value)
+                if (!chosen || chosen === current) return
+                if (definition.role === 'feedback-curation') feedback.choose(chosen)
+                else void mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
               }}>
-              {(current === null || definition.clearable) && <option value="">{current === null && !definition.clearable ? options.length ? 'Choose a provider' : 'No eligible provider' : 'None'}</option>}
-              {options.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{provider.enabled ? '' : ' (disabled)'}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
+              {(!current || definition.clearable) && <option value="" disabled={blocked || !definition.clearable}>
+                {blocked || definition.clearable ? empty.label : eligible.length ? 'Choose a provider' : 'No eligible provider'}
+              </option>}
+              {invalid && <option disabled value={current.id}>{current.name} ({current.enabled ? 'ineligible' : 'disabled'})</option>}
+              {eligible.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
             </select>
-            {note && <small className={unavailable || current && !current.enabled ? 'provider-role-warning' : undefined} id={`${id}-note`}>{note}</small>}
+            {(note || outside) && <small className={outside || invalid || !current && empty.warning ? 'provider-role-warning' : undefined} id={`${id}-note`}>
+              {note}
+              {outside && (current?.leavesNetwork
+                ? ' Feedback text and screenshots are sent outside your network.'
+                : ' External providers receive feedback text and screenshots outside your network.')}
+            </small>}
+            {blocked && definition.clearable && definition.fallbackLabel &&
+              <button type="button" className="secondary-button" disabled={locked} onClick={clear}>{definition.fallbackLabel}</button>}
           </li>
         })}
       </ul>}

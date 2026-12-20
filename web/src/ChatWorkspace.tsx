@@ -56,7 +56,10 @@ import {
 } from './askUser.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
-import { autoConversationTitle, DEFAULT_CONVERSATION_TITLE, orderConversationsByActivity, type MessageSearchHit } from './conversationCreation.ts'
+import {
+  autoConversationTitle, conflictsWithChatCreation, createdConversationId, createdConversationNavigation,
+  DEFAULT_CONVERSATION_TITLE, orderConversationsByActivity, type ConversationDirectoryStatus, type MessageSearchHit,
+} from './conversationCreation.ts'
 import { awaitManualCompaction, manualCompactionNotice, manualCompactionPath } from './manualCompaction.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
@@ -98,7 +101,6 @@ import {
   type ContextEstimateIdentity,
   type ContextSettings,
 } from './contextEstimate.ts'
-import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
@@ -312,7 +314,7 @@ type ChatWorkspaceProps = {
   selectedConversationId: string | null
   loadingAgents: boolean
   loadingConversations: boolean
-  directoryUnavailable: boolean
+  directoryStatus: ConversationDirectoryStatus
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
   contextSettings: ContextSettings | null
@@ -351,7 +353,7 @@ type CodingDialog =
  */
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
-  loadingAgents, loadingConversations, directoryUnavailable, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
+  loadingAgents, loadingConversations, directoryStatus, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
   queuedTurnsByConversation, composerSession, initialQueues, turnEdits, agentsLoadFailed, setup, administrator, openSetup, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
@@ -2026,7 +2028,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   /** Opens a conversation the server just created unless the user navigated since requesting it. */
-  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Pick<Conversation, 'agentId' | 'id'>) {
+  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Pick<Conversation, 'agentId' | 'id' | 'projectId'>) {
     const navigation = createdConversationNavigation(
       request,
       selectedAgentIdRef.current,
@@ -2038,17 +2040,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       generation: ++unsentNavigationGenerationRef.current,
       agentId: navigation.agentId,
       conversationId: navigation.conversationId,
-      focusComposer: true,
+      createdProjectId: created.projectId,
     }
     if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
     else setSelectedAgentId(navigation.agentId)
   }
 
-  function createConversation(event: FormEvent) {
+  async function createConversation(event: FormEvent) {
     event.preventDefault()
     // The rail stays visible until the server accepts creation and the directory selects it.
     event.stopPropagation()
-    if (newConversationAgent) void createConversationFor(newConversationAgent.id, conversationTitle)
+    const options = event.currentTarget.closest('details')
+    if (newConversationAgent && await createConversationFor(newConversationAgent.id, conversationTitle) && options?.isConnected)
+      options.open = false
   }
 
   /** One click: an untitled conversation of the selected agent, which its first message titles. */
@@ -2057,8 +2061,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   async function createConversationFor(agentId: string, typedTitle: string) {
-    if (creatingConversationRef.current || loadingConversations || directoryUnavailable) return
-    if (!tryAcquireAgentMutation(agentId)) return
+    if (creatingConversationRef.current || loadingConversations || directoryStatus !== 'ready') return false
+    if (!tryAcquireAgentMutation(agentId)) return false
     const request = {
       agentId,
       explicitNavigationGeneration: explicitNavigationGenerationRef.current,
@@ -2066,27 +2070,43 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     creatingConversationRef.current = true
     setCreatingConversation(true)
     setChannelError('mutation', null)
+    let locationId: string | null = null
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}/conversations`,
         jsonRequest({ title: typedTitle.trim() || DEFAULT_CONVERSATION_TITLE }),
+        receipt => { if (receipt.status === 201) locationId = createdConversationId(receipt.location) },
       )
       if (typedTitle) setConversationTitle('')
-      let created: Conversation
+      if (conflictsWithChatCreation(response, agentId, locationId)) {
+        setChannelError('mutation', 'The conversation was created, but its identifiers disagree. Check the conversation list before creating another.')
+        return false
+      }
+      let created: Pick<Conversation, 'agentId' | 'id' | 'projectId'>
       try { created = decodeConversation(response, agentId) } catch {
-        // Created (2xx), so the form is cleared to prevent a duplicate.
-        setChannelError('mutation', 'The conversation was created, but the server returned invalid conversation data. Reload Harness to open it; do not create it again.')
-        return
+        if (!locationId) {
+          setChannelError('mutation', 'The conversation was created, but the server returned invalid conversation data. Reload Harness to open it. Do not create it again.')
+          return false
+        }
+        created = { id: locationId, agentId, projectId: null }
       }
       openCreatedConversation(request, created)
+      return true
     } catch (reason) {
-      if (reason instanceof AcknowledgedResponseError && typedTitle) setConversationTitle('')
+      if (reason instanceof AcknowledgedResponseError) {
+        if (typedTitle) setConversationTitle('')
+        if (locationId) {
+          openCreatedConversation(request, { id: locationId, agentId, projectId: null })
+          return true
+        }
+      }
       setChannelError(
         'mutation',
         reason instanceof AcknowledgedResponseError
           ? 'The conversation was created, but its response could not be read. Reload Harness to open it; do not create it again.'
           : reason instanceof Error ? reason.message : 'Could not create conversation.',
       )
+      return false
     } finally {
       releaseAgentMutation(agentId)
       creatingConversationRef.current = false
@@ -3690,7 +3710,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (owner !== codingDialog || !active || request.explicitNavigationGeneration !== explicitNavigationGenerationRef.current) return
     setCodingNotice(result.worktreeError ? { tone: 'warning', details: [],
       text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
-    openCreatedConversation(request, { id: result.conversation.conversationId, agentId: result.conversation.agentId })
+    openCreatedConversation(request, { id: result.conversation.conversationId, agentId: result.conversation.agentId, projectId: owner.project.id })
   })
   const openCreateProject = useStableCallback(() => setCodingDialog({ kind: 'create-project' }))
   const openProjectSettings = useStableCallback((project: CodingProject, tab: ProjectSettingsTab = 'general') =>
@@ -3903,7 +3923,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       paneActions={chatMode === 'coding'
         ? <button onClick={() => switchChatMode('conversation')} type="button">Chat</button>
         : <>
-          {selectedConversation && selectedAgent && !setup && !directoryUnavailable && <button
+          {selectedConversation && selectedAgent && !setup && directoryStatus === 'ready' && <button
             aria-label={`New chat with ${selectedAgent.name}`} disabled={creatingConversation || selectedAgentMutating}
             onClick={stableCreateQuickConversation} type="button">New chat</button>}
           <button onClick={() => switchChatMode('coding')} type="button">Coding</button>
@@ -3935,7 +3955,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         loadingAgents={loadingAgents}
         agentsLoadFailed={agentsLoadFailed}
         loadingConversations={loadingConversations}
-        directoryUnavailable={directoryUnavailable}
+        directoryStatus={directoryStatus}
         setup={setup}
         administrator={administrator}
         openSetup={openSetup}
@@ -4134,7 +4154,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             )}
             {!selectedConversation && (chatMode === 'coding' ? codingEmptyState
               // First use: what is missing (a provider, an agent) and where to add it, then the first conversation.
-              : directoryUnavailable ? <p className="muted">Use Retry to load this agent’s conversations.</p>
+              : directoryStatus !== 'ready' ? <p className="muted">{directoryStatus === 'unavailable'
+                ? 'Use Retry to load this agent’s conversations.' : 'Choose a conversation or retry the missing one.'}</p>
               : setup ? <ChatSetupNotice administrator={administrator} need={setup} open={openSetup} />
                 : selectedAgent && !loadingConversations && ordinaryConversations.length === 0
                   ? <WorkspaceEmptyState description="Your first message becomes the title. You can change the provider and model at the top of the conversation."

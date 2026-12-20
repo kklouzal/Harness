@@ -272,12 +272,13 @@ export const NotificationToasts = memo(function NotificationToasts({ toasts, ope
 
 /** Shell-level error channels relevant to the current selection. */
 export const ShellErrors = memo(function ShellErrors({
-  bootstrapError, retryAgents, directoryError, retryDirectory, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
+  bootstrapError, retryAgents, directoryError, retryDirectory, dismissMissingCreation, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
 }: {
   bootstrapError: string | null
   retryAgents: () => void
   directoryError: string | null
   retryDirectory: () => void
+  dismissMissingCreation: (() => void) | null
   conversationError: string | null
   /** Whether the conversation error belongs to the selected conversation and may be retried by reloading it. */
   conversationErrorReloadable: boolean
@@ -295,7 +296,10 @@ export const ShellErrors = memo(function ShellErrors({
       )}
       {directoryError && <div className="error" role="alert">
         <span>{directoryError}</span>
-        <button onClick={retryDirectory} title="Retry loading conversations" type="button">Retry</button>
+        <div className="directory-error-actions">
+          <button onClick={retryDirectory} title="Retry loading conversations" type="button">Retry</button>
+          {dismissMissingCreation && <button className="secondary-button" onClick={dismissMissingCreation} type="button">Dismiss</button>}
+        </div>
       </div>}
       {conversationError && (
         <div className="error" role="alert">

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
+import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type ConversationDirectoryStatus, type MessageSearchHit } from './conversationCreation.ts'
 import { formatDateTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import { memoryRequestAttentionText, type AttentionPage } from './notifications.ts'
@@ -33,7 +33,7 @@ type ConversationRailProps = {
   /** The agent list could not be read: not the same as having no agent. */
   agentsLoadFailed: boolean
   loadingConversations: boolean
-  directoryUnavailable: boolean
+  directoryStatus: ConversationDirectoryStatus
   /** What a conversation still needs before it can start (chatSetup.ts): shown here on phones, where the rail is the
    * first thing seen; wider screens show it in the content pane, or here too while that pane shows a conversation. */
   setup: ChatSetupNeed | null
@@ -75,7 +75,7 @@ type ConversationRailProps = {
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
   agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
-  loadingAgents, agentsLoadFailed, loadingConversations, directoryUnavailable, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
+  loadingAgents, agentsLoadFailed, loadingConversations, directoryStatus, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
@@ -109,14 +109,14 @@ export const ConversationRail = memo(function ConversationRail({
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
-        actions={!directoryUnavailable && <CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
+        actions={!loadingConversations && directoryStatus !== 'unavailable' && <CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
         title="Conversations"
         titleId="conversations-title"
       />
       {modeSwitch}
       <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
       {selectedAgent && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversation ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
-      {selectedAgent && !providerNeeded && !directoryUnavailable && <div className="conversation-start">
+      {selectedAgent && !providerNeeded && directoryStatus === 'ready' && <div className="conversation-start">
         <button className="rail-new-conversation" disabled={loadingConversations || creatingConversation || selectedAgentMutating}
           onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
           <Icon name="plus" /><span>New conversation</span><span className="compact-new-chat">New chat</span>
@@ -124,17 +124,17 @@ export const ConversationRail = memo(function ConversationRail({
         </button>
         <details className="conversation-controls">
           <summary aria-label="New conversation options" title="Choose an agent and optional title">
-            Options
+            <span>Options</span><span>New conversation options</span>
           </summary>
           <form className="create-form" onSubmit={createConversation}>
-            <label>
-              Agent
+            {agents.length > 1 && <label>
+              Agent for this chat
               <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
                 {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
               </select>
-            </label>
-            <label>Title<input disabled={creatingConversation} maxLength={200} placeholder="Defaults to the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-            <button disabled={loadingConversations || creatingConversation || newConversationAgentMutating} type="submit">
+            </label>}
+            <label>Title (optional)<input disabled={creatingConversation} maxLength={200} placeholder="Uses the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+            <button disabled={!newConversationAgentId || loadingConversations || creatingConversation || newConversationAgentMutating} type="submit">
               {creatingConversation ? 'Creating…' : 'Create conversation'}
             </button>
           </form>
@@ -226,8 +226,8 @@ export const ConversationRail = memo(function ConversationRail({
         <>
           <div className={workspaceClasses.list}>
             {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
-            {directoryUnavailable && <p className="muted" role="status">Conversation list unavailable</p>}
-            {!directoryUnavailable && !loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
+            {directoryStatus === 'unavailable' && <p className="muted" role="status">Conversation list unavailable</p>}
+            {directoryStatus === 'ready' && !loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
             {conversations.map((conversation) => (
               <button
                 aria-current={conversation.id === selectedConversationId ? 'true' : undefined}

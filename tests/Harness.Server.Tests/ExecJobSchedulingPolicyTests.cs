@@ -22,6 +22,7 @@ public sealed class ExecJobSchedulingPolicyTests
     [InlineData("ServiceConcurrency", "33")]
     [InlineData("MaxQueued", "4097")]
     [InlineData("MaxOutstandingPerOwner", "0")]
+    [InlineData("MaxOutstandingPerOwner", "4097")]
     [InlineData("FiniteConcurrency", "2.0")]
     [InlineData("FiniteConcurrency", " 2")]
     [InlineData("FiniteConcurrency", "")]

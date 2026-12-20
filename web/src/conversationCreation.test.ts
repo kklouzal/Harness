@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createdConversationNavigation } from './conversationCreation.ts'
+import { conflictsWithChatCreation, createdConversationId, createdConversationNavigation } from './conversationCreation.ts'
+
+test('a creation Location can only identify a conversation on this installation', () => {
+  const id = '147fc158-f81a-4c04-b11d-382871c44fc1'
+  assert.equal(createdConversationId('/api/conversations/' + id.toUpperCase()), id)
+  for (const location of [null, '', 'https://example.test/api/conversations/' + id, '//example.test/' + id,
+    '/api/conversations/' + id + '?other', '/api/conversations/' + id + '/messages', '/api/agents/' + id,
+    '/api/conversations/..', '/api/conversations/00000000-0000-0000-0000-000000000000'])
+    assert.equal(createdConversationId(location), null)
+})
+
+test('a partial body cannot redirect a created chat to a different record or project', () => {
+  for (const value of [undefined, null, {}, { id: 'chat' }, { agentId: 'agent', parentConversationId: null, projectId: null }])
+    assert.equal(conflictsWithChatCreation(value, 'agent', 'chat'), false)
+  for (const value of [{ id: 'second' }, { agentId: 'another' }, { projectId: 'coding' }, { parentConversationId: 'a-parent' }])
+    assert.equal(conflictsWithChatCreation(value, 'agent', 'chat'), true)
+})
 
 test('created conversation navigation reloads the current owner list and selects the result', () => {
   assert.deepEqual(

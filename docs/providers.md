@@ -51,6 +51,12 @@ A new provider of a type that serves conversations starts with the maximum reque
 
 Settings → Connections → **Default providers** shows every role of that row with the provider that holds it and changes it in place (the same routes as the Set and Clear buttons on a provider's page). Each picker offers only enabled providers whose type and [Use for](#use-for) serve the role; an unset role says what happens without one, and an unavailable role says that nothing takes its place until one is chosen. Disabling a provider, or changing its Use for, while it holds a role is refused with `409` and a message that names the roles to move first.
 
+The compaction, memory curation and sound effects pickers name their fallback instead of showing **None**. If a migrated role is unavailable, its picker shows **Unavailable**. An Administrator can explicitly restore a supported fallback there. When compaction is blocked, memory curation with no explicit provider also stays unavailable.
+
+Choosing a feedback curation provider outside the local network opens a confirmation showing its saved name, model and destination. Cancel leaves the assignment unchanged. Both the role picker and provider detail use the saved provider, so save edits to its address before assigning it. If the destination changes before the server accepts the assignment, Harness refreshes the list and asks you to review the provider again.
+
+Editing the model or endpoint of the current feedback curator also requires confirmation, even for a local address. Check the destination and model in the dialog before saving. Cancel keeps your edits. If another Administrator changed the assignment, model or destination in the meantime, the save is refused and the list is refreshed. Check the role and your draft before submitting again.
+
 A change to a shared provider or an instance default records one durable request, and `ProviderMaintenanceWorker` retries each active account's held goal work in that account's own transaction.
 
 The skill-learning selection is independent of the goal selection. Environment sections are imported once for the instance by the migration job, into shared rows with stable identifiers; the flags in `provider_registry_imports` survive reruns, so operator edits stay, and no later account imports anything. See [Configuration](configuration.md).
