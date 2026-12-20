@@ -474,8 +474,11 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <WorkspaceSurfaceHeader title="Cache and request telemetry" description="Telemetry absence is reported as unknown rather than zero." />
             <p>vLLM needs <code>--enable-prompt-tokens-details</code> for cached-token usage and <code>--enable-per-request-metrics</code> for per-request timings. llama.cpp reports request usage in its OpenAI response and exposes server counters with <code>--metrics</code>.</p>
             <p>TensorFold supplies <code>usage.prompt_tokens_details.cached_tokens</code> and native <code>tensorfold.prefill_s</code> and <code>decode_s</code> values. Its native <code>decode_tps</code> is optional. Harness converts reported seconds to milliseconds and shows the counts and timings from the latest provider call, separately from totals accumulated across a run.</p>
-            <p>The chat box shows token counts, timings and rates for the latest provider call. Harness measures time to first token (TTFT) from dispatch until the first meaningful text, reasoning or tool-call output. This includes network and provider waits. The provider’s own TTFT stays off this display.</p>
-            <p>Harness calculates phase averages from the same call’s token counts and positive durations. The input average excludes cached tokens. A plain input or output rate appears only when reported by the provider. Missing counts or durations leave the corresponding value blank.</p>
+            <h4>Time to first token</h4>
+            <p>TTFT is observed by Harness from the moment it sends the request until the first meaningful text, reasoning or tool-call output arrives. It includes network and provider delays. Chat shows this measurement for the latest call, alongside token counts and rates.</p>
+            <h4>Reading the rates</h4>
+            <p>The input and output phase averages are backend-computed from the same call’s token counts and positive phase durations. The input average excludes cached tokens.</p>
+            <p>A plain input or output rate appears only when the provider reports it. Missing counts or durations leave the corresponding value blank.</p>
             <p>Cached tokens still occupy context. Reuse can reduce latency. Admission and compaction calculations stay the same.</p>
           </section>
 
