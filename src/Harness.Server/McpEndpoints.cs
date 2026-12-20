@@ -328,6 +328,13 @@ internal static class McpEndpoints
                 ["application_type"] = redirect.IsLoopback ? "native" : "web"
             });
         }).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
+        app.MapGet("/api/conversations/{id:guid}/mcp/elicitations/{elicitationId:guid}", async (Guid id, Guid elicitationId,
+            HttpContext context, CurrentIdentity identity, McpElicitationService elicitations, CancellationToken token) =>
+            await HandleAsync(context, async () => Results.Ok(new
+            {
+                id = elicitationId,
+                status = await elicitations.ReadStatusAsync(identity.User.Id, id, elicitationId, token)
+            })));
         app.MapPost("/api/conversations/{id:guid}/mcp/elicitations/{elicitationId:guid}", async (Guid id, Guid elicitationId,
             HttpContext context, CurrentIdentity identity, McpElicitationService elicitations, CancellationToken token) =>
             await HandleAsync(context, async () =>

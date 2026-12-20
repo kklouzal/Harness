@@ -22,6 +22,13 @@ internal static class DeviceProtectionEndpoints
                 return await DeviceApprovedFolders.ReplaceAsync(confirmations.ConnectionString, identity.User.Id, id, expected, folders, token) is { } replaced
                     ? Results.Ok(View(replaced)) : DeviceNotFound();
             }));
+        app.MapGet("/api/conversations/{id:guid}/device-confirmations/{confirmationId:guid}", async (Guid id, Guid confirmationId,
+            CurrentIdentity identity, DeviceConfirmationService confirmations, CancellationToken token) =>
+            await HandleAsync(async () => Results.Ok(new
+            {
+                id = confirmationId,
+                status = await confirmations.ReadStatusAsync(identity.User.Id, id, confirmationId, token)
+            })));
         app.MapPost("/api/conversations/{id:guid}/device-confirmations/{confirmationId:guid}", async (Guid id, Guid confirmationId,
             ConfirmationAnswer answer, CurrentIdentity identity, DeviceConfirmationService confirmations, CancellationToken token) =>
             await HandleAsync(async () => Results.Ok(new

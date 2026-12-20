@@ -4,7 +4,7 @@ using NpgsqlTypes;
 internal sealed record ConversationMaintenanceFailureResponse(
     Guid ExecutionScopeId, string Kind, string State, string Phase,
     Guid? ProviderId, string? ProviderName, string? ProviderModel, string Diagnostic,
-    DateTime FirstFailedAt, DateTime LastFailedAt, long FailureCount, DateTime? ResolvedAt);
+    DateTime FirstFailedAt, DateTime LastFailedAt, long FailureCount, DateTime? ResolvedAt, Guid FailureId);
 
 // One latest failure episode per scope/kind. A versioned resolution never clears
 // a failure published by a concurrent pass after the successful pass started.
@@ -125,32 +125,39 @@ internal static class ConversationMaintenanceFailures
     }
 
     // The owner dismisses a resolved notice: its row is removed. A failed episode
-    // stays until maintenance succeeds; a later failure starts a new episode row.
+    // stays until maintenance succeeds. A slow dismissal must not delete the next
+    // episode if it too has already resolved. Older clients omit the version.
     internal static async Task<bool> DismissResolvedAsync(string connectionString, Guid owner,
-        Guid conversation, Guid scope, string kind, CancellationToken token)
+        Guid conversation, Guid scope, string kind, Guid? expectedFailureId, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             DELETE FROM conversation_maintenance_failures
             WHERE owner_user_id=@owner AND conversation_id=@conversation
-              AND execution_scope_id=@scope AND kind=@kind AND state='resolved';
+              AND execution_scope_id=@scope AND kind=@kind AND state='resolved'
+              AND (@expected IS NULL OR latest_failure_id=@expected);
             """, ownerDb.Connection, ownerDb.Transaction);
         Identity(command, owner, conversation, scope, kind);
+        command.Parameters.Add("expected", NpgsqlDbType.Uuid).Value = (object?)expectedFailureId ?? DBNull.Value;
         return await command.ExecuteNonQueryAsync(token) == 1;
     }
 
     internal static void MapMaintenanceFailureEndpoints(this WebApplication app) =>
         app.MapDelete("/api/conversations/{conversationId:guid}/maintenance-failures/{scopeId:guid}/{kind}", DismissAsync);
 
-    private static async Task<IResult> DismissAsync(Guid conversationId, Guid scopeId, string kind,
+    private static async Task<IResult> DismissAsync(Guid conversationId, Guid scopeId, string kind, Guid? expectedFailureId,
         IConfiguration configuration, CurrentIdentity currentIdentity, AssistantDeltaBroadcaster broadcaster,
         CancellationToken cancellationToken)
     {
         if (kind is not ("conversation" or "toolPair"))
             return Results.BadRequest(new { error = "kind must be conversation or toolPair.", code = "invalid_request" });
         if (!await DismissResolvedAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id,
-                conversationId, scopeId, kind, cancellationToken))
-            return Results.Conflict(new { error = "There is no resolved maintenance notice to dismiss.", code = "maintenance_notice_not_resolved" });
+                conversationId, scopeId, kind, expectedFailureId, cancellationToken))
+            return Results.Conflict(new
+            {
+                error = expectedFailureId.HasValue ? "That notice changed or was already dismissed." : "There is no resolved maintenance notice to dismiss.",
+                code = "maintenance_notice_not_resolved"
+            });
         broadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.NoContent();
     }
@@ -161,7 +168,7 @@ internal static class ConversationMaintenanceFailures
     {
         var sql = $"""
             SELECT execution_scope_id,kind,state,phase,provider_id,provider_name,provider_model,
-                   diagnostic,first_failed_at,last_failed_at,failure_count,resolved_at
+                   diagnostic,first_failed_at,last_failed_at,failure_count,resolved_at,latest_failure_id
             FROM conversation_maintenance_failures
             WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
               AND execution_scope_id={ExecutionScopes.ContextSelectionSql}
@@ -177,7 +184,7 @@ internal static class ConversationMaintenanceFailures
             reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetGuid(4),
             reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.GetString(7), reader.GetDateTime(8), reader.GetDateTime(9), reader.GetInt64(10),
-            reader.IsDBNull(11) ? null : reader.GetDateTime(11)));
+            reader.IsDBNull(11) ? null : reader.GetDateTime(11), reader.GetGuid(12)));
         return result;
     }
 

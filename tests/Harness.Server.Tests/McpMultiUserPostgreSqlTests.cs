@@ -267,6 +267,89 @@ public sealed class McpMultiUserPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AnswerStatusReadsReturnOnlyTheStoredOutcomeInTheOwningConversation()
+    {
+        var owner = await AccountAsync("status-owner", AccountRoles.User);
+        var other = await AccountAsync("status-other", AccountRoles.User);
+        var admin = await AccountAsync("status-admin", AccountRoles.Administrator);
+        await using var factory = Host([admin, owner, other]);
+        using var client = ClientOf(factory, owner);
+        using var otherClient = ClientOf(factory, other);
+        using var adminClient = ClientOf(factory, admin);
+        var conversation = await PostgresTestSupport.CreateConversation(client);
+        var run = Guid.NewGuid();
+        var elicitation = Guid.NewGuid();
+        var confirmation = Guid.NewGuid();
+        // There is no live waiter, and both deadlines have elapsed. The GET must neither infer
+        // expiry nor attempt to resolve, answer or re-create anything.
+        await ExecuteAsync("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'running');
+            INSERT INTO mcp_servers (id, name, url) VALUES (@server, 'status-test', 'https://example.invalid/mcp');
+            INSERT INTO mcp_elicitations (id, owner_user_id, conversation_id, run_id, tool_execution_id, server_id,
+                tool_name, mode, message, url, expires_at)
+            VALUES (@elicitation, @owner, @conversation, @run, gen_random_uuid(), @server, 'echo', 'url',
+                'Private question', 'https://example.invalid/consent', clock_timestamp() - interval '1 minute');
+            INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at)
+            VALUES (@device, @owner, 'active', 'dev-01', 'linux', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp());
+            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id,
+                node, tool_name, summary, findings, once_only, expires_at)
+            VALUES (@confirmation, @owner, @conversation, @run, gen_random_uuid(), @device, 'dev-01', 'exec',
+                'Private operation', '[]', false, clock_timestamp() - interval '1 minute');
+            """, ("run", run), ("owner", owner.Id), ("conversation", conversation.Id), ("server", Guid.NewGuid()),
+            ("device", Guid.NewGuid()), ("elicitation", elicitation), ("confirmation", confirmation));
+
+        string PathFor(Guid conversationId, Guid id) => id == elicitation
+            ? $"/api/conversations/{conversationId}/mcp/elicitations/{id}"
+            : $"/api/conversations/{conversationId}/device-confirmations/{id}";
+
+        async Task CheckAsync(Guid id, string expected)
+        {
+            using var response = await client.GetAsync(PathFor(conversation.Id, id), Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>(Token);
+            Assert.Equal(["id", "status"], body.EnumerateObject().Select(property => property.Name));
+            Assert.Equal(id, body.GetProperty("id").GetGuid());
+            Assert.Equal(expected, body.GetProperty("status").GetString());
+        }
+
+        async Task<string> MissingAsync(HttpClient caller, string path)
+        {
+            using var response = await caller.GetAsync(path, Token);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            return await response.Content.ReadAsStringAsync(Token);
+        }
+
+        foreach (var id in new[] { elicitation, confirmation })
+        {
+            await CheckAsync(id, "pending");
+            var path = PathFor(conversation.Id, id);
+            var unknown = await MissingAsync(client, path.Replace(id.ToString(), Guid.NewGuid().ToString(), StringComparison.Ordinal));
+            Assert.Equal(unknown, await MissingAsync(client, PathFor(Guid.NewGuid(), id)));
+            Assert.Equal(unknown, await MissingAsync(otherClient, path));
+            Assert.Equal(unknown, await MissingAsync(adminClient, path));
+            await CheckAsync(id, "pending");
+        }
+        foreach (var status in new[] { "accepted", "declined", "expired", "cancelled" })
+        {
+            await ExecuteAsync("UPDATE mcp_elicitations SET status=@status, resolved_at=clock_timestamp() WHERE id=@id",
+                ("status", status), ("id", elicitation));
+            await CheckAsync(elicitation, status);
+        }
+        foreach (var status in new[] { "approved_once", "approved_conversation", "approved_folder", "declined", "expired", "cancelled" })
+        {
+            await ExecuteAsync("""
+                UPDATE device_action_confirmations SET status=@status, resolved_at=clock_timestamp(),
+                    answered_by=CASE WHEN @status NOT IN ('expired','cancelled') THEN 'web' END,
+                    granted_folders=CASE WHEN @status IN ('approved_conversation','approved_folder') THEN ARRAY['/work'] END
+                WHERE id=@id
+                """, ("status", status), ("id", confirmation));
+            await CheckAsync(confirmation, status);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task SelectionsAndElicitationsStayWithTheirOwnerOverRowLevelSecurity()
     {
         var (admin, alice, bob) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User),

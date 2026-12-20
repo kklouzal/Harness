@@ -627,6 +627,21 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
             }
     }
 
+    // A lost acknowledgement can be checked after the waiter and the pending card are gone.
+    internal async Task<string> ReadStatusAsync(Guid owner, Guid conversationId, Guid id, CancellationToken token)
+    {
+        await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, token);
+        await using var command = new NpgsqlCommand("""
+            SELECT status FROM device_action_confirmations
+            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return (string?)await command.ExecuteScalarAsync(token)
+            ?? throw DeviceConfirmationException.NotFound("The confirmation was not found.");
+    }
+
     /// <summary>The status a decision records.</summary>
     internal static string StatusOf(string decision) => decision switch
     {
