@@ -2963,9 +2963,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .workspace-content > .messages { min-height: 5rem; }
   .workspace-content > .workspace-body { min-height: 8rem; }
 }
-@media (max-width: 479px) {
-  :root[data-viewport-short] .message-form:focus-within .composer-actions > button.composer-more { grid-column: 1 / 3; order: 8; margin-left: var(--space-2); }
-}
 /* A single scroll area keeps the last device group reachable on short screens. */
 [data-view="devices"] .workspace-rail { overflow-y: auto; }
 [data-view="devices"] .workspace-rail .workspace-list { flex: none; overflow: visible; }
@@ -3250,7 +3247,13 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) .composer-actions > .composer-view-toggles { display: none; }
   :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) > label[for="message"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more { display: inline-flex; margin-block: var(--space-1); }
+  :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more { display: inline-flex; margin-block: var(--space-1); padding-inline: 0.25rem; }
+  :root[data-viewport-short] .message-form:focus-within { column-gap: var(--space-1); grid-template-columns: auto auto minmax(0, 1fr) minmax(0, 0.8fr) auto; }
+  /* Keep the node diagnostic available to screen readers and reveal it with
+     More, just like the navigation, while the keyboard takes up the screen. */
+  :root[data-viewport-short] .workspace-content:has(.message-form:focus-within:not([data-composer-more])) #conversation-node-read-error {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
   /* The keyboard leaves a phone about 320-420 px: while typing the top bar steps aside as the pane switch does (out of
      sight, still in the Tab order and the accessibility tree; focus there leaves the composer and shows it again, and so
      does More), the conversation header keeps its one row (title, settings, MCP, Stop) without padding, and the composer

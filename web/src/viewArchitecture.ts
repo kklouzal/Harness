@@ -9,7 +9,7 @@ type WorkspaceViewDefinition = {
 }
 
 export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = {
-  chat: { label: 'Chat', keywords: 'messages chats conversations coding projects terminal', frame: 'rail-content' },
+  chat: { label: 'Chat', keywords: 'messages chats coding projects terminal', frame: 'rail-content' },
   cron: { label: 'Cron', keywords: 'scheduled jobs schedule reminders recurring automation timers', frame: 'rail-content' },
   agents: { label: 'Agents', keywords: 'assistants instructions prompts identity', frame: 'rail-content' },
   devices: { label: 'Devices', keywords: 'computers companion ssh remote servers voice devices', frame: 'rail-content' },
