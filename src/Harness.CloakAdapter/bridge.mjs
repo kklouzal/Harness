@@ -5122,7 +5122,16 @@ export async function handleBotState(command, activeClient = client) {
 async function voiceGroupId(activeClient, { scopeId, conversationId }) {
   // joinVoice resolves the group before selecting the server. Refresh the
   // server-scoped cache first, including after a channel changes groups.
-  await activeClient.fetchChannels(scopeId)
+  try {
+    await activeClient.fetchChannels(scopeId)
+  } catch (reason) {
+    // SDK 0.7.1 exposes op-22 failures only as text. Match the complete
+    // not-a-member reply for this server, never a denial or timeout.
+    if (reason instanceof Error && reason.message ===
+        `server-select failed for ${scopeId} (${JSON.stringify([0, scopeId])})`)
+      throw new Error(`Cloak reports that the bot is not a member of server ${scopeId}. Add the bot to that server before joining voice.`, { cause: reason })
+    throw reason
+  }
   const channel = activeClient.getChannel(scopeId, conversationId)
   if (!channel) throw new Error('Cloak voice channel is missing or not visible to this bot in the selected server.')
   if (channel.type !== ChannelType.VOICE || !validString(channel.groupId)

@@ -7,7 +7,7 @@ import { ensureVoiceSession, parseStartup, releaseVoiceMediaAfterDisconnect, res
 const regionalJoin = (index, advertised = 'wss://regional-sfu.example.test') =>
   [1, `fixture-media-token-${index}`, null, advertised, `fixture-region-${index}`]
 
-function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, joins, channels } = {}) {
+function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, joins, channels, select = () => 1 } = {}) {
   const requests = []
   const replies = joins ?? [regionalJoin(1, advertised)]
   let deliver = null
@@ -20,13 +20,13 @@ function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, 
         return {
           waitFor(op) {
             if (op === Op.RETRIEVE_SERVER_CHANNELS && channels)
-              return { promise: Promise.resolve(channels) }
+              return { promise: Promise.resolve(channels), cancel() {} }
             if (op === Op.SEND_VOICE_CHANNEL_DATA) return { promise: Promise.resolve([]) }
             throw new Error('Unexpected offline SDK waiter')
           },
           async request(frame) {
             requests.push(frame)
-            if (frame[0] === Op.UPDATE_CURRENT_SERVER) return 1
+            if (frame[0] === Op.UPDATE_CURRENT_SERVER) return select(frame[1])
             if (frame[0] === Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER)
               return frame[1] === -1 ? [1] : replies.shift()
             throw new Error('Unexpected offline SDK request')
@@ -133,6 +133,17 @@ test('missing, non-voice and invalid destinations do not displace the current vo
     const { client, requests } = fixture(t, { channels: [[id], ['Room'], [group], [type]] })
     const current = await client.joinVoice('server', 'old', { groupId: 'old-group' })
     await assert.rejects(ensureVoiceSession(client, room, { manual: true }), /missing or not visible|valid group/)
+    assert.equal(client.voiceConnection(), current)
+    assert.equal(voiceFrames(requests).length, 1)
+  }
+})
+
+test('only a matching op-22 nonmember reply explains missing membership before a move', async t => {
+  for (const [reply, expected] of [[[0, 'server'], /not a member of server server/],
+    [[-1, 'server'], /server-select failed/], [[0, 'other'], /server-select failed/]]) {
+    const { client, requests } = fixture(t, { channels: [], select: id => id === room.scopeId ? reply : 1 })
+    const current = await client.joinVoice('previous', 'old', { groupId: 'old-group' })
+    await assert.rejects(ensureVoiceSession(client, room, { manual: true }), expected)
     assert.equal(client.voiceConnection(), current)
     assert.equal(voiceFrames(requests).length, 1)
   }
