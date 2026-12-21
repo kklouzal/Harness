@@ -26,7 +26,7 @@ internal static class CronTools
                 offset = new { type = "integer", minimum = 0, maximum = MaxOffset }
             },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,

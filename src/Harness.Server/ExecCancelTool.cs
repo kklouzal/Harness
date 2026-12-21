@@ -6,7 +6,7 @@ internal static class ExecCancelTool
         Name,
         "Cancel an unwanted background job in this conversation/child scope. No undo; check exec_status for " +
         "settlement.",
-        ExecStatusTool.JobIdArgumentsSchema);
+        ExecStatusTool.JobIdArgumentsSchema, RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(string json, out Guid jobId, out string? error) =>
         ExecStatusTool.TryParseJobIdArguments(json, out jobId, out error, "cancel");

@@ -55,7 +55,7 @@ internal static class ExecStatusTool
         "accessible child scope. Use wait_seconds instead of rapid polling. queued is unstarted; running is not " +
         "service-ready. Inspect status, exit_code, error and settlement; a terminal read acknowledges notices, " +
         "not task success.",
-        ArgumentsSchema);
+        ArgumentsSchema, RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string json, out Arguments? arguments, out string? error)

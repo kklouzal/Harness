@@ -27,7 +27,7 @@ internal static class ContextTools
             type = "object",
             properties = new { },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition CompactToolDefinition = new(
         CompactName,

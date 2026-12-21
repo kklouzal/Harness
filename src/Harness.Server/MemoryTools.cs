@@ -100,7 +100,7 @@ internal static class MemoryTools
             },
             required = new[] { "id" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
@@ -143,7 +143,7 @@ internal static class MemoryTools
                 limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "Default 4." }
             },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool IsKnown(string name) => name is SearchName or GetName or EditName or ListName;
 
