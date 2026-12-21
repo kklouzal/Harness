@@ -13,7 +13,8 @@ public sealed class TensorFoldToolStrictnessTests
         "exec", "playwright_page", "playwright_act", "playwright_inspect", "web_search", "web_fetch", "exec_interactive", "exec_history", "context_compact",
         "file_list", "file_search", "file_read", "file_edit", "file_create", "attach_file", "tts",
         "image_generate", "media_view", "skill_lookup", "skill_save", "memory_search", "memory_edit", "cron_edit",
-        "yield_until", "ask_user", "subagent", "team"
+        "yield_until", "ask_user", "subagent", "team",
+        "context_status", "memory_list", "memory_get", "cron_list", "exec_status", "exec_cancel", "cloak_streams"
     ];
 
     [Theory]
@@ -72,7 +73,8 @@ public sealed class TensorFoldToolStrictnessTests
             Assert.Equal(parent.RequiresStrictArguments, tool.RequiresStrictArguments);
             Assert.Equal(!RuntimeValidated.Contains(tool.Name), tool.RequiresStrictArguments);
         }
-        Assert.Equal(child ? 24 : 26, tools.Count(tool => !tool.RequiresStrictArguments));
+        // One strict tool puts the whole request under a decoder grammar, so no foreground tool may bring it back unnoticed.
+        Assert.DoesNotContain(tools, tool => tool.RequiresStrictArguments);
     }
 
     [Theory]
@@ -163,6 +165,30 @@ public sealed class TensorFoldToolStrictnessTests
         Assert.Equal(name, rejected.ExecutedName);
     }
 
+    // The relaxed tools without a string bound: their parsers refuse what their schemas refuse, before any effect.
+    [Theory]
+    [InlineData("context_status", """{"detail":true}""")]
+    [InlineData("cloak_streams", """{"binding_id":"x"}""")]
+    [InlineData("memory_list", """{"limit":0}""")]
+    [InlineData("memory_list", """{"limit":4,"query":"x"}""")]
+    [InlineData("memory_get", "{}")]
+    [InlineData("memory_get", """{"id":"memory:not-a-uuid"}""")]
+    [InlineData("cron_list", """{"job_id":"not-a-uuid"}""")]
+    [InlineData("cron_list", """{"limit":51}""")]
+    [InlineData("cron_list", """{"offset":-1}""")]
+    [InlineData("exec_status", "{}")]
+    [InlineData("exec_status", """{"job_id":"123e4567-e89b-42d3-a456-426614174000","wait_until":"later"}""")]
+    [InlineData("exec_status", """{"job_id":"123e4567-e89b-42d3-a456-426614174000","tail_bytes":-1}""")]
+    [InlineData("exec_cancel", "{}")]
+    [InlineData("exec_cancel", """{"job_id":"not-a-uuid"}""")]
+    [InlineData("exec_cancel", """{"job_id":"123e4567-e89b-42d3-a456-426614174000","wait_seconds":1}""")]
+    public void EveryRelaxedToolWithoutStringBoundsRejectsInvalidArgumentsThroughActualAdmission(string name, string json)
+    {
+        var rejected = RunWorker.AdmitToolCall(new("test-call", name, json), "TensorFold", ToolAdvertisingTests.Offered);
+        Assert.NotNull(rejected.Error);
+        Assert.Equal(name, rejected.ExecutedName);
+    }
+
     [Fact]
     public void RuntimePlaywrightAdmissionRetainsNestedUniquenessChecks()
     {
@@ -173,8 +199,11 @@ public sealed class TensorFoldToolStrictnessTests
     }
 
     public static IEnumerable<object[]> RuntimeValidatedTools() => ToolAdvertisingTests.Examples()
-        .Where(row => RuntimeValidated.Contains((string)row[0]))
+        .Where(row => RuntimeValidated.Contains((string)row[0]) && HasStringBound((string)row[0]))
         .Select(row => new[] { row[0], row[2] });
+
+    private static bool HasStringBound(string name) => ToolAdvertisingTests.Offered.Single(tool => tool.Name == name)
+        .InputSchema.GetProperty("properties").EnumerateObject().Any(item => item.Value.TryGetProperty("maxLength", out _));
 
     private static void AssertTools(IReadOnlyList<HarnessToolDefinition> tools, JsonElement wire, bool tensorFold)
     {
