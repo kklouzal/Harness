@@ -56,7 +56,7 @@ internal static class CloakTools
         "sharing a screen, or asks you to look at, watch or listen to a stream; use cloak_user to resolve a " +
         "named person, choose the requested source, then call cloak_capture. Ask if ambiguous. Listing " +
         "captures nothing and does not join channels.",
-        JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }));
+        JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition UserDefinition = new(
         UserName,
