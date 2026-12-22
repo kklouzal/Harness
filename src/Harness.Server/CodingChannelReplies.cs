@@ -71,10 +71,18 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
             lines.Add("(The file list is unavailable: " + Diagnostic(failure) + ")");
             Warn(failure, "list the changed files", runId);
         }
-        if (upstream is not null
-            && await upstream.GetPullRequestAsync(ownerUserId, turn.ConversationId, cancellationToken)
-                is { State: "open", Number: { } number, HtmlUrl: { } url })
-            lines.Add($"Pull request #{number}: {url}");
+        try
+        {
+            if (upstream is not null
+                && await upstream.GetPullRequestAsync(ownerUserId, turn.ConversationId, cancellationToken)
+                    is { State: "open", Number: { } number, HtmlUrl: { } url })
+                lines.Add($"Pull request #{number}: {url}");
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // The reply goes without the link.
+            Warn(failure, "read the pull request", runId);
+        }
 
         ChannelGeneratedFile? file = null;
         if (includeFile)
