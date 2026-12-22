@@ -495,12 +495,18 @@ internal sealed class SkillStore
         var hash = SkillContract.HashContent(body);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+        // Locked first, on its own: an edit that waited here must read the revision the other one saved.
+        await using (var fence = new NpgsqlCommand("SELECT 1 FROM skills WHERE id=@id AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+        {
+            fence.Parameters.AddWithValue("id", id); fence.Parameters.AddWithValue("owner", owner);
+            await fence.ExecuteNonQueryAsync(cancellationToken);
+        }
         string evidenceKey; int current; string currentHash; string status;
         await using (var read = new NpgsqlCommand("""
             SELECT s.evidence_key,r.revision,r.content_hash,s.status FROM skills s
             JOIN LATERAL (SELECT revision,content_hash FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL
                 ORDER BY revision DESC LIMIT 1) r ON true
-            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='user' FOR UPDATE OF s;
+            WHERE s.id=@id AND s.owner_user_id=@owner AND s.origin='user';
             """, connection, transaction))
         {
             read.Parameters.AddWithValue("id", id); read.Parameters.AddWithValue("owner", owner);
