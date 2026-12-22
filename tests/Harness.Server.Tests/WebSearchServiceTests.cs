@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -216,10 +217,22 @@ public sealed class WebSearchServiceTests
         { Content = new StringContent(new string('a', BraveSearchClient.MaximumResponseBytes + 1), Encoding.UTF8, "application/json") });
         Assert.Equal("response_too_large", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token))).Code);
         f.Clock.Advance(TimeSpan.FromSeconds(2));
-        f.Response = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        { Content = new StringContent("""{"type":"search","query":{"original":"\ud83d"}}""", Encoding.UTF8, "application/json") });
-        Assert.Equal("invalid_response", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token))).Code);
-        Assert.Equal("invalid_response", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
+        foreach (var brotli in new[] { false, true })
+        {
+            f.Response = (_, _) => Task.FromResult(NotCompressed(brotli));
+            Assert.Equal("invalid_response", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token))).Code);
+            Assert.Equal("invalid_response", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
+            f.Clock.Advance(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    // What the HTTP handler hands over when a body is not what its Content-Encoding says.
+    internal static HttpResponseMessage NotCompressed(bool brotli)
+    {
+        var plain = new MemoryStream(Encoding.UTF8.GetBytes("""{"type":"never compressed"}"""));
+        var content = new StreamContent(brotli ? new BrotliStream(plain, CompressionMode.Decompress) : new GZipStream(plain, CompressionMode.Decompress));
+        content.Headers.ContentType = new("application/json");
+        return new(HttpStatusCode.OK) { Content = content };
     }
 
     [Fact]

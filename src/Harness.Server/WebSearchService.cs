@@ -171,7 +171,7 @@ internal sealed class WebSearchService
             RecordFailure(failure);
             throw;
         }
-        // InvalidData and InvalidOperation: a body its Content-Encoding does not describe, and a JSON string with half a surrogate pair.
+        // InvalidData and InvalidOperation: a body that is not what its Content-Encoding says (gzip and deflate, and Brotli).
         catch (Exception failure) when (failure is HttpRequestException or IOException or JsonException or FormatException
             or InvalidDataException or InvalidOperationException)
         {

@@ -216,6 +216,11 @@ public sealed class EbayTests
         Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
         f.SearchResponse = _ => new(HttpStatusCode.OK) { Content = new StringContent(new string(' ', EbayClient.MaximumSearchResponseBytes + 1), Encoding.UTF8, "application/json") };
         Assert.Equal("response_too_large", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
+        foreach (var brotli in new[] { false, true })
+        {
+            f.SearchResponse = _ => WebSearchServiceTests.NotCompressed(brotli);
+            Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
+        }
         f.SearchResponse = _ => Json("""{"itemSummaries":{}}""");
         Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
     }
