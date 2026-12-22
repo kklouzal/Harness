@@ -249,7 +249,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             if (turns == 1)
             {
                 if (!inline) return new(null, null, null, null, [new("ebay-call", EbayTool.Name, arguments)], new(null, null, null), HarnessFinishReason.ToolCalls);
-                var result = await request.ToolCallback!(new("ebay-call", EbayTool.Name, arguments), token);
+                var result = await request.OrderedToolCallback!(new(new("ebay-call", EbayTool.Name, arguments), []), token);
                 Assert.Equal(!fail, result.Success);
                 AssertEbayPayload(result.Content, fail);
             }

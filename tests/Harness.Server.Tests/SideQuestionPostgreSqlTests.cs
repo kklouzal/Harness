@@ -194,7 +194,7 @@ public sealed class SideQuestionPostgreSqlTests
             Assert.Equal(HarnessToolChoice.Auto, request.ToolChoice);
             Assert.Equal(HarnessPromptCaching.PreferReuse, request.PromptCaching);
             Assert.Equal(HarnessProviderRequestLane.ForegroundConversation, request.RequestLane);
-            Assert.Null(request.ToolCallback);
+            Assert.Null(request.OrderedToolCallback);
             Assert.Equal(SideQuestionService.MaximumCompletionTokens, request.MaxCompletionTokens);
 
             // Nothing entered the conversation; the call and its usage are accounted.

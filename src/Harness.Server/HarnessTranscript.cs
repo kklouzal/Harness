@@ -332,7 +332,6 @@ internal sealed record HarnessTurnRequest(
     string SelectedModel,
     string? ContinuationId = null,
     IReadOnlyList<HarnessToolDefinition>? Tools = null,
-    Func<HarnessToolCall, CancellationToken, Task<HarnessToolResult>>? ToolCallback = null,
     Func<string, ValueTask>? ContentDeltaCallback = null,
     Func<string, ValueTask>? ReasoningDeltaCallback = null,
     string? WorkingDirectory = null,

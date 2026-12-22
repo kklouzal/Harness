@@ -381,25 +381,6 @@ internal sealed class CodexProviderAdapter(
                 UsageUpdatedCallback: request.UsageUpdatedCallback,
                 GoalGuidance: request.GoalGuidance);
 
-        async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
-            CodexAppServerProtocol.DynamicToolCallParams call,
-            CancellationToken token)
-        {
-            if (request.ToolCallStartedCallback is not null)
-                await request.ToolCallStartedCallback(
-                    new HarnessToolCallStart(call.CallId, call.Tool));
-            var toolResult = await request.ToolCallback!(
-                new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText())
-                { OversizedArgumentBytes = call.OversizedArgumentBytes },
-                token);
-            if (toolResult is null)
-                throw new InvalidOperationException("Provider tool callback returned no result.");
-            return new(
-                CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromResult(toolResult),
-                toolResult.Success,
-                toolResult.ContextCheckpointRequested);
-        }
-
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleOrderedAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,
             IReadOnlyList<CodexAppServerOutputItem> precedingOutput,
@@ -436,9 +417,7 @@ internal sealed class CodexProviderAdapter(
         {
             result = await runtime.ExecuteAsync(
                 settings.LaunchOptions(), ClientInfo, execution,
-                request.OrderedToolCallback is not null
-                    ? async (call, token) => await HandleOrderedAsync(call, [], token)
-                    : request.ToolCallback is null ? null : HandleLegacyAsync,
+                request.OrderedToolCallback is null ? null : (call, token) => HandleOrderedAsync(call, [], token),
                 provider.RequestTimeout, request.ContentDeltaCallback,
                 request.ReasoningDeltaCallback, cancellationToken);
         }
@@ -463,7 +442,6 @@ internal sealed class CodexProviderAdapter(
     {
         ProviderTurnRequestContract.ValidateCore(provider, request, ProviderTypes.Codex);
         if (request.Tools is { Count: > 0 }
-            && request.ToolCallback is null
             && request.OrderedToolCallback is null)
             throw new ArgumentException("A tool callback is required when Codex dynamic tools are declared.", nameof(request));
         if (request.ToolChoice == HarnessToolChoice.Required)

@@ -2593,8 +2593,6 @@ internal sealed class RunWorker(
                         continuationId,
                         Tools: toolCatalog.Tools,
                         ReasoningEffort: claim.ProviderReasoningEffort,
-                        ToolCallback: (call, callbackCancellationToken) =>
-                            AdmitToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
                         OrderedToolCallback: AdmitToolAsync,
                         ContentDeltaCallback: delta =>
                         {

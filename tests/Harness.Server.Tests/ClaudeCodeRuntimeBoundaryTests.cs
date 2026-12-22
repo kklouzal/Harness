@@ -364,10 +364,10 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
             Runtime = new(new(executable, Home, ClaudeCodeSettings.DefaultRequiredVersion), new ClaudeCodeRuntimeTests.FixtureAccount(), Admission);
         }
 
-        internal Task<HarnessTurnResult> ExecuteAsync(Func<HarnessToolCall, CancellationToken, Task<HarnessToolResult>>? callback = null,
+        internal Task<HarnessTurnResult> ExecuteAsync(Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? callback = null,
             CancellationToken cancellationToken = default, Action<HarnessTurnUsage>? usage = null) =>
             Runtime.ExecuteAsync(Provider, new([HarnessMessage.User("Synthetic protocol boundary.")], Provider.Model,
-                Tools: callback is null ? null : [HarnessToolCatalog.All[0]], ToolCallback: callback,
+                Tools: callback is null ? null : [HarnessToolCatalog.All[0]], OrderedToolCallback: callback,
                 UsageUpdatedCallback: usage), cancellationToken);
 
         internal async Task WaitForParentExitAsync()

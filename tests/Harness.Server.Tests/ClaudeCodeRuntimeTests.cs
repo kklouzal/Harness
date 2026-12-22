@@ -82,7 +82,7 @@ public sealed class ClaudeCodeRuntimeTests
         using var schema = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{}}");
         var tool = new HarnessToolDefinition("mcp_fixture_long", description, schema.RootElement.Clone());
         await fixture.Runtime.ExecuteAsync(fixture.Provider, new([HarnessMessage.User("Synthetic long description.")],
-            fixture.Provider.Model, Tools: [tool], ToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("unused", false))),
+            fixture.Provider.Model, Tools: [tool], OrderedToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("unused", false))),
             CancellationToken.None);
         var advertised = Assert.Single(Assert.Single(fixture.Requests).GetProperty("tools").EnumerateArray(),
             native => native.GetProperty("name").GetString() == ClaudeCodeProtocol.ToolPrefix + tool.Name);
@@ -96,7 +96,7 @@ public sealed class ClaudeCodeRuntimeTests
         var provider = fixture.Provider with { RequestTimeout = TimeSpan.FromSeconds(2) };
         fixture.ToolsToCall = 1;
         var result = await fixture.Runtime.ExecuteAsync(provider, new([HarnessMessage.User("Synthetic slow tool.")],
-            provider.Model, Tools: [HarnessToolCatalog.All[0]], ToolCallback: async (_, token) =>
+            provider.Model, Tools: [HarnessToolCatalog.All[0]], OrderedToolCallback: async (_, token) =>
             {
                 await Task.Delay(TimeSpan.FromSeconds(4), token);
                 return new("Synthetic completed receipt.", true);
@@ -128,7 +128,7 @@ public sealed class ClaudeCodeRuntimeTests
         var first = await fixture.Runtime.ExecuteAsync(fixture.Provider, new(
             [HarnessMessage.Instruction("Original Harness policy."), HarnessMessage.User("Initial request.")],
             fixture.Provider.Model, Tools: [HarnessToolCatalog.All[0]], ReasoningEffort: "high",
-            ToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("Already performed synthetic action.", true,
+            OrderedToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("Already performed synthetic action.", true,
                 Image: new("data:image/png;base64," + Png)))), CancellationToken.None);
         var next = await fixture.Runtime.ExecuteAsync(fixture.Provider, new(
             [HarnessMessage.User("Initial request."),
@@ -164,7 +164,7 @@ public sealed class ClaudeCodeRuntimeTests
         fixture.ToolsToCall = 1;
         var result = await fixture.Runtime.ExecuteAsync(fixture.Provider, new([HarnessMessage.User("Synthetic checkpoint.")],
             fixture.Provider.Model, Tools: [HarnessToolCatalog.All[0]],
-            ToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("Synthetic checkpoint completed.", true, ContextCheckpointRequested: true))), CancellationToken.None);
+            OrderedToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("Synthetic checkpoint completed.", true, ContextCheckpointRequested: true))), CancellationToken.None);
         Assert.True(result.ContextCheckpoint);
         Assert.Single(fixture.Requests);
     }
@@ -209,7 +209,7 @@ public sealed class ClaudeCodeRuntimeTests
         {
             var tasks = Enumerable.Range(0, 4).Select(index => fixture.Runtime.ExecuteAsync(fixture.Provider,
                 new([HarnessMessage.User(conversation + "Concurrent synthetic request " + index)], fixture.Provider.Model,
-                    Tools: [HarnessToolCatalog.All[0]], ToolCallback: async (_, token) =>
+                    Tools: [HarnessToolCatalog.All[0]], OrderedToolCallback: async (_, token) =>
                     {
                         await Task.Delay(TimeSpan.FromMilliseconds(500), token);
                         return new(receipt, true, Image: new(screenshot));
