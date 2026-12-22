@@ -374,6 +374,8 @@ internal sealed class NativeTurnPump
                 {
                     // Uncounted, so it must carry nothing: a padded heartbeat would be stream the bound never sees.
                     if (read.Frame != new NativeFrame(read.Frame.Seq, NativeFrameTypes.Heartbeat)) throw Violation("A native worker heartbeat carried a payload.");
+                    // A worker waiting for a reply it never got sends nothing else.
+                    if (Volatile.Read(ref _bridgeFailure) is { } unanswered) throw await LostAsync(unanswered);
                     continue;
                 }
                 if (read.Frame.Type != NativeFrameTypes.Tool)
