@@ -309,6 +309,39 @@ public sealed class WebFetchToolTests
     }
 
     [Fact]
+    public void LongCellsReadAsProseInFullAndHiddenTablePartsAreLeftOut()
+    {
+        // A forum page: a layout table whose cells hold only paragraphs. Nothing of a long post is lost.
+        var post = string.Join(' ', Enumerable.Range(0, 900).Select(index => $"word{index}"));
+        var forum = Convert($"<body><table><tr><td>Author</td><td><p>{post}</p><p>Last paragraph.</p></td></tr></table></body>");
+        Assert.Contains("word899\n\nLast paragraph.", forum.Markdown, StringComparison.Ordinal);
+        Assert.False(forum.Truncated);
+
+        // Little text, long links: the cell stays a cell and keeps every link.
+        var links = string.Concat(Enumerable.Range(0, 100).Select(index => $"<a href=\"/reference/topic/{index}\">{index}</a> "));
+        var index = Convert($"<body><table><tr><th>Topic</th><th>Pages</th></tr><tr><td>A</td><td>{links}</td></tr></table></body>");
+        Assert.Contains("| A | [0](", index.Markdown, StringComparison.Ordinal);
+        Assert.EndsWith("/reference/topic/99) |", index.Markdown, StringComparison.Ordinal);
+        Assert.False(index.Truncated);
+
+        var hidden = Convert("""
+            <body><table><caption style="display:none">Hidden caption</caption>
+            <tr><th>Name</th><th hidden>Internal</th><th>Price</th></tr>
+            <tr><td>A</td><td hidden>x1</td><td>1</td></tr>
+            <tr style="display:none"><td>Template</td><td>y</td><td>0</td></tr>
+            <tbody aria-hidden="true"><tr><td>Copy</td><td>2</td></tr></tbody></table></body>
+            """);
+        Assert.Equal("| Name | Price |\n| --- | --- |\n| A | 1 |", hidden.Markdown);
+    }
+
+    [Fact]
+    public void AnEmptyCommentHidesNothingAndPreDropsAWindowsFirstLineBreak()
+    {
+        Assert.Equal("One Two Three", Convert("<body><p>One <!-->Two <!--->Three<!-- gone --></p></body>").Markdown);
+        Assert.Equal("```\ncode\n```", Convert("<body><pre>\r\ncode\r\n</pre></body>").Markdown);
+    }
+
+    [Fact]
     public void ScriptOnlyPageIsReportedAsLittleText()
     {
         var result = Convert("""<!doctype html><html><head><title>App</title><script src="/bundle.js"></script></head><body><div id="root"></div><noscript>Enable JavaScript.</noscript></body></html>""");
@@ -403,6 +436,9 @@ public sealed class WebFetchToolTests
     // .NET refuses UTF-7 (NotSupportedException); "+-" would decode to "+" under UTF-7.
     [InlineData("utf-7", "café +-", "café +-")]
     [InlineData(null, "<meta charset=\"utf-7\">x +-", "x +-")]
+    // A page whose <meta> can be read as ASCII is not UTF-16, whatever it says (the HTML standard reads it as UTF-8).
+    [InlineData(null, "<meta charset=\"utf-16\">plain", "plain")]
+    [InlineData(null, "<meta charset=\"utf-16be\">plain", "plain")]
     public void DecodingFollowsBomHeaderThenMetaThenUtf8(string? charset, string text, string expected)
     {
         var bytes = charset is "iso-8859-1" || text.StartsWith("<meta", StringComparison.Ordinal)

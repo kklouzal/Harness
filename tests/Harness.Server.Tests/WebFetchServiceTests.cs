@@ -115,6 +115,7 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
         _server.Route("/to-other-loopback", HttpFixture.Redirect($"http://127.0.0.2:{_server.Port}/secret"));
         _server.Route("/to-file", HttpFixture.Redirect("file:///etc/passwd"));
         _server.Route("/to-credentials", HttpFixture.Redirect($"http://user:pw@docs.test:{_server.Port}/final"));
+        _server.Route("/to-malformed", HttpFixture.Redirect("//["));
         _server.Route("/relative", HttpFixture.Redirect("/final"));
         _server.Route("/final", HttpFixture.Ok("text/plain", "final body"));
         _server.Route("/loop", HttpFixture.Redirect("/loop"));
@@ -124,7 +125,8 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
         Assert.Equal("blocked_destination", (await FailAsync(service, Url("docs.test", "/to-other-loopback"))).Code);
         Assert.Equal("redirect_rejected", (await FailAsync(service, Url("docs.test", "/to-file"))).Code);
         Assert.Equal("redirect_rejected", (await FailAsync(service, Url("docs.test", "/to-credentials"))).Code);
-        Assert.Equal(new[] { "/to-private", "/to-other-loopback", "/to-file", "/to-credentials" },
+        Assert.Equal("redirect_rejected", (await FailAsync(service, Url("docs.test", "/to-malformed"))).Code);
+        Assert.Equal(new[] { "/to-private", "/to-other-loopback", "/to-file", "/to-credentials", "/to-malformed" },
             _server.Requests.Select(request => request.Path));
 
         var followed = await FetchAsync(service, Url("docs.test", "/relative"));
@@ -216,6 +218,17 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
         using var receipt = JsonDocument.Parse(missing.ToolResult());
         Assert.Equal("failed", receipt.RootElement.GetProperty("status").GetString());
         Assert.Equal(404, receipt.RootElement.GetProperty("http_status").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("gzip")]
+    [InlineData("deflate")]
+    [InlineData("br")]
+    public async Task ABodyThatIsNotWhatItsContentEncodingSaysIsATransportFailure(string encoding)
+    {
+        _server.Route("/corrupt", HttpFixture.Ok($"text/html\r\nContent-Encoding: {encoding}", "<html><body>never compressed</body></html>"));
+        using var service = Seam();
+        Assert.Equal("transport_failed", (await FailAsync(service, Url("docs.test", "/corrupt"))).Code);
     }
 
     [Fact]

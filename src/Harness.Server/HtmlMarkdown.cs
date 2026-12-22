@@ -16,7 +16,7 @@ internal static class HtmlMarkdown
     private const int MaxAttributeValueLength = 4_096;
     private const int MaxTitleLength = 300;
     private const int MaxTableColumns = 64;
-    private const int MaxCellChars = 2_000;
+    private const int MaxCellText = 2_000; // more than this in one cell is prose in a layout table, not data
 
     internal sealed record Result(string Markdown, string? Title, bool Truncated, bool LittleText);
 
@@ -155,7 +155,7 @@ internal static class HtmlMarkdown
 
                 if (string.CompareOrdinal(html, index, "<!--", 0, 4) == 0)
                 {
-                    var end = html.IndexOf("-->", index + 4, StringComparison.Ordinal);
+                    var end = html.IndexOf("-->", index + 2, StringComparison.Ordinal); // "<!-->" is a whole comment
                     index = end < 0 ? html.Length : end + 3;
                 }
                 else if (index + 1 < html.Length && html[index + 1] is '!' or '?')
@@ -726,10 +726,9 @@ internal static class HtmlMarkdown
         {
             var text = new StringBuilder();
             Gather(node, text, preserveBreaks: true);
-            var code = text.ToString();
+            var code = text.ToString().Replace("\r\n", "\n", StringComparison.Ordinal);
             if (code.StartsWith('\n')) code = code[1..]; // HTML ignores a newline right after <pre>
-            code = code.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd();
-            writer.CodeBlock(Language(node), code);
+            writer.CodeBlock(Language(node), code.TrimEnd());
         }
 
         private static string? Language(Node pre)
@@ -777,14 +776,16 @@ internal static class HtmlMarkdown
             Node? caption = null;
             foreach (var child in table.Children ?? [])
             {
-                if (child.Tag == "tr") rows.Add(child);
-                else if (child.Tag is "thead" or "tbody" or "tfoot")
-                    rows.AddRange(child.Children?.Where(row => row.Tag == "tr") ?? []);
-                else if (child.Tag == "caption") caption = child;
+                if (child.Tag is not { } tag || Skip(child, tag)) continue;
+                if (tag == "tr") rows.Add(child);
+                else if (tag is "thead" or "tbody" or "tfoot")
+                    rows.AddRange(child.Children?.Where(row => row.Tag == "tr" && !Skip(row, "tr")) ?? []);
+                else if (tag == "caption") caption = child;
             }
-            var cells = rows.Select(row => row.Children?.Where(cell => cell.Tag is "td" or "th").ToList() ?? []).ToList();
+            var cells = rows.Select(row => row.Children?.Where(cell => cell.Tag is "td" or "th" && !Skip(cell, cell.Tag)).ToList() ?? []).ToList();
             var columns = cells.Count == 0 ? 0 : cells.Max(row => row.Count);
-            var layout = columns is < 2 or > MaxTableColumns || cells.Any(row => row.Any(cell => cell.ContainsBlock));
+            var layout = columns is < 2 or > MaxTableColumns
+                || cells.Any(row => row.Any(cell => cell.ContainsBlock || cell.TextLength > MaxCellText));
             if (layout || writer.InlineOnly > 0)
             {
                 // Layout tables (and tables inside link text or cells) read as their content.
@@ -808,7 +809,7 @@ internal static class HtmlMarkdown
                 if (writer.Full) return;
                 if (row.Count == 0) continue;
                 var line = new StringBuilder("|");
-                for (var column = 0; column < columns; column++)
+                for (var column = 0; column < columns && line.Length <= writer.Room; column++)
                     line.Append(' ').Append(column < row.Count ? Cell(row[column]) : "").Append(" |");
                 writer.Line(line.ToString());
                 if (first)
@@ -822,7 +823,8 @@ internal static class HtmlMarkdown
 
         private string Cell(Node cell)
         {
-            var cellWriter = new MarkdownWriter(MaxCellChars) { InlineOnly = 1 };
+            // A cell cut at the room left makes its row overflow it, so the cut is reported like any other.
+            var cellWriter = new MarkdownWriter(writer.Room) { InlineOnly = 1 };
             new Walker(baseUrl, cellWriter, token, rootIsPage: false).Children(cell);
             return cellWriter.ToString().Trim().Replace("|", "\\|", StringComparison.Ordinal);
         }
@@ -841,6 +843,7 @@ internal static class HtmlMarkdown
 
         internal bool Truncated { get; private set; }
         internal bool Full => Truncated;
+        internal int Room => Math.Max(0, maxChars - _out.Length);
 
         internal sealed class EmphasisFrame(string marker)
         {
