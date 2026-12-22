@@ -394,6 +394,52 @@ public sealed class ProviderOutageTests
         Assert.Equal("Hello world", continued.PartialForPause(new("ld", null), toolCallStarted: false)!.Content);
     }
 
+    // However the regenerated turn is split and interleaved, what is on screen is the regenerated text, or still the partial
+    // while the regenerated text has not said anything else.
+    [Theory]
+    [InlineData("Think.", "Hello wor", "Think.", "Hello world!", false)]
+    [InlineData("Think.", "Hello wor", "Think.", "Hel", false)]
+    [InlineData("Think.", "Hello wor", "Thi", "", false)]
+    [InlineData("Think.", "Hello wor", "Think. More.", "", true)]
+    [InlineData("Think.", "Hello wor", "Thi", "Hello wor", true)]
+    [InlineData("Think.", "Hello wor", "Think.", "Hello, world", true)]
+    [InlineData("Think.", "", "Think. More.", "Hi", true)]
+    [InlineData("Think.", "", "Think. More.", "", false)]
+    [InlineData("", "Hello wor", "Thought", "Hello world!", true)]
+    public void ARegeneratedTurnShowsTheSameTextHoweverItIsSplit(string shownReasoning, string shownContent,
+        string reasoning, string content, bool diverges)
+    {
+        foreach (var size in new[] { 1, 2, 5, 100 })
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var claim = new RunWorker.RunClaim(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+                null, "model", null, TimeSpan.FromSeconds(30));
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            var stream = new ResumedTurnStream(new RunResumePartial { Content = shownContent, Reasoning = shownReasoning },
+                continuing: false, broadcaster, claim);
+            var (screen, resets) = (new Dictionary<bool, string> { [false] = "", [true] = "" }, 0);
+            void Read()
+            {
+                while (subscription.Reader.TryRead(out var item))
+                {
+                    if (item.Reset && item.Boundary != 0) resets++;
+                    screen[item.Reasoning] = (item.Reset ? "" : screen[item.Reasoning]) + item.Text;
+                }
+            }
+            stream.ShowPartial();
+            Read();
+            resets = 0;
+            foreach (var delta in reasoning.Chunk(size)) { stream.Reasoning(new(delta)); Read(); }
+            foreach (var delta in content.Chunk(size)) { stream.Content(new(delta)); Read(); }
+
+            string Longer(string shown, string regenerated) => regenerated.Length > shown.Length ? regenerated : shown;
+            Assert.Equal(diverges, resets > 0);
+            Assert.Equal(diverges ? (reasoning, content) : (Longer(shownReasoning, reasoning), Longer(shownContent, content)),
+                (screen[true], screen[false]));
+        }
+    }
+
     [Fact]
     public void CancellingARunNoWorkerHoldsTellsThePauseSide()
     {

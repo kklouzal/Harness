@@ -221,8 +221,6 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
     private readonly string _shownReasoning = partial.Reasoning ?? "";
     private readonly StringBuilder _content = new();
     private readonly StringBuilder _reasoning = new();
-    private int _publishedContent;
-    private int _publishedReasoning;
     private bool _diverged;
 
     internal int ContinuedContentBytes => continuing ? Encoding.UTF8.GetByteCount(_shownContent) : 0;
@@ -230,10 +228,8 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
 
     internal void ShowPartial()
     {
-        if (_shownReasoning.Length > 0) broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, _shownReasoning);
-        if (_shownContent.Length > 0) broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, _shownContent);
-        _publishedContent = _shownContent.Length;
-        _publishedReasoning = _shownReasoning.Length;
+        Publish(_shownReasoning, reasoning: true);
+        Publish(_shownContent, reasoning: false);
         _content.Clear();
         _reasoning.Clear();
         _diverged = false;
@@ -241,65 +237,48 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
 
     internal void Content(string delta)
     {
-        if (continuing)
-        {
-            broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-            return;
-        }
-        _content.Append(delta);
-        Reconcile();
+        if (continuing) Publish(delta, reasoning: false);
+        else Reconcile(delta, reasoning: false);
     }
 
     internal void Reasoning(string delta)
     {
-        if (continuing)
-        {
-            broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-            return;
-        }
-        _reasoning.Append(delta);
-        Reconcile();
+        if (continuing) Publish(delta, reasoning: true);
+        else Reconcile(delta, reasoning: true);
     }
 
-    private void Reconcile()
+    // Consistent while the regenerated reasoning and reply could still be what is shown: reasoning a prefix of the shown
+    // reasoning (or extending it while no reply was shown); once a reply starts, the same reasoning and a reply compatible
+    // with the shown one. Every earlier delta matched what is shown as far as both reach, so only this one is compared.
+    private void Reconcile(string delta, bool reasoning)
     {
-        var content = _content.ToString();
-        var reasoning = _reasoning.ToString();
         if (_diverged)
         {
-            Publish(content, reasoning);
+            Publish(delta, reasoning);
             return;
         }
-        // Consistent while the regenerated reasoning and reply could still be what is shown: reasoning a prefix of the
-        // shown reasoning (or extending it while no reply was shown); once a reply starts, the same reasoning and a
-        // reply compatible with the shown one.
-        var consistent = content.Length == 0
-            ? _shownReasoning.StartsWith(reasoning, StringComparison.Ordinal)
-              || _shownContent.Length == 0 && reasoning.StartsWith(_shownReasoning, StringComparison.Ordinal)
-            : reasoning == _shownReasoning && (_shownContent.StartsWith(content, StringComparison.Ordinal)
-                || content.StartsWith(_shownContent, StringComparison.Ordinal));
-        if (!consistent)
+        var (regenerated, shown) = reasoning ? (_reasoning, _shownReasoning) : (_content, _shownContent);
+        var overlap = Math.Clamp(shown.Length - regenerated.Length, 0, delta.Length);
+        var matches = overlap == 0 || delta.AsSpan(0, overlap).SequenceEqual(shown.AsSpan(regenerated.Length, overlap));
+        regenerated.Append(delta);
+        if (matches && (_content.Length == 0
+                ? _reasoning.Length <= _shownReasoning.Length || _shownContent.Length == 0
+                : _reasoning.Length == _shownReasoning.Length))
         {
-            _diverged = true;
-            broadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
-            _publishedContent = 0;
-            _publishedReasoning = 0;
+            Publish(delta[overlap..], reasoning);
+            return;
         }
-        Publish(content, reasoning);
+        _diverged = true;
+        broadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+        Publish(_reasoning.ToString(), reasoning: true);
+        Publish(_content.ToString(), reasoning: false);
     }
 
-    private void Publish(string content, string reasoning)
+    private void Publish(string text, bool reasoning)
     {
-        if (reasoning.Length > _publishedReasoning)
-        {
-            broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, reasoning[_publishedReasoning..]);
-            _publishedReasoning = reasoning.Length;
-        }
-        if (content.Length > _publishedContent)
-        {
-            broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, content[_publishedContent..]);
-            _publishedContent = content.Length;
-        }
+        if (text.Length == 0) return;
+        if (reasoning) broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, text);
+        else broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, text);
     }
 
     /// <summary>The partial to keep when this call is interrupted again.</summary>
