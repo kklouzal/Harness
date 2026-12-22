@@ -281,9 +281,10 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 {
                     discovered = null;
-                    // Only a provider that is down (ProviderTransientRetry.Classify: no connection, HTTP 5xx or 429) is
-                    // reported; any other refusal or a malformed answer keeps the degraded profile, as before.
-                    if (DiscoveryOutage(exception) is not null) down = exception;
+                    // Only a provider that is down (ProviderTransientRetry.Classify: no connection, HTTP 5xx or 429) or
+                    // that its configuration keeps from being asked is reported; any other refusal or a malformed answer
+                    // keeps the degraded profile, as before.
+                    if (DiscoveryUnavailable(exception) is not null) down = exception;
                 }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (discovered is null && entry.Initialized && entry.Answered)
@@ -302,7 +303,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 // started right after it comes back (a run resuming from an outage pause) with a degraded profile and
                 // another prompt prefix; the caller sees the provider unavailable instead, and nothing is cached.
                 if (down is not null)
-                    throw DiscoveryOutage(down)!;
+                    throw DiscoveryUnavailable(down)!;
                 var profile = discovered ?? ProviderThinkingProfile.Unknown;
                 if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile,
                     keepOn: provider.Type == ProviderTypes.LlamaCpp);
@@ -322,10 +323,13 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         finally { lock (cacheLock) entry.Users--; }
     }
 
-    // The outage form of a discovery failure, or null: a connection failure (no status), or HTTP 5xx or 429 carried as a
-    // status-bearing diagnostic, so ProviderTransientRetry classifies it like any other pre-turn request.
-    private static ProviderContextUnavailableException? DiscoveryOutage(Exception exception) => exception switch
+    // The failure to report when nothing was learned, or null: a configuration fault (never an outage), a connection
+    // failure (no status), or HTTP 5xx or 429 carried as a status-bearing diagnostic, so ProviderTransientRetry
+    // classifies it like any other pre-turn request.
+    private static ProviderContextUnavailableException? DiscoveryUnavailable(Exception exception) => exception switch
     {
+        _ when ProviderHttp.ConfigurationFault(exception) is { } fault =>
+            new ProviderContextUnavailableException($"Thinking-profile discovery failed: {fault}", exception),
         HttpRequestException { StatusCode: { } status } when (int)status is 429 or (>= 500 and <= 599) =>
             new ProviderContextDiagnosticException($"Thinking-profile discovery failed (HTTP {(int)status}).", exception)
             { StatusCode = status },

@@ -25,7 +25,8 @@ internal static class OpenAiCompatibleFailureBoundary
                 || exception is OperationCanceledException
                     && !callerToken.IsCancellationRequested))
         {
-            throw new ProviderUnavailableException(unavailableMessage, exception);
+            throw new ProviderUnavailableException(ProviderHttp.ConfigurationFault(exception) is { } fault
+                ? $"{unavailableMessage} {fault}" : unavailableMessage, exception);
         }
     }
 }

@@ -61,6 +61,26 @@ internal static class ProviderHttp
     internal static bool SameOrigin(Uri left, Uri right) =>
         string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
         && string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
+
+    /// <summary>
+    /// What an Administrator must change before the provider can be used, when the pipeline refused a request for its
+    /// configuration (an unusable credential, a redirect it does not follow); null for any other failure. Waiting cures
+    /// neither, so neither is a provider outage. Fixed wording: any account that may use the provider can read it.
+    /// </summary>
+    internal static string? ConfigurationFault(Exception exception) => exception switch
+    {
+        ProviderCredentialUnavailableException unusable => unusable.StatusDetail,
+        ProviderRedirectRefusedException => ProviderRedirectRefusedException.StatusDetail,
+        _ => null
+    };
+}
+
+/// <summary>A redirect to another origin that Harness does not follow. The message names the target, for logs only.</summary>
+internal sealed class ProviderRedirectRefusedException(string message) : HttpRequestException(message)
+{
+    internal const string StatusDetail =
+        "The server redirects to another address, which Harness does not follow. An Administrator can enter that address as the base URL in "
+        + GenerationProviderFailures.Settings + ".";
 }
 
 /// <summary>
@@ -91,13 +111,13 @@ internal sealed class ProviderCredentialHandler(IProviderCredentialSource creden
                 && !ProviderHttp.SameOrigin(current, target))
             {
                 response.Dispose();
-                throw new HttpRequestException(
+                throw new ProviderRedirectRefusedException(
                     $"The provider redirected a request to another origin ({target.Scheme}://{target.Authority}); this request must stay on the provider's own origin.");
             }
             if (carries && !binding!.Covers(target))
             {
                 response.Dispose();
-                throw new HttpRequestException(
+                throw new ProviderRedirectRefusedException(
                     $"The provider redirected a request to another origin ({target.Scheme}://{target.Authority}); Harness sends a provider's credential only to its own origin. Set the provider's base URL to the final address.");
             }
             var status = response.StatusCode;

@@ -477,6 +477,13 @@ public sealed class ProviderStatusEndpointTests
                 TestContext.Current.CancellationToken);
         Assert.Equal($"{ProviderCredentialStore.CredentialKeyUnavailableStatus} Nothing was sent to the server.", keyless.Detail);
 
+        // The server answered, with a redirect the pipeline refused: the status says so without naming the target.
+        var redirected = await new ProviderStatusProbe(new StubHttpClientFactory(new StubHandler(_ =>
+                throw new ProviderRedirectRefusedException("The provider redirected a request to another origin (http://elsewhere.test)."))))
+            .GetStatusAsync(new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"), "m", TimeSpan.FromSeconds(30), true, 0),
+                TestContext.Current.CancellationToken);
+        Assert.Equal(ProviderRedirectRefusedException.StatusDetail, redirected.Detail);
+
         var healthy = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
         await using var reachable = new ProviderFactory(healthy);
         using var reachableClient = reachable.CreateClient();

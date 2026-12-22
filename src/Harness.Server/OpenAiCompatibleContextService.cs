@@ -1040,6 +1040,7 @@ internal sealed class OpenAiCompatibleContextService
         exception switch
         {
             OperationCanceledException or TimeoutException => $"{provider} {stage} timed out.",
+            _ when ProviderHttp.ConfigurationFault(exception) is { } fault => $"{provider} {stage} failed: {fault}",
             HttpRequestException or IOException => $"{provider} {stage} failed during HTTP transport.",
             ProviderContextUnavailableException => $"{provider} {stage} failed: {exception.Message}",
             _ => $"{provider} {stage} returned invalid data."

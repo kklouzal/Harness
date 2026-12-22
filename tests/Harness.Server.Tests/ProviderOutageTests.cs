@@ -60,6 +60,13 @@ public sealed class ProviderOutageTests
             Assert.Null(Classify(new ProviderHttpStatusException("x", status, null)));
         Assert.Null(Classify(new ProviderUnavailableException("x", new HttpRequestException(HttpRequestError.SecureConnectionError, "tls"))));
         Assert.Null(Classify(new ProviderUnavailableException("x", new HttpRequestException(HttpRequestError.HttpProtocolError, "h2"))));
+        // Nor a credential that cannot be used or a redirect to another origin: only an Administrator's edit cures them.
+        foreach (var fault in new HttpRequestException[] { new ProviderCredentialUnavailableException("no key"), new ProviderRedirectRefusedException("elsewhere") })
+        {
+            Assert.Null(Classify(new ProviderUnavailableException("x", fault)));
+            Assert.Null(Classify(new ProviderContextDiagnosticException("count", fault)));
+            Assert.Null(BackgroundProviderLoadGate.BackgroundOutage(new ProviderUnavailableException("x", fault)));
+        }
         Assert.Null(Classify(new OpenAiChatStreamParser.ProviderStreamErrorException("provider error", new("partial", null))));
         Assert.Null(Classify(new ProviderProtocolException("bad frame")));
         Assert.Null(Classify(new ProviderContextUnavailableException("too long")));
@@ -271,6 +278,11 @@ public sealed class ProviderOutageTests
             new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)))!, false)!.StatusCode);
         Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Unauthorized)));
         Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Forbidden)));
+        // A configuration fault is reported with its fix, and is not an outage.
+        var redirected = (await ResolveAsync(() => throw new ProviderRedirectRefusedException("http://elsewhere.test")))!;
+        Assert.Contains("enter that address as the base URL", redirected.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("elsewhere.test", redirected.Message, StringComparison.Ordinal);
+        Assert.Null(ProviderTransientRetry.Classify(redirected, false));
     }
 
     private sealed class StubFactory(Func<HttpResponseMessage> respond) : IHttpClientFactory

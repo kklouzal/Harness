@@ -71,6 +71,9 @@ internal sealed class ProviderStatusProbe
 
     internal static ProviderHealthStatus Unreached(HttpRequestException unreached)
     {
+        // It answered, with a redirect the pipeline does not follow.
+        if (unreached is ProviderRedirectRefusedException)
+            return new(ProviderHealthState.Unavailable, ProviderRedirectRefusedException.StatusDetail);
         var reason = unreached.HttpRequestError switch
         {
             HttpRequestError.NameResolutionError => "its host name did not resolve",
