@@ -327,7 +327,19 @@ try {
     for (const button of [mcp, stop]) assert.equal(await button.evaluate(element => element.scrollWidth <= element.clientWidth), true, `${size}: ${await button.textContent()} fits its button`)
   }
   mcpServers = []
-  await page.setViewportSize({ width: 1400, height: 1000 })
+  // A channel's conversation still says that typing there does not post to the channel.
+  const channelRoute = route => route.fulfill({ json: { conversations: [{ conversationId, bindingId: '66666666-6666-4666-8666-666666666666',
+    bindingName: 'general', channelType: 'cloak', channelMode: 'text', kind: 'channel' }] } })
+  await page.route('**/api/channel-bindings/conversations', channelRoute)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  const note = page.getByText('What you type here is answered only here, not in the channel.')
+  for (const [width, height] of [[390, 844], [800, 900], [1400, 1000]]) {
+    await page.setViewportSize({ width, height })
+    await note.waitFor()
+    assert.deepEqual([await controls.getAttribute('aria-expanded'), await headerFits()], ['false', []], `with a channel's note at ${width}x${height}`)
+  }
+  await page.unroute('**/api/channel-bindings/conversations', channelRoute)
   await page.reload({ waitUntil: 'domcontentloaded' })
   await label.waitFor()
   assert.deepEqual([await controls.getAttribute('aria-expanded'), await page.locator('#conversation-model').isVisible(), await stop.isVisible()], ['false', false, true])
