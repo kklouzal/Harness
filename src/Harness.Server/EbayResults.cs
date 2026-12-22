@@ -153,8 +153,7 @@ internal static class EbayResults
     private static string[]? Buying(JsonElement item)
     {
         if (!item.TryGetProperty("buyingOptions", out var options) || options.ValueKind != JsonValueKind.Array) return null;
-        var values = options.EnumerateArray().Take(8).Where(option => option.ValueKind == JsonValueKind.String)
-            .Select(option => option.GetString()!).Where(value => Token.IsMatch(value)).Distinct(StringComparer.Ordinal).ToArray();
+        var values = options.EnumerateArray().Take(8).Select(String).OfType<string>().Where(value => Token.IsMatch(value)).Distinct(StringComparer.Ordinal).ToArray();
         return values.Length == 0 ? null : values;
     }
 
@@ -252,8 +251,15 @@ internal static class EbayResults
 
     private static string Bound(string value, int maximumRunes) => BraveSearchResults.Limit(value, maximumRunes, out _);
 
-    private static string? Raw(JsonElement owner, string field) =>
-        owner.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    internal static string? Raw(JsonElement owner, string field) => owner.TryGetProperty(field, out var value) ? String(value) : null;
+
+    // A string with half a surrogate pair, as text cut inside an emoji has, cannot be read: absent like one of another type.
+    private static string? String(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.String) return null;
+        try { return value.GetString(); }
+        catch (InvalidOperationException) { return null; }
+    }
 
     private static int? Integer(JsonElement owner, string field) =>
         owner.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) && number >= 0

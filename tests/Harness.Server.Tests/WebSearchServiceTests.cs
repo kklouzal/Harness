@@ -215,6 +215,11 @@ public sealed class WebSearchServiceTests
         f.Response = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         { Content = new StringContent(new string('a', BraveSearchClient.MaximumResponseBytes + 1), Encoding.UTF8, "application/json") });
         Assert.Equal("response_too_large", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token))).Code);
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        f.Response = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent("""{"type":"search","query":{"original":"\ud83d"}}""", Encoding.UTF8, "application/json") });
+        Assert.Equal("invalid_response", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token))).Code);
+        Assert.Equal("invalid_response", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
     }
 
     [Fact]

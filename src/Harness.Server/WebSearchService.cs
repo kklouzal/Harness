@@ -171,9 +171,11 @@ internal sealed class WebSearchService
             RecordFailure(failure);
             throw;
         }
-        catch (Exception failure) when (failure is HttpRequestException or IOException or JsonException or FormatException)
+        // InvalidData and InvalidOperation: a body its Content-Encoding does not describe, and a JSON string with half a surrogate pair.
+        catch (Exception failure) when (failure is HttpRequestException or IOException or JsonException or FormatException
+            or InvalidDataException or InvalidOperationException)
         {
-            var safe = new WebSearchException(failure is JsonException or FormatException ? "invalid_response" : "transport_unavailable",
+            var safe = new WebSearchException(failure is HttpRequestException or IOException ? "transport_unavailable" : "invalid_response",
                 "Web Search did not obtain a usable response. Check service availability before retrying; a remotely received request may have consumed quota.");
             RecordFailure(safe);
             throw safe; // intentionally no sensitive transport message/InnerException
