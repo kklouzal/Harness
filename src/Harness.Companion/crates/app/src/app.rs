@@ -949,6 +949,7 @@ impl App {
             Ok(manifest) => manifest,
             Err(failure) if failure.code == codes::UPDATE_UNAVAILABLE => {
                 *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
+                self.withdraw_ready(None);
                 return;
             }
             Err(failure) => {
@@ -961,6 +962,7 @@ impl App {
             // This process is the version under test: the launcher owns the record until it decides.
             return;
         }
+        self.withdraw_ready(Some(&manifest.version));
         if !wants_offer(&record, &self.options.version, &manifest.version) {
             *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
             return;
@@ -994,6 +996,21 @@ impl App {
         }
         *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
         self.set_update_state(UpdateState { state: "ready".into(), version: Some(manifest.version), error: None });
+    }
+
+    /// Forgets a version made ready that Harness no longer offers, as after its own rollback. Applying it would
+    /// leave Harness's version, and Harness refusing it would mark it bad here for good.
+    fn withdraw_ready(&self, offered: Option<&str>) {
+        if self.update_record().ready.is_none_or(|ready| Some(ready.version.as_str()) == offered) {
+            return;
+        }
+        if let Err(failure) = self.change_update_record(|record| record.ready = None) {
+            self.record_error("update", &failure);
+            return;
+        }
+        // What else waits for work to end asks for this again on its next pass.
+        self.gate.draining.store(false, Ordering::SeqCst);
+        self.set_update_state(initial_update_state(&self.update_record(), &self.options.version));
     }
 
     fn update_check_failed(&self, failure: &Failure) {

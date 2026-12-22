@@ -1449,6 +1449,12 @@ async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     app.check_updates().await;
     assert_eq!(harness.observed(|o| o.range_requests.len()), requests);
     assert!(app.settings_snapshot().update_state.contains("ready"));
+
+    // Harness was rolled back before it was applied: what it no longer offers is not installed.
+    harness.script(|s| s.manifest.as_mut().unwrap()["version"] = serde_json::json!("1.0.0"));
+    app.check_updates().await;
+    assert_eq!(harness_companion::update::UpdateRecord::load(&bed.paths).unwrap().ready, None);
+    assert!(!app.settings_snapshot().update_state.contains("ready"));
     app.begin_exit();
 }
 

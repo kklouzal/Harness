@@ -1522,6 +1522,7 @@ A Harness outage must not cause a false rollback. The new version reports health
 **Rules:**
 
 - A stopped companion does not update. Exit stays Exit, and a later launch applies any pending update once connected and idle.
+- A version that is ready but that Harness no longer offers is not installed, and a drain for it ends.
 - An update never interrupts running work except under draining's rule above.
 - Upgrade preserves device ID, local key, enrollment, trust generation, and the enrolling user's startup choice.
 - Each OS user on a machine has their own install and updates independently.
