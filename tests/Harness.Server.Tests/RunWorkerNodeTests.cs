@@ -471,10 +471,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task AnUnknownOutcomeReachesTheModelNothingIsRepeatedAndTheRunContinues()
         {
             await using var rig = await NodeRigAsync();
+            var asked = 0;
             rig.Router.OnCall = (call, _) => call.Method switch
             {
                 CompanionProtocol.Methods.ProcessStart => new(call.CallId!.Value, "unknown", null, new(CompanionProtocol.Errors.OutcomeUnknown, "connection ended", true, false), true),
-                CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, new { state = "unknown" }),
+                CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, asked++ == 0 ? new CompanionCallInspectResult("unknown", null, null, null, null)
+                    : new CompanionCallInspectResult("started", null, null, null, "unattached")),
                 _ => FakeDeviceRouter.Ok(call, new { })
             };
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
@@ -483,7 +485,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(CompanionProtocol.Errors.OutcomeUnknown, (string)receipt["code"]!);
             Assert.Equal("unknown", (string)receipt["executed"]!);
             Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
-            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.CallInspect);
+            // It is asked about once for its outcome, and once more for a job it may have started: nothing here would follow that one.
+            Assert.Equal(2, asked);
+            Assert.Equal("unattached", ((CompanionJobParams)Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessCancel).Params!).JobId);
             Assert.Equal("succeeded", await RunStatusAsync(rig));
             // The journal says the same: no terminal outcome, and the call has its record.
             Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE owner_user_id=@owner"));
@@ -517,6 +521,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("/srv/app", starts[0].GetProperty("cwd").GetString());
             Assert.Equal("/srv/app", starts[1].GetProperty("cwd").GetString());
             Assert.Equal("/srv/app", await rig.ScalarAsync<string>("SELECT working_directory FROM conversation_node_state WHERE conversation_id=@conversation"));
+        }
+
+        [PostgreSqlFact]
+        public async Task AForegroundCommandThatCannotBeFollowedIsCancelled()
+        {
+            await using var rig = await NodeRigAsync();
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => new(call.CallId ?? Guid.NewGuid(), "ok", null, null, true),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "make", node = "dev-01" })]);
+            Assert.Equal("unknown", (string)JsonNode.Parse(results[0].Content)!["executed"]!);
+            Assert.Equal("job-1", ((CompanionJobParams)Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessCancel).Params!).JobId);
         }
 
         // Dispatch reuses the device list its route was resolved from: one read per device call, after the run's one for its frame.
@@ -1463,6 +1483,46 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await stop.CancelAsync();
                 await supervisor.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ADatabaseOutageAsAJobEndsDoesNotTurnItsResultIntoAFailure()
+        {
+            await using var rig = await NodeRigAsync();
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var session = await InsertSessionAsync(rig, claim.Id, "pty-outage");
+            // The first attempt to record an end fails as a restarting server's connections do. A sequence outlives the rollback.
+            await rig.SqlAsync($$"""
+                CREATE SEQUENCE job_end_attempts;
+                GRANT USAGE ON SEQUENCE job_end_attempts TO {{TestDatabase.RuntimeRole}};
+                CREATE FUNCTION fail_first_job_end() RETURNS trigger LANGUAGE plpgsql AS $fixture$
+                BEGIN
+                    IF NEW.status <> 'running' AND nextval('job_end_attempts') = 1 THEN
+                        RAISE EXCEPTION 'Synthetic outage' USING ERRCODE='57P01';
+                    END IF;
+                    RETURN NEW;
+                END $fixture$;
+                CREATE TRIGGER fail_first_job_end BEFORE UPDATE ON exec_jobs FOR EACH ROW EXECUTE FUNCTION fail_first_job_end();
+                """);
+            var (supervisor, store, _) = JobRig(rig);
+            rig.Router.OnCall = (call, _) => FakeDeviceRouter.Ok(call,
+                call.Method == CompanionProtocol.Methods.ProcessInspect ? Terminal("exited", exit: 0) : new { });
+            using var stop = new CancellationTokenSource();
+            await supervisor.StartAsync(stop.Token);
+            try
+            {
+                var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                    read => read.ObservedTerminal, "terminal session");
+                Assert.Equal("succeeded", finished.Status);
+                Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT last_value FROM job_end_attempts"));
+            }
+            finally
+            {
+                await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
+                await stop.CancelAsync();
+                await supervisor.StopAsync(CancellationToken.None);
+                await rig.SqlAsync("DROP TRIGGER fail_first_job_end ON exec_jobs; DROP FUNCTION fail_first_job_end(); DROP SEQUENCE job_end_attempts;");
             }
         }
 

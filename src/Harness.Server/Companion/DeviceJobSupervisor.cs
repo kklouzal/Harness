@@ -143,7 +143,11 @@ internal sealed class DeviceJobSupervisor(
                     logger.LogWarning(exception, "Could not read running device jobs; trying again");
                 }
                 foreach (var (id, task) in _following)
-                    if (task.IsCompleted && _following.TryRemove(id, out _)) _fenced.TryRemove(id, out _);
+                    if (task.IsCompleted && _following.TryRemove(id, out _))
+                    {
+                        _fenced.TryRemove(id, out _);
+                        _endedWithRun.TryRemove(id, out _);
+                    }
                 await _attached.WaitAsync(ScanInterval, stoppingToken);
             }
         }
@@ -249,6 +253,12 @@ internal sealed class DeviceJobSupervisor(
     {
         try { await FollowAsync(job, hostToken); }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested) { }
+        catch (Exception exception) when (IsOutage(exception))
+        {
+            // Nothing is known to be wrong with the job: the next pass follows it from where its logs end.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Could not start following device job {JobId}; trying again", job.Id);
+        }
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Error))
@@ -313,10 +323,6 @@ internal sealed class DeviceJobSupervisor(
             cancelled = !limitReached && !endedWithRun;
             terminal = await StopAsync(job, poll, WriteAsync, hostToken);
         }
-        finally
-        {
-            _endedWithRun.TryRemove(job.Id, out _);
-        }
         var (status, exitCode, error) = terminal.Describe();
         if (cancelled) (status, exitCode, error) = ("cancelled", null, "Background command was cancelled.");
         else if (limitReached) (status, exitCode, error) = (OutputLimitStatus, null, OutputLimitMessage);
@@ -327,8 +333,26 @@ internal sealed class DeviceJobSupervisor(
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);
         await stdout.FlushAsync(hostToken);
         await stderr.FlushAsync(hostToken);
-        await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
+        while (true)
+        {
+            try
+            {
+                await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
+                return;
+            }
+            catch (Exception exception) when (IsOutage(exception))
+            {
+                // How it ended is known here, and an outage must not turn that into a failure.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Could not record how device job {JobId} ended; trying again", job.Id);
+            }
+            await Task.Delay(ScanInterval, time, hostToken);
+        }
     }
+
+    // A server that is restarting ends its connections with the last two, which Npgsql does not call transient.
+    private static bool IsOutage(Exception exception) => exception is TimeoutException or NpgsqlException { IsTransient: true }
+        or PostgresException { SqlState: PostgresErrorCodes.AdminShutdown or PostgresErrorCodes.CrashShutdown };
 
     private static async ValueTask WriteChunkAsync(FileStream log, ReadOnlyMemory<byte> chunk, CancellationToken cancellation)
     {
