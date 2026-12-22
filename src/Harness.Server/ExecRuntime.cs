@@ -1345,10 +1345,7 @@ internal static class ExecFileExecution
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
             : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         cancellationToken.ThrowIfCancellationRequested();
-        owner.Starting();
-        var started = process.Start();
-        owner.Started(started);
-        if (!started)
+        if (!owner.Start())
             return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0, true);
         var processGroupId = process.Id;
         var stdoutTask = Task.CompletedTask;

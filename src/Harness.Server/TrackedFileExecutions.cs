@@ -503,6 +503,27 @@ internal sealed class FileProcessOwner : IDisposable
         }
     }
 
+    /// <summary>
+    /// Starts the prepared process. A start that throws (no process IDs left, a missing directory) settles this owner when no
+    /// child got an ID, because then nothing ran. With an ID the child exists and still has to be stopped.
+    /// </summary>
+    internal bool Start()
+    {
+        Process process;
+        lock (_gate) process = _process ?? throw new InvalidOperationException("No process was prepared to start.");
+        Starting();
+        var started = false;
+        try { return started = process.Start(); }
+        catch { started = HasChild(process); throw; }
+        finally { Started(started); }
+    }
+
+    private static bool HasChild(Process process)
+    {
+        try { return process.Id > 0; }
+        catch (InvalidOperationException) { return false; }
+    }
+
     internal void Starting()
     {
         lock (_gate)

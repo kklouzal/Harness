@@ -340,10 +340,7 @@ internal static class ExecTool
                 timeoutSource.Token);
 
             cancellationToken.ThrowIfCancellationRequested();
-            processOwner?.Starting();
-            var started = process.Start();
-            processOwner?.Started(started);
-            if (!started)
+            if (!(processOwner?.Start() ?? process.Start()))
             {
                 return Failure("Process could not be started.", environment);
             }
