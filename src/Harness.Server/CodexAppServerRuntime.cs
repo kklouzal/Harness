@@ -19,14 +19,6 @@ internal sealed record CodexAppServerExecution(
     Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
     GoalGuidanceTransport? GoalGuidance = null);
 
-internal sealed record CodexAppServerEvent(
-    string Kind,
-    string ThreadId,
-    string TurnId,
-    string? ItemId = null,
-    string? CallId = null,
-    string? Text = null);
-
 internal sealed record CodexAppServerOutputItem(
     bool Reasoning,
     string Text,
@@ -73,7 +65,6 @@ internal sealed record CodexAppServerResult(
     string Status,
     string AssistantText,
     string ReasoningText,
-    IReadOnlyList<CodexAppServerEvent> Events,
     IReadOnlyList<CodexAppServerOutputItem>? OrderedOutput = null,
     HarnessTurnUsage? Usage = null,
     bool ContextCheckpoint = false);
@@ -114,7 +105,6 @@ internal sealed class CodexAppServerRuntime(
         : this(new CodexAppServerConnectionHost(client)) { }
 
     internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
-    internal const int MaxRetainedEventCount = 10_000;
     internal const int MaxComposingToolItems = 128;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -554,8 +544,7 @@ internal sealed class CodexAppServerRuntime(
     {
         var assistant = new StringBuilder();
         var reasoning = new StringBuilder();
-        var events = new List<CodexAppServerEvent>();
-        var pendingOutput = new List<CodexAppServerOutputItem>();
+        var pendingOutput = new List<OutputItemBuilder>();
         var assistantBytes = 0;
         var reasoningBytes = 0;
         var seenToolCallIds = new HashSet<string>(StringComparer.Ordinal);
@@ -678,7 +667,6 @@ internal sealed class CodexAppServerRuntime(
                                         if (onReasoningDelta is not null)
                                             await onReasoningDelta(delta.Delta);
                                     }
-                                    RetainEvent(events, new(notification.Method, threadId, turnId, itemId, Text: delta.Delta));
                                     break;
                                 }
                             case CodexAppServerProtocol.ItemStartedMethod:
@@ -775,7 +763,7 @@ internal sealed class CodexAppServerRuntime(
                                             assistantBytes = AppendBoundedContent(
                                                 assistant, completedText, assistantBytes,
                                                 HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
-                                            pendingOutput.Add(new(false, completedText!, itemId));
+                                            pendingOutput.Add(new(false, itemId, completedText!));
                                         }
                                         else
                                         {
@@ -792,11 +780,15 @@ internal sealed class CodexAppServerRuntime(
                                             // Ownership transfers only after durable acknowledgement.
                                             // A failed callback leaves this prefix available to the
                                             // existing partial-output recovery path.
-                                            await onOutputCompleted(pendingOutput.ToArray(), cancellationToken);
+                                            // Blank output is not a message: as at a turn's end and before a
+                                            // tool call, it is not saved.
+                                            var completedOutput = OutputItems(pendingOutput)
+                                                .Where(completed => !string.IsNullOrWhiteSpace(completed.Text)).ToArray();
+                                            if (completedOutput.Length != 0)
+                                                await onOutputCompleted(completedOutput, cancellationToken);
                                             pendingOutput.Clear();
                                         }
                                     }
-                                    RetainEvent(events, new(notification.Method, threadId, turnId, itemId));
                                     break;
                                 }
                             case CodexAppServerProtocol.ThreadTokenUsageUpdatedMethod:
@@ -837,7 +829,6 @@ internal sealed class CodexAppServerRuntime(
                                             : "Codex app-server turn failed.");
                                     if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");
-                                    RetainEvent(events, new(notification.Method, threadId, turnId));
                                     break;
                                 }
                         }
@@ -887,8 +878,7 @@ internal sealed class CodexAppServerRuntime(
                         "completed",
                         contextCheckpoint ? "" : assistant.ToString(),
                         contextCheckpoint ? "" : reasoning.ToString(),
-                        events,
-                        pendingOutput.ToArray(),
+                        OutputItems(pendingOutput),
                         usage,
                         ContextCheckpoint: contextCheckpoint);
                 }
@@ -978,7 +968,7 @@ internal sealed class CodexAppServerRuntime(
                     if (composingTools.Remove(toolCall.CallId)
                         && composingTools.Count == 0 && onToolComposition is not null)
                         await onToolComposition(false);
-                    var precedingOutput = pendingOutput.ToArray();
+                    var precedingOutput = OutputItems(pendingOutput);
                     pendingOutput.Clear();
                     var handlerTask = orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
@@ -996,7 +986,6 @@ internal sealed class CodexAppServerRuntime(
                         request, response, timeout: inactivityTimeout,
                         cancellationToken: pendingWaits.Token);
                     unanswered = null;
-                    RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
                     guidanceBoundary = !response.ContextCheckpointRequested && !finalAnswer;
                     if (response.ContextCheckpointRequested)
                     {
@@ -1236,8 +1225,19 @@ internal sealed class CodexAppServerRuntime(
             : throw new CodexAppServerProtocolException(
                 $"Codex app-server returned an invalid {description}.");
 
+    /// <summary>An output item while its deltas arrive: they are appended, never copied per delta.</summary>
+    private sealed class OutputItemBuilder(bool reasoning, string itemId, string text)
+    {
+        internal bool Reasoning => reasoning;
+        internal string ItemId => itemId;
+        internal StringBuilder Text { get; } = new(text);
+    }
+
+    private static CodexAppServerOutputItem[] OutputItems(List<OutputItemBuilder> output) =>
+        [.. output.Select(item => new CodexAppServerOutputItem(item.Reasoning, item.Text.ToString(), item.ItemId))];
+
     private static void AppendOutput(
-        List<CodexAppServerOutputItem> output,
+        List<OutputItemBuilder> output,
         bool reasoning,
         string itemId,
         string text)
@@ -1248,14 +1248,14 @@ internal sealed class CodexAppServerRuntime(
             && last.Reasoning == reasoning
             && string.Equals(last.ItemId, itemId, StringComparison.Ordinal))
         {
-            output[^1] = last with { Text = last.Text + text };
+            last.Text.Append(text);
             return;
         }
-        output.Add(new(reasoning, text, itemId));
+        output.Add(new(reasoning, itemId, text));
     }
 
     private static void ReplaceOutput(
-        List<CodexAppServerOutputItem> output,
+        List<OutputItemBuilder> output,
         string itemId,
         string text)
     {
@@ -1263,10 +1263,10 @@ internal sealed class CodexAppServerRuntime(
             !item.Reasoning && string.Equals(item.ItemId, itemId, StringComparison.Ordinal));
         if (index < 0)
         {
-            output.Add(new(false, text, itemId));
+            output.Add(new(false, itemId, text));
             return;
         }
-        output[index] = output[index] with { Text = text };
+        output[index] = new(false, itemId, text);
         for (var candidate = output.Count - 1; candidate > index; candidate--)
         {
             if (!output[candidate].Reasoning
@@ -1276,7 +1276,7 @@ internal sealed class CodexAppServerRuntime(
     }
 
     private static HarnessPartialTurn PartialTurn(
-        IReadOnlyList<CodexAppServerOutputItem> output)
+        List<OutputItemBuilder> output)
     {
         var assistant = JoinOutput(output, reasoning: false);
         var reasoning = JoinOutput(output, reasoning: true);
@@ -1286,10 +1286,10 @@ internal sealed class CodexAppServerRuntime(
     }
 
     private static string JoinOutput(
-        IReadOnlyList<CodexAppServerOutputItem> output,
+        List<OutputItemBuilder> output,
         bool reasoning) => string.Join("\n", output
             .Where(item => item.Reasoning == reasoning)
-            .Select(item => item.Text));
+            .Select(item => item.Text.ToString()));
 
     private static int BeginBoundedItem(
         StringBuilder content,
@@ -1330,17 +1330,6 @@ internal sealed class CodexAppServerRuntime(
         content.Length = suffixStartLength;
         content.Append(replacement);
         return prefixBytes + replacementBytes;
-    }
-
-    internal static void RetainEvent(
-        List<CodexAppServerEvent> events,
-        CodexAppServerEvent value,
-        int maxEventCount = MaxRetainedEventCount)
-    {
-        if (events.Count >= maxEventCount)
-            throw new CodexAppServerProtocolException(
-                $"Codex app-server retained event count exceeded the {maxEventCount}-event limit.");
-        events.Add(value);
     }
 
     private static async Task TryRespondErrorAsync(

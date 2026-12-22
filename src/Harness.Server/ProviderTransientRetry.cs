@@ -57,9 +57,11 @@ internal static class ProviderTransientRetry
     };
 
     // DNS, connect, reset and a response that ended early. A TLS, protocol or proxy
-    // failure is a configuration fault that waiting does not cure.
+    // failure, an unusable credential and a refused redirect are configuration
+    // faults that waiting does not cure.
     internal static bool IsUnreachable(Exception inner) => inner switch
     {
+        _ when ProviderHttp.ConfigurationFault(inner) is not null => false,
         HttpRequestException
         {
             HttpRequestError: HttpRequestError.SecureConnectionError or HttpRequestError.HttpProtocolError

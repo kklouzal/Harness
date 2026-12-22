@@ -208,7 +208,9 @@ internal sealed class TensorFoldContextService(
         catch (Exception exception) when (exception is HttpRequestException or IOException or TimeoutException
             || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            throw new ProviderContextDiagnosticException("TensorFold context metadata or exact prompt counting was unavailable.", exception);
+            throw new ProviderContextDiagnosticException(ProviderHttp.ConfigurationFault(exception) is { } fault
+                ? $"TensorFold context metadata or exact prompt counting was unavailable. {fault}"
+                : "TensorFold context metadata or exact prompt counting was unavailable.", exception);
         }
     }
 

@@ -158,6 +158,10 @@ public sealed class TensorFoldContextServiceTests
     [Theory]
     [InlineData("{\"error\":{\"message\":\"response_format   enum\\nhas too many values\",\"type\":\"invalid_request_error\"}}", " Provider: response_format enum has too many values")]
     [InlineData("{\"error\":\"bad request\"}", " Provider: bad request")]
+    [InlineData("\"Bad Request\"", "")]
+    [InlineData("[{\"error\":\"bad request\"}]", "")]
+    [InlineData("{\"error\":\"\\ud800\"}", "")]
+    [InlineData("{\"error\":\"bad\\u0000request\"}", " Provider: bad\uFFFDrequest")]
     [InlineData("not json", "")]
     [InlineData("{\"detail\":\"x\"}", "")]
     public async Task TokenizeRejectionCarriesTheProvidersBoundedReason(string body, string expected)

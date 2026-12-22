@@ -215,7 +215,7 @@ public sealed class StableAudioProviderTests
         var server = new FakeGradio(MusicConfig, Wave(2)) { RedirectDownloadTo = "http://elsewhere.invalid/stolen.wav" };
         server.Events = id => [Completed(id, FileData(WavPath), null, "Seed: 1")];
         var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => Generate(server));
-        Assert.IsType<HttpRequestException>(error.InnerException);
+        Assert.IsType<ProviderRedirectRefusedException>(error.InnerException);
         Assert.Empty(server.Foreign);
     }
 
