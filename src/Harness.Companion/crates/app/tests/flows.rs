@@ -627,6 +627,29 @@ async fn captures_map_coordinates_and_artifacts_transfer_with_acknowledgment() {
     app.begin_exit();
 }
 
+/// An action of several events can fail between them: the model must look before it repeats it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_action_that_failed_part_way_says_it_may_have_had_an_effect() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let mut attempt = async |events: usize, action: serde_json::Value| {
+        {
+            let mut desktop = fake.0.lock().unwrap();
+            desktop.events.clear();
+            desktop.fail_input_after = Some(events);
+        }
+        let error = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "actions": [action] }), Some("run-1")).await.error.unwrap();
+        assert_eq!(error.code, codes::INPUT_FAILED);
+        error.may_have_executed
+    };
+    let chord = serde_json::json!({ "op": "key_chord", "keys": ["CTRL", "A"] });
+    assert!(!attempt(0, chord.clone()).await, "its first key never went down");
+    assert!(attempt(2, chord).await, "CTRL+A was pressed");
+    assert!(attempt(0, serde_json::json!({ "op": "text", "text": "ab", "method": "type" })).await, "some of the text may be typed");
+    app.begin_exit();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a29_geometry_changes_stop_the_batch_with_partial_progress() {
     let harness = FakeHarness::start().await;
