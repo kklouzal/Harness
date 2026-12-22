@@ -264,6 +264,43 @@ public sealed class CronJobRetirementWorkerTests
         });
     });
 
+    // Removing a job deletes its conversation's runs, wakes and queued channel messages by cascade, in the order the rows were
+    // written. It locks them in their tables' lock orders first, as every other deletion does.
+    [PostgreSqlTheory]
+    [InlineData("runs", "INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at) SELECT @id,owner_user_id,id,'succeeded',@at,@at FROM conversations WHERE id=@conversation")]
+    [InlineData("conversation_wakes", "INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at) SELECT @id,owner_user_id,id,'runtime',gen_random_uuid(),'Wake',@at FROM conversations WHERE id=@conversation")]
+    [InlineData("channel_outbox", """
+        INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at) SELECT gen_random_uuid(),owner_user_id,id,'succeeded',@at,@at FROM conversations WHERE id=@conversation;
+        INSERT INTO channel_outbox(id,owner_user_id,account_id,binding_id,source_cron_run_id,conversation_kind,native_scope_id,native_conversation_id,content)
+            SELECT @id,b.owner_user_id,b.account_id,b.id,r.id,'group','server','ops','Result' FROM channel_bindings b JOIN runs r ON r.conversation_id=@conversation AND r.created_at=@at
+        """)]
+    public Task RemovingAJobLocksWhatGoesWithItInLockOrder(string table, string insert) => WithFixtureAsync(async fixture =>
+    {
+        var job = await fixture.SeedScheduledAsync(running: false);
+        await fixture.ExecuteAsync("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title) SELECT gen_random_uuid(),owner_user_id,agent_id,'Ops' FROM cron_jobs WHERE id=@id;
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,authentication_display_name,enabled)
+                SELECT gen_random_uuid(),owner_user_id,'Cloak','cloak','{}'::jsonb,'authenticated','bot',TRUE FROM cron_jobs WHERE id=@id;
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,channel_mode)
+                SELECT gen_random_uuid(),j.owner_user_id,a.id,j.agent_id,c.id,'Ops','group','server','ops','text'
+                FROM cron_jobs j JOIN conversations c ON c.agent_id=j.agent_id AND c.title='Ops', channel_accounts a WHERE j.id=@id;
+            """, job.Job);
+        // Written last to first: the cascade alone would take them in the opposite order.
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.OrderBy(id => id.ToString(), StringComparer.Ordinal).ToArray();
+        await using (var connection = await fixture.OpenAsync())
+            for (var index = ids.Length - 1; index >= 0; index--)
+            {
+                await using var row = new NpgsqlCommand(insert, connection);
+                row.Parameters.AddWithValue("id", ids[index]);
+                row.Parameters.AddWithValue("conversation", job.Conversation);
+                row.Parameters.AddWithValue("at", DateTime.UtcNow.AddHours(index - ids.Length));
+                Assert.True(await row.ExecuteNonQueryAsync(fixture.Deadline.Token) > 0);
+            }
+
+        await LockOrderAssertions.WaitsInLockOrderAsync(fixture.ConnectionString, table, ids, settled: null, async () =>
+            Assert.Equal(CronMutationStatus.Succeeded, await fixture.DeleteAsync(job.Job)), column: "id");
+    });
+
     private static async Task WithFixtureAsync(Func<Fixture, Task> body)
     {
         var fixture = await Fixture.CreateAsync();
@@ -582,6 +619,8 @@ public sealed class CronJobRetirementWorkerTests
         // The worker waits on the clock; one that ended instead fails the test with its failure.
         internal async Task FirstDelayAsync(BackgroundService worker) =>
             await await Task.WhenAny(Clock.FirstDelay.Task, worker.ExecuteTask!).WaitAsync(Deadline.Token);
+
+        internal Task<CronMutationStatus> DeleteAsync(Guid job) => store.DeleteAsync(owner.Id, job, Deadline.Token);
 
         // The first such row fails as a deadlock's victim; the sequence survives its rollback.
         internal Task FailFirstAsync(string change) => ExecuteAsync($"""

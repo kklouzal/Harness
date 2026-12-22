@@ -575,6 +575,18 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         }
         if (commitDeletion)
         {
+            // The delete cascades to these rows in the order they were written. Locking them first, each table in its lock order,
+            // keeps it from holding one row while it waits for another that an outbox expiry or a run's settlement holds.
+            await using (var messages = new NpgsqlCommand("""
+                SELECT 1 FROM channel_outbox WHERE owner_user_id=@owner AND source_cron_run_id IN (
+                    SELECT id FROM runs WHERE owner_user_id=@owner AND conversation_id=@conversation)
+                ORDER BY id FOR UPDATE;
+                """, connection, transaction))
+            {
+                messages.Parameters.AddWithValue("owner", ownerUserId); messages.Parameters.AddWithValue("conversation", conversationId);
+                await messages.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
             await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction);
             command.Parameters.AddWithValue("id", conversationId); command.Parameters.AddWithValue("owner", ownerUserId);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
