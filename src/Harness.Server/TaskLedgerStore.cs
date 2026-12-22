@@ -111,11 +111,11 @@ internal static class TaskLedgerStore
     internal static async Task<(string? Part, string? Note)> AssignAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
         Guid toolId, string? part, string? title, IReadOnlyList<string> handles, CancellationToken token)
     {
-        if (handles.Count == 0 || claim.IsSubagent) return default;
+        if (handles.Count == 0 || claim.IsSubagent
+            || !(await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return default;
         if (await ReadAsync(connection, transaction, claim.ConversationId, token) is not { } stored)
             return part is null ? default : throw new InvalidOperationException(
                 $"There is no ledger yet, so no part \"{part}\": write it first with ledger (goal and parts). Nothing was changed.");
-        if (!(await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return default;
         var revision = await NextRevisionAsync(connection, transaction, claim.ConversationId, token);
         if (stored.Ledger.Assign(part, title, handles, revision) is not { } assigned)
             return stored.Ledger.Parts.Any(open => open.State == TaskLedger.Open) ? (null, UntrackedNote) : default;

@@ -116,6 +116,32 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(2L, await f.Scalar("SELECT count(*) FROM team_members WHERE parent_conversation_id=@conversation"));
     });
 
+    // Without the ledger tool a part means nothing: not in an ordinary chat, and not while the ledger is off.
+    [PostgreSqlFact]
+    public Task APartWithoutALedgerToolIsIgnored() => WithSettings("max_depth=1", async f =>
+    {
+        using var receipt = JsonDocument.Parse(await f.Store.CreateAsync(f.Parent, await f.Tool(f.Parent),
+            new(SubagentTools.Create, "Parser", "Do it.", Part: "parser"), null, f.Token));
+        Assert.False(receipt.RootElement.TryGetProperty("part", out _));
+        Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE parent_conversation_id=@conversation"));
+    });
+
+    // Its branch is parked for the user, and its part does not look like one with nothing left to merge.
+    [PostgreSqlFact]
+    public Task TheLedgerKeepsARetiredSubagentsUnmergedWorkInSight() => WithWorktrees(async (f, rig) =>
+    {
+        await Ledger(f, TwoParts);
+        var (parser, _) = await rig.CreateIsolated("Parser fix");
+        await rig.Work(parser, "The parser is fixed.", ("parser.txt", "fixed\n"));
+        await rig.Age(parser.Conversation, 61);
+        await f.Store.ReconcileAsync(f.Token);
+        Assert.Equal("parked", await rig.Status(parser.Conversation));
+        Assert.Equal($"{CodingLead.TurnRule}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ended, not merged: {parser.Handle}] Parser fix\n" +
+            "- report [waits for parser] Report", (await LeadStatus(f))!);
+        Assert.Equal("completed", (await rig.Merge(parser.Handle!)).Status);
+        Assert.Equal("ended", (await LedgerView(f))!.Parts[0].State);
+    });
+
     [PostgreSqlFact]
     public Task ALeadThatStopsWithPartsToGoOnWithIsSentOn() => WithWorktrees(async (f, rig) =>
     {

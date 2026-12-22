@@ -97,6 +97,7 @@ internal static class CodingLead
     /// </summary>
     internal static string? RosterLine(IReadOnlyList<SubagentStore.RosterMember> roster)
     {
+        roster = [.. roster.Where(member => !member.Retired)];
         if (roster.Count == 0) return null;
         static string Group(SubagentStore.RosterMember member) => member switch
         {
