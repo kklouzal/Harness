@@ -142,8 +142,42 @@ public sealed class ExecSandboxPolicyTests : IDisposable
         Assert.Equal("original\n", File.ReadAllText(tracked));
     }
 
+    [Fact]
+    public void PlanPreparationBreaksHardLinksHiddenByNameOrDirectoryModeAndKeepsPrograms()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        _layout.CreateGitLayout();
+        var tracked = Path.Combine(_layout.Worktree, "main.c");
+        File.WriteAllText(tracked, "original\n");
+        var home = Directory.CreateDirectory(Path.Combine(_layout.Worktree, ".home")).FullName;
+        // Not UTF-8, so .NET cannot spell it; and one in a directory its owner closed to reading.
+        byte[] unspellable = [.. System.Text.Encoding.UTF8.GetBytes(home + "/"), 0xFF, 0];
+        Assert.Equal(0, link([.. System.Text.Encoding.UTF8.GetBytes(tracked), 0], unspellable));
+        var closed = Directory.CreateDirectory(Path.Combine(home, "closed")).FullName;
+        Assert.Equal(0, link(tracked, Path.Combine(closed, "link")));
+        File.SetUnixFileMode(closed, UnixFileMode.None);
+        // rustup installs its proxies as hard links of one program.
+        var program = Path.Combine(home, "cargo");
+        File.WriteAllText(program, "#!/bin/sh\n");
+        const UnixFileMode executable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+        File.SetUnixFileMode(program, executable);
+        Assert.Equal(0, link(program, Path.Combine(home, "rustc")));
+
+        ExecSandboxRoots.Prepare(_layout.Workspaces, _layout.Descriptor(CodingMode.Plan));
+
+        using (var worktree = WorkspaceFileSystem.OpenExistingDirectoryChain(_layout.Worktree, []))
+            Assert.Equal(1, worktree.Inspect("main.c").LinkCount);
+        Assert.Equal("original\n", File.ReadAllText(Path.Combine(closed, "link")));
+        Assert.Equal(executable, File.GetUnixFileMode(program));
+        Assert.Equal(executable, File.GetUnixFileMode(Path.Combine(home, "rustc")));
+        WorkspaceFileSystem.DeleteTreeAt(home); // The fixture's own cleanup cannot spell the first name either.
+    }
+
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "link", SetLastError = true)]
     private static extern int link(string existing, string created);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int link(byte[] existing, byte[] created);
 
     [Fact]
     public void PreparationFailsClosedOnMissingOrLinkedLayout()
