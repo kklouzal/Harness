@@ -185,6 +185,34 @@ public sealed class ProviderStatusEndpointTests
         Assert.DoesNotContain(handler.Requests, item => item.Uri.AbsolutePath.Contains("tokenize", StringComparison.Ordinal));
     }
 
+    // llama-server's props say what the loaded model's template can do. For a model that only embeds, a template without
+    // tools is no fault, and the status must not call it incompatible.
+    [Fact]
+    public async Task StatusOfALlamaCppProviderForEmbeddingsDoesNotJudgeItsChatTemplate()
+    {
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/health" => TensorFoldServerStatsTests.Json("""{"status":"ok"}"""),
+            "/prefix/props" => TensorFoldServerStatsTests.Json(
+                """{"default_generation_settings":{"n_ctx":8192},"total_slots":1,"chat_template_caps":{"supports_tools":false}}"""),
+            _ => TensorFoldServerStatsTests.Json("{}")
+        });
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Vectors", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "test-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: """{"baseUrl":"http://provider.invalid/prefix/","useFor":"embeddings"}""");
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/status", TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        var metadata = body.RootElement.GetProperty("metadata");
+        Assert.Equal(8192, metadata.GetProperty("capability").GetProperty("contextMaximum").GetInt32());
+        Assert.Equal("unavailable", metadata.GetProperty("compatibility").GetProperty("status").GetString());
+        Assert.Equal(OpenAiCompatibleContextService.NotUsedForConversations,
+            metadata.GetProperty("compatibility").GetProperty("detail").GetString());
+    }
+
     // These probes would launch a native client, so a native provider's capabilities stay unverified until real use.
     [PostgreSqlFact]
     public async Task NativeCapabilitiesStayUnverifiedAndProbeNothing()

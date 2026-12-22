@@ -228,9 +228,14 @@ internal sealed class OpenAiCompatibleContextService
 
     internal async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        (await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider),
-            cancellationToken)).Metadata;
+        CancellationToken cancellationToken)
+    {
+        var metadata = (await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider), cancellationToken)).Metadata;
+        // As for vLLM: a provider for embeddings or reranking needs no chat template, so the one it has is not judged.
+        return ProviderUsage.ServesConversations(provider.UseFor)
+            ? metadata
+            : metadata with { Compatibility = new(ProviderCompatibilityState.Unavailable, NotUsedForConversations) };
+    }
 
     internal async Task<ProviderMetadata> GetLlamaOrchestrationMetadataAsync(
         ProviderConfig provider,
