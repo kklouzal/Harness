@@ -689,21 +689,27 @@ export function WorkspaceHeader({
   eyebrow,
   meta,
   actions,
+  disclosure,
 }: {
   title: ReactNode
   titleId?: string
   eyebrow?: ReactNode
   meta?: ReactNode
   actions?: ReactNode
+  /** Lets the reader put the header's controls away, down to one row. styles.css says what stays. */
+  disclosure?: { name: string; contents: string; open: boolean; setOpen: (open: boolean) => void } | undefined
 }) {
+  const toolbarId = useId()
   return (
-    <header className={workspaceClasses.header}>
+    <header className={workspaceClasses.header} data-collapsed={disclosure && !disclosure.open || undefined}>
       <div className="workspace-heading-copy">
         {eyebrow && <p className="eyebrow">{eyebrow}</p>}
         <h2 id={titleId}>{title}</h2>
         {meta && <p className="workspace-header-meta">{meta}</p>}
       </div>
-      {actions && <div className={workspaceClasses.toolbar}>{actions}</div>}
+      {disclosure && <button aria-controls={toolbarId} aria-expanded={disclosure.open} aria-label={disclosure.name} className="header-disclosure"
+        onClick={() => disclosure.setOpen(!disclosure.open)} title={`${disclosure.open ? 'Hide' : 'Show'} ${disclosure.contents}`} type="button"><Icon name="chevronDown" /></button>}
+      {actions && <div className={workspaceClasses.toolbar} id={disclosure && toolbarId}>{actions}</div>}
     </header>
   )
 }

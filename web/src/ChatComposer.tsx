@@ -88,6 +88,9 @@ type ChatComposerProps = {
   /** Show channel chatter, or null where the conversation has none (not a multi-user channel conversation). */
   showChatter: boolean | null
   setShowChatter: (value: boolean) => void
+  /** Show the latest run's token counts and timings under the message box. */
+  showUsage: boolean
+  setShowUsage: (value: boolean) => void
   postMessage: (event: FormEvent) => void
   cancelQueuedTurnEdit: (keepDraft?: boolean) => void
   uploadAttachments: (files: Iterable<File> | null) => void
@@ -109,7 +112,7 @@ export const ChatComposer = memo(function ChatComposer({
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
   attachmentError, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, expandTools, setExpandTools, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
-  setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
+  setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, showUsage, setShowUsage, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
@@ -213,6 +216,10 @@ export const ChatComposer = memo(function ChatComposer({
     }
   }, [composing, textarea])
   const moreButton = useRef<HTMLButtonElement>(null)
+  const cachedTokens = latestRun?.cachedPromptTokens ?? null
+  const cacheWriteTokens = latestRun?.cacheWritePromptTokens ?? null
+  const callMetrics = latestRun?.providerMetrics ? providerMetricsLabel(latestRun.providerMetrics) : ''
+  const hasUsage = cachedTokens !== null || cacheWriteTokens !== null || callMetrics !== ''
   useLayoutEffect(() => {
     // Restoring the bars can push the control itself below a phone keyboard.
     // Keep Less and Send in reach without moving the caret or the transcript.
@@ -428,27 +435,34 @@ export const ChatComposer = memo(function ChatComposer({
       {lengthNote && <p className="attachment-notice composer-length-note" role="status">{lengthNote}</p>}
       {attachmentNotices.map((notice) => <p className="attachment-notice" key={notice} role="status">{notice}</p>)}
       {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
-      <div className="queue-status" id="message-queue-status">
-        <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"
-          title="Exact measurement of a stored-context server snapshot; excludes the draft and transient runtime metadata. Observed changes invalidate it. Private skill delivery, other-tab changes and provider runtime changes may require a new snapshot. Output space is not reserved; not live usage or a compaction countdown.">
-          {contextStatus}
-        </span>
-        {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
-          <span className="cache-status" role="status">
-            Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
+      {/* With its usage hidden the status is one line, cut short if need be, except for the reason a queued message failed. */}
+      <div className="queue-status" data-one-line={(hasUsage && !showUsage && !failedQueuedTurn) || undefined} id="message-queue-status">
+        <div className="queue-status-text" id="message-queue-status-text">
+          <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"
+            title="Exact measurement of a stored-context server snapshot; excludes the draft and transient runtime metadata. Observed changes invalidate it. Private skill delivery, other-tab changes and provider runtime changes may require a new snapshot. Output space is not reserved; not live usage or a compaction countdown.">
+            {contextStatus}
           </span>
-        )}
-        {latestRun?.cacheWritePromptTokens !== null && latestRun?.cacheWritePromptTokens !== undefined && (
-          <span className="cache-status">
-            Prompt cache · {latestRun.cacheWritePromptTokens.toLocaleString()} written token{latestRun.cacheWritePromptTokens === 1 ? '' : 's'}
-          </span>
-        )}
-        {latestRun?.providerMetrics && providerMetricsLabel(latestRun.providerMetrics) && (
-          <span className="provider-metrics-status" role="status"
-            title="Counts and timings describe the latest provider call. TTFT is observed by Harness, from request dispatch to the first meaningful text, reasoning, or tool-call output. Phase averages are backend-computed for that same call; the input phase average excludes cached tokens.">
-            {providerMetricsLabel(latestRun.providerMetrics)}
-          </span>
-        )}
+          {showUsage && cachedTokens !== null && (
+            <span className="cache-status" role="status">
+              Prompt cache · {cachedTokens.toLocaleString()} cached token{cachedTokens === 1 ? '' : 's'}
+            </span>
+          )}
+          {showUsage && cacheWriteTokens !== null && (
+            <span className="cache-status">
+              Prompt cache · {cacheWriteTokens.toLocaleString()} written token{cacheWriteTokens === 1 ? '' : 's'}
+            </span>
+          )}
+          {showUsage && callMetrics && (
+            <span className="provider-metrics-status" role="status"
+              title="Counts and timings describe the latest provider call. TTFT is observed by Harness, from request dispatch to the first meaningful text, reasoning, or tool-call output. Phase averages are backend-computed for that same call; the input phase average excludes cached tokens.">
+              {callMetrics}
+            </span>
+          )}
+        </div>
+        {hasUsage && <button aria-controls="message-queue-status-text" aria-expanded={showUsage} className="usage-toggle" onClick={() => setShowUsage(!showUsage)}
+          title={showUsage ? 'Hide the token counts and speeds of the latest reply' : 'Show the token counts and speeds of the latest reply'} type="button">
+          Usage<Icon name="chevronDown" />
+        </button>}
       </div>
       {queuedTurns.length > 0 && activeRun && (
         <details className="queue-explanation" id="queue-explanation">

@@ -110,15 +110,6 @@ export function channelChatterPath(conversationId: string, { after, before, befo
   return `/api/conversations/${encodeURIComponent(conversationId)}/channel-chatter?${query}`
 }
 
-// Show channel chatter: a convenience of this account in this browser, on unless turned off.
-export const SHOW_CHATTER_KEY = 'chat.show-channel-chatter.v1'
-export function readShowChatter(storage: Pick<Storage, 'getItem'>): boolean {
-  try { return storage.getItem(SHOW_CHATTER_KEY) !== 'false' } catch { return true }
-}
-export function writeShowChatter(storage: Pick<Storage, 'setItem'>, shown: boolean): void {
-  try { storage.setItem(SHOW_CHATTER_KEY, String(shown)) } catch { /* The choice then lasts for this page only. */ }
-}
-
 /** A newly recorded or scored item of a conversation, or null: events may have been missed (the stream reconnected). */
 export type ChatterChange = { conversationId: string; eventId: string } | null
 export type ChatterSignals = { emit(change: ChatterChange): void; subscribe(listener: (change: ChatterChange) => void): () => void }

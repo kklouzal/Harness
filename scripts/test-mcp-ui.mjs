@@ -1348,6 +1348,9 @@ try {
       await control.getByText('Sign-in required').waitFor()
       assert.equal(await control.getAttribute('data-attention'), 'true')
       assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs sign-in')
+      // It stays when the header's other controls are put away.
+      await page.getByRole('button', { name: 'Conversation controls' }).click()
+      assert.deepEqual([await control.isVisible(), await page.locator('#conversation-model').isVisible()], [true, false])
     })
     await check('Sign in in the panel reads the server’s revision, opens the authorization page and waits for the result', async () => {
       await control.click()
@@ -1374,6 +1377,10 @@ try {
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'detached' })
       await page.waitForFunction(() => !document.querySelector('.conversation-mcp-button')?.textContent?.includes('Sign-in required'))
+      // Nothing needs attention now: the control goes away with the others, but not before it has given the focus back.
+      assert.deepEqual([await control.isVisible(), await control.evaluate(element => element === document.activeElement)], [true, true])
+      await page.keyboard.press('Tab')
+      assert.equal(await control.isVisible(), false)
     })
     await check('header sign-in: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()

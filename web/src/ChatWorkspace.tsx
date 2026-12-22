@@ -1,6 +1,6 @@
 import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { useContextInjections } from './contextInjections.ts'
-import { createChatterSignals, readShowChatter, transcriptRowTime, writeShowChatter, type ChatterChange } from './channelChatter.ts'
+import { createChatterSignals, transcriptRowTime, type ChatterChange } from './channelChatter.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
@@ -205,6 +205,7 @@ import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import type { ChatSetupNeed, ChatSetupTarget } from './chatSetup.ts'
 import { channelConversationNote, useChannelConversations } from './channelConversations.ts'
+import { useViewSwitch } from './viewSwitches.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
@@ -447,11 +448,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
   const [expandTools, setExpandTools] = useState(false)
   const [showInjections, setShowInjections] = useState(false)
-  // Show channel chatter: on unless this account turned it off in this browser; offered only where the conversation has it.
   const { session: accountSession } = useAccountSession()
   const viewPreferences = useMemo(() => scopedStorage(() => window.localStorage, accountSession.scope), [accountSession.scope])
-  const [showChatter, setShowChatterState] = useState(() => readShowChatter(viewPreferences))
-  const setShowChatter = useStableCallback((shown: boolean) => { setShowChatterState(shown); writeShowChatter(viewPreferences, shown) })
+  // Offered only where the conversation has channel chatter.
+  const [showChatter, setShowChatter] = useViewSwitch(viewPreferences, 'chat.show-channel-chatter.v1')
+  const [showUsage, setShowUsage] = useViewSwitch(viewPreferences, 'chat.show-usage.v1')
+  const [showHeaderControls, setShowHeaderControls] = useViewSwitch(viewPreferences, 'chat.show-header-controls.v1')
   const [chatterSignals] = useState(createChatterSignals)
   const editingTurn = composerSession.sentEdit ?? null
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
@@ -3923,9 +3925,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         (!conversationModelCatalog || conversationModelCatalog.availability === 'unavailable' || !conversationModelCatalog.models.length) &&
         <button className="link-button" onClick={() => {
           setCatalogRevision(value => value + 1)
-          const target = conversationSettingsToggleRef.current
           const focusTarget = conversationSettingsOpen ? conversationSettingsRef.current?.querySelector('button')
-            : target?.getClientRects().length ? target : document.querySelector('#conversation-provider:enabled')
+            : [conversationSettingsToggleRef.current, document.querySelector('#conversation-provider:enabled')].find(control => control?.getClientRects().length)
           if (focusTarget instanceof HTMLElement) focusTarget.focus()
           else document.getElementById('workspace')?.focus()
         }} type="button">Reload models</button>}
@@ -4026,6 +4027,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
           titleId="messages-title"
+          disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, node and MCP controls',
+            open: showHeaderControls, setOpen: setShowHeaderControls } : undefined}
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
@@ -4337,6 +4340,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           showInjections={showInjections}
           setShowChatter={setShowChatter}
           showChatter={chatterOffered ? showChatter : null}
+          setShowUsage={setShowUsage}
+          showUsage={showUsage}
           setResumeRuns={setResumeRuns}
           stageMcpAttachments={stableStageMcpAttachments}
           stagedAttachments={visibleStagedAttachments}
