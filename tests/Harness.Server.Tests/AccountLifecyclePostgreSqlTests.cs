@@ -1491,6 +1491,23 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             """, ("due", due), ("one", oneShot), ("future", future), ("bob_queued", bobWork.QueuedRun), ("bob", bob), ("alice", alice), ("bob_agent", bobWork.Agent),
             ("bob_conversation", bobWork.Conversation), ("alice_agent", aliceWork.Agent), ("alice_conversation", aliceWork.Conversation),
             ("generation", generation), ("device", device), ("enrollment", enrollment), ("binding", binding), ("event", wake), ("pending", Guid.NewGuid()));
+        // What came after the first fence: messages waiting behind a running turn, a schedule on chosen weekdays (here the day
+        // after tomorrow, three days overdue), an occurrence whose result had no delivery decision, and a question to a device's owner.
+        var calendar = Guid.NewGuid();
+        await rig.ExecAsync("""
+            INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content, disposition, delivery_status)
+                SELECT gen_random_uuid(), @alice, @alice_conversation, @alice_running, 'waiting-' || n, 'Waiting ' || n, 'queued', 'pending' FROM generate_series(1, 2) n;
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, next_run_at, local_time, weekdays)
+                SELECT @calendar, @alice, @alice_agent, conversation_id, 'p', 86400, 60, (current_date - 3 + time '11:00')::timestamptz, time '11:00',
+                    1 << (extract(isodow FROM current_date + 2)::int - 1) FROM runs WHERE id=@alice_queued;
+            UPDATE cron_jobs SET deliver_to_origin=TRUE WHERE id=@due;
+            INSERT INTO cron_job_runs (cron_job_id, run_id, owner_user_id, agent_id, conversation_id, scheduled_for)
+                VALUES (@due, @bob_running, @bob, @bob_agent, @bob_conversation, clock_timestamp());
+            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id, node, tool_name, summary, findings, once_only, expires_at)
+                VALUES (gen_random_uuid(), @bob, @bob_conversation, @bob_running, @bob_tool, @device, 'pc', 'exec', 'Run it?', '[]', FALSE, clock_timestamp()+interval '1 hour');
+            """, ("alice", alice), ("alice_conversation", aliceWork.Conversation), ("alice_running", aliceWork.RunningRun), ("calendar", calendar), ("alice_agent", aliceWork.Agent),
+            ("alice_queued", aliceWork.QueuedRun), ("due", due), ("bob_running", bobWork.RunningRun), ("bob", bob), ("bob_agent", bobWork.Agent), ("bob_conversation", bobWork.Conversation),
+            ("bob_tool", bobWork.Tool), ("device", device));
         var epochBefore = await rig.ScalarAsync<long>("SELECT restore_epoch FROM harness_instance");
         var stampBefore = await rig.ScalarAsync<string>("SELECT security_stamp FROM user_credentials WHERE user_id=@id", ("id", bob));
         var routeBefore = await rig.ScalarAsync<long>("SELECT generation FROM channel_routes WHERE binding_id=@id", ("id", binding));
@@ -1543,6 +1560,15 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.True(await rig.ScalarAsync<bool>("SELECT next_run_at > clock_timestamp() AND pending_due_at IS NULL FROM cron_jobs WHERE id=@id", ("id", due)));
         Assert.True(await rig.ScalarAsync<bool>("SELECT next_run_at > clock_timestamp() + interval '300 days' FROM cron_jobs WHERE id=@id", ("id", oneShot)));
         Assert.True(await rig.ScalarAsync<bool>("SELECT next_run_at < clock_timestamp() + interval '31 minutes' FROM cron_jobs WHERE id=@id", ("id", future)));
+
+        // On its own weekday at its own time, never merely some number of days later.
+        Assert.True(await rig.ScalarAsync<bool>("SELECT next_run_at = (current_date + 2 + local_time)::timestamptz FROM cron_jobs WHERE id=@id", ("id", calendar)));
+        Assert.Equal("unavailable", await rig.ScalarAsync<string>("SELECT delivery FROM cron_job_runs WHERE run_id=@id", ("id", bobWork.RunningRun)));
+        Assert.Equal("cancelled", await rig.ScalarAsync<string>("SELECT status FROM device_action_confirmations WHERE device_id=@id", ("id", device)));
+
+        // A message waiting behind an ended run becomes a turn, so the conversation still shows it, but one that does not run.
+        Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM runs WHERE status IN ('queued', 'running')"));
+        Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT count(*) FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.content LIKE 'Waiting %' AND r.status='failed'"));
 
         // Ingress: the route's generation began at the fence, so an older or undated redelivery is refused even with its receipt lost.
         var startedAt = await rig.ScalarAsync<DateTime>("SELECT generation_started_at FROM channel_routes WHERE binding_id=@id", ("id", binding));
