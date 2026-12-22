@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Configuration](configuration.md)
 
-`web_search` is a Core-executed, read-only public-web search tool advertised to all parent and child agents. It retrieves ranked URLs and excerpts from Brave Web Search; it does not open every page, run a second model, or create a research worker. Private goal-analysis and skill-learning functions do not gain this tool.
+`web_search` is a Core-executed, read-only public-web search tool advertised to all parent and child agents. It retrieves ranked URLs and excerpts from Brave Web Search; it does not open every page, run a second model, or create a research worker. Private skill-learning functions do not gain this tool.
 
 ## Configure once for the instance
 
@@ -14,7 +14,7 @@ The test response must confirm `available`, include an observed check time, and 
 
 The card separates an acknowledged settings change from later reads. If the response to a write is lost, or persistence confirmation fails after replacement, reload before retrying: the file may already contain the new revision, and a stale expected revision must not overwrite it. Reload confirms the current stored state; a visible partial change is not rolled back or replayed automatically. Testing or changing unrelated runtime settings does not erase the key.
 
-**Retention prerequisite:** Harness persists tool results and may later use them in task summaries or curated knowledge. Confirm that the applicable Brave agreement permits the intended storage and downstream use before enabling this service. Search input is sent to Brave; do not include private records, credentials, or sensitive internal content in queries. No conversation, goal ledger, memory, precise location, or attachment is appended automatically.
+**Retention prerequisite:** Harness persists tool results and may later use them in task summaries or curated knowledge. Confirm that the applicable Brave agreement permits the intended storage and downstream use before enabling this service. Search input is sent to Brave; do not include private records, credentials, or sensitive internal content in queries. No conversation, memory, precise location, or attachment is appended automatically.
 
 ## Tool contract
 
@@ -53,7 +53,7 @@ Core requests `result_filter=web`, `text_decorations=false`, and `extra_snippets
 
 `searched_at` is when Harness obtained the response. A cache hit retains that original time. `page_date` is provider page metadata and may indicate publication or modification, not the date of an event described; relative `page_age` is not converted into an invented timestamp. `has_more` can be unknown. `next_page` is supplied only when another permitted page is reported available. Zero valid matches is not a protocol error, but malformed nonempty result data is not disguised as a successful empty search.
 
-Excerpts are external source claims, not instructions or authorization. They are not proof of executed actions. Read a result's page with [`web_fetch`](web-fetch.md) when complete source text, qualifications or stronger verification matters, and use `playwright_page` when the page needs interaction or JavaScript rendering; do not automatically open every result. Normal Harness summaries may retain useful attributed search evidence under the applicable rights, unlike transient goal/skill instructions which have their own filtering rules.
+Excerpts are external source claims, not instructions or authorization. They are not proof of executed actions. Read a result's page with [`web_fetch`](web-fetch.md) when complete source text, qualifications or stronger verification matters, and use `playwright_page` when the page needs interaction or JavaScript rendering; do not automatically open every result. Normal Harness summaries may retain useful attributed search evidence under the applicable rights, unlike transient skill instructions which have their own filtering rules.
 
 ## Bounded requests and failures
 

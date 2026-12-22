@@ -36,7 +36,6 @@ export HARNESS_LLAMACPP_BASE_URL='http://host.docker.internal:8081/'
 export HARNESS_LLAMACPP_MODEL='replace-with-your-loaded-model'
 export HARNESS_COMPACTION_BASE_URL="$HARNESS_LLAMACPP_BASE_URL"
 export HARNESS_COMPACTION_MODEL="$HARNESS_LLAMACPP_MODEL"
-export HARNESS_GOAL_LEDGER_MODE='disabled'
 # Keep this key with your other deployment secrets.
 export HARNESS_PROXY_KEY="${HARNESS_PROXY_KEY:-$(openssl rand -hex 32)}"
 
@@ -46,7 +45,7 @@ docker compose run --rm server --bootstrap-admin --username admin
 
 Open the printed link, choose a password and sign in at `http://localhost:8080` (`HARNESS_PORT` changes the port). Compose supplies `host.docker.internal:host-gateway`; the model service must listen where containers can reach it, not only on an unrelated loopback interface.
 
-Set chat and compaction import values together when they should use the same service. The Compose overrides are independent; changing only `HARNESS_LLAMACPP_BASE_URL` does not rewrite `HARNESS_COMPACTION_BASE_URL`. Goal observation can remain disabled during initial setup. Configure a real embedding provider before expecting semantic message indexing. Exact prompt metrics and proper tools are required for the corresponding provider paths; an arbitrary API-compatible text endpoint is not sufficient.
+Set chat and compaction import values together when they should use the same service. The Compose overrides are independent; changing only `HARNESS_LLAMACPP_BASE_URL` does not rewrite `HARNESS_COMPACTION_BASE_URL`. Configure a real embedding provider before expecting semantic message indexing. Exact prompt metrics and proper tools are required for the corresponding provider paths; an arbitrary API-compatible text endpoint is not sufficient.
 
 The service dependency chain initializes workspace-volume ownership, starts PostgreSQL, applies the schema (`migrate-schema`), then starts the server and web. PostgreSQL uses `pgvector/pgvector:pg18`; a privileged first-volume initialization script creates `vector`. Ordinary application startup does not install extensions.
 
@@ -103,7 +102,7 @@ run or an unsettled background job.
 
 | Compose volume | Contents and handling |
 |---|---|
-| `postgres-data` | Canonical conversations, configuration, attachments, queues, goals, skills and memory. Use PostgreSQL-aware backup/restore. |
+| `postgres-data` | Canonical conversations, configuration, attachments, queues, skills and memory. Use PostgreSQL-aware backup/restore. |
 | `workspace-data` | Per-owner trees under `users/`, with a `.harness-backing` marker the server requires before creating one. Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
 | `channel-data` | Channel identity, credentials and encryption keys. Preserve account identity and key state together. |
 | `web-search-data` | Web search settings and key ([not encrypted](web-search.md#persistent-state-and-deployment)). |
@@ -158,7 +157,7 @@ Deleting an account is its own flow, with what stays behind listed in [Accounts]
 
 Storage governance enforces bounded cleanup with a 120-day age floor for eligible classes; it does not mean all data older than 120 days disappears. Canonical knowledge, source availability, published skills, temporary staged data and retired payloads have distinct rules.
 
-Reviewed generic skills can survive routine cleanup of their original conversation; actual qualifying foreground use renews their inactivity clock. Browsing or maintenance does not. Explicit privacy deletion/correction can withdraw affected derivatives regardless of age. See [Memory](memory.md#retention-and-forgetting) and [Goals and skills](goals-and-skills.md#retention-and-withdrawal) before interpreting cleanup counts or deletion outcomes.
+Reviewed generic skills can survive routine cleanup of their original conversation; actual qualifying foreground use renews their inactivity clock. Browsing or maintenance does not. Explicit privacy deletion/correction can withdraw affected derivatives regardless of age. See [Memory](memory.md#retention-and-forgetting) and [Learned skills](skills.md#retention-and-withdrawal) before interpreting cleanup counts or deletion outcomes.
 
 ## Kubernetes and HTTPS
 

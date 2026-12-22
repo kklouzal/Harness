@@ -73,7 +73,7 @@ seconds while any entry is still settling and the page is visible, so a finished
 | `runtime_quarantined`, `runtime_unavailable`, `runtime_draining` | The Pod's end is not proved. | Wait; if a node is partitioned, fence it. There is no force-and-replace path ([Execution](execution.md)). |
 | `runs_active`, `jobs_active`, `job_process_unsettled`, `subagents_unsettled` | Rows have not reached a terminal state yet. | Usually seconds. A long wait points to a stuck worker: check server logs. |
 | `device_calls_active` | A device call is still open. | Ends when its connection closes. |
-| `background_work_live` | Background work in this process (a curator, skill learning, goal ledger, compaction or media call) was cancelled but has not ended within five seconds. | Usually the next pass. A long wait points to a call that ignores cancellation: check server logs. |
+| `background_work_live` | Background work in this process (a curator, skill learning, compaction or media call) was cancelled but has not ended within five seconds. | Usually the next pass. A long wait points to a call that ignores cancellation: check server logs. |
 | `terminals_unsettled`, `mcp_closing` | A project terminal's or MCP session's close did not finish within five seconds, or could not be confirmed. | Retried; the close goes on by itself. |
 | `channel_sending`, `voice_playing` | A send is inside its lease. | Ends with the lease, as sent or as unknown. |
 | `run_still_finishing`, `browser_cleanup_unconfirmed` | A run or a browser in this process has not let go. | Retried. |

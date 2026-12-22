@@ -11,7 +11,7 @@ Every model call Harness sends is recorded against the account it ran for, with 
 | Kind | Purposes |
 |---|---|
 | You (the account's own work) | Chat (including channel conversations), Subagents, Cron jobs, Side questions (`/btw`) |
-| System (background work Harness did for the account) | Compaction, Tool output compaction, Goal tracking, Goal summaries, Skill learning, Dreaming, Memory consolidation, Memory curator, Active memory, Active memory calibration, Feedback curation |
+| System (background work Harness did for the account) | Compaction, Tool output compaction, Skill learning, Dreaming, Memory consolidation, Memory curator, Active memory, Active memory calibration, Feedback curation; also Goal tracking and Goal summaries, for calls recorded before schema version 59 |
 
 Feedback curation counts against the Administrator whose curation provider ran it, not the person who sent the feedback.
 
