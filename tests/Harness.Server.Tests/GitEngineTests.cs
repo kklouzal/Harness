@@ -325,6 +325,70 @@ public sealed class GitEngineTests : IDisposable
         Assert.Equal("v3\n", await File.ReadAllTextAsync(Path.Combine(worktree, "keep.txt"), Token));
     }
 
+    // An unpacked archive can leave names in a legacy encoding; one must not fail the rewind of every other file.
+    [Fact]
+    public async Task RestoreHandlesAFileNameThatIsNotUtf8AndDiffsNameFilesAsTheyAre()
+    {
+        SkipWithoutGit();
+        var initial = await _fixture.InitializeAsync(Token);
+        var conversation = await _fixture.AddConversationAsync("harness/names-1234abcd", initial, Token);
+        var build = _fixture.Build(conversation);
+        var worktree = _fixture.Worktree(conversation);
+        var from = await _fixture.Engine.TreeOfAsync(build, initial, Token);
+        await File.WriteAllTextAsync(Path.Combine(worktree, "größe.txt"), "new\n", Token);
+        var copy = System.Diagnostics.Process.Start("/bin/bash", ["-c", "cp \"$1/größe.txt\" \"$1/\"$'gr\\xf6\\xdfe.txt'", "bash", worktree]);
+        await copy.WaitForExitAsync(Token);
+        Assert.Equal(0, copy.ExitCode);
+        var current = await _fixture.Engine.CaptureTreeAsync(build, worktree, Token);
+        var (diff, _) = await _fixture.Engine.DiffAsync(build, from, current.TreeSha, null, statOnly: false, 4096, Token);
+        Assert.Contains("diff --git a/größe.txt b/größe.txt", diff);
+
+        var changed = await _fixture.Engine.ChangedPathsAsync(build, from, current.TreeSha, null, Token);
+        Assert.Equal(2, changed.Count);
+        await _fixture.Engine.RestorePathsAsync(build, initial, changed, Token);
+        Assert.Empty(Directory.GetFiles(worktree, "gr*"));
+    }
+
+    [Fact]
+    public async Task ARevisionThatCouldNotBeReadIsAnErrorNotAMissingOne()
+    {
+        SkipWithoutGit();
+        var initial = await _fixture.InitializeAsync(Token);
+        Assert.Null(await _fixture.Engine.ResolveAsync(_fixture.Project, "refs/heads/gone", Token));
+        Assert.Null(await _fixture.Engine.ResolveAsync(_fixture.Project, "0123456789abcdef0123456789abcdef01234567^{commit}", Token));
+        _fixture.Runtime.Intercept = _ => new GitRunResult("timed_out", null, [], [], false, false, 1, "Git exceeded its timeout.", true);
+        await Assert.ThrowsAsync<GitOperationException>(() => _fixture.Engine.ResolveAsync(_fixture.Project, initial, Token));
+    }
+
+    // More conflicts than one git run takes arguments, with a name that git would quote.
+    [Fact]
+    public async Task SyncContinueResolvesMoreConflictsThanOneRunTakesPaths()
+    {
+        SkipWithoutGit();
+        var initial = await _fixture.InitializeAsync(Token);
+        var branch = await _fixture.AddConversationAsync("harness/many-1234abcd", initial, Token);
+        var mainline = await _fixture.AddConversationAsync("harness/mainline-1234abcd", initial, Token);
+        var names = Enumerable.Range(0, GitRunRequest.MaximumArguments).Select(index => $"ä{index}.txt").ToArray();
+        foreach (var (conversation, text) in new[] { (mainline, "main\n"), (branch, "branch\n") })
+        {
+            foreach (var name in names) await File.WriteAllTextAsync(Path.Combine(_fixture.Worktree(conversation), name), text, Token);
+            await _fixture.Git(_fixture.Build(conversation), Token, "add", "-A");
+            await _fixture.Git(_fixture.Build(conversation), Token, "commit", "-q", "-m", text.Trim());
+        }
+        var build = _fixture.Build(branch);
+        await _fixture.Git(_fixture.Build(mainline), Token, "update-ref", "refs/heads/main", "HEAD");
+        var administration = _fixture.Administration(branch);
+        var identity = _fixture.Engine.AgentIdentity("Agent", _fixture.AgentId);
+        var started = await _fixture.Engine.StartSyncAsync(build, administration, "main", merge: false, "harness/many-1234abcd", identity, Token);
+        Assert.Equal(names.Length, started.Conflicts.Count);
+
+        foreach (var name in names.Skip(1)) await File.WriteAllTextAsync(Path.Combine(_fixture.Worktree(branch), name), "both\n", Token);
+        var marked = await _fixture.Engine.ContinueSyncAsync(build, administration, merge: false, identity, Token);
+        Assert.Equal([names[0]], marked.Conflicts);
+        await File.WriteAllTextAsync(Path.Combine(_fixture.Worktree(branch), names[0]), "both\n", Token);
+        Assert.Equal("completed", (await _fixture.Engine.ContinueSyncAsync(build, administration, merge: false, identity, Token)).Status);
+    }
+
     [Fact]
     public async Task InvariantGuardReportsSwitchedBranchesOperationsLeftInProgressAndARewrittenMain()
     {
@@ -542,6 +606,8 @@ public sealed class GitEngineTests : IDisposable
         await Assert.ThrowsAsync<GitOperationException>(() => _fixture.Engine.CreateRefAsync(build, reference, commit, Token));
         var (shown, _) = await _fixture.Engine.ShowAsync(build, commit, statOnly: true, 4096, Token);
         Assert.Contains($"commit {commit}", shown);
+        Assert.Contains("1 file changed, 2000 insertions(+)", shown);
+        Assert.DoesNotContain("+line 1", shown);
         Assert.Equal([reference], await _fixture.Engine.ListRefsAsync(_fixture.Project, $"refs/harness/snapshots/{conversation:D}/", Token));
         await _fixture.Engine.DeleteRefsAsync(_fixture.Project, [reference, GitEngine.ArchiveRef(conversation)], Token);
         Assert.Empty(await _fixture.Engine.ListRefsAsync(_fixture.Project, "refs/harness/", Token));
@@ -555,6 +621,8 @@ public sealed class GitEngineTests : IDisposable
         Assert.Equal(new GitDiffStats(1, 1, 0), GitEngine.ParseShortStat(" 1 file changed, 1 insertion(+)"));
         Assert.Equal(GitDiffStats.Empty, GitEngine.ParseShortStat(""));
         Assert.Equal("Agent", GitEngine.IdentityName("<>"));
+        Assert.Equal("Agent", GitEngine.IdentityName("...'"));
+        Assert.Equal("\"Ada\"", GitEngine.IdentityName("\"Ada\""));
         Assert.Equal("Ada x Byron", GitEngine.IdentityName(" Ada <x> Byron "));
     }
 }

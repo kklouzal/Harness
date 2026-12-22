@@ -135,10 +135,11 @@ internal static class GitRunner
     internal const string IsolatedHome = "/nonexistent";
 
     // Also the prefix of the server's network git (UpstreamGitRunner), which then allows its one transport.
+    // Patches and stats name files as they are, not with octal escapes for every non-ASCII byte.
     internal static readonly string[] HardenedConfiguration =
     [
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
-        "-c", "maintenance.auto=false", "-c", "protocol.allow=never"
+        "-c", "maintenance.auto=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never"
     ];
 
     private static readonly FrozenSet<string> DiffSubcommands = new[]

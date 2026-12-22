@@ -193,8 +193,9 @@ internal static class WorkspaceFileSystem
     // tree would never be empty enough to delete, an import would lose the file, and a planted hard link would be passed
     // over. EnumerateEntryNames therefore keeps each byte that does not decode as one unpaired surrogate (U+DC80-U+DCFF for
     // 0x80-0xFF, which UTF-8 never decodes to), and NativeName turns it back. A path from outside never holds one
-    // (NormalizeRelativePath), and a name shown or stored goes through TextBounds.
-    private static string EntryName(ReadOnlySpan<byte> name)
+    // (NormalizeRelativePath), and a name shown or stored goes through TextBounds. GitEngine keeps the paths it hands back
+    // to git the same way.
+    internal static string EntryName(ReadOnlySpan<byte> name)
     {
         var text = new StringBuilder(name.Length);
         while (!name.IsEmpty)
@@ -206,8 +207,8 @@ internal static class WorkspaceFileSystem
         return text.ToString();
     }
 
-    // The NUL-terminated bytes of an entry name or relative path.
-    private static byte[] NativeName(string name)
+    // The bytes of an entry name or relative path, with at least one NUL after them.
+    internal static byte[] NativeName(string name)
     {
         // An escaped byte counts as U+FFFD's three here, so the array is never too short; what is left over stays NUL.
         var bytes = new byte[Encoding.UTF8.GetByteCount(name) + 1];

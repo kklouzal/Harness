@@ -258,7 +258,13 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task<string?> ResolveAsync(ExecRootDescriptor root, string revision, CancellationToken token)
     {
         var result = await RunAsync(root, ["rev-parse", "--verify", "--quiet", revision], token: token);
-        return result.Status == "succeeded" ? Text(result) : null;
+        // Only git's own answer means there is no such revision: a run that timed out or could not start says nothing about it.
+        return result.Status switch
+        {
+            "succeeded" => Text(result),
+            "failed" => null,
+            _ => throw Failure("resolve " + revision, result)
+        };
     }
 
     internal async Task<string> TreeOfAsync(ExecRootDescriptor root, string commit, CancellationToken token) =>
@@ -308,7 +314,11 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         return new(Value(files), Value(insertions), Value(deletions));
     }
 
-    /// <summary>Paths that differ between two trees (renames off), bounded by the runner's output limit.</summary>
+    /// <summary>
+    /// Paths that differ between two trees (renames off), bounded by the runner's output limit. A byte of a name that is
+    /// not UTF-8 is kept as <see cref="WorkspaceFileSystem.EntryName"/> does, so <see cref="RestorePathsAsync"/> names the
+    /// same file; as U+FFFD it would name none, and one such file would fail a whole rewind.
+    /// </summary>
     internal async Task<IReadOnlyList<string>> ChangedPathsAsync(ExecRootDescriptor root, string from, string to,
         IReadOnlyList<string>? paths, CancellationToken token)
     {
@@ -322,7 +332,10 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         Require("list changed files", result);
         if (result.StdoutTruncated)
             throw new GitOperationException("Too many files differ from this checkpoint to restore in one operation. Rewind to a nearer checkpoint first, or ask the agent to restore the paths it needs with git_checkpoint.");
-        return Encoding.UTF8.GetString(result.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        var changed = new List<string>();
+        for (var rest = result.Stdout.AsSpan(); rest.IndexOf((byte)0) is var end and >= 0; rest = rest[(end + 1)..])
+            changed.Add(WorkspaceFileSystem.EntryName(rest[..end]));
+        return changed;
     }
 
     /// <summary>
@@ -333,13 +346,17 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task RestorePathsAsync(ExecRootDescriptor root, string source, IReadOnlyList<string> paths, CancellationToken token)
     {
         if (paths.Count == 0) return;
-        var input = new StringBuilder();
-        foreach (var path in paths) input.Append(":(literal)").Append(path).Append('\0');
-        var bytes = Encoding.UTF8.GetBytes(input.ToString());
-        if (bytes.Length > GitRunRequest.MaximumStdinBytes)
+        using var input = new MemoryStream();
+        foreach (var path in paths)
+        {
+            var name = WorkspaceFileSystem.NativeName(path);
+            input.Write(":(literal)"u8);
+            input.Write(name, 0, Array.IndexOf(name, (byte)0) + 1);
+        }
+        if (input.Length > GitRunRequest.MaximumStdinBytes)
             throw new GitOperationException("Too many paths to restore in one operation; restore by path instead.");
         await RequireAsync(root, ["restore", $"--source={source}", "--worktree", "--no-overlay",
-            "--pathspec-from-file=-", "--pathspec-file-nul"], Index, bytes, token, MaintenanceTimeout);
+            "--pathspec-from-file=-", "--pathspec-file-nul"], Index, input.ToArray(), token, MaintenanceTimeout);
     }
 
     // Inspection ---------------------------------------------------------------------------------
@@ -470,8 +487,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         var arguments = new List<string> { "show", "--no-color", "--find-renames", "--stat=160,120",
             "--format=commit %H%nparents %P%nauthor %an <%ae> %aI%ncommitter %cn <%ce> %cI%n%n%B" };
-        if (statOnly) arguments.Add("--no-patch");
-        else arguments.Add("--patch");
+        // --stat alone prints no patch, and --no-patch after it (git 2.42 and later) prints no stat either.
+        if (!statOnly) arguments.Add("--patch");
         arguments.Add(commit);
         var result = await RunAsync(root, arguments, token: token);
         Require("show the commit", result);
@@ -630,14 +647,40 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         var conflicted = await ConflictedPathsAsync(root, token);
         if (conflicted.Count == 0) return null;
-        var markers = await RunAsync(root, ["grep", "-l", "-I", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--",
-            .. conflicted.Select(path => ":(literal)" + path)], token: token);
-        if (markers.Status == "succeeded")
-            return new("conflicts", Encoding.UTF8.GetString(markers.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries),
-                "Conflict markers remain in these files; resolve them, then call git_sync continue again.");
-        if (markers.ExitCode != 1) throw Failure("check conflict markers", markers);
-        await RequireAsync(root, ["add", "--", .. conflicted.Select(path => ":(literal)" + path)], token: token);
+        var unresolved = new List<string>();
+        foreach (var batch in PathspecBatches(conflicted))
+        {
+            var markers = await RunAsync(root, ["grep", "-l", "-z", "-I", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--", .. batch], token: token);
+            if (markers.Status == "succeeded")
+                unresolved.AddRange(Encoding.UTF8.GetString(markers.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries));
+            else if (markers.ExitCode != 1) throw Failure("check conflict markers", markers);
+        }
+        if (unresolved.Count > 0)
+            return new("conflicts", unresolved, "Conflict markers remain in these files; resolve them, then call git_sync continue again.");
+        foreach (var batch in PathspecBatches(conflicted)) await RequireAsync(root, ["add", "--", .. batch], token: token);
         return null;
+    }
+
+    // Literal pathspecs in groups that fit one git run beside a few other arguments (GitRunRequest's bounds).
+    private static IEnumerable<IReadOnlyList<string>> PathspecBatches(IEnumerable<string> paths)
+    {
+        const int maximumPaths = GitRunRequest.MaximumArguments - 16;
+        const int maximumCharacters = GitRunRequest.MaximumArgumentCharacters - 1024;
+        var batch = new List<string>();
+        var characters = 0;
+        foreach (var path in paths)
+        {
+            var pathspec = ":(literal)" + path;
+            if (batch.Count > 0 && (batch.Count == maximumPaths || characters + pathspec.Length > maximumCharacters))
+            {
+                yield return batch;
+                batch = [];
+                characters = 0;
+            }
+            batch.Add(pathspec);
+            characters += pathspec.Length;
+        }
+        if (batch.Count > 0) yield return batch;
     }
 
     // Squash merges of isolated subagent branches (CodingService.SquashAsync) -------------------------
@@ -745,9 +788,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     /// <summary>Deletes only ignored content beneath these directories (<c>clean -ffdX</c>); tracked files stay.</summary>
     internal async Task CleanIgnoredAsync(ExecRootDescriptor root, IReadOnlyList<string> directories, CancellationToken token)
     {
-        foreach (var batch in directories.Chunk(200))
-            await RequireAsync(root, ["clean", "-ffdX", "--quiet", "--", .. batch.Select(path => ":(literal)" + path)],
-                token: token, timeout: MaintenanceTimeout);
+        foreach (var batch in PathspecBatches(directories))
+            await RequireAsync(root, ["clean", "-ffdX", "--quiet", "--", .. batch], token: token, timeout: MaintenanceTimeout);
     }
 
     // Identities -----------------------------------------------------------------------------------
@@ -773,11 +815,11 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         };
     }
 
-    // git rejects names made only of "crud" characters and the runner rejects control characters.
+    // git rejects names made only of "crud" (this punctuation) and the runner rejects control characters.
     internal static string IdentityName(string name)
     {
         var cleaned = new string(name.Where(character => !char.IsControl(character) && character is not ('<' or '>' or '\n')).ToArray()).Trim();
-        return cleaned.Length == 0 ? "Agent" : cleaned.Length > 100 ? cleaned[..100] : cleaned;
+        return cleaned.All(character => character is ' ' or '.' or ',' or ':' or ';' or '"' or '\'' or '\\') ? "Agent" : cleaned.Length > 100 ? cleaned[..100] : cleaned;
     }
 
     private string Date() => timeProvider.GetUtcNow().UtcDateTime.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture);
