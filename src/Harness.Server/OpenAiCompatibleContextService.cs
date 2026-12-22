@@ -1077,19 +1077,21 @@ internal sealed class OpenAiCompatibleContextService
             while (read < buffer.Length && await stream.ReadAsync(buffer.AsMemory(read), cancellationToken) is var count and > 0)
                 read += count;
             using var document = JsonDocument.Parse(buffer.AsMemory(0, read));
-            if (!document.RootElement.TryGetProperty("error", out var error)) return "";
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("error", out var error)) return "";
             var message = error.ValueKind == JsonValueKind.String ? error.GetString()
                 : error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String
                     ? text.GetString() : null;
             if (string.IsNullOrWhiteSpace(message)) return "";
-            var collapsed = string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            var collapsed = TextBounds.Repair(string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
             var runes = collapsed.EnumerateRunes().ToArray();
             return " Provider: " + (runes.Length <= RejectionDetailCharacters ? collapsed
                 : string.Concat(runes.Take(RejectionDetailCharacters - 1).Select(rune => rune.ToString())) + "…");
         }
-        catch (Exception exception) when (exception is JsonException or IOException or HttpRequestException)
+        catch (Exception exception) when (exception is JsonException or IOException or HttpRequestException or InvalidOperationException)
         {
-            // A truncated, non-JSON or unreadable body leaves the status alone; it is a diagnostic, never the failure.
+            // A truncated, non-JSON or unreadable body (an unpaired surrogate is an InvalidOperationException) leaves the
+            // status alone; it is a diagnostic, never the failure.
             return "";
         }
     }
