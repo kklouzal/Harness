@@ -46,18 +46,18 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
                     SELECT gen_random_uuid(),@owner,@conversation,@run,value,'Retained reasoning '||value
                     FROM generate_series(1,@rows) value;
                     INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
-                    VALUES(@goal,@owner,'Startup fixture','fixture','not_required');
+                    VALUES(@account,@owner,'Startup fixture','fixture','not_required');
                     INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,
                         conversation_kind,native_conversation_id,native_user_id,native_message_id,content,status)
-                    SELECT gen_random_uuid(),@owner,@goal,'startup-'||value,'message',
+                    SELECT gen_random_uuid(),@owner,@account,'startup-'||value,'message',
                         'group','room-'||(value%10),'user','native-'||value,'Retained source '||value,'ignored'
                     FROM generate_series(1,@rows) value;
                     INSERT INTO channel_outbox(id,owner_user_id,account_id,source_event_id,conversation_kind,
                         native_conversation_id,content)
-                    SELECT gen_random_uuid(),@owner,@goal,id,'group',native_conversation_id,'Retained delivery'
-                    FROM channel_inbound_events WHERE account_id=@goal;
+                    SELECT gen_random_uuid(),@owner,@account,id,'group',native_conversation_id,'Retained delivery'
+                    FROM channel_inbound_events WHERE account_id=@account;
                     ANALYZE agent_memories; ANALYZE reasoning_messages; ANALYZE channel_outbox;
-                    """, ("rows", rows));
+                    """, ("rows", rows), ("account", Guid.NewGuid()));
 
                 async Task RunBaselineAsync() => await (Task)baseline.Invoke(null, [fixture.Configuration, CancellationToken.None])!;
                 async Task RunCurrentAsync() => _ = await TestDatabase.InitializeAsync(fixture.Configuration);

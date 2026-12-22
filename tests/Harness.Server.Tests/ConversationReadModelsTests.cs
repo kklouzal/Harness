@@ -17,7 +17,7 @@ public sealed class ConversationReadModelsTests
     {
         var id = Guid.NewGuid(); var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var provider = Guid.NewGuid();
         object?[] row = [id, owner, conversation, "succeeded", Created, Created, null, "error",
-            31L, 7L, 38L, 12L, null, null, provider, "Provider", "model", null, "goal warning", "step_limit", false];
+            31L, 7L, 38L, 12L, null, null, provider, "Provider", "model", null, "step_limit", false];
         WithRow(Enumerable.Repeat<object?>("unused prefix", offset).Concat(row).ToArray(), reader =>
         {
             var result = global::RunResponse.Read(reader, offset);
@@ -31,11 +31,10 @@ public sealed class ConversationReadModelsTests
             Assert.Equal(12, result.CachedPromptTokens);
             Assert.Null(result.ProviderMetrics);
             Assert.Null(result.CacheWritePromptTokens);
-            Assert.Equal("goal warning", result.GoalLedgerError);
             Assert.Equal("step_limit", result.StopReason);
             Fields(result, "id", "ownerUserId", "conversationId", "status", "createdAt", "startedAt", "completedAt", "error",
                 "promptTokens", "completionTokens", "totalTokens", "cachedPromptTokens", "cacheWritePromptTokens", "providerMetrics",
-                "providerId", "providerName", "providerModel", "providerReasoningEffort", "goalLedgerError", "stopReason");
+                "providerId", "providerName", "providerModel", "providerReasoningEffort", "stopReason");
             Assert.False(result.Wake);
         });
         // The wake flag is the column after the run's own; it is written only for a turn Harness started.
@@ -58,7 +57,7 @@ public sealed class ConversationReadModelsTests
             """;
         JsonElement wire = default;
         WithRow([runId, owner, conversation, "running", Created, Created, null, null, null, null, null,
-            null, null, null, Guid.NewGuid(), "Provider", "model", null, null, null, false, pause], reader =>
+            null, null, null, Guid.NewGuid(), "Provider", "model", null, null, false, pause], reader =>
         {
             var run = global::RunResponse.Read(reader, settlement: settlement);
             wire = JsonSerializer.SerializeToElement(run, WebJson).GetProperty("providerWait");
@@ -78,7 +77,7 @@ public sealed class ConversationReadModelsTests
                 DerivedInputTokensPerSecond: 200, DerivedOutputTokensPerSecond: 20);
         var stored = ProviderTelemetryContract.SerializeMetrics(metrics);
         WithRow([Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "succeeded", Created, Created, Created,
-            null, 100000L, 90000L, 190000L, 50000L, null, stored, Guid.NewGuid(), "Provider", "model", null, null, null, false], reader =>
+            null, 100000L, 90000L, 190000L, 50000L, null, stored, Guid.NewGuid(), "Provider", "model", null, null, false], reader =>
         {
             var result = global::RunResponse.Read(reader);
             Assert.Equal(metrics, result.ProviderMetrics);

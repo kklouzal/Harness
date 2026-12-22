@@ -198,13 +198,13 @@ public sealed class HarnessReasoningReplayTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void GoalAndSkillCarriersUseTheirActualProviderRoleForReasoning(bool skill, bool systemRole)
+    public void GuidanceAndSkillCarriersUseTheirActualProviderRoleForReasoning(bool skill, bool systemRole)
     {
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.User("task"), HarnessMessage.Assistant("answer", reasoningContent: "prior reasoning"),
             skill ? HarnessMessage.SkillGuidance("procedure", new(Guid.NewGuid(), 1, Guid.NewGuid(), SystemRole: systemRole))
-                : HarnessMessage.GoalGuidance("advice", systemRole),
+                : HarnessMessage.Guidance("advice", systemRole),
             HarnessMessage.Assistant("next", reasoningContent: "new reasoning")
         };
         Assert.Equal(systemRole ? 0 : 2, HarnessReasoningReplay.LastUserBoundary(messages));

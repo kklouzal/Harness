@@ -285,7 +285,7 @@ public sealed class SkillLearningTests
     public void TypedInternalAppendIsExcludedWithoutRemovingUserSteeringOrBreakingUnicode()
     {
         const string content = "A😀BCinternalUSER";
-        GoalLedgerInputSpan[] spans = [new(4, 12, "internal_wake"), new(12, 16, "user_steering")];
+        MessageInputSpan[] spans = [new(4, 12, "internal_wake"), new(12, 16, "user_steering")];
         Assert.Equal("A😀BCUSER", SkillLearningStore.ExcludeInternalAppends(content, spans));
     }
 
@@ -510,7 +510,7 @@ public sealed class SkillLearningTests
         // TensorFold 0.6.1 decodes Qwen XML <parameter> text to JSON only for a single non-string
         // type; anyOf unions and nullable type lists arrive as raw strings Harness cannot accept.
         foreach (var function in new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction,
-            SkillLearningContract.ReviewFunction, PersistentGoalLedgerContract.SubmissionFunction, GoalProgressSummary.Function })
+            SkillLearningContract.ReviewFunction, SkillUsageReview.Function })
             foreach (var parameter in function.Parameters.GetProperty("properties").EnumerateObject())
                 Assert.True(parameter.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String,
                     $"{function.Name}.{parameter.Name} needs one top-level JSON type.");

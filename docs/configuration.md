@@ -6,7 +6,7 @@
 
 **Provider registry state** in PostgreSQL owns providers, role defaults and conversation selections after import. Complete legacy sections import once per owner; markers prevent restart from overwriting later edits. A section absent earlier can be imported later when complete. Use Settings/API to change an already imported record.
 
-**Runtime Settings and feature controls** also persist independently. A settings save supplies the required core fields and current revision, not an arbitrary JSON patch. Omitted or null optional control fields retain their saved values; they do not reset a saved goal mode to deployment defaults. Goal rollout uses the deployment mode until explicitly saved in Settings → Runtime; the saved mode then overrides it across the installation. Skills mode is a separate owner-scoped database setting, also available in Settings → Runtime. Never assume a mode or provider fallback from an older implementation plan.
+**Runtime Settings and feature controls** also persist independently. A settings save supplies the required core fields and current revision, not an arbitrary JSON patch. Omitted or null optional control fields retain their saved values. Skills mode is a separate owner-scoped database setting, also available in Settings → Runtime; it starts `disabled` and is changed through `/api/skills/settings`, not a fabricated `Skills__Mode` environment variable. The skill learner uses its explicit selected default and does not fall back to chat. Never assume a mode or provider fallback from an older implementation plan.
 
 ## Server keys and Compose overrides
 
@@ -69,20 +69,6 @@
 | `HttpsAutomation:PublicCaCertificatePath` | Kubernetes manifest only | absolute path to the projection containing only the public Harness CA certificate |
 | `HttpsAutomation:ExternalAddress` | Kubernetes manifest only | optional operator-facing DNS target shown in Settings |
 
-## Goal observation
-
-| Backend key | Compose override | Behavior |
-|---|---|---|
-| `GoalLedger:Mode` | `HARNESS_GOAL_LEDGER_MODE` | Fallback until a runtime mode is saved: backend default `disabled`; Compose default `shadow`. Accepts `disabled`, `shadow`, `active-canary`/`activecanary`, or `active`. |
-| `GoalLedger:ProviderType` | `HARNESS_GOAL_LEDGER_PROVIDER_TYPE` | Legacy import type: `llama.cpp`, `vllm`, or `tensorfold`; default `llama.cpp`. |
-| `GoalLedger:BaseUrl` | `HARNESS_GOAL_LEDGER_BASE_URL` | Legacy explicit observer endpoint import. |
-| `GoalLedger:Model` | `HARNESS_GOAL_LEDGER_MODEL` | Imported observer model, not the selected conversation model. |
-| `GoalLedger:RequestTimeoutSeconds` | `HARNESS_GOAL_LEDGER_TIMEOUT_SECONDS` | Import timeout, 1–900; URL, model and timeout must be supplied together. |
-| `GoalLedger:CanaryOwnerIds` | `HARNESS_GOAL_LEDGER_CANARY_OWNER_IDS` | Comma-separated nonempty UUIDs activated in canary mode. |
-| `GoalLedger:CanaryConversationIds` | `HARNESS_GOAL_LEDGER_CANARY_CONVERSATION_IDS` | Additional explicitly activated conversations in canary mode. |
-
-Shadow observation consumes provider resources but injects no goal guidance. The observer and skill learner each use their explicit selected default; neither silently falls back to chat. Skills starts `disabled` and is changed through `/api/skills/settings`, not a fabricated `Skills__Mode` environment variable.
-
 ## Durable Runtime Settings
 
 | API field | Initial value | Accepted range / meaning |
@@ -93,18 +79,16 @@ Shadow observation consumes provider resources but injects no goal guidance. The
 | `interactiveSessionLimit` | 3 | 1–8 per run; independent process-wide limits remain. |
 | `archiveSummaryTargetCharacters` | 4,096 | 512–32,768. |
 | `recentSummaryTargetCharacters` | 8,192 | 512–32,768 and at least the archive target. |
-| `goalLedgerMaxTokens` | 16,384 | 1–131,072; exact main-provider token target when supported. Native continuation without exact counting applies the same numeric limit as an explicitly labeled UTF-8 byte safety budget. The 25% spillover ceiling is 20,480 by default. See live goal-delivery units and limits. |
-| `goalLedgerMode` | Deployment mode until saved | `disabled`, `shadow`, `activeCanary`, or `active`. Persistent installation-wide override; canary IDs remain deployment-configured. |
-| `goalLedgerEnableThinking` | `false` | Request optional thinking for goal-ledger analysis when supported by the provider. |
-| `compactionEnableThinking` | `false` | Request optional thinking for conversation/tool summarization and goal-progress summarization when supported. |
-| `goalLedgerPromptCaching` | `true` | Reuse matching Goal Ledger prompt prefixes when the provider supports request-level control. |
-| `compactionPromptCaching` | `true` | Reuse matching conversation, tool-pair and goal-progress summary prefixes. |
+| `compactionEnableThinking` | `false` | Request optional thinking for conversation/tool summarization when supported. |
+| `compactionPromptCaching` | `true` | Reuse matching conversation and tool-pair summary prefixes. |
 | `memoryPromptCaching` | `true` | Reuse matching Memory Wiki curation and maintenance prefixes. |
 | `skillLearningPromptCaching` | `true` | Reuse matching skill-learning prompt prefixes. |
 | `deviceCaptureRetentionDays` | 7 | 1–365; how long device captures (`desktop_view`, `desktop_act`, `desktop_record` output) and their previews are kept ([media](media.md)). Settings → Runtime → Devices; a `PUT` that omits it keeps the stored value. |
+| `taskLedgerEnabled` | `true` | The [task ledger](coding.md#the-task-ledger) of coding conversations, from each conversation's next turn. Settings → Runtime → Task ledger; a `PUT` that omits it keeps the stored value. |
+| `taskLedgerMaximumContinuations` | 3 | 0–20; how many times in a row without progress a lead that stopped with parts left to go on with is sent on, which uses tokens without a message from the user. 0 never sends it on. Likewise optional in a `PUT`. |
 | `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
 
-The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Mode, thinking and prompt-prefix changes apply at new observation/provider-call boundaries; in-flight calls retain their admitted options. Enabling thinking can consume response capacity and increase latency. It does not bypass existing output/context limits. Returning goal mode to Shadow or Disabled stops new guidance; previously delivered guidance follows its existing context lifetime. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit. llama.cpp receives `cache_prompt` for prefix reuse. When `/props` advertises two or more slots, Harness also sends main conversations to slot 0 and background generation to slot 1; slot placement is independent of these reuse controls. A one-slot server cannot isolate those lanes. Engines with automatic global prefix caching, including vLLM and TensorFold, may not provide a request-level opt-out. TensorFold requires the [compatibility launcher and grammar dependencies](providers.md#tensorfold) for exact counting and schema-based background work; the launcher keeps the native server thinking budget at `0` while Harness selects each request's policy.
+The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Thinking and prompt-prefix changes apply at new provider-call boundaries; in-flight calls retain their admitted options. Enabling thinking can consume response capacity and increase latency. It does not bypass existing output/context limits. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit. llama.cpp receives `cache_prompt` for prefix reuse. When `/props` advertises two or more slots, Harness also sends main conversations to slot 0 and background generation to slot 1; slot placement is independent of these reuse controls. A one-slot server cannot isolate those lanes. Engines with automatic global prefix caching, including vLLM and TensorFold, may not provide a request-level opt-out. TensorFold requires the [compatibility launcher and grammar dependencies](providers.md#tensorfold) for exact counting and schema-based background work; the launcher keeps the native server thinking budget at `0` while Harness selects each request's policy.
 
 ## Provider roles
 
@@ -192,16 +176,10 @@ Do not put real provider tokens, channel key stores, connection strings, runtime
 
 A checked-in deployment describes desired values at its recorded point in history. Check the live service’s effective configuration separately; old incident logs or successful tests do not update a running model process.
 
-## Settings refresh and effective goal mode
-
-The nullable `goalLedgerMode` runtime override and the resolved `/api/goal-ledger/status` response are different
-values. A saved null override delegates to deployment/canary configuration; the browser does not infer its
-effective mode from null. After a successful save, the previous deployment-status display is cleared until a
-fresh status response is available. If that read fails, the saved settings remain acknowledged while effective
-status is unavailable rather than fabricated.
+## Settings refresh
 
 A newer runtime-settings load or write supersedes older pending reads. A delayed success or failure cannot
-replace the accepted settings, their revision, or their associated status. In-flight writes also prevent a
+replace the accepted settings or their revision. In-flight writes also prevent a
 same-tick duplicate save and a competing reload in the same application instance. Server revision checks and
 the actual subsequent-call activation policy remain unchanged.
 
@@ -221,6 +199,6 @@ the actual subsequent-call activation policy remain unchanged.
 
 ## Implementation reference
 
-[`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`GoalLedger.cs`](../src/Harness.Server/GoalLedger.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
+[`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)

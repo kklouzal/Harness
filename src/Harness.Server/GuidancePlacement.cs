@@ -1,6 +1,6 @@
-// Two independent guidance sources can use one source boundary. Ordering their
-// immutable insertion timestamps keeps re-projection from moving a later goal
-// notice ahead of an already delivered procedure (or vice versa).
+// Several guidance messages can use one source boundary. Ordering their immutable
+// insertion timestamps keeps re-projection from moving a later procedure ahead of
+// an already delivered one.
 internal static class GuidancePlacement
 {
     internal static DateTimeOffset NextTimestamp(IReadOnlyList<HarnessMessage> messages,
@@ -9,8 +9,7 @@ internal static class GuidancePlacement
         var latest = messages.Select(message => message.GuidanceCreatedAt).Concat(retained)
             .Where(value => value is not null).Select(value => value!.Value).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
         // PostgreSQL timestamps store microseconds. Use that precision before
-        // the first delivery so reloading cannot move a skill across a goal
-        // notice whose JSON timestamp retained finer .NET tick precision.
+        // the first delivery so reloading cannot change the order.
         var selected = now > latest ? now : latest.AddTicks(10);
         var ticks = selected.UtcTicks;
         var remainder = ticks % 10;
@@ -19,7 +18,7 @@ internal static class GuidancePlacement
 
     internal static void OrderAdjacent(List<HarnessMessage> messages)
     {
-        static bool Guidance(HarnessMessage message) => message.Kind is HarnessMessageKind.GoalGuidance or HarnessMessageKind.SkillGuidance;
+        static bool Guidance(HarnessMessage message) => message.Kind is HarnessMessageKind.Guidance or HarnessMessageKind.SkillGuidance;
         for (var start = 0; start < messages.Count; start++)
         {
             if (!Guidance(messages[start])) continue;

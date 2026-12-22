@@ -12,7 +12,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var skill = await f.Publish(SkillContractTests.Example);
         var original = f.Session("required-load");
-        var input = await original.SubmitAsync(await original.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        var input = await original.SubmitAsync(await original.PrepareAsync(f.Input, f.Token), f.Token);
         await original.AcceptAsync(f.Token);
         var expected = Assert.Single(input, message => message.Skill is not null).Content;
         var limited = new NpgsqlConnectionStringBuilder(f.ConnectionString)
@@ -24,13 +24,13 @@ public sealed partial class SkillEvidenceRegressionTests
         try
         {
             var failure = await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
-                session.PrepareAsync(f.Input, null, f.Token));
+                session.PrepareAsync(f.Input, f.Token));
             Assert.Contains("could not be loaded", failure.Message);
             Assert.NotNull(failure.InnerException);
             Assert.False(f.Token.IsCancellationRequested);
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM skill_context_deliveries WHERE scope_id=@scope", ("scope", f.Scope)));
             await occupied.CloseAsync();
-            var recovered = await session.PrepareAsync(f.Input, null, f.Token);
+            var recovered = await session.PrepareAsync(f.Input, f.Token);
             var retained = Assert.Single(recovered, message => message.Skill is not null);
             Assert.Equal(expected, retained.Content);
             Assert.Equal(skill.Id, retained.Skill!.SkillId);
@@ -50,7 +50,7 @@ public sealed partial class SkillEvidenceRegressionTests
         using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            f.Session("cancel-required-load").PrepareAsync(f.Input, "zebra archive", cancelled.Token));
+            f.Session("cancel-required-load").PrepareAsync(f.Input, cancelled.Token));
     }
 
     [PostgreSqlFact]
@@ -61,14 +61,15 @@ public sealed partial class SkillEvidenceRegressionTests
         var limited = new NpgsqlConnectionStringBuilder(f.ConnectionString)
         { MaxPoolSize = 1, Timeout = 30, ApplicationName = $"optional-skill-search-{Guid.NewGuid():N}" }.ConnectionString;
         var session = f.Session("loaded-search-failure", new SkillStore(limited));
-        var input = await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        var input = await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.AcceptAsync(f.Token);
+        var next = AddBoundary(input, await Boundary(f, 1), 1);
         await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         await occupied.OpenAsync(f.Token);
         try
         {
             var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() =>
-                session.PrepareAsync(input, "different telescope operation", f.Token));
+                session.PrepareAsync(next, f.Token, atBoundary: true));
             var retained = Assert.Single(failure.Messages, message => message.Skill is not null);
             Assert.Equal(skill.Id, retained.Skill!.SkillId);
             Assert.Equal(SkillContextSession.Render(skill), retained.Content);
@@ -88,7 +89,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var old = await f.Publish(SkillContractTests.Example);
         var session = NativeSession(f, "post-compaction-presence");
-        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.StartedAsync("post-compaction-thread", f.Token);
         Assert.Contains(new SkillRevisionIdentity(old.Id, old.Revision, old.ContentHash), session.KnownRevisions);
         await session.NativeCompactedAsync(f.Token);
@@ -96,7 +97,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var fresh = await f.Publish(AlternateArchiveProcedure());
         var tool = await Boundary(f, 1);
         var input = AddBoundary(f.Input, tool, 1);
-        var prepared = await session.PrepareAsync(input, null, f.Token, atBoundary: true, nativeInputOnly: true);
+        var prepared = await session.PrepareAsync(input, f.Token, atBoundary: true, nativeInputOnly: true);
         Assert.Equal(fresh.Id, Assert.Single(prepared, message => message.OptionalSkill).Skill!.SkillId);
         await session.SubmitAsync(prepared, f.Token);
         Assert.DoesNotContain(new SkillRevisionIdentity(fresh.Id, fresh.Revision, fresh.ContentHash), session.KnownRevisions);
@@ -111,7 +112,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var resumed = await SkillContextSession.CreateAsync(f.ConnectionString, f.Store, f.Claim, ProviderFor(f),
             f.Claim.AgentId, null, "zebra archive", f.Token, native: true,
             continuationId: "post-compaction-thread", continuationScope: "test-account");
-        Assert.DoesNotContain(await resumed.PrepareAsync(f.Input, null, f.Token, nativeInputOnly: true), message => message.Skill is not null);
+        Assert.DoesNotContain(await resumed.PrepareAsync(f.Input, f.Token, nativeInputOnly: true), message => message.Skill is not null);
         Assert.Equal(known, Assert.Single(resumed.KnownRevisions));
         await resumed.NativeCompactedAsync(f.Token);
         await resumed.AcceptAsync(f.Token); // no new transmitted body after this compaction
@@ -125,7 +126,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var skill = await f.Publish(SkillContractTests.Example);
         var session = NativeSession(f, "late-post-compaction-receipt");
-        var proposed = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+        var proposed = await session.PrepareAsync(f.Input, f.Token);
         await session.SubmitAsync(proposed, f.Token);
         // Compaction is observed after input submission but before local receipt
         // persistence. Event order must not resurrect proof of the old body.
@@ -143,7 +144,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await f.Publish(SkillContractTests.Example);
         var first = await Boundary(f, 1);
         var session = f.Session("unchanged-freshness-proof");
-        var proposal = await session.PrepareAsync(AddBoundary(f.Input, first, 1), null, f.Token, atBoundary: true);
+        var proposal = await session.PrepareAsync(AddBoundary(f.Input, first, 1), f.Token, atBoundary: true);
         Assert.True(await session.IsCurrentAsync(f.Token));
         await Boundary(f, 2);
         Assert.False(await session.IsCurrentAsync(f.Token));
@@ -170,16 +171,16 @@ public sealed partial class SkillEvidenceRegressionTests
             var executor = new BoundaryExecutor(async (_, request, token) =>
             {
                 invocations++;
-                Assert.NotNull(request.GoalGuidance);
+                Assert.NotNull(request.Guidance);
                 Assert.NotNull(request.OrderedToolCallback);
                 Assert.Contains(request.Messages, message => message.Skill?.SkillId == old.Id);
-                await request.GoalGuidance.Started("thread-skills", token);
-                await request.GoalGuidance.Compacted(token);
+                await request.Guidance.Started("thread-skills", token);
+                await request.Guidance.Compacted(token);
                 fresh = await f.Publish(AlternateArchiveProcedure());
                 var result = await request.OrderedToolCallback(new(new("inspect-new", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"), []), token);
                 Assert.True(result.Success);
                 request.UsageUpdatedCallback?.Invoke(new(1000, 10, 0, ContextTokens: 1000, ContextMaximumTokens: 65536));
-                var offer = await request.GoalGuidance.Prepare(token);
+                var offer = await request.Guidance.Prepare(token);
                 Assert.NotNull(offer);
                 Assert.Contains(fresh.Body, offer.Content);
                 Assert.DoesNotContain(old.Body, offer.Content);
@@ -194,7 +195,7 @@ public sealed partial class SkillEvidenceRegressionTests
                     Assert.Equal("already_available", item.GetProperty("delivery").GetString());
                     Assert.False(item.TryGetProperty("body", out var unusedBody));
                 }
-                Assert.Null(await request.GoalGuidance.Prepare(token));
+                Assert.Null(await request.Guidance.Prepare(token));
                 return Final(true);
             }, systemRole: false);
             await RunWorker.ExecuteClaimedRunAsync(f.ConnectionString, settings, f.Claim, executor, null,

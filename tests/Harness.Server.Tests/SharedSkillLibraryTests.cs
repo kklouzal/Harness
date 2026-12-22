@@ -124,11 +124,11 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var origin = await LibraryOrigin(f);
         var session = f.Session("shared-publication");
-        Assert.DoesNotContain(await session.PrepareAsync(f.Input, "zebra archive", f.Token), message => message.Skill is not null);
+        Assert.DoesNotContain(await session.PrepareAsync(f.Input, f.Token), message => message.Skill is not null);
         var skill = Assert.IsType<StoredSkill>(await PublishOrigin(f, origin));
         var boundary = await Boundary(f, 1);
         var input = AddBoundary(f.Input, boundary, 1);
-        var prepared = await session.PrepareAsync(input, null, f.Token, atBoundary: true);
+        var prepared = await session.PrepareAsync(input, f.Token, atBoundary: true);
         var added = Assert.Single(prepared, message => message.OptionalSkill);
         Assert.Equal(skill.Id, added.Skill!.SkillId);
         Assert.Equal(boundary, added.Skill.BoundaryToolId);
@@ -139,7 +139,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var retained = await SkillContextSession.LoadRetainedAsync(f.ConnectionString, f.Owner, f.Claim.AgentId, f.Scope, "shared-publication", f.Token);
         Assert.Equal(skill.Body, Assert.Single(retained).Skill.Body);
         Assert.Empty(await SkillContextSession.LoadRetainedAsync(f.ConnectionString, f.Owner, origin.Agent, f.Scope, "shared-publication", f.Token));
-        Assert.DoesNotContain(await session.PrepareAsync(prepared, null, f.Token, atBoundary: true), message => message.OptionalSkill);
+        Assert.DoesNotContain(await session.PrepareAsync(prepared, f.Token, atBoundary: true), message => message.OptionalSkill);
     }
 
     [PostgreSqlFact]
@@ -155,7 +155,7 @@ public sealed partial class SkillEvidenceRegressionTests
         Assert.Equal(skill.Body, payload.RootElement.GetProperty("skills")[0].GetProperty("body").GetString());
         var session = f.Session("shared-explicit");
         var input = AddBoundary(f.Input, tool, 1, SkillLookupTool.Name, result);
-        Assert.DoesNotContain(await session.PrepareAsync(input, "zebra archive", f.Token, atBoundary: true), message => message.Skill is not null);
+        Assert.DoesNotContain(await session.PrepareAsync(input, f.Token, atBoundary: true), message => message.Skill is not null);
         Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM skill_use_receipts WHERE skill_id=@id AND run_id=@run", ("id", skill.Id)));
     }
 
@@ -166,14 +166,14 @@ public sealed partial class SkillEvidenceRegressionTests
         var origin = await LibraryOrigin(f);
         var skill = Assert.IsType<StoredSkill>(await PublishOrigin(f, origin));
         var native = NativeSession(f, "shared-native");
-        await native.SubmitAsync(await native.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await native.SubmitAsync(await native.PrepareAsync(f.Input, f.Token), f.Token);
         await native.StartedAsync("shared-consumer-thread", f.Token);
         Assert.Equal(new SkillRevisionIdentity(skill.Id, skill.Revision, skill.ContentHash), Assert.Single(native.KnownRevisions));
         await native.NativeCompactedAsync(f.Token);
         Assert.Empty(native.KnownRevisions);
-        Assert.DoesNotContain(await native.PrepareAsync(f.Input, null, f.Token, nativeInputOnly: true), message => message.OptionalSkill);
+        Assert.DoesNotContain(await native.PrepareAsync(f.Input, f.Token, nativeInputOnly: true), message => message.OptionalSkill);
         var nextWindow = f.Session("after-adopted-compaction");
-        Assert.Single(await nextWindow.PrepareAsync(f.Input, "zebra archive", f.Token), message => message.OptionalSkill);
+        Assert.Single(await nextWindow.PrepareAsync(f.Input, f.Token), message => message.OptionalSkill);
         Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM skill_use_receipts WHERE skill_id=@id", ("id", skill.Id)));
     }
 
@@ -195,7 +195,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var origin = await LibraryOrigin(f); var other = await LibraryOrigin(f); var unrelated = await LibraryOrigin(f);
         var skill = Assert.IsType<StoredSkill>(await PublishOrigin(f, origin));
         var session = f.Session("shared-withdrawal");
-        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.AcceptAsync(f.Token);
         var lookup = await RunningSharedLookup(f, other.Agent, other.Conversation, other.Run);
         var claim = f.Claim with { Id = other.Run, AgentId = other.Agent, ConversationId = other.Conversation };

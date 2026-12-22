@@ -119,7 +119,7 @@ internal sealed class TensorFoldContextService(
         var payload = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, 1, enableThinking: options?.EnableThinking,
             jsonSchema: options?.JsonSchema, function: options?.Function,
-            thinkingControl: control, additionalFunction: options?.AdditionalFunction,
+            thinkingControl: control,
             thinkingTokenBudget: options?.ThinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
             thinkingProfile: profile, providerType: provider.Type, omitTokenIds: true);
         return await CountAsync(provider, payload, cancellationToken);
@@ -139,7 +139,7 @@ internal sealed class TensorFoldContextService(
             HarnessMessage.User("Current user message."),
             HarnessMessage.Assistant(null, [new HarnessToolCall("probe", ContextTools.StatusName, "{}")]),
             HarnessMessage.ToolResult("probe", "Completed probe tool."),
-            HarnessMessage.GoalGuidance(afterTools, systemRole: true)
+            HarnessMessage.Guidance(afterTools, systemRole: true)
         };
         var serialized = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             provider.Model, messages, false, 1, tools: tools, providerType: provider.Type,

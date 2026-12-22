@@ -77,7 +77,7 @@ internal static class SkillLearningContract
         "A tail marked utf8_replacement is a lossy text observation, not exact binary output or a valid binary-content identity. " +
         "Prior guidance and model reviews are not proof. Each evidence item is identified by a short handle in evidence[].Ref (e1, e2, ...); cite evidence only by copying those handles into evidenceRefs, never IDs found inside evidence Content, job IDs, tool_execution_id values, or related skill IDs. Submit your result by calling the one provided function exactly once, including for no candidate or missing evidence; do not answer in prose. No execution, browsing, or external source access is available.";
 
-    // What a routine or candidate is, as its author classifies it. Only the first four are skills (docs/goals-and-skills.md,
+    // What a routine or candidate is, as its author classifies it. Only the first four are skills (docs/skills.md,
     // "What is worth a skill"); the rest name the classes production learned and the owner retired.
     internal static readonly string[] RoutineKinds = ["troubleshooting_fix", "workaround", "technique", "multi_step_workflow",
         "single_tool_request", "project_specific_change", "answer_or_explanation", "conversation_or_persona", "agent_self_behaviour"];

@@ -146,7 +146,6 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null,
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
         OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
@@ -158,7 +157,6 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             provider.Model, messages, maxCompletionTokens, temperature, requestOptions,
             enableThinking, jsonSchema, function,
             control,
-            additionalFunction,
             thinkingTokenBudget,
             thinkingTokenBudgetFieldName, profile, provider.Type);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -198,7 +196,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
                 MaxDepth = 32
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
-                document.RootElement, providerLabel, function, additionalFunction,
+                document.RootElement, providerLabel, function,
                 normalizeMarkup: jsonSchema is null && provider.Type != ProviderTypes.TensorFold,
                 telemetryDialect: telemetryDialect);
         }
@@ -219,7 +217,7 @@ internal static class OpenAiNonStreamingCompletionParser
     // replies are data, and TensorFold returns clean text, so neither is rewritten.
     internal static HarnessTextCompletion Parse(
         JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null, bool normalizeMarkup = false,
+        bool normalizeMarkup = false,
         OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
     {
         HarnessTextUsage? usage = null;
@@ -260,8 +258,7 @@ internal static class OpenAiNonStreamingCompletionParser
             };
             if (function is not null)
             {
-                var call = ReadFunctionCall(message, function.Name, additionalFunction?.Name,
-                    normalizedFinishReason, providerLabel, usage);
+                var call = ReadFunctionCall(message, function.Name, normalizedFinishReason, providerLabel, usage);
                 return new(call?.ArgumentsJson ?? "", normalizedFinishReason, usage, call, metrics);
             }
 
@@ -293,7 +290,7 @@ internal static class OpenAiNonStreamingCompletionParser
     }
 
     private static HarnessToolCall? ReadFunctionCall(JsonElement message, string expectedName,
-        string? additionalName, HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
+        HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
     {
         ProviderFunctionSubmissionException Failure(string category) =>
             new(providerLabel, category, usage, finishReason, ReadReplayableCalls(message));
@@ -322,7 +319,7 @@ internal static class OpenAiNonStreamingCompletionParser
             || !TryGetUnique(call, "function", out var definition) || definition.ValueKind != JsonValueKind.Object
             || !TryGetUnique(definition, "name", out var name) || name.ValueKind != JsonValueKind.String)
             throw Failure("invalid_call");
-        if (name.GetString() != expectedName && (additionalName is null || name.GetString() != additionalName))
+        if (name.GetString() != expectedName)
             throw Failure("unexpected_call");
         if (!TryGetUnique(definition, "arguments", out var arguments)
             || arguments.ValueKind != JsonValueKind.String)

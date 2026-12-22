@@ -10,7 +10,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // Files-and-conversation rewinds (TranscriptVisibility): the admission-time mask, its
-// compaction/continuation/goal/autonomy effects, and every model-facing reader.
+// compaction/continuation/autonomy effects, and every model-facing reader.
 // Partial of the compaction suite to share its exact prompt-metrics plugin.
 public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 {
@@ -252,12 +252,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var f = await RewindHistory.CreateAsync("rewind-admission");
             try
             {
-                const string establishedLedger = "SELECT count(*) FROM goal_ledgers WHERE scope_id=@scope AND (initialized OR semantic_revision<>0)";
-                await f.ExecuteAsync("""
-                    INSERT INTO goal_ledgers(scope_id,semantic_revision,initialized) VALUES(@scope,7,TRUE)
-                    ON CONFLICT (scope_id) DO UPDATE SET semantic_revision=7, initialized=TRUE;
-                    """);
-                Assert.Equal(1L, await f.ScalarAsync(establishedLedger));
                 var before = await f.EpochsAsync();
                 var rewinds = new FakeRewinds(new(Guid.NewGuid(), f.R1, 2));
                 var outcome = await f.Admission(rewinds).AdmitAsync(f.Owner, f.Conversation, "NEW TURN after the rewind",
@@ -273,8 +267,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT transcript_hidden_by FROM messages WHERE id=@runless_visible"));
                 Assert.Equal(DBNull.Value, await f.ScalarAsync($"SELECT transcript_hidden_by FROM runs WHERE id='{outcome.RunId:D}'"));
                 Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT provider_continuation_id FROM execution_scopes WHERE id=@scope"));
-                // The established ledger is gone; the new turn's input may only mark a fresh one dirty.
-                Assert.Equal(0L, await f.ScalarAsync(establishedLedger));
                 var after = await f.EpochsAsync();
                 Assert.Equal(before.Evidence + 1, after.Evidence);
                 Assert.Equal(before.Autonomous + 1, after.Autonomous);
@@ -413,14 +405,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 AssertVisibleOnly(plugin.CompletionSources);
                 AssertVisibleOnly(counted);
 
-                // Goal-ledger observation evidence and source message.
-                var goals = await new GoalLedgerStore(f.Configuration).BeginAsync(f.Owner, f.Conversation, Guid.Empty, false, null,
-                    f.Token, executionScopeId: f.Scope);
-                Assert.StartsWith("R1 USER", goals.SourceUserContent, StringComparison.Ordinal);
-                Assert.NotEmpty(goals.Events);
-                AssertVisibleOnly(goals.Events.Select(item => item.Content));
-                await new GoalLedgerStore(f.Configuration).FailAsync(goals, f.Owner, f.Conversation, "Rewind reader fixture", f.Token);
-
                 // Memory recall over past messages (lexical recall and direct retrieval).
                 var memory = new MemoryStore(f.Configuration, registry, adapters);
                 Assert.Empty(await memory.SearchLexicalAsync(f.Owner, f.Agent, "HIDDEN", 20, f.Token));
@@ -532,7 +516,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 await f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2));
                 Assert.Equal((object?)expected ?? DBNull.Value,
                     await f.ScalarAsync("SELECT active_compaction_id FROM execution_scopes WHERE id=@scope"));
-                // The rolled-back context reset no longer bounds goal evidence.
+                // The rolled-back context reset no longer applies.
                 if (shape == "chained")
                     Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT context_reset_at FROM execution_scopes WHERE id=@scope"));
 

@@ -2,7 +2,7 @@ using System.Text.Json;
 using Npgsql;
 
 /// <summary>
-/// The post-run match pass (design section 3; docs/goals-and-skills.md "Outcomes and the post-run pass"): one
+/// The post-run match pass (design section 3; docs/skills.md "Outcomes and the post-run pass"): one
 /// deterministic pass in the existing storage sweep over runs finished since the owner's cursor. The procedure matcher
 /// (<see cref="SkillProcedure"/>) compares each run's tool calls with every Active and Learning skill and records, in
 /// <see cref="SkillOutcomeStore"/>: the triage of each delivered skill's use (clean, learnable → usage review, ignored),

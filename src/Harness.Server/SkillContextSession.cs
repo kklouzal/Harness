@@ -149,7 +149,7 @@ internal sealed partial class SkillContextSession
     }
 
     internal async Task<List<HarnessMessage>> PrepareAsync(IReadOnlyList<HarnessMessage> messages,
-        string? goalContext, CancellationToken token, bool atBoundary = false, bool systemRole = false,
+        CancellationToken token, bool atBoundary = false, bool systemRole = false,
         bool nativeInputOnly = false)
     {
         using var selectionDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -196,9 +196,7 @@ internal sealed partial class SkillContextSession
             attached = await store.AttachedForRunAsync(claim.OwnerUserId, claim.Id, selectionDeadline.Token);
             attachedIds.Clear();
             attachedIds.UnionWith(attached.Select(skill => skill.Id));
-            var operation = boundary.Goals is not null ? FocusQuery(boundary.Goals, atBoundary ? boundary.Operation : null)
-                : atBoundary ? boundary.Operation : goalContext;
-            var query = RetrievalQuery(atBoundary ? boundary.Task ?? taskQuery : taskQuery, operation);
+            var query = RetrievalQuery(atBoundary ? boundary.Task ?? taskQuery : taskQuery, atBoundary ? boundary.Operation : null);
             var active = boundary.Mode == SkillMode.Active && query.Length > 0;
             var changed = query != lastQuery || boundary.CatalogVersion != lastCatalogVersion || boundary.Mode != lastMode
                 || boundary.TaskHash != lastTaskHash;
@@ -278,16 +276,16 @@ internal sealed partial class SkillContextSession
     }
 
     // Keep the immediate request first, but reserve space for the current operation.
-    // A long initial request must not suppress all subsequent goal information.
-    internal static string RetrievalQuery(string task, string? goals)
+    // A long initial request must not suppress all subsequent operation information.
+    internal static string RetrievalQuery(string task, string? currentOperation)
     {
         var primary = SkillLookupTool.TaskQuery(task);
-        var operation = SkillLookupTool.TaskQuery(goals ?? "");
+        var operation = SkillLookupTool.TaskQuery(currentOperation ?? "");
         if (primary.Length == 0) return operation;
         if (operation.Length == 0 || operation == primary) return primary;
         const int maximum = SkillContract.MaximumQueryScalars;
-        var goalReserve = Math.Min(384, operation.EnumerateRunes().Count());
-        primary = string.Concat(primary.EnumerateRunes().Take(maximum - 1 - goalReserve)).TrimEnd();
+        var operationReserve = Math.Min(384, operation.EnumerateRunes().Count());
+        primary = string.Concat(primary.EnumerateRunes().Take(maximum - 1 - operationReserve)).TrimEnd();
         var remaining = maximum - 1 - primary.EnumerateRunes().Count();
         operation = string.Concat(operation.EnumerateRunes().Take(remaining)).TrimEnd();
         return primary + "\n" + operation;
@@ -423,7 +421,7 @@ internal sealed partial class SkillContextSession
         outgoingDispatch = [];
         if (messages.Any(message => message.OptionalSkill))
         {
-            // A changed placement withdraws every new body; a changed selection (mode, catalog, task, goal) only the
+            // A changed placement withdraws every new body; a changed selection (mode, catalog, task) only the
             // automatic ones: an attached skill belongs to the message, whatever the mode.
             var (placement, selection) = await FreshnessAsync(token);
             if (!placement) return messages.Where(message => !message.OptionalSkill).ToList();

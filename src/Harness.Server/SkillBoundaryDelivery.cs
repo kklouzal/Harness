@@ -66,21 +66,8 @@ internal sealed partial class SkillContextSession
         "native:" + Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         { compaction, provider.Id, provider.Type, provider.Model, provider.ConfigurationJson, accountScope, thread })));
 
-    // A focused deterministic descriptor, not a generative ranking step or a
-    // whole-ledger search query. Progress churn does not displace the operation.
-    internal static string FocusQuery(GoalLedger? goals, string? operation)
-    {
-        if (goals is null) return SkillLookupTool.TaskQuery(operation ?? "");
-        var selectedGoal = goals.Goals.FirstOrDefault(goal => goal.Id == goals.PrimaryGoalId)
-            ?? goals.Goals.FirstOrDefault(goal => goal.State == "active");
-        return SkillLookupTool.TaskQuery(string.Join("\n", new[]
-        {
-            selectedGoal?.Outcome, goals.Focus, operation
-        }.Where(value => !string.IsNullOrWhiteSpace(value))));
-    }
-
     private sealed record Boundary(SkillMode Mode, string CatalogVersion, long Epoch, bool Running,
-        Guid? UserId, Guid? MessageId, Guid? ToolId, GoalLedger? Goals, string? Operation, string? Task, string? TaskHash, long? GoalRevision)
+        Guid? UserId, Guid? MessageId, Guid? ToolId, string? Operation, string? Task, string? TaskHash)
     {
         internal Guid? Anchor => ToolId ?? MessageId;
     }
@@ -90,8 +77,7 @@ internal sealed partial class SkillContextSession
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT settings.mode,COALESCE(catalog.version,'0:0'),scope.evidence_epoch,run.status='running',
-                input.id,anchor.message_id,anchor.tool_id,latest.ledger::text,operation.description,input.task,input.hash,
-                CASE WHEN latest.ledger IS NOT NULL THEN goals.semantic_revision ELSE NULL END
+                input.id,anchor.message_id,anchor.tool_id,operation.description,input.task,input.hash
             FROM runs run JOIN execution_scopes scope ON scope.id=run.execution_scope_id
             JOIN conversations c ON c.id=run.conversation_id AND c.owner_user_id=run.owner_user_id
             LEFT JOIN user_skill_settings settings ON settings.owner_user_id=run.owner_user_id
@@ -103,13 +89,6 @@ internal sealed partial class SkillContextSession
                     string_agg(id::text || ':' || catalog_revision::text, ',' ORDER BY id),'UTF8')),'hex'),'0') AS version
                 FROM skills WHERE owner_user_id=run.owner_user_id AND status='active'
                     AND settings.mode='active') catalog ON TRUE
-            LEFT JOIN goal_ledgers goals ON goals.scope_id=scope.id
-            LEFT JOIN LATERAL (
-                SELECT ledger FROM conversation_goal_ledger_updates WHERE execution_scope_id=scope.id
-                  AND owner_user_id=@owner AND status='succeeded' AND evidence_version=scope.evidence_epoch
-                  AND goals.accepted_epoch=scope.evidence_epoch AND goals.dirty_generation=goals.observed_generation
-                  AND settings.mode='active' ORDER BY revision DESC LIMIT 1
-            ) latest ON TRUE
             LEFT JOIN LATERAL (SELECT id,
                     CASE WHEN char_length(content)<=768 THEN content ELSE left(content,256) || E'\n' || right(content,511) END AS task,
                     encode(sha256(convert_to(content,'UTF8')),'hex') AS hash
@@ -133,9 +112,8 @@ internal sealed partial class SkillContextSession
         var result = new Boundary(SkillStore.ParseMode(reader.IsDBNull(0) ? null : reader.GetString(0)), reader.GetString(1),
             reader.GetInt64(2), reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetGuid(4),
             reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetGuid(6),
-            reader.IsDBNull(7) ? null : GoalLedgerContract.ParseStored(reader.GetString(7)),
-            reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9),
-            reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetInt64(11));
+            reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9));
         return result;
     }
 
@@ -147,7 +125,7 @@ internal sealed partial class SkillContextSession
     }
 
     // Placement: the run, its evidence epoch and the boundary are unchanged. Selection: so are the mode, the active
-    // catalog, the task and the goal revision automatic selection used.
+    // catalog and the task automatic selection used.
     private async Task<(bool Placement, bool Selection)> FreshnessAsync(CancellationToken token)
     {
         if (selectionBoundary is not { } snapshot) return (true, true);
@@ -155,7 +133,7 @@ internal sealed partial class SkillContextSession
         // including when reading/disposal fails partway through the operation.
         var current = await ReadBoundaryAsync(token);
         return (current.Running && current.Epoch == snapshot.Epoch && current.Anchor == snapshot.Anchor,
-            current.Mode == SkillMode.Active && current.CatalogVersion == snapshot.CatalogVersion && current.TaskHash == snapshot.TaskHash && current.GoalRevision == snapshot.GoalRevision);
+            current.Mode == SkillMode.Active && current.CatalogVersion == snapshot.CatalogVersion && current.TaskHash == snapshot.TaskHash);
     }
 
     internal List<HarnessMessage> RestoreInput(IReadOnlyList<HarnessMessage> messages, bool nativeInputOnly = false)
@@ -294,8 +272,7 @@ internal sealed partial class SkillContextSession
         await command.ExecuteNonQueryAsync(token);
     }
 
-    // BeforeSend can reject the *combined* goal/skill offer before any provider
-    // write. Remove only this run's definitely unsent new audit rows, never an
+    // BeforeSend can reject the offer before any provider write. Remove only this run's definitely unsent new audit rows, never an
     // already acknowledged or potentially transmitted procedure.
     internal async Task AbandonPreparedAsync(CancellationToken token)
     {

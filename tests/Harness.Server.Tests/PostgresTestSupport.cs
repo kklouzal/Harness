@@ -59,12 +59,6 @@ internal static class PostgresTestSupport
         return (await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>())!;
     }
 
-    /// <summary>What ProviderMaintenanceWorker does on its next tick: a global provider change reaches each owner's goal ledgers.</summary>
-    internal static Task RunProviderMaintenanceAsync(IConfiguration configuration, CancellationToken cancellationToken) =>
-        new ProviderMaintenanceWorker(configuration,
-            new ProviderRetirementProcessor(configuration, new AssistantDeltaBroadcaster(), NullLogger<ProviderRetirementProcessor>.Instance),
-            new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance).RetryGoalsAsync(cancellationToken);
-
     /// <summary>Returns once that many backends wait for a lock the holder has, or for one of those waiting for it.</summary>
     internal static async Task WaitForLockWaitersAsync(string connectionString, int holder, int waiters, CancellationToken cancellationToken)
     {

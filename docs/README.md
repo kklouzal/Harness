@@ -15,7 +15,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Coding projects](coding.md) | Projects, per-conversation branches and worktrees, checkpoints, turn commits, rewinds, git tools, plan mode, and maintenance. |
 | [Language packs](language-packs.md) | Pack format, installation onto the tools volume, language servers in the owner's execution container, diagnostics deltas, navigation and reported formatting. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
-| [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
+| [Skill Library](skills.md) | Controls, your own skills, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
 | [GitHub upstream and pull requests](upstream.md) | Optional per-project GitHub upstream, write-only tokens, confined server-side network git, pull requests, fast-forward-only sync and clone. |
 | [MCP servers](mcp.md) | Remote MCP servers: registry, write-only credentials, the network guard, pinning and review, naming and schemas, per-conversation selection, run snapshots, execution, results and policies; prompts as slash commands and resources (tools and attachments). |

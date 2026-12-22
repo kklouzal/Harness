@@ -1,6 +1,5 @@
 internal enum HarnessReasoningWorkload
 {
-    GoalLedger,
     Compaction,
     // Dream reviews and the curator's semantic review.
     MemoryMaintenance,
@@ -11,11 +10,8 @@ internal enum HarnessReasoningWorkload
 internal static class ReasoningBudgetPolicy
 {
     private const int CompactionPercent = 8;
-    private const int GoalLedgerPercent = 4;
     private const int MinimumCompactionTokens = 2_048;
     private const int MaximumCompactionTokens = 12_288;
-    private const int MinimumGoalLedgerTokens = 1_024;
-    private const int MaximumGoalLedgerTokens = 8_192;
     // A safety cap, not a target. gemma4 drafts its answer early and then re-verifies it until any cap: at 16,384, 12 of
     // 13 Dream stage-1 replays and 251 of 307 production semantic
     // reviews ran to the cap. 8,192 kept Dream's quality, and no replayed
@@ -38,7 +34,7 @@ internal static class ReasoningBudgetPolicy
                 (MemoryMaintenancePercent, MinimumMemoryMaintenanceTokens, MaximumMemoryMaintenanceTokens),
             HarnessReasoningWorkload.MemoryCuration =>
                 (MemoryMaintenancePercent, MinimumMemoryMaintenanceTokens, MaximumMemoryCurationTokens),
-            _ => (GoalLedgerPercent, MinimumGoalLedgerTokens, MaximumGoalLedgerTokens)
+            _ => throw new ArgumentOutOfRangeException(nameof(workload))
         };
         return Math.Clamp((int)Math.Min(int.MaxValue, (long)contextMaximum * percent / 100), minimum, maximum);
     }

@@ -164,10 +164,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await voice.ToolAsync(superseded, WebSearchTool.Name, 1);
                 using var registration = voice.Cancellation.Register(superseded, CancellationToken.None);
                 var scope = await ScalarAsync<Guid>(voice.Cs, "SELECT execution_scope_id FROM runs WHERE id=@id", superseded);
-                await ExecuteAsync(voice.Cs, """
-                    INSERT INTO goal_ledgers(scope_id) VALUES (@id) ON CONFLICT DO NOTHING;
-                    UPDATE goal_ledgers SET focus='Plan the trip.', semantic_revision=7 WHERE scope_id=@id;
-                    """, scope);
                 var epochs = await ScalarAsync<string>(voice.Cs,
                     "SELECT evidence_epoch || ':' || autonomous_epoch FROM execution_scopes WHERE id=@id", scope);
                 // An owner note written while the turn generates is not part of that turn.
@@ -201,12 +197,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("succeeded", await ScalarAsync<string>(voice.Cs, "SELECT status FROM tool_executions WHERE run_id=@id", superseded));
                 Assert.False(await ScalarAsync<bool>(voice.Cs,
                     $"SELECT {TranscriptVisibility.MessageSql("m")} FROM messages m WHERE m.run_id=@id AND m.role='user'", superseded));
-                // Only that turn is hidden: the note, the goal ledger and the autonomous epoch stay; the
-                // evidence epoch advances.
+                // Only that turn is hidden: the note and the autonomous epoch stay; the evidence epoch advances.
                 Assert.True(await ScalarAsync<bool>(voice.Cs,
                     $"SELECT {TranscriptVisibility.MessageSql("m")} FROM messages m WHERE m.id=@id", note));
-                Assert.Equal("7:Plan the trip.", await ScalarAsync<string>(voice.Cs,
-                    "SELECT semantic_revision || ':' || focus FROM goal_ledgers WHERE scope_id=@id", scope));
                 var parts = epochs.Split(':');
                 Assert.Equal($"{long.Parse(parts[0]) + 1}:{parts[1]}", await ScalarAsync<string>(voice.Cs,
                     "SELECT evidence_epoch || ':' || autonomous_epoch FROM execution_scopes WHERE id=@id", scope));

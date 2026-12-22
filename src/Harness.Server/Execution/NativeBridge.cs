@@ -154,18 +154,17 @@ internal sealed record NativeWireToolCall(string CallId, string Name, string Arg
 internal sealed record NativeWireMessage(
     HarnessMessageKind Kind, string? Content, string? ToolCallId = null, IReadOnlyList<NativeWireToolCall>? ToolCalls = null,
     string? ReasoningContent = null, Guid? SourceMessageId = null, SkillGuidanceReference? Skill = null, bool OptionalSkill = false,
-    DateTimeOffset? GuidanceCreatedAt = null, Guid? GoalDeliveryId = null, bool GoalSystemRole = false, bool PendingGoalGuidance = false,
-    bool RuntimeStatusFrame = false, string? ImageDataUrl = null)
+    DateTimeOffset? GuidanceCreatedAt = null, bool SystemRole = false, bool RuntimeStatusFrame = false, string? ImageDataUrl = null)
 {
     internal static NativeWireMessage From(HarnessMessage message) => new(
         message.Kind, message.Content, message.ToolCallId,
         message.ToolCalls.Count == 0 ? null : message.ToolCalls.Select(NativeWireToolCall.From).ToArray(),
         message.ReasoningContent, message.SourceMessageId, message.Skill, message.OptionalSkill, message.GuidanceCreatedAt,
-        message.GoalDeliveryId, message.GoalSystemRole, message.PendingGoalGuidance, message.RuntimeStatusFrame, message.Image?.DataUrl);
+        message.SystemRole, message.RuntimeStatusFrame, message.Image?.DataUrl);
 
     internal HarnessMessage ToMessage() => HarnessMessage.Rehydrate(
         Kind, Content, ToolCallId, ToolCalls?.Select(call => call.ToCall()).ToArray() ?? [], ReasoningContent, SourceMessageId,
-        Skill, OptionalSkill, GuidanceCreatedAt, GoalDeliveryId, GoalSystemRole, PendingGoalGuidance, RuntimeStatusFrame,
+        Skill, OptionalSkill, GuidanceCreatedAt, SystemRole, RuntimeStatusFrame,
         ImageDataUrl is null ? null : new HarnessImageInput(ImageDataUrl));
 }
 
@@ -174,7 +173,7 @@ internal sealed record NativeWireTool(string Name, string Description, JsonEleme
 
 /// <summary>Which callbacks the server admitted for this turn. A callback it did not admit is refused, not ignored.</summary>
 internal sealed record NativeTurnCallbacks(
-    bool Tool, bool ToolStarted, bool Content, bool Reasoning, bool Subagent, bool Output, bool Composition, bool Usage, bool Steering, bool Goal);
+    bool Tool, bool ToolStarted, bool Content, bool Reasoning, bool Subagent, bool Output, bool Usage, bool Steering, bool Guidance);
 
 // Deliberately no working directory: the worker has no workspace and always uses its managed one (spec 9.2.2).
 internal sealed record NativeTurnStart(
@@ -200,16 +199,15 @@ internal static class NativeFrameTypes
     internal const string Reasoning = "reasoning";
     internal const string ToolStarted = "tool-started";
     internal const string Subagent = "subagent";
-    internal const string Composition = "composition";
     internal const string Usage = "usage";
     internal const string Output = "output";
     internal const string Tool = "tool";
     internal const string Cancel = "cancel";
-    internal const string GoalStarted = "goal-started";
-    internal const string GoalPrepare = "goal-prepare";
-    internal const string GoalBeforeSend = "goal-before-send";
-    internal const string GoalSettled = "goal-settled";
-    internal const string GoalCompacted = "goal-compacted";
+    internal const string GuidanceStarted = "guidance-started";
+    internal const string GuidancePrepare = "guidance-prepare";
+    internal const string GuidanceBeforeSend = "guidance-before-send";
+    internal const string GuidanceSettled = "guidance-settled";
+    internal const string GuidanceCompacted = "guidance-compacted";
     internal const string Steering = "steering";
     internal const string Heartbeat = "hb";
     internal const string Terminal = "terminal";

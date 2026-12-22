@@ -127,9 +127,9 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                 return Task.FromResult(new HarnessToolResult("receipt", true));
             },
             WorkingDirectory: "/workspaces/forbidden",
-            GoalGuidance: new(
+            Guidance: new(
                 (threadId, _) => { started.TrySetResult(threadId); return Task.CompletedTask; },
-                _ => { Interlocked.Increment(ref offered); return Task.FromResult<GoalGuidanceOffer?>(null); },
+                _ => { Interlocked.Increment(ref offered); return Task.FromResult<GuidanceOffer?>(null); },
                 _ => Task.CompletedTask)), Token);
 
         Assert.Equal("fixture-thread", await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Token));
@@ -376,7 +376,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     private static NativeTurnStart MinimalStart(ProviderConfig provider) => new(
         NativeProviderSnapshot.From(provider), [NativeWireMessage.From(HarnessMessage.User("Hello"))], provider.Model, null, null, null, null, null, null,
         HarnessToolChoice.Auto, HarnessPromptCaching.PreferReuse, false, HarnessProviderRequestLane.ForegroundConversation,
-        new(false, false, false, false, false, false, false, false, false, false));
+        new(false, false, false, false, false, false, false, false, false));
 
     private static ByteArrayContent Json<T>(T value)
     {
@@ -427,7 +427,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                     await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Content, Text: "late"));
                     break;
                 case "unadmitted":
-                    await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.GoalPrepare));
+                    await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.GuidancePrepare));
                     break;
                 case "oversized-frame":
                     await turn.WriteRawAsync("""{"seq":1,"type":"content","text":"x""");
@@ -681,7 +681,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var blocking = new BlockingStream();
         await using var session = new NativeTurnSession(blocking, Token, TimeSpan.FromHours(1));
         var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
-        var request = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(false, false, true, false, false, false, false, false, false, false) }, "/managed");
+        var request = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(false, false, true, false, false, false, false, false, false) }, "/managed");
         Assert.Equal("/managed", request.WorkingDirectory);
         var delta = request.ContentDeltaCallback!("x").AsTask();
         await blocking.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
@@ -742,7 +742,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var stream = new MemoryStream();
         var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
         var session = new NativeTurnSession(stream, Token, TimeSpan.FromHours(1));
-        _ = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(false, false, false, false, false, false, false, false, true, false) }, "/managed");
+        _ = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(false, false, false, false, false, false, false, true, false) }, "/managed");
         await session.CompleteAsync(Done.ToResult(), null);
 
         Assert.False(await session.SteerAsync(new(Guid.NewGuid(), "Too late."), Token));
@@ -848,14 +848,14 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         {
             var descriptor = catalog.GetDescriptor(kind);
             Assert.True(descriptor.TypeSupports(ProviderPurpose.Chat));
-            foreach (var purpose in new[] { ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
+            foreach (var purpose in new[] { ProviderPurpose.SkillLearning, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
                 ProviderPurpose.Embedding, ProviderPurpose.SpeechToText, ProviderPurpose.TextToSpeech, ProviderPurpose.ImageGeneration })
                 Assert.False(descriptor.TypeSupports(purpose));
             Assert.True(catalog.ResolveCapability<IProviderChatCapability>(kind).TurnExecutor.SupportsImageToolResults);
             Assert.False(catalog.ResolveCapability<IProviderChatCapability>(kind).TurnExecutor.SupportsVideoToolResults);
         }
-        Assert.True(catalog.ResolveCapability<IProviderChatCapability>(ProviderTypes.Codex).TurnExecutor.SupportsGoalGuidance);
-        Assert.False(catalog.ResolveCapability<IProviderChatCapability>(ProviderTypes.ClaudeCode).TurnExecutor.SupportsGoalGuidance);
+        Assert.True(catalog.ResolveCapability<IProviderChatCapability>(ProviderTypes.Codex).TurnExecutor.SupportsGuidance);
+        Assert.False(catalog.ResolveCapability<IProviderChatCapability>(ProviderTypes.ClaudeCode).TurnExecutor.SupportsGuidance);
         Assert.True(catalog.TryResolveCapability<IProviderRunSteeringCapability>(ProviderTypes.Codex, out _));
         Assert.False(catalog.TryResolveCapability<IProviderRunSteeringCapability>(ProviderTypes.ClaudeCode, out _));
     }

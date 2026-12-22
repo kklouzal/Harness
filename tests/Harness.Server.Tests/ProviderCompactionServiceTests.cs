@@ -68,7 +68,7 @@ public sealed class ProviderCompactionServiceTests
         var messages = ProviderCompactionService.BuildRecentConversationMessages(
             new RecentConversationSummarySource([
                 HarnessMessage.SkillGuidance("AUTOMATIC_MANUAL_SECRET"),
-                HarnessMessage.RuntimeInstruction("TRANSIENT_GOAL_ENVELOPE"),
+                HarnessMessage.RuntimeInstruction("TRANSIENT_RUNTIME_ENVELOPE"),
                 HarnessMessage.User("User explicitly quoted guidance: preserve this quotation."),
                 HarnessMessage.Assistant(null,
                 [new HarnessToolCall("skills", SkillLookupTool.Name, "{}"), new HarnessToolCall("exec", "exec", "{}")]),
@@ -78,7 +78,7 @@ public sealed class ProviderCompactionServiceTests
         var content = messages[1].Content!;
         Assert.DoesNotContain("LOOKUP_MANUAL_SECRET", content);
         Assert.DoesNotContain("AUTOMATIC_MANUAL_SECRET", content);
-        Assert.DoesNotContain("TRANSIENT_GOAL_ENVELOPE", content);
+        Assert.DoesNotContain("TRANSIENT_RUNTIME_ENVELOPE", content);
         Assert.Contains("User explicitly quoted guidance: preserve this quotation.", content);
         Assert.Contains("Compiler failed: missing assembly", content);
         Assert.Contains("TOOL RESULT FOR: skills", content);

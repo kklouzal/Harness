@@ -318,16 +318,6 @@ public sealed class RunWorkerFailureTextTests
         Assert.Equal("Run failed unexpectedly.", failure);
     }
 
-    [Fact]
-    public void GoalLedgerAdmissionFailuresRemainActionable()
-    {
-        var failure = RunWorker.FailureText(new GoalLedgerUnavailableException(
-            "Goal-ledger observation failed at a required conversation boundary."));
-
-        Assert.Equal(
-            "Goal-ledger observation failed at a required conversation boundary.", failure);
-    }
-
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));

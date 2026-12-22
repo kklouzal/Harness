@@ -155,7 +155,7 @@ internal static class ProviderDeletion
     }
 
     // FOR UPDATE, unlike the owner's other writers (FOR NO KEY UPDATE): ActiveWorkSql must also see work registered under
-    // the owner's key share alone (goal and skill-learning calls, claims, foreign-key inserts), so it waits for those to commit.
+    // the owner's key share alone (skill-learning calls, claims, foreign-key inserts), so it waits for those to commit.
     internal static async Task LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
@@ -258,11 +258,6 @@ internal static class ProviderDeletion
             INNER JOIN skill_learning_jobs job ON job.id=call.job_id
             INNER JOIN execution_scopes scope ON scope.id=job.scope_id
             WHERE scope.owner_user_id=@owner AND call.provider_id=@id AND call.status='started')
-        OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.owner_user_id=@owner
-            AND gl.status='pending' AND (gl.provider_id=@id OR EXISTS (
-                SELECT 1 FROM conversations c WHERE c.id=gl.conversation_id AND c.provider_id=@id)
-                OR EXISTS(SELECT 1 FROM jsonb_array_elements(gl.summary_requests) summary
-                    WHERE summary->>'state'='running' AND summary->>'providerId'=@id::text)))
         """;
 
     private static async Task<ProviderDeletionPreview?> ReadPersonalPreviewAsync(
@@ -323,7 +318,6 @@ internal static class ProviderDeletion
                 SELECT p.name,
                     array_remove(ARRAY[
                         CASE WHEN d.default_chat_provider_id=p.id THEN 'Chat' END,
-                        CASE WHEN d.default_goal_ledger_provider_id=p.id THEN 'Goal ledger' END,
                         CASE WHEN d.default_skill_learning_provider_id=p.id THEN 'Skill learning' END,
                         CASE WHEN d.default_compaction_provider_id=p.id THEN 'Compaction' END,
                         CASE WHEN d.default_memory_curator_provider_id=p.id THEN 'Memory curator' END,
@@ -399,7 +393,7 @@ internal static class ProviderDeletion
             await instance.ExecuteScalarAsync(cancellationToken);
         await using (var defaults = new NpgsqlCommand("""
             SELECT EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id IS NULL AND @id IN (
-                d.default_chat_provider_id, d.default_goal_ledger_provider_id, d.default_skill_learning_provider_id,
+                d.default_chat_provider_id, d.default_skill_learning_provider_id,
                 d.default_compaction_provider_id, d.default_memory_curator_provider_id, d.default_embedding_provider_id,
                 d.default_speech_to_text_provider_id, d.default_text_to_speech_provider_id, d.default_image_generation_provider_id,
                 d.default_music_generation_provider_id, d.default_sound_effect_generation_provider_id,
@@ -601,16 +595,14 @@ internal sealed class ProviderRetirementProcessor(
 }
 
 /// <summary>
-/// The durable half of a global provider change: finishes fenced removals and retries affected goal ledgers, one owner's
-/// transaction at a time and resumable from the request's cursor (spec 8.3, 9.4). An idle pass costs one read per table.
+/// The durable half of a global provider change: finishes fenced removals, one owner's transaction at a time and
+/// resumable from the retirement's cursor (spec 8.3, 9.4). An idle pass costs one read.
 /// </summary>
 internal sealed class ProviderMaintenanceWorker(
-    IConfiguration configuration, ProviderRetirementProcessor retirements, DatabaseInitializationReadiness readiness,
-    ILogger<ProviderMaintenanceWorker> logger, GoalLedgerWakeSignal? goalWake = null) : BackgroundService
+    ProviderRetirementProcessor retirements, DatabaseInitializationReadiness readiness,
+    ILogger<ProviderMaintenanceWorker> logger) : BackgroundService
 {
     internal static readonly TimeSpan Interval = TimeSpan.FromSeconds(15);
-    internal const int OwnersPerPass = 25;
-    private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -631,48 +623,5 @@ internal sealed class ProviderMaintenanceWorker(
     {
         foreach (var provider in await retirements.PendingAsync(cancellationToken))
             await retirements.ProcessAsync(provider, cancellationToken);
-        await RetryGoalsAsync(cancellationToken);
-    }
-
-    /// <summary>Takes up to <see cref="OwnersPerPass"/> active owners from each request; only their work starts anything.</summary>
-    internal async Task RetryGoalsAsync(CancellationToken cancellationToken)
-    {
-        var requests = new List<(Guid Id, Guid? Provider, Guid? Cursor, DateTime Requested)>();
-        await using (var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken))
-        {
-            await using var command = new NpgsqlCommand("SELECT id, provider_id, owner_cursor, requested_at FROM provider_maintenance_requests ORDER BY requested_at, id", connection);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                requests.Add((reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                    reader.GetDateTime(3)));
-        }
-        if (requests.Count == 0) return;
-        var owners = await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
-        foreach (var (id, provider, cursor, requested) in requests)
-        {
-            var page = owners.Where(owner => cursor is null || owner.CompareTo(cursor.Value) > 0).Take(OwnersPerPass).ToArray();
-            foreach (var owner in page)
-            {
-                bool retried;
-                await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken))
-                {
-                    await using var retry = new NpgsqlCommand("SELECT harness_retry_goal_configuration_for_owner(@owner, @provider)", ownerDb.Connection);
-                    retry.Parameters.AddWithValue("owner", owner);
-                    retry.Parameters.Add(new NpgsqlParameter("provider", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)provider ?? DBNull.Value });
-                    retried = await retry.ExecuteScalarAsync(cancellationToken) is > 0;
-                }
-                // After the scope's commit: re-armed evidence is new goal work.
-                if (retried) goalWake?.Signal();
-            }
-            await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-            // A newer change renews the request (its time, from the first owner again), which must then survive this page.
-            await using var settle = new NpgsqlCommand(page.Length < OwnersPerPass
-                ? "DELETE FROM provider_maintenance_requests WHERE id=@id AND requested_at=@requested"
-                : "UPDATE provider_maintenance_requests SET owner_cursor=@next WHERE id=@id AND requested_at=@requested", connection);
-            settle.Parameters.AddWithValue("id", id);
-            settle.Parameters.AddWithValue("requested", requested);
-            if (page.Length >= OwnersPerPass) settle.Parameters.AddWithValue("next", page[^1]);
-            await settle.ExecuteNonQueryAsync(cancellationToken);
-        }
     }
 }

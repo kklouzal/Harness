@@ -1,7 +1,6 @@
 internal enum BackgroundProviderWorkload
 {
     SkillLearning,
-    GoalLedger,
     MemoryCuration,
     MemoryMaintenance,
     ActiveMemoryCalibration,
@@ -11,7 +10,7 @@ internal enum BackgroundProviderWorkload
 // Decides whether discretionary background work may dispatch to its provider now.
 // Only TensorFold reports load (TensorFoldServerStats.BusyReason); any other provider,
 // a server without statistics, or unknown load admits. Foreground runs and work a
-// run or user is waiting for (in-run compaction and observation, manual compaction,
+// run or user is waiting for (in-run compaction, manual compaction,
 // subagent turns) never ask, so this can only delay autonomous background jobs.
 //
 // Deferral is bounded per (server, workload), where the server is the stats

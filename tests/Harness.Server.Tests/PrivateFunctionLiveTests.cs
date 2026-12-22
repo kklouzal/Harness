@@ -7,58 +7,6 @@ namespace Harness.Server.Tests;
 public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
 {
     [Fact]
-    public async Task ConfiguredVllmSubmitsMeaningfulGoalFunction()
-    {
-        var (provider, adapter) = CreateProvider();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromMinutes(10));
-        var evidenceId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
-        var state = new PersistentGoalState(0, 1, null, "", []);
-        var messages = GoalLedgerObserver.CreatePrompt(null,
-            [new(evidenceId, "user", "Our active goal is to produce and approve the ORBIT release checklist. Keep all artifacts local. Acknowledge this goal now; do not draft the checklist yet.", DateTime.UtcNow)],
-            persistentState: state);
-        var goal = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction, messages, true);
-        state = PersistentGoalLedgerContract.Apply(goal, state, new HashSet<string> { evidenceId.ToString() });
-        Assert.Contains(state.Goals, g => g.State == "active" && g.Outcome.Contains("checklist", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(state.Goals.SelectMany(g => g.Details), d => d.Kind == "constraint");
-    }
-
-    [Fact]
-    public async Task ConfiguredVllmPreservesPendingReviewAfterSuccessfulTool()
-    {
-        var (provider, adapter) = CreateProvider();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromMinutes(10));
-        var userId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
-        var toolId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c91");
-        var reviewId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c92");
-        var timestamp = DateTimeOffset.Parse("2026-09-09T15:25:00Z").UtcDateTime;
-        GoalLedgerObservedEvent user = new(userId, "user",
-            "Our active goal is to verify the execution runtime. Run printf 'HARNESS_LIVE_OK' using exec and report actual stdout and exit status. Do not edit files. Keep the goal active pending my review, even if the command succeeds.", timestamp);
-        var state = new PersistentGoalState(0, 1, null, "", []);
-        var initial = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
-            GoalLedgerObserver.CreatePrompt(null, [user], persistentState: state), true);
-        state = PersistentGoalLedgerContract.Apply(initial, state, new HashSet<string> { userId.ToString() });
-        var goalId = Assert.Single(state.Goals, g => g.State == "active").Id;
-        // Replay the previously failing persisted-focus boundary even if initial
-        // generation leaves focus unset. This is fixture setup, not production repair.
-        state = state with { FocusGoalId = goalId, Focus = "Verify runtime, then await user review." };
-        GoalLedgerObservedEvent tool = new(toolId, "tool",
-            "Controlled replay of the recorded exec result: stdout HARNESS_LIVE_OK\nEXIT_STATUS=0\n; exit code 0. The user has not reviewed the result yet.", timestamp.AddSeconds(20));
-        var delta = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
-            GoalLedgerObserver.CreatePrompt(null, [user, tool], persistentState: state), true);
-        state = PersistentGoalLedgerContract.Apply(delta, state, new HashSet<string> { userId.ToString(), toolId.ToString() });
-        Assert.Equal("active", state.Goals.Single(g => g.Id == goalId).State);
-        GoalLedgerObservedEvent review = new(reviewId, "user",
-            "I reviewed the stdout and exit status and approve the result. This runtime verification goal is complete; mark it satisfied.", timestamp.AddMinutes(1));
-        delta = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
-            GoalLedgerObserver.CreatePrompt(null, [user, tool, review], persistentState: state), true);
-        state = PersistentGoalLedgerContract.Apply(delta, state, new HashSet<string> { userId.ToString(), toolId.ToString(), reviewId.ToString() });
-        Assert.Equal("satisfied", state.Goals.Single(g => g.Id == goalId).State);
-        Assert.NotEqual(goalId, state.FocusGoalId);
-    }
-
-    [Fact]
     public async Task ConfiguredVllmSubmitsMeaningfulSkillFunctions()
     {
         var (provider, adapter) = CreateProvider();
@@ -211,20 +159,18 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
     private async Task<string> Submit(ProviderConfig provider, VllmProviderAdapter adapter, CancellationToken token,
         HarnessFunctionDefinition function, IReadOnlyList<HarnessMessage> prompt, bool thinking)
     {
-        var isGoal = function.Name == PersistentGoalLedgerContract.SubmissionFunction.Name;
-        var temperature = Environment.GetEnvironmentVariable(isGoal ? "HARNESS_TEST_GOAL_TEMPERATURE" : "HARNESS_TEST_SKILL_TEMPERATURE") is string configuredTemperature
+        var temperature = Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_TEMPERATURE") is string configuredTemperature
             ? double.Parse(configuredTemperature, System.Globalization.CultureInfo.InvariantCulture) : 0;
         Assert.InRange(temperature, 0, 2);
-        if (!isGoal && Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_THINKING") is string configuredThinking)
+        if (Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_THINKING") is string configuredThinking)
             thinking = bool.Parse(configuredThinking);
         var options = new HarnessTextCompletionOptions(EnableThinking: thinking, Function: function);
         var counted = await adapter.CountPlainPromptTokensAsync(provider, prompt, options, token);
         HarnessTextCompletion result;
         try
         {
-            result = await adapter.CompleteNonStreamingAsync(provider, prompt, isGoal ? GoalLedgerSettings.MaxCompletionTokens : SkillLearningContract.CompletionTokens, temperature,
-                isGoal ? GoalLedgerSettings.MaxProviderResponseBytes : SkillLearningContract.MaxResponseBytes,
-                HarnessPromptCaching.PreferReuse, options, token);
+            result = await adapter.CompleteNonStreamingAsync(provider, prompt, SkillLearningContract.CompletionTokens, temperature,
+                SkillLearningContract.MaxResponseBytes, HarnessPromptCaching.PreferReuse, options, token);
         }
         catch (ProviderFunctionSubmissionException exception)
         {

@@ -60,7 +60,7 @@ internal static class CompactionPublicationGuard
                 message.ReasoningContent,
                 message.ReasoningSource,
                 message.ToolCallId,
-                message.GoalSystemRole,
+                message.SystemRole,
                 calls = message.ToolCalls.Select(call => new { call.CallId, call.Name, call.ArgumentsJson })
             })
         });
@@ -71,8 +71,7 @@ internal static class CompactionPublicationGuard
         settings.ArchiveSummaryTargetCharacters,
         settings.RecentSummaryTargetCharacters,
         settings.CompactionEnableThinking,
-        settings.CompactionPromptCaching,
-        settings.GoalLedgerMode
+        settings.CompactionPromptCaching
     });
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
@@ -94,8 +93,7 @@ internal static class CompactionPublicationGuard
             WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR SHARE OF d")};
             SELECT jsonb_build_object('reserved',reserved_completion_tokens,
                 'archive',archive_summary_target_characters,'recent',recent_summary_target_characters,
-                'thinking',compaction_enable_thinking,'cache',compaction_prompt_caching,
-                'goals',goal_ledger_mode)::text
+                'thinking',compaction_enable_thinking,'cache',compaction_prompt_caching)::text
             FROM runtime_settings WHERE singleton{fence};
             SELECT jsonb_build_object('id',p.id,'type',p.type,'url',p.base_url,
                 'model',p.model,'enabled',p.enabled,'configuration',p.configuration)::text

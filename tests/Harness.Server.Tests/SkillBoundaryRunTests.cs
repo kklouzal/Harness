@@ -6,13 +6,13 @@ namespace Harness.Server.Tests;
 public sealed partial class SkillEvidenceRegressionTests
 {
     [PostgreSqlFact]
-    public Task DeferredSkillOnlyBoundaryWithoutGoalsPreservesTheOriginalPromptPrefix() => BoundaryRun(false, "accepted");
+    public Task DeferredSkillOnlyBoundaryPreservesTheOriginalPromptPrefix() => BoundaryRun(false, "accepted");
 
     [PostgreSqlFact]
     public Task DeferredSystemRoleSkillOnlyBoundaryUsesTheSameCountingAndGenerationMessages() => BoundaryRun(false, "system");
 
     [PostgreSqlFact]
-    public Task NativeSkillOnlyBoundaryDeliversWithoutGoalObservationOrAnotherUserTurn() => BoundaryRun(true, "accepted");
+    public Task NativeSkillOnlyBoundaryDeliversWithoutAnotherUserTurn() => BoundaryRun(true, "accepted");
 
     [PostgreSqlFact]
     public Task NativeExplicitLookupSuppressesTheCorrespondingAutomaticProcedure() => BoundaryRun(true, "lookup");
@@ -50,8 +50,8 @@ public sealed partial class SkillEvidenceRegressionTests
                     initialWire = serialized.RootElement.GetProperty("messages").EnumerateArray().Select(item => item.GetRawText()).ToArray();
                     if (native)
                     {
-                        Assert.NotNull(request.GoalGuidance); // intentionally no goal observer/session
-                        await request.GoalGuidance.Started("thread-skills", token);
+                        Assert.NotNull(request.Guidance);
+                        await request.Guidance.Started("thread-skills", token);
                     }
                     published = await f.Publish(SkillContractTests.Example);
                     if (!native)
@@ -75,17 +75,16 @@ public sealed partial class SkillEvidenceRegressionTests
                     }
                     if (scenario != "capacity")
                         request.UsageUpdatedCallback?.Invoke(new(1000, 10, 0, ContextTokens: 1000, ContextMaximumTokens: 65536));
-                    var offer = await request.GoalGuidance!.Prepare(token);
+                    var offer = await request.Guidance!.Prepare(token);
                     if (scenario is "lookup" or "question" or "capacity") Assert.Null(offer);
                     else
                     {
                         Assert.NotNull(offer);
                         offers++;
                         Assert.Contains(published.Body, offer.Content);
-                        Assert.DoesNotContain("[Harness goal", offer.Content);
                         Assert.True(await offer.BeforeSend(token));
                         await offer.Settled(scenario != "uncertain", token);
-                        Assert.Null(await request.GoalGuidance.Prepare(token));
+                        Assert.Null(await request.Guidance.Prepare(token));
                     }
                     return Final(native);
                 }
@@ -114,7 +113,6 @@ public sealed partial class SkillEvidenceRegressionTests
                 skillStore: f.Store);
             Assert.Equal(native ? 1 : 2, rounds);
             Assert.Equal(native && (scenario is "accepted" or "uncertain") ? 1 : 0, offers);
-            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversation_goal_ledger_updates WHERE conversation_id=@conversation"));
             var uses = await f.Scalar("SELECT count(*) FROM skill_use_receipts WHERE skill_id=@skill", ("skill", published!.Id));
             Assert.Equal(scenario is "uncertain" or "question" or "capacity" ? 0L : 1L, uses);
             Assert.Equal("succeeded", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
@@ -134,7 +132,7 @@ public sealed partial class SkillEvidenceRegressionTests
         IProviderTurnExecutor, IProviderPromptMetricsCapability, IProviderNativeContinuationCapability, IProviderRuntimeSystemMessageCapability
     {
         public string ProviderType => ProviderTypes.Vllm;
-        public bool SupportsGoalGuidance => true;
+        public bool SupportsGuidance => true;
         public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request, CancellationToken token) => execute(provider, request, token);
         public Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken token) => Task.FromResult("test-account");
         public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken token) => Task.FromResult(systemRole);

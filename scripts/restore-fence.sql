@@ -62,9 +62,6 @@ WHERE status IN ('queued', 'running');
 UPDATE conversation_compactions SET status = 'failed', completed_at = clock_timestamp(),
         error = 'This database was restored from a backup; verbatim context was retained.'
 WHERE status = 'pending';
-UPDATE conversation_goal_ledger_updates SET status = 'failed', completed_at = clock_timestamp(),
-        error = 'This database was restored from a backup.'
-WHERE status = 'pending';
 -- Pending wakes and provider continuations belong to the autonomous epoch this ends.
 UPDATE execution_scopes SET autonomous_epoch = autonomous_epoch + 1,
         provider_continuation_id = NULL, provider_continuation_fingerprint = NULL;

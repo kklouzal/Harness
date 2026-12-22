@@ -16,11 +16,21 @@ public sealed partial class SkillEvidenceRegressionTests
     private static (Guid Id, int Revision)[] Supplied(IEnumerable<HarnessMessage> messages) =>
         [.. messages.Where(message => message.Skill is not null).Select(message => (message.Skill!.SkillId, message.Skill.Revision))];
 
-    private static async Task<List<HarnessMessage>> DeliverAsync(Fixture f, SkillContextSession session, string need)
+    private static async Task<List<HarnessMessage>> DeliverAsync(Fixture f, SkillContextSession session,
+        IReadOnlyList<HarnessMessage> input, bool atBoundary = false)
     {
-        var sent = await session.SubmitAsync(await session.PrepareAsync(f.Input, need, f.Token), f.Token);
+        var sent = await session.SubmitAsync(await session.PrepareAsync(input, f.Token, atBoundary), f.Token);
         await session.AcceptAsync(f.Token);
         return sent;
+    }
+
+    // The run's next operation needs something else; everything before it stays.
+    private static async Task<List<HarnessMessage>> NeedAsync(Fixture f, SkillContextSession session,
+        List<HarnessMessage> input, string need)
+    {
+        var sequence = input.Count;
+        input.AddRange(AddBoundary([], await Boundary(f, sequence, "web_search", command: need), sequence, "web_search"));
+        return await DeliverAsync(f, session, input, atBoundary: true);
     }
 
     // A window that received revision 1 keeps exactly that text after the skill is refined (in the same session and
@@ -33,7 +43,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var first = await f.Publish(SkillContractTests.Example);
         var session = f.Session("window-before");
-        var sent = await DeliverAsync(f, session, "zebra archive");
+        var sent = await DeliverAsync(f, session, f.Input);
         Assert.Equal([(first.Id, 1)], Supplied(sent));
 
         StoredSkill second;
@@ -48,12 +58,12 @@ public sealed partial class SkillEvidenceRegressionTests
 
         foreach (var sameWindow in new[] { session, f.Session("window-before") })
         {
-            var kept = await DeliverAsync(f, sameWindow, "zebra archive");
+            var kept = await DeliverAsync(f, sameWindow, f.Input);
             Assert.Equal([(first.Id, 1)], Supplied(kept));
             Assert.Equal(SkillContextSession.Render(first), Assert.Single(kept, message => message.Skill is not null).Content);
         }
 
-        var rebuilt = await DeliverAsync(f, f.Session("window-after"), "zebra archive");
+        var rebuilt = await DeliverAsync(f, f.Session("window-after"), f.Input);
         Assert.Equal([(first.Id, 2)], Supplied(rebuilt));
         Assert.Equal(SkillContextSession.Render(second), Assert.Single(rebuilt, message => message.Skill is not null).Content);
         Assert.Equal("window-after:2", await f.Scalar(
@@ -67,7 +77,7 @@ public sealed partial class SkillEvidenceRegressionTests
     {
         await using var f = await Fixture.Create();
         var skill = await f.Publish(SkillContractTests.Example);
-        Assert.Equal([(skill.Id, 1)], Supplied(await DeliverAsync(f, f.Session("deleted"), "zebra archive")));
+        Assert.Equal([(skill.Id, 1)], Supplied(await DeliverAsync(f, f.Session("deleted"), f.Input)));
         await f.Execute("DELETE FROM skills WHERE id=@skill", ("skill", skill.Id));
         Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
         Assert.Equal(SkillStore.DeletedSkillStopReason("Validate a zebra archive"), await f.Scalar("SELECT error FROM runs WHERE id=@run"));
@@ -93,16 +103,17 @@ public sealed partial class SkillEvidenceRegressionTests
         Assert.True(three + Bytes(small) <= SkillContextSession.MaximumAutomaticBytes);
 
         var session = f.Session("byte-budget");
+        List<HarnessMessage> input = [.. f.Input];
         for (var index = 0; index < 3; index++)
-            Assert.Equal(index + 1, Supplied(await DeliverAsync(f, session, new[] { "quokkaone", "quokkatwo", "quokkathree" }[index])).Length);
-        var refused = await DeliverAsync(f, session, "quokkafour");
+            Assert.Equal(index + 1, Supplied(await NeedAsync(f, session, input, new[] { "quokkaone", "quokkatwo", "quokkathree" }[index])).Length);
+        var refused = await NeedAsync(f, session, input, "quokkafour");
         Assert.Equal(large.Take(3).Select(skill => skill.Id).Order(), Supplied(refused).Select(item => item.Id).Order());
-        var admitted = await DeliverAsync(f, session, "numbat");
+        var admitted = await NeedAsync(f, session, input, "numbat");
         Assert.Equal(large.Take(3).Select(skill => skill.Id).Append(small.Id).Order(), Supplied(admitted).Select(item => item.Id).Order());
         Assert.True(admitted.Where(message => message.Skill is not null).Sum(message => Encoding.UTF8.GetByteCount(message.Content!))
             <= SkillContextSession.MaximumAutomaticBytes);
         // A later run of the same window loads the same four.
-        Assert.Equal(4, Supplied(await f.Session("byte-budget").PrepareAsync(f.Input, "numbat", f.Token)).Length);
+        Assert.Equal(4, Supplied(await f.Session("byte-budget", task: "numbat").PrepareAsync(input, f.Token)).Length);
     }
 
     // Twelve small procedures are supplied to one window; a thirteenth matching need adds nothing.
@@ -114,11 +125,12 @@ public sealed partial class SkillEvidenceRegressionTests
         var skills = new List<StoredSkill>();
         foreach (var token in tokens) skills.Add(await f.Publish(WindowSkill(token)));
         var session = f.Session("slot-budget");
+        List<HarnessMessage> input = [.. f.Input];
         for (var index = 0; index < 12; index++)
-            Assert.Equal(index + 1, Supplied(await DeliverAsync(f, session, tokens[index])).Length);
-        var thirteenth = await DeliverAsync(f, session, tokens[12]);
+            Assert.Equal(index + 1, Supplied(await NeedAsync(f, session, input, tokens[index])).Length);
+        var thirteenth = await NeedAsync(f, session, input, tokens[12]);
         Assert.Equal(skills.Take(12).Select(skill => skill.Id).Order(), Supplied(thirteenth).Select(item => item.Id).Order());
         Assert.Equal(12L, await f.Scalar("SELECT count(*) FROM skill_context_deliveries WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run)"));
-        Assert.Equal(12, Supplied(await f.Session("slot-budget").PrepareAsync(f.Input, tokens[12], f.Token)).Length);
+        Assert.Equal(12, Supplied(await f.Session("slot-budget", task: tokens[12]).PrepareAsync(input, f.Token)).Length);
     }
 }

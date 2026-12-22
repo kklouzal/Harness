@@ -15,7 +15,6 @@ internal sealed class ChannelMessageMutationService(
     ChannelAttachmentIngressService attachmentIngress,
     ILogger<ChannelMessageMutationService> logger,
     AssistantDeltaBroadcaster broadcaster,
-    GoalLedgerObserver? goalLedgerObserver = null,
     ChannelChatterNotifier? chatter = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -366,8 +365,6 @@ internal sealed class ChannelMessageMutationService(
         // Provider steering and file cleanup follow: no connection stays open across them.
         await ownerDb.DisposeAsync();
 
-        if (stateChanged && source.ConversationId is { } changedConversation)
-            goalLedgerObserver?.NotifyEvidence(owner, changedConversation, invalidatesProjection: true);
         if (cancelledRunId is { } cancelledId)
             cancellationCoordinator.Cancel(cancelledId);
         // Announced now, not after the steering handoff (up to 15 s) and file cleanup (up to 10 s) below: they would

@@ -166,7 +166,7 @@ Account creation and private default-agent provisioning MUST commit atomically, 
 
 | Resource | Scope |
 |---|---|
-| Conversations, messages, agents, projects/worktrees, goals, runs, tool executions, attachments, captures | Private owner |
+| Conversations, messages, agents, projects/worktrees, runs, tool executions, attachments, captures | Private owner |
 | Cron, execution jobs, subagents, timers/wakes, terminal/browser handles | Private owner, with inherited narrower run/project/node scope |
 | Memory Wiki, factual/semantic memory, embeddings, learning inputs and learned skills | Private owner; preserve existing agent-level scope within that owner |
 | Device registration, personalized enrollment packages, device jobs/artifacts, desktop leases | Private owner; generic installer binaries contain no owner identity or enrollment secret |
@@ -462,7 +462,7 @@ Deleting an owner does not transfer bindings or bot transcripts to another admin
 
 ### 11.1 Complete the graph
 
-Audit each source of user content, not only visible section endpoints: conversation summaries/compaction, reasoning, goal ledgers, tool traces, media previews, staged uploads, edit/rewind histories, coding branches/worktrees, diagnostic results, archived executions, search indexes, pending questions, exports, and retention jobs.
+Audit each source of user content, not only visible section endpoints: conversation summaries/compaction, reasoning, tool traces, media previews, staged uploads, edit/rewind histories, coding branches/worktrees, diagnostic results, archived executions, search indexes, pending questions, exports, and retention jobs.
 
 All private queries and effects require owner plus the existing resource scope. That includes download range requests, preview/thumbnail routes, attachment provenance, derived-media cache/jobs/transfers, bulk exports, search cursors, job cancellation, tool-result reopening, and child conversation links. Signed or opaque URLs are not authorization by themselves; private downloads require a valid owning session or an explicitly scoped internal transfer capability.
 

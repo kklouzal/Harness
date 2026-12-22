@@ -31,7 +31,7 @@ It is one self-contained server with a polished web app, not a framework to asse
 
 ## Why Harness
 
-- 🧠 **Bring your own models.** llama.cpp, vLLM and TensorFold servers on your network, plus the native Codex and Claude Code agents. Each background job (summaries, memory, goal tracking, skill learning) can use its own model.
+- 🧠 **Bring your own models.** llama.cpp, vLLM and TensorFold servers on your network, plus the native Codex and Claude Code agents. Each background job (summaries, memory, skill learning) can use its own model.
 - 🛡️ **Real isolation, not a prompt.** Each account's agents run in their own Kubernetes Pod. Network policy blocks them from your LAN, the database and Harness itself, and an admission policy refuses any Pod that tries to escape its confinement.
 - 🔁 **Durable by design.** Conversations, tool results, jobs, timers and schedules are recorded in PostgreSQL as they happen, so a restart loses nothing that was done. When a model server goes down, work pauses and then resumes on its own once the server is back.
 - 👥 **Made for households and small teams.** Local accounts with private ownership of everything they create, Administrators who manage the instance without reading anyone's content, and HTTPS with your own certificate authority.
@@ -69,14 +69,14 @@ The [installation guide](docs/install.md) covers trusting the certificate on eac
       <p><b>Coding projects.</b> Every coding conversation gets its own git branch and worktree. Harness checkpoints the work as it goes, commits each turn, lets you rewind to any checkpoint, and opens GitHub pull requests. Language servers give agents real diagnostics and code navigation.</p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/screenshots/providers.png" alt="Settings: one provider assigned to chat, compaction, memory curation, goal observation and skill learning">
-      <p><b>A model for every job.</b> Point chat, summaries, memory curation, goal tracking, skill learning, embeddings, speech, images and music at whichever servers suit them. A job with no capable provider is switched off and says so; nothing quietly falls back to another model.</p>
+      <img src="docs/assets/screenshots/providers.png" alt="Settings: one provider assigned to chat, compaction, memory curation and skill learning">
+      <p><b>A model for every job.</b> Point chat, summaries, memory curation, skill learning, embeddings, speech, images and music at whichever servers suit them. A job with no capable provider is switched off and says so; nothing quietly falls back to another model.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/screenshots/memory.png" alt="The Memory Wiki: three remembered facts curated into one page about a NAS">
-      <p><b>Memory that improves.</b> Agents keep explicit memories. A curator distills them into a browsable Wiki, and "dreaming" consolidates them overnight. Recurring procedures become shared skills, and long-running goals are tracked across conversations.</p>
+      <p><b>Memory that improves.</b> Agents keep explicit memories. A curator distills them into a browsable Wiki, and "dreaming" consolidates them overnight. Recurring procedures become shared skills.</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/screenshots/usage.png" alt="Usage: calls by purpose, and recent calls with cache hits, first-token time and decode speed">
@@ -89,12 +89,12 @@ The [installation guide](docs/install.md) covers trusting the certificate on eac
 
 | Area | Included |
 |---|---|
-| **Models** | llama.cpp, vLLM, TensorFold, native Codex and Claude Code; separate defaults for chat, compaction, memory, goals, skills, embeddings, reranking, speech, images and audio. A missing capability is reported, never silently swapped for another model. |
+| **Models** | llama.cpp, vLLM, TensorFold, native Codex and Claude Code; separate defaults for chat, compaction, memory, skills, embeddings, reranking, speech, images and audio. A missing capability is reported, never silently swapped for another model. |
 | **Agents and work** | Durable transcripts, cancellation, parallel read-only tool calls, background jobs, timers, Cron schedules, subagent teams, and automatic pause and resume when a model server goes down. |
 | **Workspace tools** | Shell commands and interactive terminals, confined file operations, Playwright browser sessions, web search (Brave) and page fetch, attachments, and persistent per-agent files. |
 | **Coding** | Per-conversation branches and worktrees, checkpoints and rewinds, local or NFS/SMB project storage, GitHub upstream and pull requests, language packs with diagnostics, slash commands and templates. |
 | **Integrations** | Remote MCP servers (tools, prompts and resources) with OAuth, SSH hosts, the desktop companion, ESPHome voice satellites, the Cloak chat and voice channel, and web push notifications. |
-| **Knowledge** | Explicit memory, a curated Wiki, dreaming consolidation, active memory recall with reranking, a goal ledger, and a shared Skill Library. |
+| **Knowledge** | Explicit memory, a curated Wiki, dreaming consolidation, active memory recall with reranking, and a shared Skill Library. |
 | **Media** | Speech in and out, image generation, music and sound effects, and image and video input for models that accept them. |
 | **Operations** | Local accounts and roles, row-level security in PostgreSQL, managed HTTPS with a private CA, per-call usage and cost accounting, the in-app Feedback button, and the `harness` command for install, doctor, upgrade, backup and restore. |
 
@@ -141,7 +141,7 @@ Harness is built for a network you control: your home, lab or office. Accounts a
 | [Installing on one machine](docs/install.md) | [Providers](docs/providers.md) · [Configuration](docs/configuration.md) · [Accounts](docs/accounts.md) |
 | [Architecture](docs/architecture.md) | [Execution and owner Pods](docs/execution.md) · [Context and compaction](docs/context.md) |
 | [Coding projects](docs/coding.md) | [GitHub upstream](docs/upstream.md) · [Remote storage](docs/remote-storage.md) · [Language packs](docs/language-packs.md) |
-| [Memory and Wiki](docs/memory.md) | [Goals and Skill Library](docs/goals-and-skills.md) · [Usage](docs/usage.md) |
+| [Memory and Wiki](docs/memory.md) | [Skill Library](docs/skills.md) · [Usage](docs/usage.md) |
 | [Desktop companion](docs/companion.md) | [SSH hosts](docs/ssh.md) · [MCP servers](docs/mcp.md) · [Browser automation](docs/browser.md) |
 | [Channels and voice](docs/channels.md) | [Voice devices](docs/voice-devices.md) · [Media](docs/media.md) · [Notifications](docs/notifications.md) |
 | [HTTP and event API](docs/api.md) | [Development](docs/development.md) · [Commands and templates](docs/commands.md) |

@@ -12,7 +12,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var skill = await f.Publish(SkillContractTests.Example);
         var session = f.Session("append");
-        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.AcceptAsync(f.Token);
 
         foreach (var origin in new[] { "user_steering", "internal_wake" })
@@ -43,7 +43,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         await f.Publish(SkillContractTests.Example);
         var session = f.Session("correction-notice");
-        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.AcceptAsync(f.Token);
         using var coordinator = new RunCancellationCoordinator();
         using var broadcaster = new AssistantDeltaBroadcaster();
@@ -100,10 +100,10 @@ public sealed partial class SkillEvidenceRegressionTests
         {
             var session = f.Session("retry", new SkillStore(constrained));
             var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() =>
-                session.PrepareAsync(f.Input, "zebra archive", f.Token));
+                session.PrepareAsync(f.Input, f.Token));
             Assert.DoesNotContain(failure.Messages, message => message.Skill is not null);
             await occupied.CloseAsync();
-            var recovered = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+            var recovered = await session.PrepareAsync(f.Input, f.Token);
             Assert.Equal(skill.Id, Assert.Single(recovered, message => message.Skill is not null).Skill!.SkillId);
         }
         finally { NpgsqlConnection.ClearPool(occupied); }
@@ -114,38 +114,30 @@ public sealed partial class SkillEvidenceRegressionTests
     {
         await using var f = await Fixture.Create();
         var first = await f.Publish(SkillContractTests.Example);
-        var second = await f.Publish(SkillContractTests.Example with
-        {
-            Title = "Saffron manifest conversion",
-            Summary = "Convert saffron manifests.",
-            UseWhen = "Converting a saffron manifest.",
-            Requires = [],
-            Procedure = ["Inspect the manifest fields and preserve their recorded types."],
-            Avoid = [],
-            Verify = ["Compare the source and resulting record counts."],
-            CapabilityRequirements = []
-        });
+        var second = await f.Publish(Saffron);
         await f.Store.SetModeAsync(f.Owner, SkillMode.Disabled, f.Token);
-        var session = f.Session("changes");
-        Assert.DoesNotContain(await session.PrepareAsync(f.Input, "zebra archive", f.Token), message => message.Skill is not null);
+        var session = f.Session("changes", task: "saffron manifest");
+        Assert.DoesNotContain(await session.PrepareAsync(f.Input, f.Token), message => message.Skill is not null);
         await f.Store.SetModeAsync(f.Owner, SkillMode.Active, f.Token);
-        Assert.Equal(first.Id, Assert.Single(await session.PrepareAsync(f.Input, "zebra archive", f.Token), message => message.Skill is not null).Skill!.SkillId);
-        var changed = await session.PrepareAsync(f.Input, "saffron manifest", f.Token);
-        Assert.Equal(second.Id, Assert.Single(changed, message => message.Skill is not null).Skill!.SkillId);
+        var proposed = await session.PrepareAsync(f.Input, f.Token);
+        Assert.Equal(second.Id, Assert.Single(proposed, message => message.Skill is not null).Skill!.SkillId);
+        // At a boundary the need is the run's own message (the zebra archive) and its latest operation.
+        var changed = await session.PrepareAsync(AddBoundary(f.Input, await Boundary(f, 1), 1), f.Token, atBoundary: true);
+        Assert.Equal(first.Id, Assert.Single(changed, message => message.Skill is not null).Skill!.SkillId);
     }
 
     [PostgreSqlFact]
     public async Task CurrentNeedReplacesPriorSelectionWithoutRemovingDeliveredHistoricalBody()
     {
         await using var f = await Fixture.Create();
-        var first = await f.Publish(SkillContractTests.Example);
+        var first = await f.Publish(Saffron);
         await f.Execute("""
             INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,status)
             VALUES(@scope,'need',@skill,1,@message,@run,'accepted');
             """, ("scope", f.Scope), ("skill", first.Id));
-        var session = f.Session("need");
-        await session.PrepareAsync(f.Input, "zebra archive", f.Token);
-        var unrelated = await session.PrepareAsync(f.Input, "unrelated astronomy telescope", f.Token);
+        var session = f.Session("need", task: "saffron manifest");
+        await session.PrepareAsync(f.Input, f.Token);
+        var unrelated = await session.PrepareAsync(AddBoundary(f.Input, await Boundary(f, 1), 1), f.Token, atBoundary: true);
         Assert.Single(unrelated, message => message.Skill?.SkillId == first.Id);
         await session.SubmitAsync(unrelated, f.Token);
         await session.AcceptAsync(f.Token);
@@ -246,6 +238,10 @@ public sealed partial class SkillEvidenceRegressionTests
         }
     }
 
+    private static readonly SkillDocument Saffron = new("Saffron manifest conversion", "Convert saffron manifests.",
+        "Converting a saffron manifest.", [], ["Inspect the manifest fields and preserve their recorded types."], [],
+        ["Compare the origin and resulting record totals."], []);
+
     private sealed class Fixture : IAsyncDisposable
     {
         internal required string ConnectionString { get; init; }
@@ -296,8 +292,8 @@ public sealed partial class SkillEvidenceRegressionTests
             }
         }
 
-        internal SkillContextSession Session(string window, SkillStore? store = null) =>
-            new(ConnectionString, store ?? Store, Claim, Claim.AgentId, Scope, window, "");
+        internal SkillContextSession Session(string window, SkillStore? store = null, string task = "zebra archive") =>
+            new(ConnectionString, store ?? Store, Claim, Claim.AgentId, Scope, window, task);
 
         internal async Task<StoredSkill> Publish(SkillDocument document)
         {

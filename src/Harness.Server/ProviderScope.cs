@@ -21,7 +21,7 @@ internal static class ProviderDefaultRoles
 
 /// <summary>
 /// The fixed provider scope (spec 8.2): instance rows and each owner's native rows, simple foreign keys plus the union
-/// checks, the instance defaults row, and the retirement and maintenance queues. Every migration reapplies it.
+/// checks, the instance defaults row, and the retirement queue. Every migration reapplies it.
 /// </summary>
 internal static class ProviderScopeMigration
 {
@@ -32,15 +32,6 @@ internal static class ProviderScopeMigration
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS retiring_at timestamptz;
         -- A role whose default was invalid at conversion stays unavailable, with no fallback, until an Administrator chooses one.
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS unavailable_default_roles text[] NOT NULL DEFAULT '{}';
-        CREATE TABLE IF NOT EXISTS provider_maintenance_requests (
-            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-            -- NULL: the instance defaults or the goal/compaction runtime settings changed (every held ledger is
-            -- retried). Otherwise the shared provider whose configuration changed.
-            provider_id uuid,
-            owner_cursor uuid,
-            requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-            CONSTRAINT provider_maintenance_requests_target_key UNIQUE NULLS NOT DISTINCT (provider_id)
-        );
         CREATE TABLE IF NOT EXISTS provider_retirements (
             provider_id uuid PRIMARY KEY REFERENCES providers (id) ON DELETE CASCADE,
             replacement_provider_id uuid,
@@ -64,7 +55,6 @@ internal static class ProviderScopeMigration
                 ('conversations', 'conversations_provider_fkey', 'provider_id', ''),
                 ('projects', 'projects_default_provider_fkey', 'default_provider_id', 'ON DELETE SET NULL'),
                 ('provider_defaults', 'provider_defaults_chat_fkey', 'default_chat_provider_id', ''),
-                ('provider_defaults', 'provider_defaults_goal_ledger_fkey', 'default_goal_ledger_provider_id', ''),
                 ('provider_defaults', 'provider_defaults_skill_learning_fkey', 'default_skill_learning_provider_id', ''),
                 ('provider_defaults', 'provider_defaults_compaction_fkey', 'default_compaction_provider_id', ''),
                 ('provider_defaults', 'provider_defaults_memory_curator_fkey', 'default_memory_curator_provider_id', ''),
@@ -94,7 +84,7 @@ internal static class ProviderScopeMigration
                 ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_private_chat_only CHECK (
                     owner_user_id IS NULL OR (
                         default_chat_provider_id IS NOT NULL AND unavailable_default_roles = '{}'
-                        AND default_goal_ledger_provider_id IS NULL AND default_skill_learning_provider_id IS NULL
+                        AND default_skill_learning_provider_id IS NULL
                         AND default_compaction_provider_id IS NULL AND default_memory_curator_provider_id IS NULL
                         AND default_embedding_provider_id IS NULL AND default_speech_to_text_provider_id IS NULL
                         AND default_text_to_speech_provider_id IS NULL AND default_image_generation_provider_id IS NULL));
@@ -167,7 +157,7 @@ internal static class ProviderScopeMigration
         DECLARE
             selected uuid;
         BEGIN
-            FOREACH selected IN ARRAY ARRAY[NEW.default_chat_provider_id, NEW.default_goal_ledger_provider_id,
+            FOREACH selected IN ARRAY ARRAY[NEW.default_chat_provider_id,
                 NEW.default_skill_learning_provider_id, NEW.default_compaction_provider_id, NEW.default_memory_curator_provider_id,
                 NEW.default_embedding_provider_id, NEW.default_speech_to_text_provider_id, NEW.default_text_to_speech_provider_id,
                 NEW.default_image_generation_provider_id, NEW.default_music_generation_provider_id,
@@ -200,34 +190,6 @@ internal static class ProviderScopeMigration
         CREATE TRIGGER providers_scope_immutable BEFORE UPDATE OF owner_user_id ON providers
             FOR EACH ROW WHEN (OLD.owner_user_id IS DISTINCT FROM NEW.owner_user_id)
             EXECUTE FUNCTION harness_reject_provider_scope_change();
-
-        -- One owner's share of a global change. The per-owner trigger paths cannot reach it: a shared row has no owner
-        -- and row-level security shows a transaction one owner's ledgers (spec 8.3).
-        CREATE OR REPLACE FUNCTION harness_retry_goal_configuration_for_owner(owner uuid, provider uuid) RETURNS integer
-            LANGUAGE sql AS $function$
-            WITH retried AS (
-                UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
-                FROM execution_scopes scope WHERE ledger.scope_id=scope.id
-                    AND scope.owner_user_id=owner
-                    AND (ledger.dirty_generation>ledger.observed_generation
-                        OR ledger.failed_generation>=ledger.observed_generation)
-                    AND (provider IS NULL
-                        OR EXISTS (SELECT 1 FROM provider_defaults defaults
-                            WHERE defaults.owner_user_id IS NULL
-                              AND (defaults.default_goal_ledger_provider_id=provider
-                                OR defaults.effective_compaction_provider_id=provider))
-                        OR EXISTS (SELECT 1 FROM conversations conversation
-                            WHERE conversation.id=scope.conversation_id
-                              AND conversation.owner_user_id=owner
-                              AND conversation.provider_id=provider))
-                RETURNING 1)
-            SELECT count(*)::integer FROM retried
-            $function$;
-        CREATE OR REPLACE FUNCTION harness_request_provider_maintenance(provider uuid) RETURNS void
-            LANGUAGE sql AS $function$
-            INSERT INTO provider_maintenance_requests (provider_id) VALUES (provider)
-            ON CONFLICT (provider_id) DO UPDATE SET owner_cursor=NULL, requested_at=clock_timestamp()
-            $function$;
         """;
 
     internal static async Task ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)

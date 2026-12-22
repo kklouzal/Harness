@@ -67,7 +67,7 @@ internal sealed class OpenAiCompatibleContextService
             HarnessMessage.User("Current user message."),
             HarnessMessage.Assistant(null, [new HarnessToolCall("harness_probe", ContextTools.StatusName, "{}")]),
             HarnessMessage.ToolResult("harness_probe", "The probe tool group is complete."),
-            HarnessMessage.GoalGuidance(RuntimeProbeToolInstruction, systemRole: true)
+            HarnessMessage.Guidance(RuntimeProbeToolInstruction, systemRole: true)
         ];
         var requestBytes = isVllm
             ? OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
@@ -425,7 +425,6 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null,
         HarnessJsonSchema? jsonSchema = null)
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
@@ -436,7 +435,7 @@ internal sealed class OpenAiCompatibleContextService
                 : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
         return await CountVllmPromptTokensAsync(
             provider,
-            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, selectedControl, additionalFunction, profile),
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, selectedControl, profile),
             cancellationToken);
     }
 
@@ -530,7 +529,6 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null,
         HarnessJsonSchema? jsonSchema = null)
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
@@ -541,7 +539,7 @@ internal sealed class OpenAiCompatibleContextService
         return await CountPlainPromptTokensAsync(
             OpenAiCompatibleEndpoint.For(provider),
             messages, cancellationToken, enableThinking, function,
-            selectedControl, additionalFunction, profile);
+            selectedControl, profile);
     }
 
     private async Task<int> CountPromptTokensAsync(
@@ -588,7 +586,6 @@ internal sealed class OpenAiCompatibleContextService
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
         ThinkingControl? thinkingControl = null,
-        HarnessFunctionDefinition? additionalFunction = null,
         ProviderThinkingProfile? thinkingProfile = null)
     {
         try
@@ -602,7 +599,7 @@ internal sealed class OpenAiCompatibleContextService
             };
             if (messages.Any(message => message.HasMediaInput)) payload["model"] = provider.Model;
             (thinkingControl ?? ThinkingControl.Unknown).ForRequest(enableThinking).Apply(payload, enableThinking);
-            OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
+            OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
@@ -645,7 +642,6 @@ internal sealed class OpenAiCompatibleContextService
         bool? enableThinking,
         HarnessFunctionDefinition? function,
         ThinkingControl? thinkingControl,
-        HarnessFunctionDefinition? additionalFunction = null,
         ProviderThinkingProfile? thinkingProfile = null)
     {
         var payload = new Dictionary<string, object?>
@@ -656,7 +652,7 @@ internal sealed class OpenAiCompatibleContextService
             ["add_special_tokens"] = false
         };
         ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, enableThinking);
-        OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
+        OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
         // Neither forced choice nor parallel decoding is part of TokenizeChatRequest.
         payload.Remove("tool_choice");
         payload.Remove("parallel_tool_calls");

@@ -62,7 +62,6 @@ public sealed class OpenAiSseLoopbackScalingTests(ITestOutputHelper output)
         var reasoning = new StringBuilder();
         var starts = new List<HarnessToolCallStart>();
         var progress = new List<HarnessProviderProgress>();
-        var composition = new List<bool>();
         var bytes = 0;
         IReadOnlyList<HarnessToolDefinition> tools = [new("lookup", "Lookup fixture.",
             JsonSerializer.Deserialize<JsonElement>("{\"type\":\"object\",\"properties\":{}}"))];
@@ -74,7 +73,6 @@ public sealed class OpenAiSseLoopbackScalingTests(ITestOutputHelper output)
             ReasoningDeltaCallback: delta => { reasoning.Append(delta); return ValueTask.CompletedTask; },
             ToolCallStartedCallback: call => { starts.Add(call); return ValueTask.CompletedTask; },
             ProviderProgressCallback: value => { progress.Add(value); return ValueTask.CompletedTask; },
-            ToolCompositionCallback: value => { composition.Add(value); return ValueTask.CompletedTask; },
             ResponseProgress: amount => bytes += amount), deadline.Token);
         Assert.Equal("ok🌄", result.AssistantContent);
         Assert.Equal("ok🌄", content.ToString());
@@ -83,7 +81,6 @@ public sealed class OpenAiSseLoopbackScalingTests(ITestOutputHelper output)
         Assert.Equal(new HarnessToolCall("call", "lookup", "{}"), Assert.Single(result.ToolCalls));
         Assert.Equal(new HarnessToolCallStart("call", "lookup"), Assert.Single(starts));
         Assert.Equal(new HarnessProviderProgress(HarnessProviderProgressPhase.InputProcessing, 12, 2, 12, 5), Assert.Single(progress));
-        Assert.Equal(new[] { true, false }, composition);
         Assert.Equal(new HarnessTurnUsage(12, 3, 2), result.Usage);
         Assert.Equal(HarnessFinishReason.ToolCalls, result.FinishReason);
         Assert.Equal(expectedBytes, bytes);

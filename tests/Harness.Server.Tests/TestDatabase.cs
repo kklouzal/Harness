@@ -208,7 +208,7 @@ internal static class TestDatabase
             {
                 await connection.OpenAsync();
                 await using var imported = new NpgsqlCommand(
-                    "UPDATE provider_registry_imports SET chat_imported=TRUE, goal_ledger_imported=TRUE, compaction_imported=TRUE, embedding_imported=TRUE", connection);
+                    "UPDATE provider_registry_imports SET chat_imported=TRUE, compaction_imported=TRUE, embedding_imported=TRUE", connection);
                 await imported.ExecuteNonQueryAsync();
             }
         }).GetAwaiter().GetResult();
@@ -324,13 +324,13 @@ internal static class TestDatabase
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
             await using var imported = new NpgsqlCommand(
-                "UPDATE provider_registry_imports SET chat_imported=TRUE, goal_ledger_imported=TRUE, compaction_imported=TRUE, embedding_imported=TRUE", connection);
+                "UPDATE provider_registry_imports SET chat_imported=TRUE, compaction_imported=TRUE, embedding_imported=TRUE", connection);
             await imported.ExecuteNonQueryAsync(cancellationToken);
         }
         finally { MigrationGate.Release(); }
     }
 
-    private static readonly string[] ProviderSections = ["LlamaCpp:", "Compaction:", "Embeddings:", "GoalLedger:BaseUrl", "GoalLedger:Model", "GoalLedger:RequestTimeoutSeconds", "GoalLedger:ProviderType"];
+    private static readonly string[] ProviderSections = ["LlamaCpp:", "Compaction:", "Embeddings:"];
 
     internal static IConfiguration WithoutProviderSections(IConfiguration configuration) =>
         new ConfigurationBuilder()
@@ -450,10 +450,10 @@ public sealed class InstanceScope
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var reset = new NpgsqlCommand("""
-            TRUNCATE users, providers, provider_defaults, provider_retirements, provider_maintenance_requests,
+            TRUNCATE users, providers, provider_defaults, provider_retirements,
                 command_templates, deny_rules, deny_rule_seeds, managed_attachment_retirements, mcp_servers CASCADE;
             INSERT INTO provider_defaults (owner_user_id) VALUES (NULL);
-            UPDATE provider_registry_imports SET chat_imported=FALSE, goal_ledger_imported=FALSE, compaction_imported=FALSE, embedding_imported=FALSE;
+            UPDATE provider_registry_imports SET chat_imported=FALSE, compaction_imported=FALSE, embedding_imported=FALSE;
             """, connection, transaction))
             await reset.ExecuteNonQueryAsync(cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
