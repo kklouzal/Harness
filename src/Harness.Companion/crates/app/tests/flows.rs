@@ -1083,6 +1083,30 @@ async fn artifact_write_flows_to_disk_with_acks_and_digest_checks() {
     app.begin_exit();
 }
 
+/// Stop Agent refuses an upload's end as it does anything that changes this computer, and nothing of it is left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_cut_short_by_stop_agent_leaves_nothing() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let folder = bed.root.join("uploads");
+    std::fs::create_dir(&folder).unwrap();
+    let files = || std::fs::read_dir(&folder).unwrap().count();
+    let mut begin = Vec::new();
+    for name in ["ended.txt", "aborted.txt"] {
+        let (text, _) = transfer_id();
+        session.call_ok("artifact.write_begin", serde_json::json!({ "transfer_id": text, "path": folder.join(name).display().to_string(), "size": 0, "sha256": harness_companion_trust::sha256_hex(b"") }), None).await;
+        begin.push(text);
+    }
+    assert_eq!(files(), 2);
+    app.stop_agent();
+    let refused = session.call_err("artifact.write_end", serde_json::json!({ "transfer_id": begin[0] }), None).await.error.unwrap();
+    assert_eq!(refused.code, codes::DEVICE_STOPPED_BY_USER);
+    assert_eq!(files(), 1);
+    session.call_ok("artifact.write_abort", serde_json::json!({ "transfer_id": begin[1] }), None).await;
+    assert_eq!(files(), 0);
+    app.begin_exit();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledging_bytes_never_sent_ends_the_connection() {
     let harness = FakeHarness::start().await;
@@ -1191,6 +1215,47 @@ async fn a57a_a_connected_device_learns_a_new_address_and_moves_when_its_work_en
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
     assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
     assert_eq!(app.settings_snapshot().last_error, None);
+    app.begin_exit();
+}
+
+/// An upload is several calls with only chunks between them, and the connection's end loses it: whatever waits for this
+/// computer to be idle waits for its end too, and lets it end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_an_upload_under_way_is_work_and_may_finish() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let target = bed.root.join("pushed.txt");
+    let (text, id) = transfer_id();
+    session.call_ok("artifact.write_begin", serde_json::json!({ "transfer_id": text, "path": target.display().to_string(), "size": 5, "sha256": harness_companion_trust::sha256_hex(b"hello") }), None).await;
+
+    // Taken up long ago, so it moves at once unless something runs, and then refuses new work.
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+    app.refresh_trust().await;
+    app.config.update(|c| c.companion_url_moved_at -= 7 * 86_400).unwrap();
+    // A pass already under way, from the session's own timer, takes this one's place: the state it sends is what to wait for.
+    let passes = tokio::spawn({
+        let app = app.clone();
+        async move {
+            loop {
+                app.maintenance_pass().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    session.device_state(|s| s.companion_url_error.as_deref().is_some_and(|t| t.contains("refusing new work"))).await;
+    let refused = session.call_err("process.start", sh("true"), None).await.error.expect("this session goes on, and refuses new work");
+    assert_eq!(refused.code, codes::DEVICE_UPDATING);
+
+    let header = ArtifactChunkHeader { version: wire::REVISION as u8, transfer_id: id, offset: 0, length: 5 };
+    let mut message = header.encode().to_vec();
+    message.extend_from_slice(b"hello");
+    let _ = session.to_device.send(Message::binary(message));
+    session.call_ok("artifact.write_end", serde_json::json!({ "transfer_id": text }), None).await;
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+    assert_eq!(harness.next_session().await.hello.companion_url, moved);
+    passes.abort();
     app.begin_exit();
 }
 

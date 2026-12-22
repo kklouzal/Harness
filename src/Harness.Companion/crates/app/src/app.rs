@@ -4,7 +4,7 @@ use crate::activity::Activity;
 use crate::artifacts::ArtifactStore;
 use crate::credentials::{self, DeviceFacts};
 use crate::desktop_ops::DesktopManager;
-use crate::exec::{Dispatcher, Services, WorkGate};
+use crate::exec::{Dispatcher, Services, SessionLink, WorkGate};
 use crate::failure::{Failure, codes};
 use crate::http::HttpClient;
 use crate::jobs::JobManager;
@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 const SLOW_RETRY: Duration = Duration::from_secs(300);
 const TRUST_POLL: Duration = Duration::from_secs(30);
@@ -141,7 +141,7 @@ pub struct App {
     artifacts: Arc<ArtifactStore>,
     journal: Arc<Journal>,
     activity: Arc<Activity>,
-    link: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
+    link: Arc<Mutex<Option<Arc<SessionLink>>>>,
     status: Mutex<Status>,
     /// Retry, or a configuration change the supervisor should see at once.
     wake: Notify,
@@ -186,7 +186,7 @@ impl App {
         let config = ConfigStore::load(&options.paths)?;
         let journal = Arc::new(Journal::open(&options.paths.journal(), now())?);
         let artifacts = ArtifactStore::open(&options.paths.artifacts())?;
-        let link: Arc<Mutex<Option<mpsc::Sender<Frame>>>> = Arc::new(Mutex::new(None));
+        let link: Arc<Mutex<Option<Arc<SessionLink>>>> = Arc::new(Mutex::new(None));
         let activity = Arc::new(Activity::default());
         let gate = Arc::new(WorkGate::default());
         gate.stopped.store(config.get().agent_stopped, Ordering::SeqCst);
@@ -199,9 +199,9 @@ impl App {
                 job_journal.job_finished(&frame.job_id);
                 job_activity.job_ended(&frame);
             }
-            if let Some(sender) = job_link.lock().expect("link lock").as_ref() {
+            if let Some(link) = job_link.lock().expect("link lock").as_ref() {
                 // Advisory: a lost event is reconciled by inspection.
-                let _ = sender.try_send(Frame::JobState(frame));
+                let _ = link.control.try_send(Frame::JobState(frame));
             }
         });
         let jobs = Arc::new(JobManager::open(&options.paths.jobs(), artifacts.clone(), job_events, now())?);
@@ -209,8 +209,8 @@ impl App {
 
         let lost_link = link.clone();
         let lost: Arc<dyn Fn(wire::DesktopLostFrame) + Send + Sync> = Arc::new(move |frame| {
-            if let Some(sender) = lost_link.lock().expect("link lock").as_ref() {
-                let _ = sender.try_send(Frame::DesktopLost(frame));
+            if let Some(link) = lost_link.lock().expect("link lock").as_ref() {
+                let _ = link.control.try_send(Frame::DesktopLost(frame));
             }
         });
         let desktop = Arc::new(DesktopManager::new(options.backend.as_ref().map(Arc::clone).map_err(Clone::clone), artifacts.clone(), lost));
@@ -484,7 +484,7 @@ impl App {
         let established = session::handshake(socket, hello).await?;
         let welcome = established.welcome.clone();
         let channels = session::channels(&welcome.session_id);
-        *self.link.lock().expect("link lock") = Some(channels.link.control.clone());
+        *self.link.lock().expect("link lock") = Some(channels.link.clone());
         // Before this session shows as connected: a pass that saw it connected with the move still unacknowledged
         // would plan the move again and end the very session that completes it.
         self.acknowledge_address();
@@ -576,8 +576,8 @@ impl App {
     }
 
     fn send_state(&self, frame: DeviceStateFrame) {
-        if let Some(sender) = self.link.lock().expect("link lock").as_ref() {
-            let _ = sender.try_send(Frame::DeviceState(frame));
+        if let Some(link) = self.link.lock().expect("link lock").as_ref() {
+            let _ = link.control.try_send(Frame::DeviceState(frame));
         }
     }
 
@@ -898,7 +898,8 @@ impl App {
 
     fn is_busy(&self) -> bool {
         let (owner, recording) = self.desktop.owner_summary();
-        owner || recording || self.jobs.active_count() > 0 || self.dispatcher.inflight_count() > 0
+        let transferring = self.link.lock().expect("link lock").as_ref().is_some_and(|link| link.is_transferring());
+        owner || recording || transferring || self.jobs.active_count() > 0 || self.dispatcher.inflight_count() > 0
     }
 
     fn set_update_state(&self, state: UpdateState) {
