@@ -116,5 +116,4 @@ export function movePickerIndex(current: number, delta: number, length: number):
   return (current + delta + length) % length
 }
 
-export const skillChipLabel = (skill: Pick<SkillChip, 'title'>) => `Skill: ${skill.title}`
 export const skillOriginLabel = (skill: Pick<SkillChip, 'origin'>) => skill.origin === 'user' ? 'Mine' : 'Learned'

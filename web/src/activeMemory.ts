@@ -155,7 +155,6 @@ export function calibrationChangeText(change: { mode: string; field: string; fro
   return `${mode}: ${field} ${formatThreshold(change.from)} → ${formatThreshold(change.to)}`
 }
 
-/** When the weekly calibration runs next, in words; null when the server does not say. */
 /** Whether "Calibrate now" can be pressed: the server supports it, the models have a profile, and nothing is requested or running. */
 export function canRequestCalibration(view: Pick<ActiveMemoryView, 'profile' | 'calibrations' | 'calibrationRequestedAt'>): boolean {
   return view.calibrationRequestedAt === null && view.profile !== null && view.calibrations[0]?.status !== 'running'
@@ -166,6 +165,7 @@ export function calibrationInProgress(view: Pick<ActiveMemoryView, 'calibrations
   return Boolean(view.calibrationRequestedAt) || view.calibrations[0]?.status === 'running'
 }
 
+/** When the weekly calibration runs next, in words; null when the server does not say. */
 export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations' | 'calibrationRequestedAt'>, now: number): string | null {
   if (view.nextCalibrationAt === undefined) return null
   if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'

@@ -291,8 +291,8 @@ export function defaultBranchBody(name: string, revision: number) {
 
 // Coding conversations -----------------------------------------------------------------------
 
-/** `merged` is written by the upstream integration when a pull request merges (docs/upstream.md). */
-/** `parked`: an isolated subagent's branch kept after it retired with unmerged work (docs/coding.md). */
+/** `merged` is written by the upstream integration when a pull request merges (docs/upstream.md).
+ * `parked`: an isolated subagent's branch kept after it retired with unmerged work (docs/coding.md). */
 export const branchStatuses = ['active', 'merged', 'abandoned', 'parked'] as const
 export type BranchStatus = typeof branchStatuses[number]
 export type CodingMode = 'plan' | 'build'
@@ -1088,7 +1088,6 @@ export const upstreamDraft = (view: UpstreamView): UpstreamDraft => ({
   autoUpdatePullRequests: view.autoUpdatePullRequests, fetchIntervalSeconds: view.fetchIntervalSeconds,
   credentialAction: view.credentialConfigured ? 'keep' : 'replace', token: '',
 })
-
 
 /** PUT /api/projects/{id}/upstream. The token is sent only with action `replace` and never kept.
  * With no saved token the form offers only a new one, which is optional (a public repository

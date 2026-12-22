@@ -2,8 +2,8 @@ import { isRecord } from './jsonValues.ts'
 
 // Account routes (AccountEndpoints.cs). Everything here is metadata: no route exposes an account's private content.
 
-/** `recoveryEmail` is the confirmed address, or null while none is confirmed. */
-/** `cloakUserId`: the account's own Cloak user id, as stored (32 lowercase hex digits), or null. */
+/** `recoveryEmail` is the confirmed address, or null while none is confirmed.
+ * `cloakUserId`: the account's own Cloak user id, as stored (32 lowercase hex digits), or null. */
 export type OwnProfile = { id: string; username: string; displayName: string; role: string; recoveryEmailConfirmed: boolean; recoveryEmail: string | null; cloakUserId: string | null }
 export type OwnSession = { id: string; createdAt: string; lastInteractiveAt: string; absoluteExpiresAt: string; clientLabel: string | null; current: boolean }
 export type ManagedAccount = {
