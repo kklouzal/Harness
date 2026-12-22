@@ -284,8 +284,9 @@ internal sealed class SubagentStore(
     /// <summary>
     /// For a run about to be queued in <paramref name="conversation"/>: false when it is a member's conversation whose
     /// parent has no free active-children slot or whose team has no free active-members slot (the start waits; a settling
-    /// activation signals the scheduler). Takes the team lock, so concurrent admissions cannot exceed either limit. True
-    /// for any other conversation.
+    /// activation signals the scheduler), or whose team's root conversation is rewound or claimed for git work. Takes the
+    /// team lock, so concurrent admissions cannot exceed either limit, then key-shares the root's row, which a rewind's idle
+    /// check locks: that check sees this activation, or this one its claim. True for any other conversation.
     /// </summary>
     internal static async Task<bool> AdmitActivationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid conversation, CancellationToken token)
@@ -304,7 +305,9 @@ internal sealed class SubagentStore(
         }
         await LockTeamAsync(connection, transaction, team, token);
         await using var slots = new NpgsqlCommand($"""
-            SELECT (SELECT count(*) FROM team_members sibling
+            SELECT 1 FROM conversations WHERE id=@team AND owner_user_id=@owner FOR KEY SHARE;
+            SELECT NOT {CodingStore.PendingRewindSql("self.team_conversation_id")}
+                AND (SELECT count(*) FROM team_members sibling
                     WHERE sibling.parent_conversation_id=self.parent_conversation_id AND sibling.owner_user_id=@owner
                       AND sibling.retired_at IS NULL AND {OccupiesSlotSql("sibling")}) < {SubagentSettings.ActiveChildrenSql}
                 AND (SELECT count(*) FROM team_members mate
@@ -315,7 +318,10 @@ internal sealed class SubagentStore(
             """, connection, transaction);
         slots.Parameters.AddWithValue("conversation", conversation);
         slots.Parameters.AddWithValue("owner", owner);
-        return await slots.ExecuteScalarAsync(token) is true;
+        slots.Parameters.AddWithValue("team", team);
+        await using var admitted = await slots.ExecuteReaderAsync(token);
+        await admitted.NextResultAsync(token);
+        return await admitted.ReadAsync(token) && admitted.GetBoolean(0);
     }
 
     // ---- subagent create ----

@@ -545,18 +545,12 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var admission = await deletion.LockRootAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (admission.Status != ConversationDeletionStatus.Confirmed) return admission.Status;
         if (admission.AgentId != expectedAgentId) return ConversationDeletionStatus.Conflict;
-        await using (var active = new NpgsqlCommand("""
+        await using (var active = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND status IN ('queued','running'))
                 OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
-                OR EXISTS (SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
-                    WHERE task.parent_conversation_id=@conversation AND task.owner_user_id=@owner
-                        AND (child.status IN ('queued','running') OR task.settled_at IS NULL
-                            OR EXISTS (SELECT 1 FROM exec_jobs execution
-                                WHERE execution.conversation_id=task.child_conversation_id AND execution.owner_user_id=@owner
-                                    AND (execution.status IN ('queued','running')
-                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))));
+                OR {SubagentsUnfinishedSql("@conversation", reports: false)};
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("conversation", conversationId); active.Parameters.AddWithValue("owner", ownerUserId);
@@ -850,6 +844,18 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return CronMutationStatus.Succeeded;
     }
 
+    // A subagent below the conversation, at any depth (one that waits for its own subagents is itself settled), has an
+    // activation that is not settled (or not reported, when that counts) or an unsettled background command.
+    private static string SubagentsUnfinishedSql(string conversation, bool reports) => $"""
+        EXISTS (WITH RECURSIVE {CodingStore.SubtreeSql(conversation)}
+            SELECT 1 FROM subtree WHERE EXISTS (SELECT 1 FROM subagent_tasks task
+                    WHERE task.child_conversation_id=subtree.conversation_id
+                        AND (task.settled_at IS NULL{(reports ? " OR task.reported_at IS NULL" : "")}))
+                OR EXISTS (SELECT 1 FROM exec_jobs execution WHERE execution.conversation_id=subtree.conversation_id
+                    AND (execution.status IN ('queued','running')
+                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL))))
+        """;
+
     // Alias j is a cron job. This is also the goal-observation admission fence:
     // terminal history with no resumable work has no further interpretation consumer.
     internal static readonly string FinishedOneShotSql = $$"""
@@ -872,16 +878,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                          AND execution.owner_user_id=j.owner_user_id
                          AND (execution.status IN ('queued','running')
                              OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
-                       WHERE task.parent_conversation_id=j.conversation_id
-                         AND task.owner_user_id=j.owner_user_id
-                         AND (child.status IN ('queued','running') OR task.settled_at IS NULL
-                              OR task.reported_at IS NULL
-                              OR EXISTS (SELECT 1 FROM exec_jobs execution
-                                  WHERE execution.conversation_id=task.child_conversation_id
-                                    AND (execution.status IN ('queued','running')
-                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))))
+                   AND NOT {{SubagentsUnfinishedSql("j.conversation_id", reports: true)}}
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id

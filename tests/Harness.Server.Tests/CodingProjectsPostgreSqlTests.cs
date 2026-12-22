@@ -1937,7 +1937,7 @@ public sealed class CodingProjectsPostgreSqlTests
             using (var working = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }, Token))
             {
                 Assert.Equal(HttpStatusCode.Conflict, working.StatusCode);
-                Assert.Contains("subagent of this conversation is still working", (await Json(working)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Contains("A subagent of this conversation, or a background command it started, is still working", (await Json(working)).GetProperty("error").GetString(), StringComparison.Ordinal);
             }
             await using (var settleDb = new NpgsqlConnection(harness.ConnectionString))
             {

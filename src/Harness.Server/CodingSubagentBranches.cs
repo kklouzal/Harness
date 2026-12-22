@@ -59,10 +59,10 @@ internal sealed partial class CodingService
         bool running;
         Guid? source;
         await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT m.conversation_id,b.squashed_commit,b.status,b.source_conversation_id,
-                EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id=m.id
-                    AND (r.status IN ('queued','running') OR t.settled_at IS NULL))
+                EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.member_id=m.id AND t.settled_at IS NULL)
+                    OR {CodingStore.SubagentWorkSql("m.conversation_id", commands: false)}
             FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
             WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@parent AND m.handle=@handle;
             """, ownerDb.Connection))
@@ -279,7 +279,7 @@ internal sealed partial class CodingService
                 "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then merge.");
         var member = await ResolveMemberAsync(branch.OwnerUserId, parentConversationId, worktree.ConversationId, handle, cancellationToken);
         if (member.Running)
-            throw new CodingConflictException($"{handle} is running; only a subagent that is not running can be merged. Wait for its report (subagent wait) or cancel it.");
+            throw new CodingConflictException($"{handle}, or a subagent below it, is running; only a subagent that is not running can be merged. Wait for its report (subagent wait) or cancel it.");
         if (member.Branch.SyncOperation is { } memberSync)
             throw new CodingConflictException(MidSyncRefusal(handle, memberSync));
         await ClaimSquashAsync(branch, member.Branch.ConversationId, handle, cancellationToken);
@@ -337,8 +337,8 @@ internal sealed partial class CodingService
             UPDATE coding_conversations cc SET sync_operation='squash',sync_started_at=clock_timestamp(),sync_source_conversation_id=@member
             WHERE cc.conversation_id=@conversation AND cc.owner_user_id=@owner AND cc.sync_operation IS NULL
               AND NOT EXISTS(SELECT 1 FROM coding_conversations other WHERE other.sync_source_conversation_id=@member)
-              AND NOT EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.child_conversation_id=@member
-                  AND (r.status IN ('queued','running') OR t.settled_at IS NULL))
+              AND NOT EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=@member AND t.settled_at IS NULL)
+              AND NOT {CodingStore.SubagentWorkSql("@member", commands: false)}
             RETURNING (SELECT sync_operation FROM coding_conversations member_sync WHERE member_sync.conversation_id=@member);
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", branch.ConversationId);
