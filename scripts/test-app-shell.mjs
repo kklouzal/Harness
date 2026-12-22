@@ -4816,6 +4816,10 @@ try {
       assert.equal(listReads(), reads + 1)
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
+      // The title editor follows the rename: nothing here is an unsaved edit.
+      const titleEditor = page.locator('.conversation-controls', { hasText: 'Manage selected' })
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed elsewhere')
+      assert.equal(await titleEditor.getByText('Reset title').count(), 0)
       // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
       assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
 
@@ -4842,10 +4846,19 @@ try {
       await page.getByRole('button', { name: 'Empty conversation' }).waitFor()
       await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Made on the phone'))
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      // ... an edit of the title is kept when the title changes elsewhere ...
+      await titleEditor.locator('summary').click()
+      await titleEditor.locator('input').fill('Being renamed here')
+      state.agentAConversations = [conversation(alpha, agentA, 'Renamed again elsewhere'), conversation(empty, agentA, 'Empty conversation')]
+      await changed([alpha, 'changed'])
+      await page.getByRole('button', { name: 'Renamed again elsewhere' }).first().waitFor()
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Being renamed here')
+      await titleEditor.getByRole('button', { name: 'Reset title' }).click()
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed again elsewhere')
       // ... and the shown one moves the chat to its neighbour, as its own Delete does.
       await changed([alpha, 'deleted'])
       await page.getByText('No messages yet').first().waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Renamed elsewhere' }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Renamed again elsewhere' }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
     await context.close()

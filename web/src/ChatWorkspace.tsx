@@ -1199,11 +1199,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationSelectionAbortRef.current = null
     conversationSelectionRequestRef.current = null
     setSwitchingProvider(false)
-    const conversation = conversations.find((item) => item.id === selectedConversationId)
-    setEditConversationTitle(conversation?.title ?? '')
     setConversationEditStatus(null)
     setConversationProviderError(null)
   }, [selectedAgentId, selectedConversationId])
+
+  // The title editor follows the saved title (loaded, set automatically, or renamed in another tab, by a command or a
+  // device) unless it holds an edit of the same conversation.
+  const savedTitle = selectedConversation?.title ?? ''
+  const titleEditorBaseRef = useRef<{ conversationId: string | null; title: string }>({ conversationId: null, title: '' })
+  useEffect(() => {
+    const base = titleEditorBaseRef.current
+    titleEditorBaseRef.current = { conversationId: selectedConversationId, title: savedTitle }
+    setEditConversationTitle((current) =>
+      base.conversationId !== selectedConversationId || current === base.title ? savedTitle : current)
+  }, [savedTitle, selectedConversationId])
 
   useEffect(() => {
     conversationCatalogAbortRef.current?.abort()
@@ -2157,8 +2166,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       .then((value) => {
         const updated = decodeAcceptedConversation(value, conversation.id, 'The title was saved')
         setConversations((current) => reconcileConversationResource(current, updated, selectedAgentIdRef.current))
-        if (selectedConversationIdRef.current === conversation.id)
-          setEditConversationTitle(current => current === conversation.title ? updated.title : current)
       }).catch(() => {
         if (selectedConversationIdRef.current === conversation.id)
           setConversationEditStatus('Could not verify the automatic title. You can save a title here.')
