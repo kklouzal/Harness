@@ -6,9 +6,9 @@
  * was dropped meanwhile, it returns to the control that had it. When that control is gone or still disabled (a Save
  * button whose form now holds nothing to save), it goes to the first usable field of the control's form, or, with the
  * form gone too, to `fallback()`. Focus that moved somewhere by itself (a dialog, an error field) is left where it is,
- * and only brought into view.
+ * and only brought into view. With `preventScroll` nothing scrolls: for work that shows its own result elsewhere.
  */
-export function rememberFocus(fallback?: () => HTMLElement | null | undefined): () => void {
+export function rememberFocus(fallback?: () => HTMLElement | null | undefined, options?: FocusOptions): () => void {
   const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   const form = active?.closest('form') ?? null
   return () => {
@@ -16,25 +16,39 @@ export function rememberFocus(fallback?: () => HTMLElement | null | undefined): 
     requestAnimationFrame(() => setTimeout(() => {
       if (document.activeElement !== null && document.activeElement !== document.body) {
         // Focus never left, but what the work added to the page may have pushed the control out of sight.
-        document.activeElement.scrollIntoView({ block: 'nearest' })
+        if (!options?.preventScroll) document.activeElement.scrollIntoView({ block: 'nearest' })
         return
       }
       const usable = active !== null && active.isConnected && !(active as HTMLElement & { disabled?: boolean }).disabled
       const field = form?.isConnected ? form.querySelector<HTMLElement>('input:enabled, textarea:enabled, select:enabled') : null
       const target = usable ? active : field ?? fallback?.()
-      target?.focus()
+      target?.focus(options)
     }, 0))
   }
 }
 
 /**
- * An onClick for a control that its own success removes, such as Retry in an error banner: when the control is gone,
- * focus goes to the section around it, so the next Tab continues inside that section.
+ * The same action, giving focus back when it ends. For a control that its own success removes, such as Retry in an
+ * error banner: when the control is gone, focus goes to the nearest section around it that is still shown, so the next
+ * Tab continues there.
  */
-export const keepFocusInSection = (work: () => Promise<unknown>) => (): void => {
-  const section = document.activeElement?.closest<HTMLElement>('section') ?? null
-  const restoreFocus = rememberFocus(() => focusableByScript(section))
-  void work().finally(restoreFocus)
+export const keepingFocus = <Given extends unknown[], Result>(work: (...given: Given) => Promise<Result>, options?: FocusOptions) => (...given: Given): Promise<Result> => {
+  const sections: HTMLElement[] = []
+  for (let around = document.activeElement?.closest<HTMLElement>('section'); around; around = around.parentElement?.closest<HTMLElement>('section'))
+    sections.push(around)
+  const restoreFocus = rememberFocus(() => focusableByScript(sections.find((section) => section.isConnected) ?? null), options)
+  return work(...given).finally(restoreFocus)
+}
+
+/** keepingFocus as an event handler, which passes nothing on. */
+export const keepFocusInSection = (work: () => Promise<unknown>) => (): void => { void keepingFocus(work)() }
+
+/** Focus for a place chosen by the caller, only when it was dropped: call once the work has ended. For a long form,
+ * where rememberFocus's first field would scroll its result out of sight. */
+export function focusIfDropped(target: () => HTMLElement | null | undefined): void {
+  requestAnimationFrame(() => setTimeout(() => {
+    if (document.activeElement === null || document.activeElement === document.body) target()?.focus()
+  }, 0))
 }
 
 /** A section or pane as a place for focus to go: focusable by script, never a tab stop. */

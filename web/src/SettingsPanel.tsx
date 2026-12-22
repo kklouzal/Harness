@@ -67,7 +67,8 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { filterPaletteItems } from './commandPalette.ts'
 import { settingsPaletteSections, settingsRailSections } from './settingsSections.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
-import { formatDateTime, formatTime } from './dateTime.ts'
+import { formatDate, formatDateTime, formatTime } from './dateTime.ts'
+import { keepFocusInSection } from './focusRestore.ts'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
 export function SettingsPanel({ active, bindingsActive, settings }: {
@@ -642,7 +643,7 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
       {!providersLoading && providersReadFailed && <div className="settings-actions">
         <p className="muted">{providers.length === 0 ? 'The provider list could not be read, so the roles cannot be shown.' : 'The provider list may be out of date.'}</p>
-        <button type="button" disabled={providerMutation !== null} onClick={() => void settings.loadProviders()}>Retry provider list</button>
+        <button type="button" disabled={providerMutation !== null} onClick={keepFocusInSection(() => settings.loadProviders())}>Retry provider list</button>
       </div>}
       {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
         <p>No shared providers yet. Add a model server to make it available to accounts on this Harness.</p>
@@ -702,18 +703,18 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
   const companion = httpsAutomation?.companion ?? null
   const clearingCompanion = Boolean(companion?.hostname) && httpsCompanionHostname.trim().length === 0
   return (
-    <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
+    <form aria-busy={httpsLoading} aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
         <WorkspaceSurfaceHeader description="Private CA · automatic leaf renewal" meta="Browser trust" title="Managed HTTPS" titleId="managed-https-title" />
-        {httpsLoading && <p className="muted" role="status">Loading HTTPS status…</p>}
+        {httpsLoading && !httpsAutomation && <p className="muted" role="status">Loading HTTPS status…</p>}
         {httpsError && <p className="error" role="alert">{httpsError}</p>}
         {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
-        {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
-        {!httpsLoading && httpsAutomation && !httpsAutomation.supported && !httpsAutomation.configured
+        {!httpsLoading && httpsError && !httpsAutomation && <button onClick={keepFocusInSection(loadHttpsAutomation)} type="button">Retry HTTPS status</button>}
+        {httpsAutomation && !httpsAutomation.supported && !httpsAutomation.configured
           ? <>
             <p className="muted">{httpsAutomation.message ?? 'Managed HTTPS is unavailable in this deployment.'}</p>
-            <button type="button" disabled={httpsSaving} onClick={() => void loadHttpsAutomation()}>Refresh status</button>
+            <button type="button" disabled={httpsLoading || httpsSaving} onClick={keepFocusInSection(loadHttpsAutomation)}>{httpsLoading ? 'Refreshing…' : 'Refresh status'}</button>
           </>
-          : !httpsLoading && httpsAutomation && <>
+          : httpsAutomation && <>
           <div className="https-status-line">
             <strong>{httpsAutomation.state === 'ready' ? 'HTTPS ready' : httpsAutomation.state === 'provisioning' ? 'Certificate provisioning' : httpsAutomation.supported ? 'HTTPS disabled' : 'Unavailable in this deployment'}</strong>
             <span className={`status-chip ${httpsAutomation.state === 'ready' ? 'reachable' : httpsAutomation.state === 'provisioning' ? 'checking' : 'unavailable'}`}>{httpsAutomation.state}</span>
@@ -739,7 +740,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           <div className="form-actions">
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
             {httpsDirty && <button className="secondary-button" disabled={httpsSaving} onClick={discardHttpsDraft} type="button">Discard hostname changes</button>}
-            <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
+            <button disabled={httpsLoading || httpsSaving} onClick={keepFocusInSection(loadHttpsAutomation)} type="button">{httpsLoading ? 'Refreshing…' : 'Refresh status'}</button>
             {httpsAutomation.caCertificateAvailable && <a className="button-link" download href={sessionResourceUrl('/api/https/ca-certificate')}>Download Harness CA</a>}
             {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
               message="Disable the managed HTTPS route? Your browser and registered devices may lose access. You may need server access to restore HTTPS and the companion hostname. The private CA is retained so future certificates remain trusted."
@@ -798,13 +799,13 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     ? <GoalLedgerDeployment status={goalLedgerDeployment} />
     : goalLedgerDeploymentError ? <p className="muted" role="status">Goal-ledger status is unavailable: {goalLedgerDeploymentError}</p> : null
   return (
-    <form aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
+    <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
-    {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
+    {settingsLoading && !runtimeSettings && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
-    {settingsError && !settingsLoading && !runtimeSettings && <button type="button" onClick={() => void settings.loadRuntimeSettings()}>Retry runtime settings</button>}
+    {settingsError && !settingsLoading && !runtimeSettings && <button type="button" onClick={keepFocusInSection(() => settings.loadRuntimeSettings())}>Retry runtime settings</button>}
     {!settingsLoading && !runtimeSettings && goalLedgerStatus}
-    {!settingsLoading && runtimeSettings && <>
+    {runtimeSettings && <>
       <SettingsShortcuts targets={{
         'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
         ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
@@ -891,8 +892,8 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       </div>
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
       <div className="form-actions" id="runtime-actions" role="group" aria-label="Runtime changes">
-        <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
-        <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
+        <button disabled={settingsLoading || settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
+        <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsLoading || settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
       </div>
       <SkillModeSettings setting={settings.skillMode} />
     </>}
@@ -913,11 +914,11 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
   return (
     <section aria-busy={storageLoading} aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
         <WorkspaceSurfaceHeader description="What Harness keeps for you, and what it cleans up by itself." title="Storage" titleId="storage-governance-title"
-          actions={<button disabled={storageLoading} onClick={() => void loadStorageStatus()} type="button">{storageLoading ? 'Refreshing…' : 'Refresh'}</button>} />
+          actions={<button disabled={storageLoading} onClick={keepFocusInSection(loadStorageStatus)} type="button">{storageLoading ? 'Refreshing…' : 'Refresh'}</button>} />
         {storageLoading && !storageStatus && <p className="muted" role="status">Measuring storage…</p>}
         {storageError && <p className="error" role="alert">{storageError}</p>}
         {storageStatus && <>
-          <p>Conversations, their attached files and Memory Wiki pages are never deleted automatically; they go only when you delete them. Housekeeping removes leftovers, and only once they are older than <strong>{storageStatus.minimumAgeDays} days</strong> (from before {new Date(storageStatus.eligibleBefore).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}).</p>
+          <p>Conversations, their attached files and Memory Wiki pages are never deleted automatically; they go only when you delete them. Housekeeping removes leftovers, and only once they are older than <strong>{storageStatus.minimumAgeDays} days</strong> (from before {formatDate(storageStatus.eligibleBefore)}).</p>
           {housekeeping && <p>{housekeeping.schedule} {housekeeping.last}</p>}
           {housekeeping?.failure && <p className="storage-warning" role="status">{housekeeping.failure}</p>}
           <dl className="storage-metrics">

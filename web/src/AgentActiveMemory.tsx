@@ -32,6 +32,7 @@ import {
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
+import { focusIfDropped } from './focusRestore.ts'
 
 const CALIBRATION_POLL_MILLISECONDS = 15_000
 
@@ -147,10 +148,8 @@ export function AgentActiveMemory({ agentId, agentName, override, onOverride, op
   const calibrationToolbar = useRef<HTMLDivElement>(null)
   const calibration = (method: 'POST' | 'DELETE', done: string) => {
     // Not rememberFocus: inside the agent's form it would choose the form's first field.
-    void mutate('/calibrate', { method }, done).finally(() => requestAnimationFrame(() => setTimeout(() => {
-      if (document.activeElement === null || document.activeElement === document.body)
-        calibrationToolbar.current?.querySelector<HTMLElement>('button:enabled')?.focus()
-    }, 0)))
+    void mutate('/calibrate', { method }, done)
+      .finally(() => focusIfDropped(() => calibrationToolbar.current?.querySelector<HTMLElement>('button:enabled')))
   }
   /** One write at a time; its response is the whole view again. */
   async function mutate(path: string, init: RequestInit, done: string, optimistic?: ActiveMemoryView) {

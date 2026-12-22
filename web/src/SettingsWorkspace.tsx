@@ -47,6 +47,7 @@ import { useSkillModeSetting } from './SkillModeSettings.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation, useLeaveGuard, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
+import { focusableByScript, focusIfDropped, keepingFocus } from './focusRestore.ts'
 
 const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
 
@@ -465,8 +466,6 @@ function useSettingsController({
     }
   }, [active, selectedSettingsProviderId, selectedRegistryPlugin?.capabilities, registryStatusRefreshRevision])
 
-
-
   async function loadHttpsAutomation() {
     if (httpsWritePendingRef.current || !httpsMountedRef.current) return
     httpsReadAbortRef.current?.abort()
@@ -651,12 +650,17 @@ function useSettingsController({
     window, document, HTMLElement,
   })
 
+  // A provider error scrolls itself into view at the top of the page; returning the focus must not scroll away from it.
+  const atProviderResult = { preventScroll: true }
+  // Saving and discarding leave both runtime buttons disabled: the focus stays with them and the result above them.
+  const focusRuntimeActions = () => focusIfDropped(() => focusableByScript(document.getElementById('runtime-actions')))
+
   /** Drops unsaved runtime edits and shows the current saved values, which also resolves a revision conflict. */
   function discardRuntimeSettingsDraft() {
     settingsDraftPopulatedGenerationRef.current = settingsDraftGenerationRef.current
     setSettingsError(null)
     setSettingsStatus(null)
-    void loadRuntimeSettings()
+    void loadRuntimeSettings().finally(focusRuntimeActions)
   }
 
   function refreshRegistryProviderStatus(providerId: string) {
@@ -782,13 +786,13 @@ function useSettingsController({
     agents,
     agentListState,
     closeProviderForm,
-    configureHttps,
-    removeReviewedProvider,
+    configureHttps: keepingFocus(configureHttps),
+    removeReviewedProvider: keepingFocus(removeReviewedProvider, atProviderResult),
     reviewProviderRemoval,
     cancelProviderRemoval: () => setProviderRemovalReview(null),
     providerRemovalReview,
     goalLedgerDeploymentError,
-    disableHttps,
+    disableHttps: keepingFocus(disableHttps),
     discoverProviderModels,
     editingProvider,
     goalLedgerDeployment,
@@ -803,7 +807,7 @@ function useSettingsController({
     httpsSaving,
     invalidateHttpsRead,
     loadHttpsAutomation,
-    mutateProvider,
+    mutateProvider: keepingFocus(mutateProvider, atProviderResult),
     openChannelConversation,
     // The panel's switches ask before dropping a form's edits; the unguarded ones stay internal.
     openProviderForm: (provider?: ProviderRecord) => {
@@ -857,10 +861,10 @@ function useSettingsController({
     refreshRegistryProviderStatus,
     registryProviderStatus,
     registryStatusLoading,
-    reorderProvider,
+    reorderProvider: keepingFocus(reorderProvider, atProviderResult),
     runtimeSettings,
-    saveProvider,
-    saveRuntimeSettings,
+    saveProvider: keepingFocus(saveProvider, atProviderResult),
+    saveRuntimeSettings: (event: FormEvent) => { void saveRuntimeSettings(event).finally(focusRuntimeActions) },
     selectedProviderFormModel,
     selectedRegistryProvider,
     selectedSettingsProviderId,
