@@ -519,14 +519,20 @@ internal sealed class FakeUpstreamDirectory : IUpstreamProjectDirectory
     internal ConcurrentQueue<(Guid ConversationId, string? MergeCommit)> Merged { get; } = new();
     internal ConcurrentQueue<(Guid ProjectId, string Commit)> DefaultBranchUpdates { get; } = new();
     internal Guid Owner { get; set; }
+    /// <summary>Runs after a branch read: what a turn that commits right after it does.</summary>
+    internal Action? AfterBranchRead { get; set; }
 
     public Task<UpstreamProjectRecord?> FindProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
         Task.FromResult(ownerUserId == Owner && Projects.TryGetValue(projectId, out var project) ? project : null);
 
     public Task<UpstreamBranchRecord?> FindConversationBranchAsync(Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken, string? knownTip = null) =>
-        Task.FromResult(ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch)
-            ? knownTip is null ? branch : branch with { TipCommit = knownTip } : null);
+        CancellationToken cancellationToken, string? knownTip = null)
+    {
+        var read = ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch)
+            ? knownTip is null ? branch : branch with { TipCommit = knownTip } : null;
+        AfterBranchRead?.Invoke();
+        return Task.FromResult(read);
+    }
 
     public Task<Guid?> FindConversationProjectAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Task.FromResult(ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch) ? branch.ProjectId : (Guid?)null);

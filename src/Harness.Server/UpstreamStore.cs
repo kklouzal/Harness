@@ -451,19 +451,23 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    /// <summary>A push failed. A retry time keeps the queued update; null waits for the next turn commit.</summary>
-    internal async Task RecordPushFailureAsync(Guid ownerUserId, Guid conversationId, string code, string message, DateTimeOffset? retryAt,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The push of <paramref name="commit"/> failed. A retry time keeps the queued update; null waits for the next turn
+    /// commit. A commit queued while the push ran is that next one: it stays due.
+    /// </summary>
+    internal async Task RecordPushFailureAsync(Guid ownerUserId, Guid conversationId, string? commit, string code, string message,
+        DateTimeOffset? retryAt, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET push_error_code=@code, push_error=@message,
-                next_push_at=CASE WHEN pending_commit IS NULL THEN NULL ELSE @retry END, updated_at=clock_timestamp()
+                next_push_at=CASE WHEN pending_commit=@commit THEN @retry ELSE next_push_at END, updated_at=clock_timestamp()
             WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.Add(Text("commit", commit));
         command.Parameters.AddWithValue("code", code);
         command.Parameters.AddWithValue("message", Bounded(message)!);
         command.Parameters.Add(new NpgsqlParameter("retry", NpgsqlDbType.TimestampTz) { Value = (object?)retryAt?.UtcDateTime ?? DBNull.Value });

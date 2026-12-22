@@ -501,6 +501,89 @@ public sealed class UpstreamPostgreSqlTests
             (record.PushedCommit, record.PendingCommit, record.ForcedAt, record.PushError));
     }
 
+    // A rewind across a pushed turn commit moves the branch back to an ancestor of what GitHub holds. That queued tip is
+    // a rewrite, not a stale commit: dropping it would leave the rewound work in the pull request.
+    [PostgreSqlFact]
+    public async Task ARewindToAnAncestorOfThePushedCommitReachesGitHub()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, kept) = await StartBranchAsync(harness, "rewound");
+        const string remote = "refs/heads/harness/demo-project/rewound";
+        var undone = FixtureGit.Commit(harness.ProjectRepository, kept, "undone", "Agent: undone");
+        harness.Directory.Branches[conversation] = harness.Directory.Branches[conversation] with { TipCommit = undone };
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+        Assert.Equal(undone, FixtureGit.Ref(harness.Upstream, remote));
+
+        Assert.Equal(UpstreamQueueStatus.Queued,
+            await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, kept, true, token));
+        await harness.Service.RunDueWorkAsync(16, token);
+
+        Assert.Equal(kept, FixtureGit.Ref(harness.Upstream, remote));
+        var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+        Assert.Equal((kept, (string?)null, (object?)null), (record.PushedCommit, record.PendingCommit, record.PushError));
+        Assert.NotNull(record.ForcedAt);
+    }
+
+    // /pr pushes the branch as it is once it holds the project's network lane, and supersedes what was queued before:
+    // neither an earlier read of the tip nor a queued rewrite is pushed over it.
+    [PostgreSqlFact]
+    public async Task AnInteractivePushSendsTheCurrentTipAndSupersedesAQueuedRewrite()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, tip) = await StartBranchAsync(harness, "current");
+        const string remote = "refs/heads/harness/demo-project/current";
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+        var rewrite = FixtureGit.Commit(harness.ProjectRepository, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"),
+            "rewrite", "Agent: rewrite");
+        Assert.Equal(UpstreamQueueStatus.Queued,
+            await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, rewrite, true, token));
+        var newer = FixtureGit.Commit(harness.ProjectRepository, rewrite, "newer", "Agent: newer");
+        harness.Directory.Branches[conversation] = harness.Directory.Branches[conversation] with { TipCommit = rewrite };
+        harness.Directory.AfterBranchRead = () =>
+            harness.Directory.Branches[conversation] = harness.Directory.Branches[conversation] with { TipCommit = newer };
+
+        using (var pushed = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+        {
+            Assert.Equal(HttpStatusCode.OK, pushed.StatusCode);
+            Assert.Equal(newer, (await Json(pushed)).GetProperty("pullRequest").GetProperty("pushedCommit").GetString());
+        }
+        await harness.Service.RunDueWorkAsync(16, token);
+
+        Assert.NotEqual(tip, newer);
+        Assert.Equal(newer, FixtureGit.Ref(harness.Upstream, remote));
+        Assert.Null((await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.PendingCommit);
+    }
+
+    // A turn commit queued while the previous one's push was failing for good is the "next turn commit" that push waits
+    // for: it stays due.
+    [PostgreSqlFact]
+    public async Task AFailedPushLeavesACommitQueuedMeanwhileDue()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, tip) = await StartBranchAsync(harness, "overtaken");
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+        var failing = FixtureGit.Commit(harness.ProjectRepository, tip, "failing", "Agent: failing");
+        var next = FixtureGit.Commit(harness.ProjectRepository, failing, "next", "Agent: next");
+        foreach (var commit in new[] { failing, next })
+            Assert.Equal(UpstreamQueueStatus.Queued,
+                await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, commit, false, token));
+        var store = harness.Factory.Services.GetRequiredService<UpstreamStore>();
+
+        await store.RecordPushFailureAsync(harness.Owner.Id, conversation, failing, "push_rejected", "rejected", null, token);
+        Assert.NotNull((await store.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.NextPushAt);
+        await store.RecordPushFailureAsync(harness.Owner.Id, conversation, next, "push_rejected", "rejected", null, token);
+        Assert.Null((await store.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.NextPushAt);
+    }
+
     // A configured key path whose file is absent (the optional Kubernetes Secret) is reported as
     // unavailable storage, and a new token is refused before it is sent to GitHub; a key file
     // provided later is used without a restart.
