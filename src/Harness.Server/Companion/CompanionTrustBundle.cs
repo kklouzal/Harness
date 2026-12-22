@@ -78,7 +78,8 @@ internal sealed record TrustBundleDocument(
         foreach (var generation in document.Generations)
             if (generation.RootPem.Contains("PRIVATE KEY", StringComparison.Ordinal)
                 || generation.DeviceCaPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true
-                || generation.CrossPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true)
+                || generation.CrossPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true
+                || generation.RetirementPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true)
                 throw new InvalidDataException("The trust bundle must hold public data only.");
         if (document.Pending is { } pending
             && (pending.RootPem.Contains("PRIVATE KEY", StringComparison.Ordinal) || pending.CrossPem.Contains("PRIVATE KEY", StringComparison.Ordinal)))

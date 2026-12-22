@@ -409,6 +409,8 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
         var request = new CertificateRequest(new X500DistinguishedName($"CN=harness-retire-g{retiringGeneration}"), key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(UriSan(uri));
         var csr = request.CreateSigningRequest();
+        // An earlier run's request that cert-manager failed would never be issued.
+        await api.DeleteAsync($"{CertificateRequestCollection}/{name}", cancellationToken);
         await api.CreateAsync(CertificateRequestCollection, CertificateRequestResource(
             name, csr, CompanionTrustView.RootIssuerName(activeGeneration), isCa: false, duration: options.RootDuration, usages: ["digital signature"]), cancellationToken);
         var pem = await WaitForRequestAsync(name, cancellationToken);
