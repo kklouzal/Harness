@@ -200,6 +200,70 @@ public sealed class CronJobRetirementWorkerTests
         }
     });
 
+    // A deadlock or a lost connection ended the scheduler, and with it the server and every active run. The commit of a deadline
+    // may also have succeeded before the connection was lost: it is recorded once, so the retry must stop that run, whose
+    // worker was never told.
+    [PostgreSqlFact]
+    public Task SchedulerRetriesATransientFailureAndStopsARunWhoseDeadlineWasRecorded() => WithFixtureAsync(async fixture =>
+    {
+        var running = await fixture.SeedScheduledAsync(running: true);
+        var due = await fixture.SeedScheduledAsync(running: false);
+        await fixture.ExecuteAsync("UPDATE cron_job_runs SET cancellation_requested_at=now(),timed_out_at=now() WHERE run_id=@id", running.Run);
+        // Not due itself: a due job's active run is looked at anyway.
+        await fixture.ExecuteAsync("UPDATE cron_jobs SET next_run_at=now()+interval '1 day' WHERE id=@id", running.Job);
+        await fixture.FailFirstAsync("INSERT ON cron_job_runs");
+        using var registration = fixture.Cancellations.Register(running.Run, CancellationToken.None);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var callback = registration.Token.Register(() => stopped.TrySetResult());
+
+        await fixture.FirstDelayAsync(await fixture.StartSchedulerAsync());
+        Assert.False(stopped.Task.IsCompleted);
+        Assert.Equal(0L, await fixture.CountAsync("SELECT count(*) FROM cron_job_runs WHERE cron_job_id=@id", due.Job));
+        fixture.Clock.Advance(CronJobWorker.RetryInterval);
+
+        await stopped.Task.WaitAsync(fixture.Deadline.Token);
+        Assert.True(await fixture.RunWake.WaitAsync(TimeSpan.FromSeconds(10), fixture.Deadline.Token));
+        Assert.Equal(1L, await fixture.CountAsync(
+            "SELECT count(*) FROM cron_job_runs cr JOIN runs r ON r.id=cr.run_id WHERE cr.cron_job_id=@id AND r.status='queued'", due.Job));
+    });
+
+    // The failed job is passed over like any other failed attempt: the later one goes in the same pass, and it in the next.
+    [PostgreSqlFact]
+    public Task RetirementRetriesATransientFailureInItsNextPass() => WithFixtureAsync(async fixture =>
+    {
+        var first = await fixture.SeedCompletedAsync(2);
+        await fixture.FailFirstAsync("DELETE ON conversations");
+
+        await fixture.FirstDelayAsync(await fixture.StartRetirementAsync());
+        Assert.Equal(1L, await fixture.JobCountAsync());
+        Assert.True(await fixture.JobExistsAsync(first.Job));
+        fixture.Clock.Advance(CronJobRetirementWorker.FallbackInterval);
+
+        await fixture.WaitForAsync(async () => !await fixture.JobExistsAsync(first.Job));
+    });
+
+    [PostgreSqlTheory]
+    [InlineData("scheduler")]
+    [InlineData("retirement")]
+    [InlineData("delivery")]
+    public Task AWorkerThatCouldNotListItsOwnersListsThemAgain(string consumer) => WithFixtureAsync(async fixture =>
+    {
+        await fixture.FailFirstOwnerListingAsync();
+        var worker = consumer switch
+        {
+            "scheduler" => await fixture.StartSchedulerAsync(),
+            "retirement" => await fixture.StartRetirementAsync(),
+            _ => await fixture.StartDeliveryAsync()
+        };
+        await fixture.WaitForAsync(async () =>
+        {
+            if (worker.ExecuteTask!.IsCompleted) await worker.ExecuteTask;
+            fixture.CronWake.Signal();
+            fixture.Clock.Advance(CronJobRetirementWorker.FallbackInterval);
+            return await fixture.CountAsync("SELECT last_value FROM first_failure WHERE @id=@id", Guid.Empty) >= 2;
+        });
+    });
+
     private static async Task WithFixtureAsync(Func<Fixture, Task> body)
     {
         var fixture = await Fixture.CreateAsync();
@@ -307,7 +371,7 @@ public sealed class CronJobRetirementWorkerTests
         }
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            Assert.Equal(TimeSpan.FromSeconds(30), dueTime);
+            Assert.Contains(dueTime, new[] { CronJobRetirementWorker.FallbackInterval, CronJobWorker.RetryInterval });
             Assert.Equal(Timeout.InfiniteTimeSpan, period);
             DelayTimer created;
             lock (gate) timer = created = new(this, callback, state, checked(timestamp + dueTime.Ticks));
@@ -495,20 +559,69 @@ public sealed class CronJobRetirementWorkerTests
             return new(created.Job!.Id, conversation, run);
         }
 
-        internal async Task StartRetirementAsync(int actionsPerSweep = CronJobRetirementWorker.MaximumActionsPerSweep)
+        internal async Task<BackgroundService> StartRetirementAsync(int actionsPerSweep = CronJobRetirementWorker.MaximumActionsPerSweep)
         {
             var worker = new CronJobRetirementWorker(store, CronWake, readiness, Clock, NullLogger<CronJobRetirementWorker>.Instance)
             { ActionsPerSweep = actionsPerSweep };
-            workers.Add(worker);
-            await worker.StartAsync(CancellationToken.None);
+            return await StartAsync(worker);
         }
 
-        internal async Task StartSchedulerAsync()
+        internal Task<BackgroundService> StartSchedulerAsync() => StartAsync(new CronJobWorker(store, CronWake, RunWake, Cancellations, broadcaster,
+            readiness, Clock, NullLogger<CronJobWorker>.Instance));
+
+        internal Task<BackgroundService> StartDeliveryAsync() => StartAsync(new CronDeliveryWorker(new CronDelivery(configuration), CronWake,
+            readiness, NullLogger<CronDeliveryWorker>.Instance));
+
+        private async Task<BackgroundService> StartAsync(BackgroundService worker)
         {
-            var worker = new CronJobWorker(store, CronWake, RunWake, Cancellations, broadcaster,
-                readiness, Clock, NullLogger<CronJobWorker>.Instance);
             workers.Add(worker);
             await worker.StartAsync(CancellationToken.None);
+            return worker;
+        }
+
+        // The worker waits on the clock; one that ended instead fails the test with its failure.
+        internal async Task FirstDelayAsync(BackgroundService worker) =>
+            await await Task.WhenAny(Clock.FirstDelay.Task, worker.ExecuteTask!).WaitAsync(Deadline.Token);
+
+        // The first such row fails as a deadlock's victim; the sequence survives its rollback.
+        internal Task FailFirstAsync(string change) => ExecuteAsync($"""
+            {FirstFailureSql}
+            CREATE FUNCTION fail_first() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN
+                PERFORM first_failure();
+                IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+                RETURN NEW; END $body$;
+            CREATE TRIGGER fail_first BEFORE {change} FOR EACH ROW EXECUTE FUNCTION fail_first();
+            """);
+
+        internal Task FailFirstOwnerListingAsync() => ExecuteAsync($"""
+            {FirstFailureSql}
+            ALTER TABLE users RENAME TO listed_users;
+            CREATE VIEW users AS SELECT * FROM listed_users WHERE first_failure();
+            GRANT SELECT,UPDATE ON users TO PUBLIC;
+            """);
+
+        private const string FirstFailureSql = """
+            CREATE SEQUENCE first_failure;
+            GRANT USAGE ON SEQUENCE first_failure TO PUBLIC;
+            CREATE FUNCTION first_failure() RETURNS boolean LANGUAGE plpgsql AS $body$ BEGIN
+                IF nextval('first_failure')=1 THEN RAISE EXCEPTION 'deadlock detected' USING ERRCODE='40P01'; END IF;
+                RETURN true; END $body$;
+            """;
+
+        internal async Task ExecuteAsync(string sql, Guid id = default)
+        {
+            await using var connection = await OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            if (id != default) command.Parameters.AddWithValue("id", id);
+            await command.ExecuteNonQueryAsync(Deadline.Token);
+        }
+
+        internal async Task<long> CountAsync(string sql, Guid id)
+        {
+            await using var connection = await OpenAsync();
+            await using var query = new NpgsqlCommand(sql, connection);
+            query.Parameters.AddWithValue("id", id);
+            return (long)(await query.ExecuteScalarAsync(Deadline.Token))!;
         }
 
         internal async Task<bool> JobExistsAsync(Guid job)

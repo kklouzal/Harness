@@ -457,7 +457,9 @@ unanswered pending user question holds automatic retirement until answered or
 explicitly dismissed; completion alone does not expire it. A separate cleanup
 worker handles browser retirement and retained-control reconciliation, so the
 scheduler does not await native cleanup while admitting runs or checking maximum
-durations. Deferred jobs remain stored; a failed cleanup pass waits 30 seconds
+durations. A passing database failure (a deadlock, a lost connection) stops neither
+worker: the scheduler looks again after five seconds, and then also stops a run whose
+deadline it had recorded without confirmation. Deferred jobs remain stored; a failed cleanup pass waits 30 seconds
 before another pass, without a per-job retry deadline. Fresh eligibility is checked
 again after reconciliation. Manual explicit removal follows the deletion guards
 above. No final mining/goal pass runs synchronously just to save possible knowledge.

@@ -116,7 +116,8 @@ internal sealed record CronMutationResult(CronMutationStatus Status, CronJobReco
 
 internal sealed record CronToolPage(IReadOnlyList<CronJobRecord> Jobs, bool HasMore);
 internal sealed record CronRetirementCursor(Guid Owner, DateTime CreatedAt, Guid Id);
-internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome);
+// Failure: the transient database failure that ended the attempt, whether or not its deletion had committed.
+internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome, Exception? Failure = null);
 
 internal sealed record CronSchedulerAction(
     bool Progressed,
@@ -496,10 +497,17 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 job = reader.GetGuid(0); conversation = reader.GetGuid(1);
                 revision = reader.GetInt64(2); cursor = new(owner, reader.GetDateTime(3), job);
             }
-            var result = await deletion.ExecuteConversationAsync(owner, conversation,
-                (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
-                cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
-            return new(cursor, MutationStatus(result));
+            try
+            {
+                var result = await deletion.ExecuteConversationAsync(owner, conversation,
+                    (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
+                    cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
+                return new(cursor, MutationStatus(result));
+            }
+            catch (Exception exception) when (CronJobWorker.IsTransient(exception))
+            {
+                return new(cursor, CronMutationStatus.Unavailable, exception);
+            }
         }
         return null;
     }
@@ -1158,6 +1166,22 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await transaction.CommitAsync(cancellationToken);
         return new(true, QueuedRunId: runId, OwnerUserId: ownerUserId,
             ConversationId: conversationId);
+    }
+
+    // The runs still going past a recorded deadline: a stopped one until it has settled, and one that was never told, because
+    // the commit that recorded it was not confirmed.
+    internal async Task<IReadOnlyList<(Guid Run, Guid Conversation)>> TimedOutActiveRunsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT r.id, r.conversation_id FROM runs r JOIN cron_job_runs cr ON cr.run_id=r.id
+            WHERE r.owner_user_id=@owner AND r.status='running' AND cr.timed_out_at IS NOT NULL;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var runs = new List<(Guid Run, Guid Conversation)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) runs.Add((reader.GetGuid(0), reader.GetGuid(1)));
+        return runs;
     }
 
     // Each active owner's next due time, the one statement an idle pass costs per owner. ProcessOneAsync

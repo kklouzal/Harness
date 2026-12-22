@@ -324,7 +324,16 @@ internal sealed class CronDeliveryWorker(
             while (!stoppingToken.IsCancellationRequested)
             {
                 var decided = false;
-                foreach (var owner in await delivery.OwnersAsync(stoppingToken))
+                IReadOnlyList<Guid> owners = [];
+                try
+                {
+                    owners = await delivery.OwnersAsync(stoppingToken);
+                }
+                catch (Exception failure) when (CronJobWorker.IsTransient(failure))
+                {
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Scheduled-job delivery storage is unavailable; it is retried");
+                }
+                foreach (var owner in owners)
                     for (var count = 0; count < MaximumDecisionsPerOwner; count++)
                     {
                         CronDelivery.Outcome outcome;
