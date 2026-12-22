@@ -1186,14 +1186,25 @@ internal sealed class CloakRuntimeHost(
             }
         }
         finally { _gate.Release(); }
-        foreach (var (running, _) in stopped)
+        var released = new List<(RunningAccount Account, bool Exited)>(stopped.Count);
+        foreach (var item in stopped)
         {
-            await DisposeAccountProcessAsync(running);
+            try { await DisposeAccountProcessAsync(item.Account); }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Its warning is stored and its process stays owned (Stopping), so the next pass retries this cleanup.
+                // The other accounts still start, stop and receive their configuration.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Cloak account {AccountId} retained its adapter process; cleanup is retried",
+                        item.Account.AccountId);
+                continue;
+            }
+            released.Add(item);
             await _gate.WaitAsync(cancellationToken);
-            try { _running.Remove(running.AccountId); }
+            try { _running.Remove(item.Account.AccountId); }
             finally { _gate.Release(); }
         }
-        foreach (var (running, exited) in stopped)
+        foreach (var (running, exited) in released)
             if (exited)
             {
                 if (logger.IsEnabled(LogLevel.Warning))
@@ -1226,7 +1237,8 @@ internal sealed class CloakRuntimeHost(
 
         RunningAccount[] runningAccounts;
         await _gate.WaitAsync(cancellationToken);
-        try { runningAccounts = _running.Values.ToArray(); }
+        // A process whose cleanup is unconfirmed takes no commands.
+        try { runningAccounts = _running.Values.Where(running => !running.Stopping).ToArray(); }
         finally { _gate.Release(); }
         foreach (var running in runningAccounts)
         {
