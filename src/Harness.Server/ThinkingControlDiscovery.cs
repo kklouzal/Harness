@@ -311,7 +311,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 entry.Profile = profile;
                 entry.Answered = discovered is not null;
                 entry.Timestamp = clock.GetTimestamp();
-                entry.Lifetime = profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
+                // A configured override keeps its choices while the server gives no answer (it timed out, say); what the
+                // server would have added (its levels, its media support) is asked for again as soon as any unknown result.
+                entry.Lifetime = discovered is null || profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
                 entry.Initialized = true;
                 if (logger?.IsEnabled(LogLevel.Information) == true)
                     logger.LogInformation("Thinking profile for provider {ProviderId}, model {Model}: {Source}, {Selections}",

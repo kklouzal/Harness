@@ -590,8 +590,8 @@ use their requested supported on/off mode; an unknown explicit control fails rat
 sending an unverified best-effort `enable_thinking` field.
 
 Discovery retains its four-second probe budget and at most 256 cached provider/model/config
-entries. Results with known controls are cached for ten minutes and unknown results for one
-minute; an immutable provider snapshot pins its resolved profile for the operation. No
+entries. Results with known controls are cached for ten minutes; unknown results, and a configured
+override the server gave no answer to, for one minute; an immutable provider snapshot pins its resolved profile for the operation. No
 model generation is used to discover capabilities. A metadata or template check establishes
 the request contract, not a guarantee that a generated response will follow a selected
 thinking level.
