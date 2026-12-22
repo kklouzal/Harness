@@ -943,9 +943,14 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("source_branch_moved", moved.Code);
             Assert.Contains($"git update-ref refs/heads/{parentBranch} {before} {memberTip}", moved.Message, StringComparison.Ordinal);
             Assert.Single(await rig.Service.GuardAsync(worktree, null, f.Token, watch)); // Still moved: still reported.
+            // Opening the member's conversation checks its worktree without the run's watch: the report stays open.
+            const string open = "SELECT count(*) FROM coding_diagnostics WHERE code='source_branch_moved' AND resolved_at IS NULL";
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token));
+            Assert.Equal(1L, await f.Scalar(open));
             Assert.Equal("succeeded", (await rig.Service.Engine.RunAsync(worktree.Root, ["update-ref", $"refs/heads/{parentBranch}", before, memberTip],
                 token: f.Token)).Status);
             Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            Assert.Equal(0L, await f.Scalar(open));
             // The parent's own commit (a new commit, not the member's) is not reported.
             await rig.CommitParent("Parent work", ("p.txt", "parent\n"));
             Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));

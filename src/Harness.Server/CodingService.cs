@@ -1863,6 +1863,8 @@ internal sealed partial class CodingService(
         return (reader.GetDateTime(0), reader.GetBoolean(1));
     }
 
+    private const string SourceBranchMoved = "source_branch_moved";
+
     /// <summary>
     /// The source-branch rule for an isolated member: its parent's branch moved since the last check
     /// to a commit of the member's own history (not back to an earlier tip of its own, a restore or rewind), while the parent
@@ -1885,7 +1887,7 @@ internal sealed partial class CodingService(
         if (!active && !await engine.IsAncestorAsync(worktree.Root, current, previous, cancellationToken)
             && await engine.IsAncestorAsync(worktree.Root, current, "HEAD", cancellationToken)
             && !await engine.MovedByHarnessAsync(worktree.Root, reference, current, cancellationToken))
-            return new("source_branch_moved",
+            return new(SourceBranchMoved,
                 $"Your parent's branch {branch.BaseBranch} was moved from {previous[..12]} to {current[..12]}, a commit of your own branch. " +
                 $"Only your parent changes its branch (it merges your work with git_sync source). Put it back with " +
                 $"`git update-ref refs/heads/{branch.BaseBranch} {previous} {current}`.");
@@ -1904,8 +1906,9 @@ internal sealed partial class CodingService(
                 violations = [.. violations, moved];
             foreach (var violation in violations)
                 await DiagnoseAsync(worktree.Branch, runId, "invariant_violation", violation.Code, violation.Message);
+            // Without the run's watch (the conversation's state view) a moved source branch was not checked, so it is not settled.
             await Store.ResolveDiagnosticsAsync(worktree.Branch.OwnerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
-                violations.Select(violation => violation.Code).ToArray(), cancellationToken);
+                [.. violations.Select(violation => violation.Code), .. source is null ? [SourceBranchMoved] : Array.Empty<string>()], cancellationToken);
             return violations;
         }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
