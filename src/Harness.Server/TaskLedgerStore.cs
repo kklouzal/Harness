@@ -126,10 +126,10 @@ internal static class TaskLedgerStore
     internal const string UntrackedNote = "No ledger part was named, so the ledger does not follow this subagent; name it with part.";
 
     // Follow-ups delivered since the user's last message, and since the ledger last had more closed parts than before.
-    private const string ContinuationCountSql = """
+    private static readonly string ContinuationCountSql = $"""
         WITH request AS (
             SELECT COALESCE(max(created_at),'-infinity') AS at FROM runs
-            WHERE conversation_id=@conversation AND owner_user_id=@owner AND COALESCE(request_id,'') NOT LIKE 'wake:%' AND transcript_hidden_by IS NULL
+            WHERE conversation_id=@conversation AND owner_user_id=@owner AND NOT {RunResponse.WakeSql("runs")} AND transcript_hidden_by IS NULL
         ), progress AS (
             SELECT COALESCE(min(created_at),'-infinity') AS at FROM task_ledger_revisions
             WHERE conversation_id=@conversation AND closed_parts>=@closed AND created_at>=(SELECT at FROM request))
@@ -155,9 +155,10 @@ internal static class TaskLedgerStore
     /// <summary>
     /// Sends a lead on that ended its turn with parts it could go on with and nobody at work: records a follow-up in the
     /// transaction that completes the run, delivered like a subagent's report. Not in Plan mode; not when something else
-    /// resumes the conversation (a working subagent, a background job, a wait, an undelivered event); not when the lead did
-    /// not touch the ledger since the user's last message, so a question beside the task stays a question; and at most the
-    /// setting's number of times in a row without progress. A Stop revokes the follow-up and a later run replaces it
+    /// resumes the conversation (a waiting message of the user, a subagent that works or has yet to report, a background job,
+    /// a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
+    /// beside the task stays a question; and at most the setting's number of times in a row without progress. A Stop revokes
+    /// the follow-up and a later run replaces it
     /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
     /// </summary>
     /// <returns>Whether a follow-up was recorded; the caller signals the scheduler after its commit.</returns>
@@ -173,6 +174,12 @@ internal static class TaskLedgerStore
               AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation)
               AND NOT EXISTS (SELECT 1 FROM team_waits WHERE conversation_id=@conversation)
               AND NOT EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running'))
+              -- Becomes the next turn when this transaction commits (promote_pending_run_steering).
+              AND NOT EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation AND delivery_status='pending'
+                  AND disposition IN ('boundary','queued'))
+              -- In one statement with the events: a report is an event from the moment its subagent no longer owes it.
+              AND NOT EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id=@conversation AND child.retired_at IS NULL
+                  AND {SubagentStore.OutstandingSql("child")})
               AND NOT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE wake.conversation_id=@conversation AND wake.owner_user_id=@owner
                   AND wake.delivered_at IS NULL AND {ConversationWakeStore.AutonomousWakeSql});
             """, connection, transaction))
@@ -213,8 +220,8 @@ internal static class TaskLedgerStore
     internal static string Notice(IReadOnlyList<string> parts, long number, int maximum) =>
         $"{NoticeHeader}\nYour turn ended, but these parts can go on and nobody is working on them: " +
         string.Join(", ", parts.Take(12)) + (parts.Count > 12 ? $" and {parts.Count - 12} more" : "") + ".\n" +
-        "Go on with the task. If a part is finished and checked, mark it done in the ledger; if only the user can help, mark it blocked " +
-        $"and say with what; if it is not wanted any more, drop it.\nSent {number} of at most {maximum} times in a row without progress.";
+        "Go on with the task. If a part is finished and checked, mark it done in the ledger; if it needs the user (a decision, access, " +
+        $"their go-ahead), mark it blocked and say what in its note; if it is not wanted any more, drop it.\nSent {number} of at most {maximum} times in a row without progress.";
 
     /// <summary>The ledger in the conversation snapshot (docs/api.md): each part with its state now and its subagents' handles.</summary>
     internal sealed record View(long Revision, string Goal, DateTime UpdatedAt, long Continuations, int MaximumContinuations,

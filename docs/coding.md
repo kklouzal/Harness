@@ -104,7 +104,7 @@ An open part is **ready**, **waiting** (for the parts in `after`), **working**, 
 **Sent on.** A lead that ends its turn with a final reply while parts could go on and nobody works on them gets a follow-up event (`[Harness task ledger]`) that names these parts and starts its next turn, as a subagent's report does. It is not sent:
 
 - in Plan mode, after a question to the user, or when the turn failed or was stopped;
-- while a subagent or background command works, a wait is open or another event is due, because that resumes the conversation anyway;
+- while a message of the user waits, a subagent works or has yet to report, a background command runs, a wait is open or another event is due, because that resumes the conversation anyway;
 - when the lead has not changed the ledger since the user's last message, so a question beside the task stays one;
 - after the set number of times in a row without progress (*Settings → Runtime → Task ledger*, default 3; 0 turns this off). One more part done, dropped or blocked is progress. After 50 times since the user's last message it ends in any case.
 
