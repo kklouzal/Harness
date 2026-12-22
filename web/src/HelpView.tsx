@@ -27,8 +27,7 @@ const llamaCore = `--jinja
 --parallel 2
 --kv-unified-per-slot <per-slot-context>
 --no-kv-unified
---reasoning-format deepseek
---metrics`
+--reasoning-format deepseek`
 
 const tensorFoldCore = `python3 /opt/harness/tensorfold_harness.py serve <model-path>
 --host 0.0.0.0
@@ -443,7 +442,6 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><code>--ctx-size</code></dt><dd>Total runtime context across slots. With two isolated slots, reserve enough KV capacity for both.</dd></div>
               <div><dt><code>--parallel 2</code>, <code>--kv-unified-per-slot</code>, and <code>--no-kv-unified</code></dt><dd>Provide one fixed slot for main conversations and one for goal, compaction, memory, skill, and subagent work. Harness discovers <code>total_slots</code> from <code>/props</code> and assigns <code>id_slot</code>.</dd></div>
               <div><dt><code>--reasoning-format deepseek</code></dt><dd>Separates parsed reasoning into <code>reasoning_content</code>. Use the format supported by the model/build if it differs.</dd></div>
-              <div><dt><code>--metrics</code></dt><dd>Enables Prometheus server metrics. The <code>/slots</code> endpoint must also remain enabled for slot inspection.</dd></div>
             </dl>
             <p>Harness sends <code>cache_prompt</code> per request. <code>--cache-ram 0</code> and <code>--no-cache-idle-slots</code> are appropriate when fixed live slots are the cache authority; they are not required for every deployment.</p>
             <p><code>--flash-attn</code>, KV types, batch sizes, GPU layers, speculative decoding, and model-specific media projection are performance and model compatibility choices.</p>

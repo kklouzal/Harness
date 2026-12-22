@@ -320,14 +320,15 @@ uncertain handoffs keep their usual guards after restarts, source edits and room
 For a scored continuation, Harness uses the roster observed at the utterance time and names previously recorded
 for those participants on the same account and server. The speaker and the bot are excluded. Sidechat gets two
 numeric cues from those names: whether any are known and whether the transcript contains a whole-name match.
-The existing crowd limit applies first and defaults to 14 other people.
+The existing crowd limit applies first and defaults to 14 other people present (`Channels__Sidechat__CrowdedPresent`, 1–10,000),
+or, where presence is unknown, 7 recent other speakers (`Channels__Sidechat__CrowdedSpeakers`, 1–1,000).
 
 When `Channels__Sidechat__FirstContactEnabled=true`, the packaged CPU first-contact model can score before a confirmed
 reply. It requires known room presence, no other recent or overlapping speaker, at least 24 words and at least ten
 seconds of original detected speech. An older or edited utterance with unknown speech duration does not enter this route.
 Text scoring uses recent settled text and reply history in the same conversation, with the text crowd rule.
 
-Model scoring and scene reads have a 500 ms default budget. Warming, failed, busy or late inference leaves the direct
+Model scoring and scene reads have a 500 ms default budget (`Channels__Sidechat__LiveTimeoutMilliseconds`, 1–5,000). Warming, failed, busy or late inference leaves the direct
 addressing rules in charge. An unchanged turn already waiting to be answered preserves the recorded admission.
 
 ### Spoken reply expression
