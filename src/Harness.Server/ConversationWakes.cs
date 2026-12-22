@@ -1219,23 +1219,33 @@ internal sealed class ConversationWakeWorker(
             await runtimeReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
-                var schedule = await store.ReadScheduleAsync(
-                    timeProvider.GetUtcNow().UtcDateTime,
-                    FallbackInterval,
-                    stoppingToken);
-                var progressed = false;
-                var blockedConversations = new HashSet<Guid>();
-                foreach (var ownerUserId in schedule.DueOwners)
-                    progressed |= await SweepOwnerAsync(ownerUserId, blockedConversations, stoppingToken);
-
-                if (progressed)
+                try
                 {
-                    await Task.Yield();
-                    continue;
+                    var schedule = await store.ReadScheduleAsync(
+                        timeProvider.GetUtcNow().UtcDateTime,
+                        FallbackInterval,
+                        stoppingToken);
+                    var progressed = false;
+                    var blockedConversations = new HashSet<Guid>();
+                    foreach (var ownerUserId in schedule.DueOwners)
+                        progressed |= await SweepOwnerAsync(ownerUserId, blockedConversations, stoppingToken);
+
+                    if (progressed)
+                    {
+                        await Task.Yield();
+                        continue;
+                    }
+                    var delay = schedule.Delay;
+                    if (delay <= TimeSpan.Zero) delay = BlockedInterval;
+                    await wakeSignal.WaitAsync(delay, stoppingToken);
                 }
-                var delay = schedule.Delay;
-                if (delay <= TimeSpan.Zero) delay = BlockedInterval;
-                await wakeSignal.WaitAsync(delay, stoppingToken);
+                catch (Exception exception) when (exception is NpgsqlException { IsTransient: true } or TimeoutException)
+                {
+                    // Every wake is durable and each step commits or rolls back whole. Ending the worker would stop the
+                    // server, and every active run with it, for a deadlock or a lost connection the next sweep recovers from.
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Conversation wake storage is unavailable; due wakes remain pending");
+                    await Task.Delay(BlockedInterval, stoppingToken);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
