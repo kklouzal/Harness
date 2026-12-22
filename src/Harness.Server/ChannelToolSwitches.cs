@@ -68,7 +68,10 @@ internal static class ChannelToolSwitches
         names is null ? Empty : new HashSet<string>(names, StringComparer.Ordinal);
 
     internal static IReadOnlyList<HarnessToolDefinition> Without(IReadOnlyList<HarnessToolDefinition> tools, IReadOnlySet<string> disabled) =>
-        disabled.Count == 0 ? tools : Array.AsReadOnly(tools.Where(tool => !disabled.Contains(tool.Name)).ToArray());
+        disabled.Count == 0 ? tools : Array.AsReadOnly(tools.Where(tool => !disabled.Contains(tool.Name))
+            // Without the ledger there are no parts to name.
+            .Select(tool => ReferenceEquals(tool, SubagentTools.LedgerSubagentDefinition) && disabled.Contains(TaskLedgerTool.Name)
+                ? SubagentTools.CodingSubagentDefinition : tool).ToArray());
 
     /// <summary>
     /// The tools an Administrator can switch, each with a group and short label for the binding editor. Every known
@@ -120,6 +123,7 @@ internal static class ChannelToolSwitches
         all.Add((SubagentTools.SubagentName, "Subagents", Humanize(SubagentTools.SubagentName)));
         foreach (var tool in NodeTools.DeviceDefinitions) all.Add((tool.Name, "Devices", Humanize(tool.Name)));
         foreach (var tool in CloakTools.Definitions.Concat(CloakTools.VoiceDefinitions)) all.Add((tool.Name, "Cloak", Humanize(tool.Name)));
+        all.Add((TaskLedgerTool.Name, "Coding", "Task ledger"));
         foreach (var tool in GitTools.Definitions) all.Add((tool.Name, "Coding", Humanize(tool.Name)));
         foreach (var tool in LanguageTools.Definitions) all.Add((tool.Name, "Coding", Humanize(tool.Name)));
         return all.DistinctBy(entry => entry.Item1).ToArray();

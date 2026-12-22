@@ -904,6 +904,8 @@ internal static class ConversationEvents
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var taskLedger = coding is null ? null
+            : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var pendingSteering = await RunSteeringStore.ReadPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
@@ -945,6 +947,7 @@ internal static class ConversationEvents
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
             Subagents: subagents,
+            TaskLedger: taskLedger,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
             DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
             PendingSteering: pendingSteering,
@@ -1013,6 +1016,8 @@ internal static class ConversationEvents
         // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         SubagentStore.SubagentList? Subagents,
+        // The lead's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
+        TaskLedgerStore.View? TaskLedger,
         // Pending MCP requests for the owner's input (McpElicitationService); omitted when none is pending.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         IReadOnlyList<McpElicitationService.View>? McpElicitations,

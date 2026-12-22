@@ -1794,7 +1794,7 @@ internal sealed class RunWorker(
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken, voiceOutboxWakeSignal,
-                    final?.StopReason);
+                    final?.StopReason, finalReply: final is null);
                 await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
                 return;
             }
@@ -2923,7 +2923,7 @@ internal sealed class RunWorker(
                 pendingTerminalContent is null ? result.OrderedOutput : null,
                 continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
-                cancellationToken, voiceOutboxWakeSignal);
+                cancellationToken, voiceOutboxWakeSignal, finalReply: pendingTerminalContent is null);
             await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
             return;
         }
@@ -3336,6 +3336,12 @@ internal sealed class RunWorker(
         {
             return SubagentTools.TryParseArguments(call.Name, call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(call, null, null, null, null, null, null, Subagent: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == TaskLedgerTool.Name)
+        {
+            return TaskLedgerTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Ledger: arguments)
                 : Malformed(error);
         }
         if (call.Name == AskUserTool.Name)
@@ -3923,6 +3929,13 @@ internal sealed class RunWorker(
                     call.ExecutionId, content, "succeeded", null, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
+            }
+            if (call.Ledger is { } ledger)
+            {
+                var store = context.Subagents ?? throw new InvalidOperationException("The task ledger is unavailable for this run.");
+                content = await store.LedgerAsync(context.Claim, call.ExecutionId, ledger, cancellationToken);
+                NotifyChanged();
+                return new(content, true);
             }
             if (call.Subagent is { } team)
             {
@@ -5256,7 +5269,8 @@ internal sealed class RunWorker(
         string expectedAgentSystemPrompt,
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
+        bool finalReply)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -5373,6 +5387,7 @@ internal sealed class RunWorker(
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
+        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();
     }
@@ -6322,7 +6337,7 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true });
+            agentSystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true });
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7101,7 +7116,9 @@ internal sealed class RunWorker(
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
-        string? stopReason = null)
+        string? stopReason = null,
+        // The agent ended the turn itself: not a wait, a question or a limit, which say when it goes on.
+        bool finalReply = false)
     {
         const string completeSql = """
             UPDATE runs
@@ -7131,6 +7148,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Run was no longer active while completing it.");
             }
         }
+        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();
@@ -7740,13 +7758,15 @@ internal sealed class RunWorker(
         // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
         bool MultiUserChannel = false,
         // The run is a coding conversation's main agent (CodingLead).
-        bool Lead = false)
+        bool Lead = false,
+        // That lead keeps a task ledger (TaskLedger).
+        bool Ledger = false)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
-                token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, token),
+                token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, Ledger, token),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
                     ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null);
@@ -7795,6 +7815,7 @@ internal sealed class RunWorker(
         SkillLookupTool.Arguments? SkillLookup = null,
         SkillSaveTool.Arguments? SkillSave = null,
         SubagentTools.Arguments? Subagent = null,
+        TaskLedgerTool.Arguments? Ledger = null,
         WebSearchTool.Arguments? WebSearch = null,
         WebFetchTool.Arguments? WebFetch = null,
         CloakToolArguments? Cloak = null,

@@ -197,9 +197,10 @@ internal static class HarnessToolCatalog
         Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition).ToArray());
 
     // A coding conversation's root catalogue: subagent also takes isolation (create) and discard_unmerged (retire)
-    // (docs/design/subagents.md#isolated-worktree-members). Same order as All, so only that one definition differs.
+    // (docs/design/subagents.md#isolated-worktree-members) and the ledger's part, and the ledger follows. The rest is All.
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingRootTools =
-        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool).ToArray());
+        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.LedgerSubagentDefinition : tool)
+            .Append(TaskLedgerTool.ToolDefinition).ToArray());
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingDelegatingChildTools =
         Array.AsReadOnly(DelegatingChildTools.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool)
             .ToArray());
