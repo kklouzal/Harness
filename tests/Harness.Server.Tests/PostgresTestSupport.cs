@@ -93,6 +93,16 @@ internal static class PostgresTestSupport
                 while (await reader.ReadAsync()) teams.Add(reader.GetGuid(0));
             }
         await SubagentStore.LockTeamsAsync(connection, transaction, teams, CancellationToken.None);
+        // Conversations first, as an account's purge does: the cascade from the user row reaches the user's tables in an order
+        // PostgreSQL derives from object ids, and one that takes a compaction before its conversation is refused as an edit.
+        await using (var conversations = new NpgsqlCommand(
+            "SELECT to_regclass('conversations') IS NOT NULL", connection, transaction))
+            if ((bool)(await conversations.ExecuteScalarAsync())!)
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM conversations WHERE owner_user_id = ANY(@ids)", connection, transaction);
+                delete.Parameters.AddWithValue("ids", userIds);
+                await delete.ExecuteNonQueryAsync();
+            }
         await using (var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection, transaction))
         {
             command.Parameters.AddWithValue("ids", userIds);
