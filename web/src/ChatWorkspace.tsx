@@ -2973,7 +2973,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   useEffect(() => dispatchQueuedHead({
-    selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns: localQueuedTurns,
+    selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, olderRunsOmitted: hasOlderHistory, queuedTurns: localQueuedTurns,
     pendingCompaction: Boolean(pendingCompaction) || manualCompacting,
     queueHeldForQuestion: queueHold === 'question',
     onQueued: applyServerQueuedTurn,
@@ -2984,7 +2984,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
     setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
     setToolCallStarts, setProviderProgress, setChannelError,
-  }), [activeRun, latestRun, loadingMessages, conversationObserved, localQueuedTurns, runs, selectedConversationId, Boolean(pendingCompaction) || manualCompacting, queueHold])
+  }), [activeRun, latestRun, loadingMessages, conversationObserved, localQueuedTurns, runs, hasOlderHistory, selectedConversationId, Boolean(pendingCompaction) || manualCompacting, queueHold])
 
   /** An entry the server accepted or changed, shown until the next live state lists it. */
   function applyServerQueuedTurn(conversationId: string, entry: ServerQueuedTurn) {

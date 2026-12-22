@@ -32,6 +32,8 @@ export type QueuedTurnDispatchEnvironment = {
   activeRun: Run | null
   latestRun: Run | null
   runs: Run[]
+  /** The conversation has history older than the loaded window, whose ended runs `runs` does not list. */
+  olderRunsOmitted?: boolean
   queuedTurns: QueuedTurn[]
   /** The server holds the conversation's queue for an open question (serverQueue.ts): a plain message joins that
    * queue instead of becoming a turn, which would remove the question it was not written to answer. */
@@ -116,6 +118,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     activeRun: Boolean(activeRun),
     latestRun,
     runs,
+    olderRunsOmitted: environment.olderRunsOmitted === true,
   }
   const turn = dispatchableHead(queuedTurns, observation)
   if (!turn) return

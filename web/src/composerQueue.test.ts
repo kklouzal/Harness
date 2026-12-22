@@ -40,6 +40,13 @@ test('a waiting turn resumes after its run completes even when another run is ne
   assert.equal(dispatchableHead(waiting, {
     activeRun: false, latestRun: newer, runs: [newer],
   }), null)
+  // The loaded history window is: it lists every active run, so a run missing from it is older and has ended.
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: false, latestRun: newer, runs: [newer], olderRunsOmitted: true,
+  })?.id, 'first')
+  assert.equal(dispatchableHead(waiting, {
+    activeRun: true, latestRun: { ...newer, status: 'running' }, runs: [{ ...newer, status: 'running' }], olderRunsOmitted: true,
+  }), null)
 })
 
 test('queued turns append and dispatch strictly FIFO', () => {
